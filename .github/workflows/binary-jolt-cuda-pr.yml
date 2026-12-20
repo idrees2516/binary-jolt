@@ -59,7 +59,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends cuda-nvcc-13-4 cuda-cudart-dev-13-4
           "$CUDA_HOME/bin/nvcc" --version | sha256sum | awk '{print "version=" $1}' >> "$GITHUB_OUTPUT"
-      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2
+      - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2
         with:
           cache: false
       # Sole saver of the binary-jolt-cuda cache. binary-jolt-cuda.yml's lint job restores it.
@@ -85,7 +85,7 @@ jobs:
         # --all-targets enables test-utils through the crate's dev-dependency on itself. The build
         # above rejects rustc warnings in the library without test-utils.
         run: cargo clippy --locked -p binary-jolt-cuda --all-targets --features cuda -- -D warnings
-      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2
         with:
           tool: nextest
       # The runner has the CUDA runtime and no driver. The test's device holds no CUDA resources,
@@ -109,7 +109,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2
+      - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2
         with:
           cache: false
       # The wire suite in rust-binary-jolt-pr.yml saves this cache on feat/binary-jolt pushes.
@@ -118,7 +118,7 @@ jobs:
           prefix-key: v0-rust-ubuntu24
           shared-key: proof-suites
           save-if: false
-      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2
         with:
           tool: nextest
       - name: Test the prover library
