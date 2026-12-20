@@ -22,7 +22,7 @@
 use crate::error::{ProveError, VerifierError};
 use crate::netlist::{Netlist, Term};
 use crate::sha256::netlist as sha256_netlist;
-use crate::{Boundary, F128, MAX_LOG_INSTANCES};
+use crate::{Boundary, HonestWitness, BOUNDARY_BITS, F128, MAX_LOG_INSTANCES};
 
 /// The transcript domain label.
 pub const SHA256_GKR_DOMAIN: &[u8] = b"binary-jolt-sha256-gkr-v1";
@@ -167,7 +167,7 @@ fn evaluate_all(net: &Netlist, boundary: &Boundary) -> Vec<InstanceValues> {
         .words
         .iter()
         .map(|row| {
-            let mut boundary_bits = vec![false; crate::BOUNDARY_BITS];
+            let mut boundary_bits = vec![false; BOUNDARY_BITS];
             for (word, value) in row.iter().enumerate() {
                 for bit in 0..32 {
                     boundary_bits[word * 32 + bit] = (value >> bit) & 1 == 1;
@@ -356,7 +356,7 @@ fn boundary_claim_value(
         let scale = inst_table[i];
         let mut inner = zero();
         for (v, weight) in weights.iter().enumerate() {
-            if v < crate::BOUNDARY_BITS {
+            if v < BOUNDARY_BITS {
                 inner += *weight * F128::from_raw(u128::from(u8::from(instance.boundary_bits[v])));
             }
         }
@@ -387,7 +387,7 @@ fn boundary_q_table(instances: &[InstanceValues], boundary_pad: usize) -> Vec<F1
 pub fn prove<T: Challenger>(
     challenger: &mut T,
     log_instances: usize,
-    witness: &crate::HonestWitness,
+    witness: &HonestWitness,
 ) -> Result<Proof, ProveError> {
     if log_instances > MAX_LOG_INSTANCES {
         return Err(ProveError::Shape);

@@ -7,9 +7,10 @@
 
 use binary_jolt_sha256_gkr::packed;
 use binary_jolt_sha256_gkr::sumcheck::{prove, verify};
-use binary_jolt_sha256_gkr::{
-    generate_honest, CompressInput, TestChallenger, F128, MAX_LOG_INSTANCES,
-};
+#[cfg(feature = "mul-count")]
+use binary_jolt_sha256_gkr::F128;
+use binary_jolt_sha256_gkr::{generate_honest, CompressInput, TestChallenger, MAX_LOG_INSTANCES};
+use std::time::Instant;
 
 /// A tiny deterministic generator.
 struct Rng(u64);
@@ -32,10 +33,8 @@ impl Rng {
     }
 }
 
-fn elapsed(start: std::time::Instant) -> f64 {
-    std::time::Instant::now()
-        .duration_since(start)
-        .as_secs_f64()
+fn elapsed(start: Instant) -> f64 {
+    Instant::now().duration_since(start).as_secs_f64()
 }
 
 fn main() {
@@ -49,7 +48,7 @@ fn main() {
 
     #[cfg(feature = "mul-count")]
     let _ = F128::take_multiplication_counts();
-    let start = std::time::Instant::now();
+    let start = Instant::now();
     let scalar_ones = packed::and_scalar(&packed::unpack_bits(&a), &packed::unpack_bits(&b))
         .iter()
         .filter(|v| **v)
@@ -63,7 +62,7 @@ fn main() {
 
     #[cfg(feature = "mul-count")]
     let _ = F128::take_multiplication_counts();
-    let start = std::time::Instant::now();
+    let start = Instant::now();
     let packed_ones: usize = packed::and_packed_words(&a, &b)
         .iter()
         .map(|word| word.count_ones() as usize)
@@ -122,14 +121,14 @@ fn main() {
             Err(_) => std::process::exit(1),
         };
         let mut prover = TestChallenger::new();
-        let start = std::time::Instant::now();
+        let start = Instant::now();
         let proof = match prove(&mut prover, log_instances, &witness) {
             Ok(proof) => proof,
             Err(_) => std::process::exit(1),
         };
         let prove_time = elapsed(start);
         let mut verifier = TestChallenger::new();
-        let start = std::time::Instant::now();
+        let start = Instant::now();
         let opening = match verify(log_instances, &proof, &mut verifier) {
             Ok(opening) => opening,
             Err(_) => std::process::exit(1),

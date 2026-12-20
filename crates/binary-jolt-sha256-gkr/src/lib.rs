@@ -61,7 +61,7 @@ pub use witness::{generate_honest, Boundary, CompressInput, HonestWitness};
 
 /// Words one compression commits and reads: 8 chaining words, 16 block words, 176 advice
 /// words and 8 output words, 208 in all.
-pub const BOUNDARY_WORDS: usize = sha256::BOUNDARY_WORDS;
+pub use sha256::BOUNDARY_WORDS;
 
 /// Bits one boundary holds: `BOUNDARY_WORDS * 32`, the width of the table `Q`.
 pub const BOUNDARY_BITS: usize = BOUNDARY_WORDS * 32;

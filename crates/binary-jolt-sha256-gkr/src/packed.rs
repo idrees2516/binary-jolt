@@ -15,7 +15,7 @@ use crate::rmfe::{Rmfe, RMFE};
 use crate::F128;
 
 /// The number of gate pairs one packed multiplication covers.
-pub const PACK: usize = crate::rmfe::PACK;
+pub use crate::rmfe::PACK;
 
 /// The AND of packed bit tables, one field multiplication per sixteen pairs.
 ///

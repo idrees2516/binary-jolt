@@ -8,7 +8,7 @@
 
 use crate::error::ProveError;
 use crate::sha256::{compress, IV};
-use crate::F128;
+use crate::{BOUNDARY_WORDS, F128};
 
 /// One compression call: a chaining value and a block.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -23,7 +23,7 @@ pub struct CompressInput {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Boundary {
     /// `words[instance]` is that instance's 208 words.
-    pub words: Vec<[u32; crate::BOUNDARY_WORDS]>,
+    pub words: Vec<[u32; BOUNDARY_WORDS]>,
 }
 
 /// An honest boundary: every row is a compression's committed sequences.
@@ -77,7 +77,7 @@ pub fn generate_honest(
             block: [0; 16],
         });
         let trace = compress(&input.cv, &input.block);
-        let mut row = [0u32; crate::BOUNDARY_WORDS];
+        let mut row = [0u32; BOUNDARY_WORDS];
         row[..8].copy_from_slice(&input.cv);
         row[8..24].copy_from_slice(&input.block);
         row[24..88].copy_from_slice(&trace.a);

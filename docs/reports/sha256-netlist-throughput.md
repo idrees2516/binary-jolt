@@ -27,8 +27,8 @@ with the projection recovering the sixteen ANDs.
 | Host | Scalar (s) | Packed (s) | Scalar multiplications | Packed multiplications | Multiplications per cell |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | small host | 0.001 | <0.001 | 65,536 | 4,096 | 1.000 / 0.0625 |
-| instabox 6vgem | | | | | |
-| instabox yznfyh | | | | | |
+| instabox 6vgem | <0.001 | <0.001 | 65,536 | 4,096 | 1.000 / 0.0625 |
+| instabox yznfyh | <0.001 | <0.001 | 65,536 | 4,096 | 1.000 / 0.0625 |
 
 The packed kernel removes exactly fifteen of sixteen field multiplications. The
 wall-clock ratio depends on the host: on a PCLMULQDQ host the scalar multiplication
@@ -46,8 +46,8 @@ commitment-shaped opening per proof.
 | Host | 2^2 instances: prove (s) | verify (s) | 2^3 instances: prove (s) | verify (s) | Proof elements |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | small host | 0.106 | 0.046 | 0.170 | 0.043 | 394 / 417 |
-| instabox 6vgem | | | | | |
-| instabox yznfyh | | | | | |
+| instabox 6vgem | 0.087 | 0.031 | 0.142 | 0.030 | 394 / 417 |
+| instabox yznfyh | 0.070 | 0.035 | 0.101 | 0.032 | 394 / 417 |
 
 The proof is about 400 field elements and the opening point carries
 `log_instances + 13` coordinates, at the netlist's fixed size of 24,552 ANDs at
@@ -58,4 +58,5 @@ depth 5 and 5,632 advice bits per compression.
 Each row is `cargo run --profile build-fast -p binary-jolt-sha256-gkr --features
 test-utils,mul-count --example throughput` on an otherwise idle host, one warm
 compilation, single run; the hosts with more cores ran with the same single thread.
+The instabox hosts also ran the crate's full test suite, nine tests each, passing.
 Reproduce with the command above; the counts are exact, the timings indicative.
