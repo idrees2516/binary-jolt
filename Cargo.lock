@@ -623,6 +623,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "binary-jolt-sha256-gkr"
+version = "0.1.0"
+dependencies = [
+ "binary-jolt-sha256-gkr",
+ "jolt-field",
+ "sha2 0.11.0",
+ "thiserror",
+]
+
+[[package]]
 name = "binary-jolt-trace"
 version = "0.1.0"
 dependencies = [

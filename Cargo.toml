@@ -8,6 +8,7 @@ members = [
   "crates/binary-jolt-keccak-f",
   "crates/binary-jolt-keccak-gkr",
   "crates/binary-jolt-keccak/rv-census/layout",
+  "crates/binary-jolt-sha256-gkr",
   "crates/binary-jolt-lean-gen",
   "crates/binary-jolt-verifier",
   "crates/binary-jolt-planner",

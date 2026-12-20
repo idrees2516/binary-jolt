@@ -1,0 +1,73 @@
+# SHA-256 compression netlist over GF(2^128)
+
+This crate holds the first item the book's precompile design owes
+(`docs/book/src/future/precompiles.md`): the fixed SHA-256 compression netlist, with
+a test that the circuit accepts honest compression values, and a batched layered GKR
+reduction in the model of [`binary-jolt-keccak-gkr`](../binary-jolt-keccak-gkr/).
+
+## The fixed netlist
+
+The record commits `a_1..a_64`, `e_1..e_64` and the schedule words `W_16..W_63`
+(176 words, 5,632 advice bits), the chaining value and block are read from the
+boundary, and the outputs are checked against the feedforward. Every modular sum is
+checked by carry relations instead of computed:
+
+- a two-addend sum `s = x + y mod 2^32` is checked by the linear carry vector
+  `c_i = s_i ⊕ x_i ⊕ y_i` with `c_0 = 0` and `(s_i ⊕ y_i)(s_i ⊕ x_i) = c_i ⊕ c_{i+1}`,
+  one AND per bit;
+- a `k`-addend sum reduces to two with `k − 2` carry-save adders
+  `u = x ⊕ y ⊕ z`, `v = z ⊕ (x ⊕ z)(y ⊕ z)`, each one AND per bit.
+
+The trimmed form drops the ANDs whose product constrains a dropped carry-out, and the
+two carry-save gates per round whose shifted inputs leave bit zero constant fold away
+entirely: **24,552 ANDs at depth 5**, the design's own count, with all 64 rounds
+checked side by side. `sha256::netlist()` builds it; the tests pin the counts, accept
+honest compressions against the `sha2` reference, and reject tampered advice.
+
+## The reduction
+
+`sumcheck::prove` reduces "the committed boundary follows the SHA-256 compression"
+to one opening on the boundary table `Q(instance, word, bit)`, zero-padded to 256
+words per instance. Per layer, one cubic sumcheck over the (instance, gate) indices
+mixes the layer's residual zero-test with the claims absorbed from the layers above;
+the final claims decompose through the netlist's affine coefficients onto the
+shallower wire buses and the boundary; after the bottom layer one quadratic
+sumcheck collapses the boundary claims into the returned point opening. The round
+computation is the straightforward table-folding version, deliberately clear over
+fast: the prover materializes the weight and form-value tables once per layer and
+folds them in half each round, binding the gate variables first and the instance
+variables after, least significant bit first.
+
+`rmfe` ports the Keccak GKR's reverse multiplication-friendly embedding, and
+`packed` the AND-product kernel on top of it: sixteen gate pairs ride one field
+multiplication, and the projection recovers the sixteen ANDs. At a `2^16`-wide
+layer the packing-bound path spends one field multiplication per sixteen cells
+instead of one per cell (`examples/throughput.rs` prints the measurement, and with
+the `mul-count` feature the exact multiplication counts). The protocol-level
+packing of the round computation — the instance dimension riding packed elements
+through normalized-equality rounds, as the Keccak GKR does — is the next step this
+kernel models.
+
+## Soundness argument
+
+An assignment passing every check equals the honest compression: the carry
+relations make each checked vector the true carry vector by induction from `c_0 =
+0`, so each committed word equals its sum of addends; the schedule words satisfy the
+expansion, so `W` is the true schedule; the round words then satisfy the true
+recurrence, so `a_1..a_64` and `e_1..e_64` are the honest registers by induction on
+rounds; and the feedforward checks fix the outputs. A Lean proof of this lemma, in
+the form of the Keccak development's, is owed next.
+
+## Checks
+
+```sh
+cargo nextest run --locked -p binary-jolt-sha256-gkr
+cargo clippy --locked -p binary-jolt-sha256-gkr --all-features --all-targets
+cargo run --profile build-fast -p binary-jolt-sha256-gkr --features test-utils,mul-count \
+  --example throughput
+```
+
+No PCS is supplied and no Fiat–Shamir analysis is claimed; the challenger contract
+is the caller's, as in the Keccak GKR crate. The integration of the SHA-256 family
+into the Keccak port-call ABI changes proof and key bytes and starts as a spec:
+`specs/sha-256-port-calls.md`.
