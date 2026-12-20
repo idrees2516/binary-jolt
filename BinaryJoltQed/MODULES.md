@@ -874,6 +874,9 @@ If no schedule fits the budget, it tries a shared block of slots.
 | [`Piop/Router/Slots/Proofs/Security.lean`](BinaryJoltQed/Piop/Router/Slots/Proofs/Security.lean) | Proofs of completeness and soundness of the router slots batch | hand-written |
 | [`Piop/Router/Slots/Statements.lean`](BinaryJoltQed/Piop/Router/Slots/Statements.lean) | Statements about the router slots batch | hand-written |
 | [`Piop/ScaleClaim.lean`](BinaryJoltQed/Piop/ScaleClaim.lean) | Scaling an equality-weighted Sum-check claim | hand-written |
+| [`Piop/Sha256/Defs/Carry.lean`](BinaryJoltQed/Piop/Sha256/Defs/Carry.lean) | The carry relations of the checked sums | hand-written |
+| [`Piop/Sha256/Defs/Netlist.lean`](BinaryJoltQed/Piop/Sha256/Defs/Netlist.lean) | The netlist model: AND gates between GF(2)-affine maps | hand-written |
+| [`Piop/Sha256/Proofs/Soundness.lean`](BinaryJoltQed/Piop/Sha256/Proofs/Soundness.lean) | The soundness of the checked sums | hand-written |
 | [`Piop/SpartanOuter/Protocol.lean`](BinaryJoltQed/Piop/SpartanOuter/Protocol.lean) | Spartan's outer Sum-check as a protocol | hand-written |
 | [`Piop/SpartanOuter/ProtocolSpec.lean`](BinaryJoltQed/Piop/SpartanOuter/ProtocolSpec.lean) | Message and challenge types and soundness error of Spartan's outer Sum-check | hand-written |
 | [`Piop/SpartanOuter/Refinement.lean`](BinaryJoltQed/Piop/SpartanOuter/Refinement.lean) | Agreement with the executable verifier of Spartan's outer Sum-check | hand-written |

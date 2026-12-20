@@ -17,12 +17,19 @@
 //! clear over fast: the prover materializes the weight and form-value tables once
 //! per layer and folds them in half each round. See [`crate::packed`] for the
 //! RMFE-packed product kernel that carries sixteen gates per field multiplication,
-//! the model for making wide layers competitive.
+//! the model for making wide layers competitive. The kernel rides inside the
+//! reduction: the heaviest round of each layer's sumcheck — the one over the full
+//! `(instance, gate)` cube, where the form tables are still bits — forms its
+//! even-cell products `a_0 · b_0` through the packed kernel, one field
+//! multiplication per sixteen cells, so a `2^16`-wide layer spends 4,096 products
+//! where the scalar path spends 65,536. The coefficients the messages carry are
+//! unchanged, so the protocol and the verifier are exactly the scalar ones.
 
 use crate::error::{ProveError, VerifierError};
 use crate::netlist::{Netlist, Term};
 use crate::sha256::netlist as sha256_netlist;
-use crate::{Boundary, HonestWitness, BOUNDARY_BITS, F128, MAX_LOG_INSTANCES};
+use crate::{packed, Boundary, HonestWitness, BOUNDARY_BITS, F128, MAX_LOG_INSTANCES};
+use std::time::Instant;
 
 /// The transcript domain label.
 pub const SHA256_GKR_DOMAIN: &[u8] = b"binary-jolt-sha256-gkr-v1";
@@ -125,15 +132,16 @@ fn eq_at(point: &[F128], index: usize) -> F128 {
     value
 }
 
-/// Bind a table's leading (least significant) variable to `r`: the multilinear
-/// extension becomes `(1 + r)` times the even entries plus `r` times the odd.
-fn fold(table: &[F128], r: F128) -> Vec<F128> {
-    table
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|pair| pair[0] + r * (pair[0] + pair[1]))
-        .collect()
+/// Bind a table's leading (least significant) variable to `r`, in place: the
+/// multilinear extension becomes `(1 + r)` times the even entries plus `r` times
+/// the odd, written back into the table's front half.
+fn fold(table: &mut Vec<F128>, r: F128) {
+    let half = table.len() / 2;
+    for k in 0..half {
+        let (even, odd) = (table[2 * k], table[2 * k + 1]);
+        table[k] = even + r * (even + odd);
+    }
+    table.truncate(half);
 }
 
 /// The number of sumcheck variables of a gate count.
@@ -182,35 +190,62 @@ fn evaluate_all(net: &Netlist, boundary: &Boundary) -> Vec<InstanceValues> {
         .collect()
 }
 
-/// The form-value tables of one layer: `a`, `b` and `c` per (instance, gate).
-fn form_tables(
+/// The form-value bit tables of one layer: `a`, `b` and `c` per (instance, gate).
+///
+/// The forms evaluate to bits, and the zeroth sumcheck round — the one over the
+/// full cube — multiplies them as bits: [`round_zero_products`] packs those
+/// products sixteen per field multiplication through [`crate::packed`].
+fn form_bit_tables(
     net: &Netlist,
     instances: &[InstanceValues],
     layer: usize,
     gate_pad: usize,
-) -> [Vec<F128>; 3] {
+) -> [Vec<bool>; 3] {
     let n = instances.len();
     let gates = &net.layers[layer].gates;
     let mut tables = [
-        vec![zero(); n * gate_pad],
-        vec![zero(); n * gate_pad],
-        vec![zero(); n * gate_pad],
+        vec![false; n * gate_pad],
+        vec![false; n * gate_pad],
+        vec![false; n * gate_pad],
     ];
     for (i, instance) in instances.iter().enumerate() {
         let before = &instance.buses[..layer];
         for (g, gate) in gates.iter().enumerate() {
             let forms = [&gate.a, &gate.b, &gate.c];
             for (t, form) in forms.iter().enumerate() {
-                tables[t][i * gate_pad + g] = F128::from_raw(u128::from(u8::from(
-                    form.evaluate(&instance.boundary_bits, before),
-                )));
+                tables[t][i * gate_pad + g] = form.evaluate(&instance.boundary_bits, before);
             }
         }
     }
     tables
 }
 
+/// Lift a bit table to field elements.
+fn lift(bits: &[bool]) -> Vec<F128> {
+    bits.iter()
+        .map(|&bit| F128::from_raw(u128::from(u8::from(bit))))
+        .collect()
+}
+
+/// The even-cell products of two bit tables, one field multiplication per sixteen
+/// pairs through the RMFE-packed kernel.
+///
+/// Pair `k`'s product is `a[2k] · b[2k]`, the even entries the zeroth sumcheck
+/// round's `m_0` and `m_1` coefficients need; the packed kernel computes the
+/// whole table with `len/16` field multiplications.
+fn round_zero_products(a: &[bool], b: &[bool]) -> Vec<F128> {
+    let even_a: Vec<bool> = a.iter().step_by(2).copied().collect();
+    let even_b: Vec<bool> = b.iter().step_by(2).copied().collect();
+    packed::and_packed(&even_a, &even_b)
+        .iter()
+        .map(|&bit| F128::from_raw(u128::from(u8::from(bit))))
+        .collect()
+}
+
 /// The gamma-mixed weight table over the (instance, gate) space.
+///
+/// Zero gate weights (the residual claim's vector is sparse) contribute zero
+/// terms and are skipped.
 fn weight_table(claims: &[(&Claim, F128)], gate_pad: usize) -> Vec<F128> {
     let n = claims.first().map_or(1, |(c, _)| c.inst.len());
     let mut table = vec![zero(); n * gate_pad];
@@ -220,8 +255,12 @@ fn weight_table(claims: &[(&Claim, F128)], gate_pad: usize) -> Vec<F128> {
             if scale == zero() {
                 continue;
             }
+            let row = &mut table[i * gate_pad..(i + 1) * gate_pad];
             for (g, gate_w) in claim.gate.iter().enumerate() {
-                table[i * gate_pad + g] += scale * *gate_w;
+                if *gate_w == zero() {
+                    continue;
+                }
+                row[g] += scale * *gate_w;
             }
         }
     }
@@ -229,7 +268,11 @@ fn weight_table(claims: &[(&Claim, F128)], gate_pad: usize) -> Vec<F128> {
 }
 
 /// One cubic table-folding sumcheck over the (instance, gate) space; the gate
-/// variables bind first. The tables fold in half per round.
+/// variables bind first. The tables fold in half per round. The zeroth round
+/// runs over the full cube, where the form tables are bits: its even-cell
+/// products `a_0 · b_0` arrive precomputed through the RMFE-packed kernel
+/// (`products`, one entry per pair), so that round spends one field
+/// multiplication per sixteen cells on them instead of one per cell.
 struct LayerSumcheck {
     messages: Vec<[F128; 4]>,
     challenges: Vec<F128>,
@@ -244,25 +287,58 @@ fn layer_sumcheck<T: Challenger>(
     a: Vec<F128>,
     b: Vec<F128>,
     c: Vec<F128>,
+    products: Vec<F128>,
     rounds: usize,
 ) -> LayerSumcheck {
+    debug_assert_eq!(
+        products.len(),
+        w.len() / 2,
+        "one even-cell product per pair"
+    );
     let mut messages = Vec::new();
     let mut challenges = Vec::new();
     let mut tables: [Vec<F128>; 4] = [w, a, b, c];
-    for _ in 0..rounds {
+    for round in 0..rounds {
         let [w, a, b, c] = &tables;
         let half = w.len() / 2;
         let mut message = [zero(), zero(), zero(), zero()];
-        for k in 0..half {
-            let (w0, w1) = (w[2 * k], w[2 * k + 1]);
-            let (a0, a1) = (a[2 * k], a[2 * k + 1]);
-            let (b0, b1) = (b[2 * k], b[2 * k + 1]);
-            let (c0, c1) = (c[2 * k], c[2 * k + 1]);
-            let (dw, da, db, dc) = (w1 + w0, a1 + a0, b1 + b0, c1 + c0);
-            message[0] += w0 * a0 * b0 + w0 * c0;
-            message[1] += w0 * (a0 * db + da * b0) + dw * a0 * b0 + w0 * dc + dw * c0;
-            message[2] += w0 * da * db + dw * (a0 * db + da * b0) + dw * dc;
-            message[3] += dw * da * db;
+        if round == 0 {
+            // The full cube: bit-valued forms and packed products. The product and
+            // carry bits make their weighted terms the weight itself or zero —
+            // in characteristic two, `w0 · (p + c0)` with `p, c0 ∈ {0, 1}` adds
+            // `w0` exactly when its bit is set — so those message terms cost no
+            // field multiplication at all.
+            for k in 0..half {
+                let (w0, w1) = (w[2 * k], w[2 * k + 1]);
+                let (a0, a1) = (a[2 * k], a[2 * k + 1]);
+                let (b0, b1) = (b[2 * k], b[2 * k + 1]);
+                let (c0, c1) = (c[2 * k], c[2 * k + 1]);
+                let (dw, da, db, dc) = (w1 + w0, a1 + a0, b1 + b0, c1 + c0);
+                let p = products[k];
+                if p != zero() {
+                    message[0] += w0;
+                    message[1] += dw;
+                }
+                if c0 != zero() {
+                    message[0] += w0;
+                    message[1] += dw;
+                }
+                message[1] += w0 * (a0 * db + da * b0) + w0 * dc;
+                message[2] += w0 * da * db + dw * (a0 * db + da * b0) + dw * dc;
+                message[3] += dw * da * db;
+            }
+        } else {
+            for k in 0..half {
+                let (w0, w1) = (w[2 * k], w[2 * k + 1]);
+                let (a0, a1) = (a[2 * k], a[2 * k + 1]);
+                let (b0, b1) = (b[2 * k], b[2 * k + 1]);
+                let (c0, c1) = (c[2 * k], c[2 * k + 1]);
+                let (dw, da, db, dc) = (w1 + w0, a1 + a0, b1 + b0, c1 + c0);
+                message[0] += w0 * a0 * b0 + w0 * c0;
+                message[1] += w0 * (a0 * db + da * b0) + dw * a0 * b0 + w0 * dc + dw * c0;
+                message[2] += w0 * da * db + dw * (a0 * db + da * b0) + dw * dc;
+                message[3] += dw * da * db;
+            }
         }
         for value in &message {
             challenger.observe(value);
@@ -270,7 +346,7 @@ fn layer_sumcheck<T: Challenger>(
         let r = challenger.challenge();
         challenges.push(r);
         for table in &mut tables {
-            *table = fold(table, r);
+            fold(table, r);
         }
         messages.push(message);
     }
@@ -323,6 +399,10 @@ fn decompose(net: &Netlist, layer: usize, bound_gate: &[F128]) -> (Vec<[Vec<F128
 }
 
 /// The value of one absorbed wire-bus claim.
+///
+/// The bus entries are bits, so each weighted term is the weight itself or
+/// zero: the inner sum adds the weights of the set bits, one field
+/// multiplication per instance instead of one per gate.
 fn wire_bus_value(
     instances: &[InstanceValues],
     bus: usize,
@@ -335,9 +415,10 @@ fn wire_bus_value(
     for (i, instance) in instances.iter().enumerate() {
         let scale = inst_table[i];
         let mut inner = zero();
+        let bus_bits = &instance.buses[bus - 1];
         for (g, weight) in weights.iter().enumerate() {
-            if g < wires {
-                inner += *weight * F128::from_raw(u128::from(u8::from(instance.buses[bus - 1][g])));
+            if g < wires && bus_bits[g] {
+                inner += *weight;
             }
         }
         value += scale * inner;
@@ -346,6 +427,10 @@ fn wire_bus_value(
 }
 
 /// The value of one absorbed boundary claim.
+///
+/// The boundary entries are bits, so each weighted term is the weight itself or
+/// zero: the inner sum adds the weights of the set bits, one field
+/// multiplication per instance instead of one per word-bit.
 fn boundary_claim_value(
     instances: &[InstanceValues],
     weights: &[F128],
@@ -355,9 +440,10 @@ fn boundary_claim_value(
     for (i, instance) in instances.iter().enumerate() {
         let scale = inst_table[i];
         let mut inner = zero();
+        let bits = &instance.boundary_bits;
         for (v, weight) in weights.iter().enumerate() {
-            if v < BOUNDARY_BITS {
-                inner += *weight * F128::from_raw(u128::from(u8::from(instance.boundary_bits[v])));
+            if v < BOUNDARY_BITS && bits[v] {
+                inner += *weight;
             }
         }
         value += scale * inner;
@@ -389,6 +475,59 @@ pub fn prove<T: Challenger>(
     log_instances: usize,
     witness: &HonestWitness,
 ) -> Result<Proof, ProveError> {
+    prove_impl(challenger, log_instances, witness, None)
+}
+
+/// Prove, returning the phase timings of the run.
+///
+/// The same reduction as [`prove`], with [`Timings`] for the host-calibration
+/// measurements the book's open items ask for; the instrumentation observes no
+/// challenges and changes no messages.
+///
+/// # Errors
+/// Returns the same errors as [`prove`].
+pub fn prove_timed<T: Challenger>(
+    challenger: &mut T,
+    log_instances: usize,
+    witness: &HonestWitness,
+) -> Result<(Proof, Timings), ProveError> {
+    let mut timings = Timings::default();
+    let proof = prove_impl(challenger, log_instances, witness, Some(&mut timings))?;
+    Ok((proof, timings))
+}
+
+/// Phase timings of one instrumented `prove` run, in nanoseconds.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Timings {
+    /// The netlist evaluation over every instance of the boundary.
+    pub evaluate: u64,
+    /// One entry per layer, top layer first.
+    pub layers: Vec<LayerTimings>,
+    /// The boundary sumcheck: its weight and `Q` tables and its rounds.
+    pub boundary: u64,
+}
+
+/// One layer's phases, in nanoseconds.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LayerTimings {
+    /// The gamma-mixed weight table over the (instance, gate) space.
+    pub weight: u64,
+    /// The form-value bit tables and their lift to field elements.
+    pub forms: u64,
+    /// The RMFE-packed round-zero product table.
+    pub products: u64,
+    /// The layer's cubic sumcheck rounds.
+    pub rounds: u64,
+    /// The absorbed claims' values, their observations and pool updates.
+    pub buses: u64,
+}
+
+fn prove_impl<T: Challenger>(
+    challenger: &mut T,
+    log_instances: usize,
+    witness: &HonestWitness,
+    mut timings: Option<&mut Timings>,
+) -> Result<Proof, ProveError> {
     if log_instances > MAX_LOG_INSTANCES {
         return Err(ProveError::Shape);
     }
@@ -402,7 +541,9 @@ pub fn prove<T: Challenger>(
 
     let net = sha256_netlist();
     let depth = net.depth();
+    let start = Instant::now();
     let instances = evaluate_all(&net, &witness.boundary);
+    let evaluate_ns = start.elapsed().as_nanos() as u64;
     let checks = net.check_positions();
 
     let mut pools: Vec<Vec<Claim>> = vec![Vec::new(); depth + 1];
@@ -430,16 +571,29 @@ pub fn prove<T: Challenger>(
         let gammas: Vec<F128> = claims.iter().map(|_| challenger.challenge()).collect();
         let weighted: Vec<(&Claim, F128)> =
             claims.iter().zip(&gammas).map(|(c, g)| (c, *g)).collect();
+        let start = Instant::now();
         let w = weight_table(&weighted, gate_pad);
-        let [a, b, c] = form_tables(&net, &instances, layer - 1, gate_pad);
+        let weight_ns = start.elapsed().as_nanos() as u64;
+        let start = Instant::now();
+        let [a_bits, b_bits, c_bits] = form_bit_tables(&net, &instances, layer - 1, gate_pad);
+        let forms_ns = start.elapsed().as_nanos() as u64;
+        let start = Instant::now();
+        let products = round_zero_products(&a_bits, &b_bits);
+        let products_ns = start.elapsed().as_nanos() as u64;
+        let start = Instant::now();
+        let [a, b, c] = [lift(&a_bits), lift(&b_bits), lift(&c_bits)];
+        let lift_ns = start.elapsed().as_nanos() as u64;
 
-        let sumcheck = layer_sumcheck(challenger, w, a, b, c, log_instances + m);
+        let start = Instant::now();
+        let sumcheck = layer_sumcheck(challenger, w, a, b, c, products, log_instances + m);
+        let rounds_ns = start.elapsed().as_nanos() as u64;
         let bound_gate: Vec<F128> = sumcheck.challenges[..m].to_vec();
         let bound_inst: Vec<F128> = sumcheck.challenges[m..].to_vec();
         for claim in [&sumcheck.a, &sumcheck.b, &sumcheck.c] {
             challenger.observe(claim);
         }
 
+        let start = Instant::now();
         let (coeffs, _consts) = decompose(&net, layer, &bound_gate);
         let inst_table = eq_table(&bound_inst);
         let mut buses: Vec<F128> = Vec::new();
@@ -463,14 +617,25 @@ pub fn prove<T: Challenger>(
                 value: v,
             });
         }
+        let buses_ns = start.elapsed().as_nanos() as u64;
         layer_proofs.push(LayerProof {
             messages: sumcheck.messages,
             claims: [sumcheck.a, sumcheck.b, sumcheck.c],
             buses,
         });
+        if let Some(t) = &mut timings {
+            t.layers.push(LayerTimings {
+                weight: weight_ns,
+                forms: forms_ns + lift_ns,
+                products: products_ns,
+                rounds: rounds_ns,
+                buses: buses_ns,
+            });
+        }
     }
 
     let boundary_pad = 256 * 32;
+    let start = Instant::now();
     let claims = std::mem::take(&mut pools[0]);
     let gammas: Vec<F128> = claims.iter().map(|_| challenger.challenge()).collect();
     let weighted: Vec<(&Claim, F128)> = claims.iter().zip(&gammas).map(|(c, g)| (c, *g)).collect();
@@ -481,7 +646,7 @@ pub fn prove<T: Challenger>(
     let mut messages = Vec::new();
     let mut challenges = Vec::new();
     let mut tables = [w, q];
-    for _ in 0..rounds {
+    for round in 0..rounds {
         let [w, q] = &tables;
         let half = w.len() / 2;
         let mut message = [zero(), zero(), zero()];
@@ -489,8 +654,19 @@ pub fn prove<T: Challenger>(
             let (w0, w1) = (w[2 * k], w[2 * k + 1]);
             let (q0, q1) = (q[2 * k], q[2 * k + 1]);
             let (dw, dq) = (w1 + w0, q1 + q0);
-            message[0] += w0 * q0;
-            message[1] += w0 * dq + dw * q0;
+            if round == 0 {
+                // The boundary is bits: `w0 · q0` and `dw · q0` are the weights
+                // themselves or zero, so round zero's message carries them
+                // without a field multiplication.
+                if q0 != zero() {
+                    message[0] += w0;
+                    message[1] += dw;
+                }
+                message[1] += w0 * dq;
+            } else {
+                message[0] += w0 * q0;
+                message[1] += w0 * dq + dw * q0;
+            }
             message[2] += dw * dq;
         }
         for v in &message {
@@ -499,13 +675,18 @@ pub fn prove<T: Challenger>(
         let r = challenger.challenge();
         challenges.push(r);
         for table in &mut tables {
-            *table = fold(table, r);
+            fold(table, r);
         }
         messages.push(message);
     }
     let [_, q] = &tables;
     let opening_value = q[0];
     challenger.observe(&opening_value);
+    let boundary_ns = start.elapsed().as_nanos() as u64;
+    if let Some(t) = &mut timings {
+        t.evaluate = evaluate_ns;
+        t.boundary = boundary_ns;
+    }
 
     Ok(Proof {
         layers: layer_proofs,
@@ -595,11 +776,11 @@ pub fn verify<T: Challenger>(
             value = message[0] + message[1] * r + message[2] * r2 + message[3] * r2 * r;
             if gate_round {
                 for vector in &mut gate_vectors {
-                    *vector = fold(vector, r);
+                    fold(vector, r);
                 }
             } else {
                 for vector in &mut inst_vectors {
-                    *vector = fold(vector, r);
+                    fold(vector, r);
                 }
             }
         }
@@ -678,11 +859,11 @@ pub fn verify<T: Challenger>(
         value = message[0] + message[1] * r + message[2] * r * r;
         if round < 13 {
             for vector in &mut gate_vectors {
-                *vector = fold(vector, r);
+                fold(vector, r);
             }
         } else {
             for vector in &mut inst_vectors {
-                *vector = fold(vector, r);
+                fold(vector, r);
             }
         }
     }
