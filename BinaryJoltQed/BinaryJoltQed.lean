@@ -889,6 +889,8 @@ import BinaryJoltQed.Piop.Router.Slots.Proofs.Route.Witness
 import BinaryJoltQed.Piop.Router.Slots.Proofs.Security
 import BinaryJoltQed.Piop.Router.Slots.Statements
 import BinaryJoltQed.Piop.ScaleClaim
+import BinaryJoltQed.Piop.Sha256.Defs.Compression
+import BinaryJoltQed.Piop.Sha256.Proofs.Soundness
 import BinaryJoltQed.Piop.SpartanOuter.Protocol
 import BinaryJoltQed.Piop.SpartanOuter.ProtocolSpec
 import BinaryJoltQed.Piop.SpartanOuter.Refinement

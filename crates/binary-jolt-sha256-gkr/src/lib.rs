@@ -22,25 +22,29 @@
 //!
 //! # Reduction
 //!
-//! [`sumcheck`] reduces "the committed boundary follows the SHA-256 compression" to one
-//! opening on `Q`: per layer one cubic sumcheck over (instance, gate) indices with a
-//! weight table that mixes the residual zero-tests of the layer's check gates with the
-//! claims absorbed from the layers above, and one final sumcheck that collapses the
-//! boundary claims into a single point opening. The round computation is the
-//! straightforward table-folding version, deliberately clear over fast;
-//! [`rmfe`] and [`packed`] port the Keccak GKR's reverse multiplication-friendly
-//! embedding so the AND products of the heaviest round and of witness evaluation ride
-//! sixteen gates per field multiplication, the model for making wide layers
-//! (2^16 instance-gate cells) competitive.
+//! [`sumcheck`] reduces "the committed boundary follows the SHA-256 compression" to
+//! openings on `Q`, one per boundary family: the round computation rides the
+//! reverse multiplication-friendly embedding at the protocol level, the way the
+//! Keccak GKR does. A batch's instance dimension splits into packs of sixteen
+//! instances, the low four instance coordinates never become sumcheck challenges,
+//! and the claims weigh instances by the unit-vector embeddings at a sampled
+//! product point; per layer each family of claims opens with a product polynomial
+//! — two field multiplications per pack of sixteen cells carry the ANDs and the
+//! linear parts together — and one cubic sumcheck over the (gate, pack) space folds
+//! tables sixteen cells wide; the boundary families collapse through one quadratic
+//! sumcheck and a four-round pack expansion into the returned point openings.
+//! [`rmfe`] and [`packed`] carry the embedding and its kernels.
 //!
 //! # Security
 //!
 //! The reduction is a completeness- and soundness-critical protocol without a Fiat-Shamir
 //! analysis: the [`sumcheck::Challenger`] contract is the caller's, as in the Keccak
-//! GKR. The returned [`sumcheck::Opening`] is an ordinary multilinear evaluation of `Q`;
-//! authenticate it before accepting. No PCS is supplied. The netlist soundness argument
-//! (an assignment passing every check equals the honest compression) is recorded in this
-//! crate's README and left to the Lean development for proof.
+//! GKR. The returned [`sumcheck::Opening`]s are ordinary multilinear evaluations of `Q`;
+//! authenticate each before accepting. No PCS is supplied. The netlist soundness
+//! argument (an assignment passing every check equals the honest compression) is
+//! recorded in this crate's README, and its core — the carry-check, carry-save and
+//! doubled-carry lemmas the argument rests on — is proved in the Lean development
+//! `BinaryJoltQed/Piop/Sha256`.
 #![deny(missing_docs)]
 #![warn(clippy::match_same_arms, clippy::unnecessary_wraps)]
 
@@ -74,3 +78,9 @@ pub const ADVICE_BITS: usize = ADVICE_WORDS * 32;
 
 /// Largest supported batch dimension, in powers of two.
 pub const MAX_LOG_INSTANCES: usize = 26;
+
+/// Smallest supported batch dimension: the protocol-level packing splits the
+/// instance dimension into packs of sixteen, so a batch carries at least one full
+/// pack. Batches below sixteen pad up to it, the padding rows compressing the
+/// initial chaining value under a zero block like any honest call.
+pub const MIN_LOG_INSTANCES: usize = sumcheck::MIN_LOG_INSTANCES;

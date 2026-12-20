@@ -13,12 +13,22 @@
 //! The product of two embeddings has degree at most 46, below the reduction
 //! threshold of GF(2^128), so the field multiplication of two embedded elements is
 //! the raw carry-less product and `project` applies to it unchanged.
+//!
+//! The protocol level rides the same embedding: [`Self::ones`] is the embedding of
+//! the all-ones word, whose product with an embedding carries the pack's linear
+//! values through [`Self::project`], and [`Self::coefficient_masks`] is the
+//! transpose of the projection, mapping each product coefficient to the instances
+//! it constrains — the masks the verifier's mu-projection of the product polynomial
+//! reads.
 
 /// Bits one embedding carries.
 pub const PACK: usize = 16;
 
 /// Coefficients of an embedding.
 pub const EMBED_BITS: usize = 24;
+
+/// Coefficients of a product of two embeddings.
+pub const PROD_BITS: usize = 2 * EMBED_BITS - 1;
 
 /// The moduli, with the number of bits each one holds.
 const FACTORS: [(u64, usize); 7] = [
@@ -162,5 +172,33 @@ impl Rmfe {
             }
         }
         bits
+    }
+
+    /// The embedding of the all-ones word, the multiplier that carries a pack's
+    /// linear values through a product: `project(ones * embed(c)) = c`.
+    #[must_use]
+    pub fn ones(&self) -> u32 {
+        let mut acc = 0u32;
+        for i in 0..PACK {
+            acc ^= self.emb[i];
+        }
+        acc
+    }
+
+    /// The transpose of the projection: for each product coefficient, the instances
+    /// whose projected bit reads it. The verifier's mu-projection of the product
+    /// polynomial weighs coefficient `b` by the sum of `mu` over `masks()[b]`'s
+    /// instances.
+    #[must_use]
+    pub fn coefficient_masks(&self) -> [u16; PROD_BITS] {
+        let mut masks = [0u16; PROD_BITS];
+        for (instance, mask) in self.proj.iter().enumerate() {
+            let mut bits = *mask;
+            while bits != 0 {
+                masks[bits.trailing_zeros() as usize] |= 1 << instance;
+                bits &= bits - 1;
+            }
+        }
+        masks
     }
 }

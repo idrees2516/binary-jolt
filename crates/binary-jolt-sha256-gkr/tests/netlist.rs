@@ -9,6 +9,7 @@
 use binary_jolt_sha256_gkr::sha256::{compress, digest, netlist, IV};
 use binary_jolt_sha256_gkr::sumcheck::{prove, verify};
 use binary_jolt_sha256_gkr::Challenger;
+use binary_jolt_sha256_gkr::ProveError;
 use binary_jolt_sha256_gkr::TestChallenger;
 use binary_jolt_sha256_gkr::{
     generate_honest, CompressInput, ADVICE_BITS, ADVICE_WORDS, BOUNDARY_WORDS,
@@ -164,37 +165,41 @@ fn tampered_advice_is_rejected() {
 #[test]
 fn prover_and_verifier_round_trip() {
     let mut rng = Rng(3);
-    let log_instances = 2;
-    let mut inputs = Vec::new();
-    for _ in 0..(1 << log_instances) {
-        inputs.push(CompressInput {
-            cv: rng.words(8).try_into().unwrap(),
-            block: rng.words(16).try_into().unwrap(),
-        });
+    for log_instances in [4, 5] {
+        let mut inputs = Vec::new();
+        for _ in 0..(1 << log_instances) {
+            inputs.push(CompressInput {
+                cv: rng.words(8).try_into().unwrap(),
+                block: rng.words(16).try_into().unwrap(),
+            });
+        }
+        let witness = generate_honest(log_instances, &inputs).unwrap();
+        assert_eq!(witness.boundary.words.len(), 1 << log_instances);
+
+        let mut prover = TestChallenger::new();
+        prover.observe_bytes(b"commitment-digest");
+        let proof = prove(&mut prover, log_instances, &witness).unwrap();
+
+        let mut verifier = TestChallenger::new();
+        verifier.observe_bytes(b"commitment-digest");
+        let openings = verify(log_instances, &proof, &mut verifier).unwrap();
+
+        // The caller's authentication: the boundary table's extension at each
+        // opening point equals the claimed value.
+        let table = witness.boundary.bit_table(log_instances);
+        assert_eq!(openings.len(), 5, "one opening per boundary family");
+        for opening in &openings {
+            assert_eq!(opening.point.len(), log_instances + 13);
+            let evaluated = evaluate_extension(&table, &opening.point, log_instances);
+            assert_eq!(evaluated, opening.value, "the opening is authentic");
+        }
     }
-    let witness = generate_honest(log_instances, &inputs).unwrap();
-    assert_eq!(witness.boundary.words.len(), 1 << log_instances);
-
-    let mut prover = TestChallenger::new();
-    prover.observe_bytes(b"commitment-digest");
-    let proof = prove(&mut prover, log_instances, &witness).unwrap();
-
-    let mut verifier = TestChallenger::new();
-    verifier.observe_bytes(b"commitment-digest");
-    let opening = verify(log_instances, &proof, &mut verifier).unwrap();
-
-    // The caller's authentication: the boundary table's extension at the opening
-    // point equals the claimed value.
-    let table = witness.boundary.bit_table(log_instances);
-    assert_eq!(opening.point.len(), log_instances + 13);
-    let evaluated = evaluate_extension(&table, &opening.point, log_instances);
-    assert_eq!(evaluated, opening.value, "the opening is authentic");
 }
 
 #[test]
 fn tampered_proofs_are_rejected() {
     let mut rng = Rng(5);
-    let log_instances = 1;
+    let log_instances = 4;
     let mut inputs = Vec::new();
     for _ in 0..(1 << log_instances) {
         inputs.push(CompressInput {
@@ -206,21 +211,36 @@ fn tampered_proofs_are_rejected() {
     let mut prover = TestChallenger::new();
     let proof = prove(&mut prover, log_instances, &witness).unwrap();
 
+    // A flipped product-polynomial coefficient fails the layer's projection check.
     let mut flipped = proof.clone();
-    flipped.layers[0].messages[0][0] += F128::from_raw(1);
+    flipped.layers[0].groups[0].product[0] += F128::from_raw(1);
     let mut verifier = TestChallenger::new();
     assert!(verify(log_instances, &flipped, &mut verifier).is_err());
 
+    // A flipped sumcheck message fails the round check.
+    let mut flipped_round = proof.clone();
+    flipped_round.layers[0].groups[0].messages[0][0] += F128::from_raw(1);
+    let mut verifier = TestChallenger::new();
+    assert!(verify(log_instances, &flipped_round, &mut verifier).is_err());
+
+    // A flipped terminal claim fails the terminal identity.
     let mut bad_claim = proof.clone();
     let last = bad_claim.layers.len() - 1;
-    bad_claim.layers[last].claims[0] += F128::from_raw(1);
+    bad_claim.layers[last].groups[0].claims[0] += F128::from_raw(1);
     let mut verifier = TestChallenger::new();
     assert!(verify(log_instances, &bad_claim, &mut verifier).is_err());
 
+    // A flipped opening value fails the pack expansion's final check.
     let mut bad_opening = proof.clone();
-    bad_opening.boundary.value += F128::from_raw(1);
+    bad_opening.boundaries[0].value += F128::from_raw(1);
     let mut verifier = TestChallenger::new();
     assert!(verify(log_instances, &bad_opening, &mut verifier).is_err());
+
+    // A flipped pack claim fails the family sumcheck's terminal check.
+    let mut bad_pack = proof.clone();
+    bad_pack.boundaries[0].pack_claim += F128::from_raw(1);
+    let mut verifier = TestChallenger::new();
+    assert!(verify(log_instances, &bad_pack, &mut verifier).is_err());
 }
 
 #[test]
@@ -269,4 +289,16 @@ fn witness_length_is_checked() {
         })
         .collect::<Vec<_>>();
     assert!(generate_honest(1, &too_many).is_err());
+}
+
+#[test]
+fn batches_below_one_pack_are_rejected() {
+    let witness = generate_honest(4, &[]).unwrap();
+    for log_instances in 0..4 {
+        assert_eq!(
+            prove(&mut TestChallenger::new(), log_instances, &witness),
+            Err(ProveError::Shape),
+            "the packing needs a full pack of sixteen instances"
+        );
+    }
 }
