@@ -127,6 +127,8 @@ If no schedule fits the budget, it tries a shared block of slots.
 | [`Spec/Statements.lean`](BinaryJoltQed/Spec/Statements.lean) | Statements about the relation, canonical rows and the honest header | hand-written |
 | [`Spec/Statements/Exponent.lean`](BinaryJoltQed/Spec/Statements/Exponent.lean) | The exponent schedule of an admitted plan | hand-written |
 | [`Spec/Statements/Machine.lean`](BinaryJoltQed/Spec/Statements/Machine.lean) | The public instance and the machine run | hand-written |
+| [`Piop/Blake/Defs/Family.lean`](BinaryJoltQed/Piop/Blake/Defs/Family.lean) | The BLAKE family's parameters | hand-written |
+| [`Piop/Blake/Proofs/Soundness.lean`](BinaryJoltQed/Piop/Blake/Proofs/Soundness.lean) | The soundness of the BLAKE family's checked sums | hand-written |
 | [`Piop/Composition/Configured/Defs/Arithmetic.lean`](BinaryJoltQed/Piop/Composition/Configured/Defs/Arithmetic.lean) | The BitZ front and physical placement of a configured plan with M records | hand-written |
 | [`Piop/Composition/Configured/Defs/Bridge.lean`](BinaryJoltQed/Piop/Composition/Configured/Defs/Bridge.lean) | The integer bridge of a configured plan with M records | hand-written |
 | [`Piop/Composition/Configured/Defs/Correspondence.lean`](BinaryJoltQed/Piop/Composition/Configured/Defs/Correspondence.lean) | Matching the challenges of a configured path to Rust's phases | hand-written |

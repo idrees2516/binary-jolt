@@ -1,0 +1,37 @@
+[package]
+name = "binary-jolt-blake-family-gkr"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+authors = ["Jolt Contributors"]
+repository = "https://github.com/a16z/binary-jolt"
+homepage = "https://github.com/a16z/binary-jolt"
+publish = false
+description = "The BLAKE family's carry-hint compression netlists and their layered GKR reduction"
+
+[features]
+default = []
+test-utils = []
+
+[dependencies]
+binary-jolt-word-gkr = { path = "../binary-jolt-word-gkr" }
+jolt-field = { workspace = true, features = ["binary"] }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+binary-jolt-blake-family-gkr = { path = ".", default-features = false, features = [
+  "test-utils",
+] }
+binary-jolt-word-gkr = { path = "../binary-jolt-word-gkr", default-features = false, features = [
+  "test-utils",
+] }
+blake2 = { workspace = true }
+blake3 = { workspace = true }
+
+[lints]
+workspace = true
+
+[package.metadata.cargo-machete]
+# The self dev-dependencies activate the test challenger for tests; no Rust import is needed.
+ignored = ["binary-jolt-blake-family-gkr", "binary-jolt-word-gkr"]

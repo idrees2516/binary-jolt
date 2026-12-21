@@ -1,3 +1,4 @@
 # One fully qualified declaration name per line, sorted. Remove each name when proved.
-BinaryJoltQed.Piop.Sha256.carryChain_twoAddend
-BinaryJoltQed.Piop.Sha256.carrySave_threeAddend
+BinaryJoltQed.Piop.Blake.checked_three
+BinaryJoltQed.Piop.Blake.shift_value
+BinaryJoltQed.Piop.Blake.toNat_shiftWord

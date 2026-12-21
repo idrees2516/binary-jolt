@@ -142,6 +142,8 @@ import BinaryJoltQed.Machine.Run.Statements
 import BinaryJoltQed.Machine
 import BinaryJoltQed.NumberTheory.ChebyshevExplicit
 import BinaryJoltQed.NumberTheory.PrimeIntervals
+import BinaryJoltQed.Piop.Blake.Defs.Family
+import BinaryJoltQed.Piop.Blake.Proofs.Soundness
 import BinaryJoltQed.Piop.Composition.Configured.Defs.Arithmetic
 import BinaryJoltQed.Piop.Composition.Configured.Defs.Bridge
 import BinaryJoltQed.Piop.Composition.Configured.Defs.Correspondence
