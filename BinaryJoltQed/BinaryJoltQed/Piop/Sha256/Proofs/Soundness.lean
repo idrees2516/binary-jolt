@@ -23,8 +23,6 @@ The modules are core-only: the weighted sums are `weightSum` recursions, so no
 
 * `carryChain_twoAddend`: the carry relations of a two-addend sum force the sum.
 * `carrySave_threeAddend`: the carry-save relations force `x + y + z = u + 2v`.
-* `partialSum_threeAddend`: the carry-hint split, two chained two-addend
-  checks forcing the three-addend sum, the depth-1 netlists' bridge.
 -/
 
 namespace BinaryJoltQed.Piop.Sha256
@@ -224,37 +222,5 @@ theorem carrySave_threeAddend {n : Nat} (x y z u v : Fin n → Bool)
       = weightSum (fun i => bitWeight x i + bitWeight y i + bitWeight z i) n :=
     weightSum.congr _ _ n (fun i hi => per i hi)
   rw [hu', hv', hx', hy', hz', ← lhs, ← rhs, mid]
-
-/-- The carry-hint split of a three-addend sum: the depth-1 netlists of the
-carry-hint zerocheck (`specs/carry-hint-zerocheck.md`) commit a partial sum
-`t` and check two chained two-addend sums `t = x + y` and `s = t + z` in the
-word, in place of one carry-save adder and one two-addend check. This lemma is
-that decomposition's bridge: the two chained checks force `s = x + y + z`,
-exactly what [`carrySave_threeAddend`] plus [`carryChain_twoAddend`] force the
-record-minimal netlists' checks to yield, so every composition soundness built
-on those word equations — SHA-256's and BLAKE2s's alike — covers the carry-hint
-netlists verbatim: their checks yield the same equations through this lemma. -/
-theorem partialSum_threeAddend {n : Nat} (x y z t s : Fin n → Bool)
-    (ht : bitValue t = (bitValue x + bitValue y) % 2 ^ n)
-    (hs : bitValue s = (bitValue t + bitValue z) % 2 ^ n) :
-    bitValue s = (bitValue x + bitValue y + bitValue z) % 2 ^ n := by
-  rw [hs, ht]
-  -- `(A % m + z) % m = (A + z) % m`: the arithmetic of the chained mod.
-  have bridge : (bitValue x + bitValue y + bitValue z) % 2 ^ n
-      = ((bitValue x + bitValue y) % 2 ^ n + bitValue z) % 2 ^ n := by
-    have hdiv : 2 ^ n * ((bitValue x + bitValue y) / 2 ^ n)
-        + (bitValue x + bitValue y) % 2 ^ n = bitValue x + bitValue y :=
-      Nat.div_add_mod (bitValue x + bitValue y) (2 ^ n)
-    have h2 : ((bitValue x + bitValue y) % 2 ^ n + bitValue z
-        + 2 ^ n * ((bitValue x + bitValue y) / 2 ^ n)) % 2 ^ n
-        = ((bitValue x + bitValue y) % 2 ^ n + bitValue z) % 2 ^ n :=
-      Nat.add_mul_mod_self_left
-        ((bitValue x + bitValue y) % 2 ^ n + bitValue z) (2 ^ n)
-        ((bitValue x + bitValue y) / 2 ^ n)
-    have hA : bitValue x + bitValue y + bitValue z
-        = (bitValue x + bitValue y) % 2 ^ n + bitValue z
-          + 2 ^ n * ((bitValue x + bitValue y) / 2 ^ n) := by omega
-    rw [hA, h2]
-  rw [bridge]
 
 end BinaryJoltQed.Piop.Sha256

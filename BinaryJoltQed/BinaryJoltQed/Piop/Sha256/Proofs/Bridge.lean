@@ -1,39 +1,29 @@
-import BinaryJoltQed.Piop.Sha256.Defs.Word
-import BinaryJoltQed.Piop.Sha256.Defs.Carry
+import BinaryJoltQed.Piop.Sha256.Proofs.Bridge.Xor
+import BinaryJoltQed.Piop.Sha256.Proofs.Bridge.Not
+import BinaryJoltQed.Piop.Sha256.Proofs.Bridge.Rotr
 
 /-!
-# The gate-level bridge the composition still owes
+# The Fin transport lemmas of the BLAKE and SHA compression families
 
-The composition theorem of
-`BinaryJoltQed/Piop/Sha256/Proofs/Composition.lean` takes its hypotheses as
+The composition theorems of `BinaryJoltQed/Piop/Sha256/Proofs/Composition.lean` and
+`BinaryJoltQed/Piop/Blake2s/Proofs/Soundness.lean` take their hypotheses as
 word-level equations; the netlist checks them through affine forms over the
-committed bits. Closing the last gap needs the evaluation bridges this module
-declares: the value of a bit-wise XOR of words is the word-level XOR of their
-values, and the value of a rotation of a word is the word-level rotation of
-its value. Both are recorded in `owed-proofs.txt` and owed as proofs; the
-carry-checked sums already cross the bridge through
-`carryChain_twoAddend` and `carrySave_threeAddend`.
+committed bits. Closing the last gap needs the evaluation bridges this chapter now
+proves — the three Fin transport lemmas the BLAKE family's gate-level bridge reduces
+to:
 
-## Main statements
+* the value of a bit-wise XOR of words is the word-level XOR of their values
+  (`Bridge.Xor`);
+* the value of a bit-wise complement of a word is the word-level complement of its
+  value (`Bridge.Not`);
+* the value of a rotation of a word is the word-level rotation of its value
+  (`Bridge.Rotr`).
 
-* `xor_bridge`: the bit-wise XOR's value is the word-level XOR.
-* `rotr_bridge`: a rotation's value is the word-level rotation.
+The carry-checked sums cross the same bridge through `carryChain_twoAddend` and
+`carrySave_threeAddend`. The proofs ride the test-bit characterization:
+`bitValue_testBit` reads one word's value bit by bit, `Nat.eq_of_testBit_eq` decides
+equality from matching test bits, and `Nat.testBit_xor` is the XOR's own bit law;
+the complement transports through the complementary weights instead, the two words'
+weights summing to the all-one word that `weightSum.const_one` values at
+`2 ^ 32 - 1`.
 -/
-
-namespace BinaryJoltQed.Piop.Sha256
-
-/-- The XOR bridge: the value of the bit-wise XOR of two words is the
-word-level XOR of their values — the netlist's linear forms read the committed
-bits, and their word images follow this bridge. -/
-theorem xor_bridge (x y : Fin 32 → Bool) :
-    bitValue (fun i => (x i).xor (y i)) = xor32 (bitValue x) (bitValue y) := by
-  sorry
-
-/-- The rotation bridge: the value of the rotation of a word by `r` bits is
-the word-level rotation of its value. -/
-theorem rotr_bridge (r : Nat) (x : Fin 32 → Bool) :
-    bitValue (fun i : Fin 32 => x ⟨(i.val + r) % 32, by omega⟩)
-      = rotr32 r (bitValue x) := by
-  sorry
-
-end BinaryJoltQed.Piop.Sha256

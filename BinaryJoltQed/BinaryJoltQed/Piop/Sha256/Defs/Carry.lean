@@ -24,6 +24,8 @@ without Mathlib.
 
 namespace BinaryJoltQed.Piop.Sha256
 
+open Nat (testBit)
+
 /-- The weighted sum `∑ i < k, w i * 2 ^ i`, by recursion on the bound. -/
 def weightSum (w : Nat → Nat) : Nat → Nat
   | 0 => 0
@@ -130,6 +132,90 @@ theorem const_mul (c : Nat) (w : Nat → Nat) (k : Nat) :
     have stepw : weightSum w (k + 1) = weightSum w k + w k * 2 ^ k := rfl
     rw [step, ih, stepw, Nat.mul_assoc, Nat.mul_add]
 
+/-- The constant-one sum is the power of two less one. -/
+theorem const_one (k : Nat) : weightSum (fun _ => 1) k = 2 ^ k - 1 := by
+  induction k with
+  | zero => rfl
+  | succ k ih =>
+    have step : weightSum (fun _ => 1) (k + 1) = weightSum (fun _ => 1) k + 2 ^ k := by
+      have h := weightSum.eq_succ (fun _ => 1) k
+      simpa using h
+    have h2 : 2 ^ (k + 1) = 2 ^ k + 2 ^ k := by
+      rw [Nat.pow_succ, Nat.mul_two]
+    rw [step, ih, h2]
+    omega
+
 end weightSum
+
+/-- An even-shifted product: a factor times a power of two above one is even. -/
+private theorem pow_mul_even_left (k A : Nat) (hk : 1 ≤ k) : A * 2 ^ k % 2 = 0 := by
+  obtain ⟨k', hk'⟩ : ∃ k', k = k' + 1 := ⟨k - 1, by omega⟩
+  subst hk'
+  have hp : 2 ^ (k' + 1) = 2 * 2 ^ k' := by
+    rw [Nat.pow_succ, Nat.mul_comm]
+  rw [hp, Nat.mul_left_comm, Nat.mul_mod_right]
+
+/-- The bits of a weighted sum of weights below one: bit `i` of the value is weight
+`i` below the top, and zero above. -/
+theorem weightSum_bits (w : Nat → Nat) (hw : ∀ i, w i ≤ 1) :
+    ∀ k i, i < k → weightSum w k / 2 ^ i % 2 = w i % 2 := by
+  intro k
+  induction k with
+  | zero => intro i hi; omega
+  | succ k ih =>
+    intro i hi
+    have step : weightSum w (k + 1) = weightSum w k + w k * 2 ^ k := rfl
+    by_cases hik : i = k
+    · rw [hik]
+      -- The top weight's own bit: the sum below the top divides to zero.
+      have hbound : weightSum w k < 2 ^ k := weightSum.bound w hw k
+      have hdiv : weightSum w k / 2 ^ k = 0 := Nat.div_eq_of_lt hbound
+      have hshape : weightSum w k + w k * 2 ^ k
+          = weightSum w k + 2 ^ k * w k := by
+        rw [Nat.mul_comm]
+      rw [step, hshape, Nat.add_mul_div_left _ _ (Nat.two_pow_pos k), hdiv, Nat.zero_add]
+    · have hik' : i < k := by omega
+      -- The tail weight is even below the top, so the inner bits alone decide.
+      have hshape : w k * 2 ^ k = 2 ^ i * (w k * 2 ^ (k - i)) := by
+        have hpow : 2 ^ k = 2 ^ i * 2 ^ (k - i) := by
+          rw [← Nat.pow_add]
+          congr 1
+          omega
+        rw [hpow, Nat.mul_left_comm]
+      have hcomm : weightSum w k + w k * 2 ^ k
+          = weightSum w k + 2 ^ i * (w k * 2 ^ (k - i)) := by rw [hshape]
+      rw [step, hcomm, Nat.add_mul_div_left _ _ (Nat.two_pow_pos i)]
+      rw [Nat.add_mod, pow_mul_even_left (k - i) (w k) (by omega), Nat.add_zero]
+      rw [Nat.mod_eq_of_lt (Nat.mod_lt _ (Nat.succ_pos 1))]
+      exact ih i hik'
+
+/-- The test bits of one word's value: bit `i` of `bitValue v` is `v i` below the
+top and false above it. -/
+theorem bitValue_testBit {n : Nat} (v : Fin n → Bool) (i : Nat) :
+    testBit (bitValue v) i = (if h : i < n then v ⟨i, h⟩ else false) := by
+  rw [Nat.testBit_eq_decide_div_mod_eq]
+  by_cases h : i < n
+  · have hb := weightSum_bits (bitWeight v) (fun j => weightSum.weights_le_one v j) n i h
+    have hval : bitValue v = weightSum (bitWeight v) n := rfl
+    rw [hval, hb, dite_eq_left h]
+    simp only [bitWeight, dite_eq_left h]
+    cases v ⟨i, h⟩ <;> rfl
+  · have hbound : bitValue v < 2 ^ n := by
+      have h1 := weightSum.bitValue_eq v
+      have h2 := weightSum.bound (bitWeight v) (weightSum.weights_le_one v) n
+      rw [← h1] at h2
+      exact h2
+    have h2 : 2 ^ n ≤ 2 ^ i := Nat.pow_le_pow_right (by omega) (by omega)
+    have hdiv : bitValue v / 2 ^ i = 0 := Nat.div_eq_of_lt (by omega)
+    rw [hdiv]
+    simp [h]
+
+/-- The value of a word's bits stays below the power of two: the bound the
+transport lemmas use to place a word's test bits. -/
+theorem bitValue_lt {n : Nat} (v : Fin n → Bool) : bitValue v < 2 ^ n := by
+  have h1 := weightSum.bitValue_eq v
+  have h2 := weightSum.bound (bitWeight v) (weightSum.weights_le_one v) n
+  rw [← h1] at h2
+  exact h2
 
 end BinaryJoltQed.Piop.Sha256

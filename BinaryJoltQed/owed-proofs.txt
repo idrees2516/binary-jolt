@@ -1,3 +1,1 @@
 # One fully qualified declaration name per line, sorted. Remove each name when proved.
-BinaryJoltQed.Piop.Sha256.rotr_bridge
-BinaryJoltQed.Piop.Sha256.xor_bridge

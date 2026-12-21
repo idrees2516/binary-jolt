@@ -895,6 +895,9 @@ import BinaryJoltQed.Piop.Sha256.Defs.Carry
 import BinaryJoltQed.Piop.Sha256.Defs.Compress
 import BinaryJoltQed.Piop.Sha256.Defs.Netlist
 import BinaryJoltQed.Piop.Sha256.Defs.Word
+import BinaryJoltQed.Piop.Sha256.Proofs.Bridge.Not
+import BinaryJoltQed.Piop.Sha256.Proofs.Bridge.Rotr
+import BinaryJoltQed.Piop.Sha256.Proofs.Bridge.Xor
 import BinaryJoltQed.Piop.Sha256.Proofs.Bridge
 import BinaryJoltQed.Piop.Sha256.Proofs.Composition
 import BinaryJoltQed.Piop.Sha256.Proofs.Soundness

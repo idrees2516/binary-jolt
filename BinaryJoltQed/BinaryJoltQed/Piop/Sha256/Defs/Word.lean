@@ -31,6 +31,9 @@ theorem M32_two_pow : M32 = 2 ^ 32 := by decide
 /-- The XOR of two words, as natural numbers below `2 ^ 32`. -/
 def xor32 (a b : Nat) : Nat := a ^^^ b
 
+/-- The word-level XOR is `Nat.xor`, the bridge's target form. -/
+theorem xor32_eq (a b : Nat) : xor32 a b = a ^^^ b := rfl
+
 /-- The AND of two words. -/
 def and32 (a b : Nat) : Nat := a &&& b
 
