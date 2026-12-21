@@ -1,0 +1,33 @@
+[package]
+name = "binary-jolt-modexp-gkr"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+authors = ["Jolt Contributors"]
+repository = "https://github.com/a16z/binary-jolt"
+homepage = "https://github.com/a16z/binary-jolt"
+publish = false
+description = "The modular-multiplication step netlist of the EVM's ModExp precompile (EIP-198) and its layered GKR reduction"
+
+[features]
+default = []
+test-utils = ["binary-jolt-precompile-gkr/test-utils"]
+
+[dependencies]
+binary-jolt-precompile-gkr = { path = "../binary-jolt-precompile-gkr" }
+jolt-field = { workspace = true, features = ["binary"] }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+num-bigint = { workspace = true }
+binary-jolt-modexp-gkr = { path = ".", default-features = false, features = [
+  "test-utils",
+] }
+
+[lints]
+workspace = true
+
+[package.metadata.cargo-machete]
+# This self dev-dependency activates the test challenger for tests; no Rust import is needed.
+ignored = ["binary-jolt-modexp-gkr"]

@@ -116,3 +116,71 @@ fn kernel_minimal_netlist_round_trip() {
     assert_eq!(evaluated, opening.value);
 }
 
+
+/// The modular-multiplication netlist over two limbs (64-bit operands): the
+/// honest step accepted, the tampered product rejected.
+#[test]
+fn kernel_mod_mul_netlist() {
+    use binary_jolt_precompile_gkr::mul_netlist::{mod_mul_netlist, ModMulLayout};
+    let layout = ModMulLayout::new(2);
+    let net = mod_mul_netlist(2);
+    assert_eq!(net.boundary_words, layout.words());
+    // 3 · 5 mod 7 = 1: P = 15, Q = 2, R = 1.
+    let a: u64 = 3;
+    let b: u64 = 5;
+    let m: u64 = 7;
+    let p: u128 = 15;
+    let q: u64 = 2;
+    let r: u64 = 1;
+    let row: Vec<u32> = {
+        let mut words = vec![0u32; layout.words()];
+        for (k, v) in [a, b, m].iter().enumerate() {
+            words[layout.a + k] = *v as u32;
+            words[layout.b + k] = (*v >> 32) as u32;
+            words[layout.m + k] = 0;
+        }
+        // write properly: each operand is two limbs little-endian
+        let put = |words: &mut [u32], base: usize, v: u64| {
+            words[base] = v as u32;
+            words[base + 1] = (v >> 32) as u32;
+        };
+        let mut words = vec![0u32; layout.words()];
+        put(&mut words, layout.a, a);
+        put(&mut words, layout.b, b);
+        put(&mut words, layout.m, m);
+        put(&mut words, layout.q, q);
+        put(&mut words, layout.r, r);
+        words[layout.p] = p as u32;
+        words[layout.p + 1] = (p >> 32) as u32;
+        words[layout.p + 2] = (p >> 64) as u32;
+        words[layout.p + 3] = (p >> 96) as u32;
+        words
+    };
+    let mut bits = Vec::new();
+    for word in &row {
+        for bit in 0..32 {
+            bits.push((word >> bit) & 1 == 1);
+        }
+    }
+    let (_, checks) = net.evaluate(&bits);
+    let failures: usize = checks
+        .iter()
+        .map(|c| c.iter().filter(|v| **v).count())
+        .sum();
+    assert_eq!(failures, 0, "every check gate accepts the honest step");
+    // A tampered product: one flipped bit breaks a check.
+    let mut bad = row.clone();
+    bad[layout.p] ^= 1;
+    let mut bits = Vec::new();
+    for word in &bad {
+        for bit in 0..32 {
+            bits.push((word >> bit) & 1 == 1);
+        }
+    }
+    let (_, checks) = net.evaluate(&bits);
+    let failures: usize = checks
+        .iter()
+        .map(|c| c.iter().filter(|v| **v).count())
+        .sum();
+    assert!(failures > 0, "one flipped product bit breaks a check gate");
+}

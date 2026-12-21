@@ -49,6 +49,7 @@ pub mod netlist;
 pub mod packed;
 pub mod rmfe;
 pub mod sumcheck;
+pub mod mul_netlist;
 pub mod witness;
 
 pub use error::{ProveError, ShapeError, VerifierError};
@@ -56,6 +57,8 @@ pub use jolt_field::F128;
 #[cfg(feature = "test-utils")]
 pub use sumcheck::test_challenger::TestChallenger;
 pub use sumcheck::{prove, prove_timed, verify, Challenger, Opening, Proof, Timings};
+pub use mul_netlist::{mod_mul_netlist, ModMulLayout};
+pub use netlist::Netlist;
 pub use witness::{Boundary, HonestWitness};
 
 /// Largest supported batch dimension, in powers of two.

@@ -481,6 +481,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "binary-jolt-kzg-gkr"
+version = "0.1.0"
+dependencies = [
+ "binary-jolt-kzg-gkr",
+ "binary-jolt-precompile-gkr",
+ "jolt-field",
+ "num-bigint",
+ "thiserror",
+]
+
+[[package]]
 name = "binary-jolt-lean-gen"
 version = "0.1.0"
 dependencies = [
@@ -495,6 +506,17 @@ dependencies = [
  "jolt-verifier",
  "rand 0.8.7",
  "rand_chacha",
+]
+
+[[package]]
+name = "binary-jolt-modexp-gkr"
+version = "0.1.0"
+dependencies = [
+ "binary-jolt-modexp-gkr",
+ "binary-jolt-precompile-gkr",
+ "jolt-field",
+ "num-bigint",
+ "thiserror",
 ]
 
 [[package]]
