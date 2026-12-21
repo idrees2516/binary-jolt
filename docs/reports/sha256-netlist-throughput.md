@@ -1,62 +1,157 @@
 # SHA-256 compression netlist: kernel and reduction throughput
 
 This report records the throughput of the fixed SHA-256 compression netlist's
-RMFE-packed product kernel and its layered GKR reduction, as one small-host column
-for the per-host calibration the book's open items ask for
-(`docs/book/src/future/open-items.md`, Measurements). The book's cost models rest
-on estimates; the numbers below are measured on this repository's
-`examples/throughput.rs`, with the field-multiplication counts that
-`jolt-field`'s `binary-mul-count` feature reports.
+RMFE-packed product kernel and its layered GKR reduction, as the per-host
+calibration the book's open items ask for (`docs/book/src/future/open-items.md`,
+Measurements). It replaces the earlier single-run sheet for the same hosts: every
+number below is a median over an adaptive repetition count with the interquartile
+range beside it, and every field-multiplication count is exact, measured through
+`jolt-field`'s `binary-mul-count` counters. The RMFE kernel now rides inside the
+reduction itself — the round-zero product table of every layer's sumcheck — so the
+kernel's measured gain appears in the end-to-end prove numbers, not only in the
+isolated kernel.
+
+## Method
+
+One warmup run, then repetitions sized to a fifteen-second budget per measurement
+(at least five, at most twenty-five; the kernel's cheap repetitions take the
+maximum), single-threaded, on otherwise idle hosts. Medians carry the
+interquartile range, minimum and maximum; the multiplication counts are one exact
+run each (`F128::take_multiplication_counts`), and they are deterministic across
+hosts. Timings come from a build without the `mul-count` feature (its counters
+slow the field path); counts from a second build with it. The harness is
+`examples/throughput.rs`, which prints the tables below and writes the same
+numbers to JSON (`--json=PATH`, `--quick` for a smoke run). The batch sweep is
+`2^2 .. 2^10` instances; at `2^3` both `8{,}192`-gate layers are exactly `2^16`
+instance-gate cells wide, the layer width the kernel section measures in
+isolation, and `2^10` reaches a `2^23`-wide heaviest layer.
 
 ## Hosts
 
 | Host | vCPUs | Memory | Notes |
 | --- | ---: | ---: | --- |
 | small host (this box) | 2 | 4 GiB | Intel Xeon, PCLMULQDQ, `--profile build-fast`, one thread |
-| instabox binary-jolt-6vgem | 4 | 8 GiB | InstaBox `agent-browser` template, Rust 1.99.1 in `/opt/rust` |
-| instabox binary-jolt-yznfyh | 4 | 8 GiB | InstaBox `agent-browser` template, Rust 1.99.1 in `/opt/rust` |
+| instabox binary-jolt-6vgem | 4 | 8 GiB | InstaBox `agent-browser` template, AMD EPYC |
+| instabox binary-jolt-yznfyh | 4 | 8 GiB | InstaBox `agent-browser` template, AMD EPYC |
 
-## The packed RMFE kernel at a 2^16-wide layer
+## The packed RMFE kernel
 
-The workload is the AND of the gate-input form values of 65,536 instance-gate
-cells, the product term of the heaviest, unpadded round. The scalar reference
-multiplies one field element per cell; the packed kernel rides the Keccak GKR's
-reverse multiplication-friendly embedding, sixteen cells per field multiplication,
-with the projection recovering the sixteen ANDs.
+The workload is the AND of the gate-input form values, the product term of the
+heaviest, unpadded round: the scalar reference multiplies one field element per
+cell, the packed kernel rides the reverse multiplication-friendly embedding,
+sixteen cells per field multiplication, with the projection recovering the
+sixteen ANDs.
 
-| Host | Scalar (s) | Packed (s) | Scalar multiplications | Packed multiplications | Multiplications per cell |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| small host | 0.001 | <0.001 | 65,536 | 4,096 | 1.000 / 0.0625 |
-| instabox 6vgem | <0.001 | <0.001 | 65,536 | 4,096 | 1.000 / 0.0625 |
-| instabox yznfyh | <0.001 | <0.001 | 65,536 | 4,096 | 1.000 / 0.0625 |
+| Cells | Scalar (ms) | Packed (ms) | Wall ratio | Scalar multiplications | Packed multiplications |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 4,096 | 0.03 – 0.05 | 0.01 – 0.02 | 0.24 – 0.58 | 4,096 | 256 |
+| 65,536 | 0.52 – 0.87 | 0.22 – 0.49 | 0.25 – 0.84 | 65,536 | 4,096 |
+| 1,048,576 | 8.3 – 13.9 | 5.3 – 8.1 | 0.40 – 0.90 | 1,048,576 | 65,536 |
 
-The packed kernel removes exactly fifteen of sixteen field multiplications. The
-wall-clock ratio depends on the host: on a PCLMULQDQ host the scalar multiplication
-of two bit-valued elements is already cheap, so the packing's gain appears at the
-protocol level, where the instance dimension rides packed elements through the
-normalized-equality rounds, and in the kernels the Keccak GKR runs. The
-multiplication counts are the invariant the packing keeps.
+The ranges collect the three hosts' medians; each host's twenty-five repetitions
+give an interquartile range within a few percent of its median. The packing
+removes exactly fifteen of sixteen field multiplications at every width —
+`0.0625` per cell, `4,096` for a `2^16`-wide layer — and on the EPYC hosts it
+also wins the wall clock (2.5 – 4×); on the PCLMULQDQ small host the scalar
+multiplication of two bit-valued elements is already cheap, so the packing's gain
+appears in the multiplication counts and at the protocol level below, not in the
+kernel's own wall ratio.
 
 ## The reduction end to end
 
 The batched layered GKR: five cubic layer sumchecks and one boundary sumcheck,
-with the round computation the straightforward table-folding version, one
-commitment-shaped opening per proof.
+one commitment-shaped opening per proof. Prove medians in seconds, with the
+interquartile range and repetition count; verify medians beside them.
 
-| Host | 2^2 instances: prove (s) | verify (s) | 2^3 instances: prove (s) | verify (s) | Proof elements |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| small host | 0.106 | 0.046 | 0.170 | 0.043 | 394 / 417 |
-| instabox 6vgem | 0.087 | 0.031 | 0.142 | 0.030 | 394 / 417 |
-| instabox yznfyh | 0.070 | 0.035 | 0.101 | 0.032 | 394 / 417 |
+| Batch | small host prove | 6vgem prove | yznfyh prove | verify (all hosts) | Proof elements |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 2^2 (4) | 0.084 (±0.001, 25) | 0.064 (±0.003, 25) | 0.089 (±0.001, 25) | 0.028 – 0.043 | 394 |
+| 2^3 (8) | 0.129 (±0.002, 25) | 0.097 (±0.002, 25) | 0.142 (±0.001, 25) | 0.029 – 0.043 | 417 |
+| 2^4 (16) | 0.217 (±0.003, 25) | 0.164 (±0.004, 25) | 0.249 (±0.004, 25) | 0.026 – 0.043 | 440 |
+| 2^6 (64) | 0.762 (±0.028, 20) | 0.573 (±0.003, 25) | 0.880 (±0.007, 18) | 0.026 – 0.041 | 486 |
+| 2^8 (256) | 3.003 (±0.068, 5) | 2.224 (±0.010, 7) | 3.402 (±0.029, 5) | 0.026 – 0.041 | 532 |
+| 2^10 (1024) | 12.192 (±0.074, 5) | 8.969 (±0.077, 5) | 14.024 (±0.025, 5) | 0.028 – 0.042 | 578 |
 
-The proof is about 400 field elements and the opening point carries
-`log_instances + 13` coordinates, at the netlist's fixed size of 24,552 ANDs at
-depth 5 and 5,632 advice bits per compression.
+Throughput, compressions per prove-second: the small host reaches 48 at `2^2`
+and 84 at `2^10`; 6vgem 63 and 114; yznfyh 45 and 73. The verifier is flat across
+batches — its work is the netlist's fixed gate structure, one fold per claim
+vector per round, independent of the batch dimension — and the proof is 394 – 578
+field elements, the opening point `log_instances + 13` coordinates, at the
+netlist's fixed size of 24,552 ANDs at depth 5 and 5,632 advice bits per
+compression.
 
-## Method
+## Phase attribution at `2^10` instances (yznfyh)
 
-Each row is `cargo run --profile build-fast -p binary-jolt-sha256-gkr --features
-test-utils,mul-count --example throughput` on an otherwise idle host, one warm
-compilation, single run; the hosts with more cores ran with the same single thread.
-The instabox hosts also ran the crate's full test suite, nine tests each, passing.
-Reproduce with the command above; the counts are exact, the timings indicative.
+| Phase | Share of prove |
+| --- | ---: |
+| netlist evaluation over all instances | 5.7% |
+| layer 5: weight / forms / products / rounds / buses | 0.5 / 2.1 / 0.2 / 7.5 / 2.3% |
+| layer 4: weight / forms / products / rounds / buses | 0.9 / 1.0 / 0.1 / 7.6 / 2.0% |
+| layer 3: weight / forms / products / rounds / buses | 2.4 / 3.6 / 0.3 / 15.3 / 1.6% |
+| layer 2: weight / forms / products / rounds / buses | 1.6 / 1.0 / 0.1 / 7.6 / 1.3% |
+| layer 1: weight / forms / products / rounds / buses | 4.2 / 2.9 / 0.3 / 15.3 / 0.6% |
+| boundary sumcheck | 12.0% |
+
+The sumcheck rounds carry ~53% of the prove, the table builds (weight and forms)
+~20%, the boundary sumcheck 12%, the absorbed-claim values ~8%. The packed
+product tables (`products`) are 0.1 – 0.3% per layer: the kernel removed the
+multiplications they replaced.
+
+## The packing inside the reduction, and the measured optimization
+
+Three changes to the prover, all value-exact, none touching the protocol or the
+verifier:
+
+1. **The round-zero product table rides the kernel.** The zeroth round of each
+   layer's sumcheck runs over the full `(instance, gate)` cube, where the form
+   tables are bits; its even-cell products `a_0 · b_0` now arrive precomputed
+   through the packed kernel — one field multiplication per sixteen cells. At the
+   `2^16`-wide layer (`2^3` instances, both `8{,}192`-gate layers) that is
+   65,536 scalar products become 4,096 field multiplications, the kernel
+   section's own numbers, now measured inside the real prover.
+2. **Bits multiplied by weights become conditional adds.** The absorbed claims'
+   inner sums (wire-bus and boundary dots) and the zeroth round's product and
+   carry terms multiply bits by general weights: in characteristic two the term
+   is the weight itself or zero, so the code adds it exactly when the bit is set.
+   The buses phase drops from one multiplication per gate per instance to one
+   per instance.
+3. **In-place folds and zero-weight skips.** The round tables fold into their
+   front halves instead of reallocated copies, and the weight build skips the
+   zero gate weights (the residual claim's vector is sparse).
+
+The exact multiplication counts, before and after (single runs, deterministic
+across hosts):
+
+| Batch | prove multiplications, before | after | verify |
+| ---: | ---: | ---: | ---: |
+| 2^2 | 5,337,624 | 3,355,644 | 724,073 |
+| 2^3 | 10,296,064 | 6,332,104 | 724,345 |
+| 2^4 | 20,212,944 | 12,285,024 | 724,861 |
+| 2^6 | 79,714,224 | 48,002,544 | 727,845 |
+| 2^8 | 317,719,344 | 190,872,624 | 739,613 |
+| 2^10 | 1,269,739,824 | 762,352,944 | 786,517 |
+
+Thirty-seven to forty percent fewer prove multiplications, and the wall clock
+follows: on yznfyh the medians moved from 0.108, 0.181, 0.327, 1.200, 4.729,
+19.935 s across the sweep to the 0.089, 0.142, 0.249, 0.880, 3.402, 14.024 s of
+the table above (−18 to −30%); the small host and 6vgem moved likewise. The
+verifier is untouched and its timings show it.
+
+The earlier sheet's single-run numbers do not survive repetition: the same
+machine, the earlier commit, thirty runs gives a median 0.111 s at `2^2` where
+the sheet recorded 0.070 s once — a cold-run artifact the repetitions here
+remove. What the protocol still owes is the packing of the deeper rounds: the
+instance dimension riding packed elements through the normalized-equality
+rounds, the Keccak GKR's own machinery (`crates/binary-jolt-keccak-gkr`), which
+would carry the packing past round zero into every round; that is the next step
+the README records.
+
+## Reproduce
+
+```sh
+cargo nextest run --locked -p binary-jolt-sha256-gkr
+cargo run --profile build-fast -p binary-jolt-sha256-gkr --features test-utils \
+  --example throughput -- --json=throughput.json          # timings
+cargo run --profile build-fast -p binary-jolt-sha256-gkr --features test-utils,mul-count \
+  --example throughput -- --json=throughput-counts.json    # exact counts
+```

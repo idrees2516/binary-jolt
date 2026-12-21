@@ -56,7 +56,7 @@ pub use error::{ProveError, ShapeError, VerifierError};
 pub use jolt_field::F128;
 #[cfg(feature = "test-utils")]
 pub use sumcheck::test_challenger::TestChallenger;
-pub use sumcheck::{verify, Challenger, Opening, Proof, SHA256_GKR_DOMAIN};
+pub use sumcheck::{prove, prove_timed, verify, Challenger, Opening, Proof, Timings};
 pub use witness::{generate_honest, Boundary, CompressInput, HonestWitness};
 
 /// Words one compression commits and reads: 8 chaining words, 16 block words, 176 advice

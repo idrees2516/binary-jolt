@@ -33,20 +33,26 @@ mixes the layer's residual zero-test with the claims absorbed from the layers ab
 the final claims decompose through the netlist's affine coefficients onto the
 shallower wire buses and the boundary; after the bottom layer one quadratic
 sumcheck collapses the boundary claims into the returned point opening. The round
-computation is the straightforward table-folding version, deliberately clear over
-fast: the prover materializes the weight and form-value tables once per layer and
-folds them in half each round, binding the gate variables first and the instance
-variables after, least significant bit first.
+computation is the table-folding version, clear over clever, but no longer purely
+scalar: the prover materializes the weight and form-value tables once per layer and
+folds them in half each round — in place, into their front halves — binding the gate
+variables first and the instance variables after, least significant bit first.
 
 `rmfe` ports the Keccak GKR's reverse multiplication-friendly embedding, and
 `packed` the AND-product kernel on top of it: sixteen gate pairs ride one field
-multiplication, and the projection recovers the sixteen ANDs. At a `2^16`-wide
-layer the packing-bound path spends one field multiplication per sixteen cells
-instead of one per cell (`examples/throughput.rs` prints the measurement, and with
-the `mul-count` feature the exact multiplication counts). The protocol-level
-packing of the round computation — the instance dimension riding packed elements
-through normalized-equality rounds, as the Keccak GKR does — is the next step this
-kernel models.
+multiplication, and the projection recovers the sixteen ANDs. The kernel rides
+inside the reduction: the zeroth round of every layer's sumcheck — the one over
+the full `(instance, gate)` cube, where the form tables are still bits — forms its
+even-cell products through the packed kernel, so a `2^16`-wide layer spends 4,096
+field multiplications where the scalar path spent 65,536. Bits multiplied by
+general weights (the absorbed claims' inner sums, the round-zero product and carry
+terms) become conditional adds, exact in characteristic two. End to end this
+removes forty percent of the prover's field multiplications
+(`docs/reports/sha256-netlist-throughput.md` records the proper measurements:
+repetitions, medians, interquartile ranges, and the exact counts through the
+`mul-count` feature). The deeper protocol-level packing — the instance dimension
+riding packed elements through normalized-equality rounds, as the Keccak GKR does
+— remains the next step this kernel models.
 
 ## Soundness argument
 
@@ -63,8 +69,10 @@ the form of the Keccak development's, is owed next.
 ```sh
 cargo nextest run --locked -p binary-jolt-sha256-gkr
 cargo clippy --locked -p binary-jolt-sha256-gkr --all-features --all-targets
+cargo run --profile build-fast -p binary-jolt-sha256-gkr --features test-utils \
+  --example throughput -- --json=throughput.json
 cargo run --profile build-fast -p binary-jolt-sha256-gkr --features test-utils,mul-count \
-  --example throughput
+  --example throughput -- --json=throughput-counts.json
 ```
 
 No PCS is supplied and no Fiat–Shamir analysis is claimed; the challenger contract
