@@ -118,7 +118,7 @@ pub fn prove_link_shards<T>(
     partitions: &[PortPartition<'_>],
     events: &RamPortEvents,
     (transcript, vectors): (&mut T, &mut impl VectorChallenges<T>),
-) -> Result<(Proof, RoutedClaims), KeccakProverError>
+) -> Result<(Proof<'static>, RoutedClaims), KeccakProverError>
 where
     T: ProverTranscript + FieldTranscript<F128>,
 {
@@ -136,7 +136,7 @@ pub fn prove_link_shards_stream<T>(
     events: &RamPortEvents,
     (transcript, vectors): (&mut T, &mut VectorProver),
     wire: &mut Output,
-) -> Result<(Proof, RoutedClaims), KeccakProverError>
+) -> Result<(Proof<'static>, RoutedClaims), KeccakProverError>
 where
     T: ProverTranscript + FieldTranscript<F128>,
 {
@@ -157,7 +157,7 @@ pub fn prove_device_shards<T, B>(
     events: &RamPortEvents,
     channels: (&mut T, ShardDraws<'_, impl VectorChallenges<T>>),
     seed: impl FnOnce(Shape, &[&[[u64; 25]]], &[F128]) -> Result<(B, Vec<Lanes>), BinaryJoltProverError>,
-) -> Result<(Proof, RoutedClaims), KeccakProverError>
+) -> Result<(Proof<'static>, RoutedClaims), KeccakProverError>
 where
     T: ProverTranscript + FieldTranscript<F128>,
     B: ProverBackend<Error = ProveError>,
@@ -170,7 +170,7 @@ fn prove_shards<T>(
     events: &RamPortEvents,
     channels: (&mut T, ShardDraws<'_, impl VectorChallenges<T>>),
     shards: impl ShardBackend,
-) -> Result<(Proof, RoutedClaims), KeccakProverError>
+) -> Result<(Proof<'static>, RoutedClaims), KeccakProverError>
 where
     T: ProverTranscript + FieldTranscript<F128>,
 {
@@ -284,8 +284,8 @@ pub(crate) fn prove_link_shards_with<T, R, B: ShardBackend>(
         &PermutationStatement,
         &mut B::Kernel<'_>,
         Option<&mut Output>,
-    ) -> Result<(ReductionProof, Claims, R), KeccakProverError>,
-) -> Result<(Proof, RoutedClaims, R), KeccakProverError>
+    ) -> Result<(ReductionProof<'static>, Claims, R), KeccakProverError>,
+) -> Result<(Proof<'static>, RoutedClaims, R), KeccakProverError>
 where
     T: ProverTranscript + FieldTranscript<F128>,
 {

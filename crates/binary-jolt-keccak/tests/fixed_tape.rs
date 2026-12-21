@@ -27,7 +27,7 @@ fn native() -> Native {
 struct Fixture {
     shape: Shape,
     statement: PermutationStatement,
-    proof: Proof,
+    proof: Proof<'static>,
     claims: Claims,
     tape: Vec<F128>,
     schedule: Vec<Event>,
@@ -236,6 +236,29 @@ fn check_coefficients(class: Class, cardinalities: [usize; 2]) {
                 "{coefficient:?}"
             );
         }
+    }
+}
+
+// keep: (a) the zero-copy path: a proof whose nonce stream is borrowed from
+// the tape it will travel on verifies identically to the owned one, the
+// guest's child-proof-as-raw-memory contract.
+#[test]
+fn borrowed_nonce_streams_verify_like_owned_ones() {
+    for fixture in Fixture::fixtures() {
+        let tape = fixture.proof.nonces.clone();
+        let borrowed = Proof {
+            messages: fixture.proof.messages.clone(),
+            nonces: std::borrow::Cow::Borrowed(&tape),
+        };
+        assert_eq!(
+            verify(&mut native(), &fixture.statement, &borrowed).unwrap(),
+            fixture.claims
+        );
+        // The owned form verifies identically beside it.
+        assert_eq!(
+            verify(&mut native(), &fixture.statement, &fixture.proof).unwrap(),
+            fixture.claims
+        );
     }
 }
 

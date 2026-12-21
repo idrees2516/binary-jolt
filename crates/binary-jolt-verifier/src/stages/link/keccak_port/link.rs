@@ -147,11 +147,11 @@ pub struct KeccakPortRecordProof {
 /// A port-era Keccak family's payload: the early record proof, then the
 /// native reduction proved after the trace commitment.
 #[derive(Clone, Debug)]
-pub struct KeccakPortProof {
+pub struct KeccakPortProof<'a> {
     /// Encoding context supplied by the enclosing native proof.
     pub program_shape: Option<ProgramShape>,
     pub records: Vec<KeccakPortRecordProof>,
-    pub native: Proof,
+    pub native: Proof<'a>,
     /// Shared round fields followed by the round nonces, in tick order.
     pub ticks: Vec<u8>,
     /// The native and port residuals when the bigint bridge does not carry them.

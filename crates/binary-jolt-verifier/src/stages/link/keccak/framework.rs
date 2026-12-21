@@ -45,13 +45,13 @@ impl EarlyMembers {
 pub struct KeccakChain<'a> {
     partitions: Vec<PartitionHost<'a>>,
     native: Option<RoutedClaims>,
-    component: Option<&'a KeccakPortProof>,
+    component: Option<&'a KeccakPortProof<'a>>,
 }
 impl<'a> KeccakChain<'a> {
     pub fn port<T: FieldTranscript<F128>>(
         tables: &'a [KeccakPortFamily],
         geometries: &'a [LinkGeometry],
-        proof: &'a KeccakPortProof,
+        proof: &'a KeccakPortProof<'a>,
         channels: (&mut T, &mut impl VectorChallenges<T>),
     ) -> Result<Self, BinaryJoltVerifierError> {
         let mut chain = Self::new(tables, geometries, proof)?;
@@ -63,7 +63,7 @@ impl<'a> KeccakChain<'a> {
     pub(crate) fn new(
         tables: &'a [KeccakPortFamily],
         geometries: &'a [LinkGeometry],
-        proof: &'a KeccakPortProof,
+        proof: &'a KeccakPortProof<'a>,
     ) -> Result<Self, BinaryJoltVerifierError> {
         if tables.len() != proof.records.len() {
             return Err(error("Keccak record proof inventory mismatch").into());
@@ -110,7 +110,7 @@ impl<'a> KeccakChain<'a> {
         Routing::joint(geometry, channels)
     }
 
-    pub(crate) fn input(&self) -> Result<(&'a Proof, &'a [u8]), VerifierError> {
+    pub(crate) fn input(&self) -> Result<(&'a Proof<'a>, &'a [u8]), VerifierError> {
         let proof = self
             .component
             .ok_or_else(|| error("missing Keccak component"))?;

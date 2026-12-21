@@ -124,10 +124,15 @@ impl PermutationStatement {
 }
 
 /// GKR messages and little-endian u64 nonces in schedule order.
+///
+/// The nonces ride the tape they were parsed from when the proof arrives as
+/// the guest's read-only input: `Cow::Borrowed` over the tape's own bytes,
+/// the zero-copy path the recursion guest's child proofs take. The prover
+/// owns its nonce stream (`Cow::Owned`) until it serializes it.
 #[derive(Clone, Debug)]
-pub struct Proof {
+pub struct Proof<'a> {
     pub messages: Vec<F128>,
-    pub nonces: Vec<u8>,
+    pub nonces: std::borrow::Cow<'a, [u8]>,
 }
 
 /// Unframed wire payloads. The adapter derives every label and field frame.
@@ -551,7 +556,7 @@ pub fn prove_ticked_tail<T, B>(
     transcript: &mut T,
     schedule: &GkrSchedule,
     claim: ProvingClaim<'_, B>,
-) -> Result<(Proof, Claims), Error>
+) -> Result<(Proof<'static>, Claims), Error>
 where
     T: FieldTranscript<F128> + ProverTranscript,
     B: ProverBackend<Error = ProveError>,
@@ -561,7 +566,7 @@ where
 }
 
 #[cfg(feature = "prover")]
-fn proof(schedule: &GkrSchedule, messages: Vec<F128>, records: RunRecords) -> Result<Proof, Error> {
+fn proof(schedule: &GkrSchedule, messages: Vec<F128>, records: RunRecords) -> Result<Proof<'static>, Error> {
     let mut nonces = Vec::new();
     let mut record = records.nonces.into_iter();
     for op in schedule.schedule().ops() {
@@ -575,7 +580,10 @@ fn proof(schedule: &GkrSchedule, messages: Vec<F128>, records: RunRecords) -> Re
     if record.next().is_some() {
         return Err(Error::ExtraNonces);
     }
-    Ok(Proof { messages, nonces })
+    Ok(Proof {
+        messages,
+        nonces: std::borrow::Cow::Owned(nonces),
+    })
 }
 
 /// Prove with the caller's transcript.
@@ -585,7 +593,7 @@ pub fn prove<T: FieldTranscript<F128> + ProverTranscript>(
     transcript: &mut T,
     statement: &PermutationStatement,
     witness: &Witness<impl BoundaryView>,
-) -> Result<(Proof, Claims), Error> {
+) -> Result<(Proof<'static>, Claims), Error> {
     if witness.shape() != statement.shape {
         return Err(Error::Shape);
     }
@@ -606,7 +614,7 @@ pub fn prove_with_backend<T, B>(
     transcript: &mut T,
     statement: &PermutationStatement,
     backend: &mut B,
-) -> Result<(Proof, Claims), BackendError<BackendProofError<B::Error>>>
+) -> Result<(Proof<'static>, Claims), BackendError<BackendProofError<B::Error>>>
 where
     T: FieldTranscript<F128> + ProverTranscript,
     B: ProverBackend,
@@ -621,7 +629,7 @@ pub fn prove_with_backend_stream<T, B>(
     statement: &PermutationStatement,
     backend: &mut B,
     wire: Option<&mut Output>,
-) -> Result<(Proof, Claims), BackendError<BackendProofError<B::Error>>>
+ ) -> Result<(Proof<'static>, Claims), BackendError<BackendProofError<B::Error>>>
 where
     T: FieldTranscript<F128> + ProverTranscript,
     B: ProverBackend,
