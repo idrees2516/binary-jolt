@@ -11,7 +11,8 @@ field-multiplication count is exact, measured through `jolt-field`'s
 `binary-mul-count` counters. The RMFE kernel now rides inside the reduction
 itself — the round-zero product table of every layer's sumcheck — so the kernel's
 measured gain appears in the end-to-end prove numbers, not only in the isolated
-kernel.
+kernel. The carry-hint sweeps (depth 1), the BLAKE3 chunk family and the chained
+multi-block ABI join below, the same method on the same hosts.
 
 ## Method
 
@@ -190,6 +191,72 @@ against SHA-256's ~53% over five layers — the depth-2 shape concentrates the
 rounds where the packing cannot help — and the packed product tables stay under
 one percent per layer, the kernel's own signature: the multiplications they
 replaced are gone.
+
+## The carry-hint variant: depth 1
+
+The carry-hint zerocheck (`specs/carry-hint-zerocheck.md`) commits the partial sums as
+non-deterministic hints — two words per three-addend check — so every checked sum is a
+two-addend check between boundary words, no gate reads a wire, and the circuit is depth 1.
+The AND counts barely move (24,552 trimmed becomes 22,696 for SHA-256; BLAKE2s' 14,880 is
+unchanged); what moves is the shape: one cubic layer sumcheck where five (SHA-256) or two
+(BLAKE2s) ran, against a boundary table that doubles for both (SHA-256's 752-word rows and
+BLAKE2s' 515-word rows both pad to the 1,024-word table; BLAKE3's 372-word rows stay inside
+the 512-word table). The harness gained the carry-hint sweeps; the rows below are the same
+small host, the same method.
+
+| Batch | SHA-256 depth-5 prove | SHA-256 depth-1 prove | BLAKE2s depth-2 prove | BLAKE2s depth-1 prove |
+| ---: | ---: | ---: | ---: | ---: |
+| 2^2 (4) | 0.082 (±0.001, 25) | 0.073 (±0.000, 25) | 0.094 (±0.001, 25) | 0.079 (±0.001, 25) |
+| 2^3 (8) | 0.128 (±0.023, 25) | 0.113 (±0.001, 25) | 0.139 (±0.001, 25) | 0.113 (±0.001, 25) |
+| 2^4 (16) | 0.214 (±0.011, 25) | 0.190 (±0.003, 25) | 0.224 (±0.001, 25) | 0.183 (±0.004, 25) |
+| 2^6 (64) | 0.740 (±0.056, 21) | 0.715 (±0.020, 22) | 0.754 (±0.020, 20) | 0.622 (±0.023, 25) |
+| 2^8 (256) | 2.984 (±0.043, 6) | 2.728 (±0.102, 6) | 2.909 (±0.077, 6) | 2.361 (±0.036, 7) |
+| 2^10 (1024) | 12.272 (±0.110, 5) | 11.582 (±0.082, 5) | 11.422 (±0.026, 5) | 9.482 (±0.017, 5) |
+
+The depth-1 variant proves BLAKE2s 1.19 – 1.23× faster across the sweep (49.9 – 108.4
+compressions per prove-second against 41 – 89.6), because halving its two layers halves the
+round count and the layer overhead, while the doubled boundary table costs little beside it.
+SHA-256's gain is 1.03 – 1.13×: five layers collapse to one, but the surviving layer is nearly
+as wide as the whole depth-5 circuit's work (22,696 ANDs at one layer against 24,552 spread
+over five), and the 1,024-word table doubles the boundary phase and the evaluation that the
+removed layers once dominated. The proof size is where depth 1 wins outright: 126 – 182 field
+elements against 394 – 578 (SHA-256, 3.1× smaller) and 122 – 178 against 188 – 276
+(BLAKE2s, 1.5×), every removed layer taking its messages, claims and bus values with it.
+
+The trade to record for the caller: the hints add committed words — 5,120 bits of advice
+per BLAKE2s compression (the boundary grows from 355 to 515 words), 17,408 per SHA-256
+compression (208 to 752) — against the layer removal. A record-minimal batch that already
+fills its commitment budget stays on the default netlists; a recursion-bound or
+calldata-bound caller takes the hints. BLAKE3 is the family where the trade costs least:
+its hinted rows stay inside the 512-word table, so the record grows without the table
+doubling.
+
+## The BLAKE3 chunk family and the chained multi-block ABI
+
+The family parameterization (`specs/blake3-chunk-family.md`) carries the same G machinery to
+BLAKE3's chunk compression: 56 G calls, 224 advice words (7,168 bits, the book's own BLAKE3
+row), a 260-word boundary inside the 512-word table, depth 2 with 10,416 ANDs. The
+single-chunk digest matches the `blake3` reference crate for messages up to 1,024 bytes,
+pinned by tests. The sweep on the small host:
+
+| Batch | prove (s) | verify (s) | Compressions per prove-second | Proof elements |
+| ---: | ---: | ---: | ---: | ---: |
+| 2^2 (4) | 0.051 (±0.001, 25) | 0.029 | 77.8 | 180 |
+| 2^3 (8) | 0.076 (±0.000, 25) | 0.029 | 105.5 | 191 |
+| 2^4 (16) | 0.124 (±0.002, 25) | 0.029 | 129.2 | 202 |
+| 2^6 (64) | 0.426 (±0.008, 25) | 0.029 | 150.2 | 224 |
+
+BLAKE3's row is the cheapest of the three families — seventy percent of BLAKE2s' ANDs at
+the same table width — and reaches 150 compressions per prove-second at `2^6`, the highest
+this host records for any hash family.
+
+The chained multi-block ABI (`specs/multi-block-port-calls.md`) covers a whole message with
+one call: `K` rows of the ordinary record in one batch, consecutive rows linked by
+`cv^{j+1} ⊕ out^j = 0`, only the first chaining value read from RAM and the last output
+written. One proof over a sixteen-block chain — 1,024 bytes of message, the batch of
+sixteen rows: prove 0.215 s (±0.003, 25), verify 0.051 s, 74.5 blocks per prove-second, 210
+field elements — about a quarter of the port traffic of sixteen single-block calls and the
+same reduction as an ordinary batch of sixteen.
 
 ## Reproduce
 

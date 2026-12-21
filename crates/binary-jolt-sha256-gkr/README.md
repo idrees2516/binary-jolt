@@ -66,6 +66,29 @@ itself are shared with the family crates that follow: the BLAKE2s netlist of
 `binary-jolt-blake2s-gkr` is the second consumer of the template, and its 355-word
 boundary is why the reduction generalizes past the 256-word table.
 
+## The carry-hint variant
+
+`sha256::netlist_carry_hint` is the depth-1 alternative of the carry-hint
+zerocheck (`specs/carry-hint-zerocheck.md`): the record's advice is unchanged —
+the 176 words of `a`, `e` and the schedule — and the boundary appends 544
+carry-hint words after the outputs: seven per round (`t1 = h + Σ1(e)`,
+`t2 = t1 + Ch`, `t3 = t2 + K`, `t4 = t3 + W`, `Ch`, `Maj`, `p1 = t4 + Σ0(a)`,
+the first six the partial sums of the `T` reduction with `Ch` and `Maj`
+carrying their own AND checks through `builder::add_and_check`) and two per
+schedule word (`q1 = σ1 + W_{k-7}`, `q2 = q1 + σ0`). Every checked sum is then
+a two-addend check between boundary words and no gate reads a wire: **depth 1
+with 22,696 ANDs**, against the depth-5 netlist's 24,552 — the carry-save
+adders' ANDs replace one-for-one by the second two-addend check of each
+three-addend sum. The boundary is 752 words, the table 1,024; `prove_carry_hint`
+and `verify_carry_hint` ride the same reduction under the hint domain label,
+and `witness::generate_honest_carry_hint` lays the rows. The report's
+carry-hint section records the measured trade.
+
+The Lean side needs no new composition: `partialSum_threeAddend`
+(`Proofs/Soundness.lean`, proved) turns the two chained two-addend checks into
+the three-addend word equation, so `sha256_composition_sound` covers the
+carry-hint netlist verbatim.
+
 ## Soundness argument
 
 An assignment passing every check equals the honest compression: the carry

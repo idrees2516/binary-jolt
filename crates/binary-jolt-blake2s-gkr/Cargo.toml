@@ -15,6 +15,7 @@ binary-jolt-sha256-gkr = { path = "../binary-jolt-sha256-gkr" }
 
 [dev-dependencies]
 blake2 = { workspace = true }
+blake3 = { workspace = true }
 binary-jolt-sha256-gkr = { path = "../binary-jolt-sha256-gkr", features = [
   "test-utils",
 ] }

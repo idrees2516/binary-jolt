@@ -1,10 +1,14 @@
 # BLAKE2s compression netlist over GF(2^128)
 
-This crate holds the next item the book's precompile design owes
+This crate holds the next items the book's precompile design owes
 (`docs/book/src/future/precompiles.md`): the fixed BLAKE2s compression netlist, on
 the same family template as [`binary-jolt-sha256-gkr`](../binary-jolt-sha256-gkr/),
 with a test that the circuit accepts honest compression values against the RFC 7693
-reference, and the layered GKR reduction the generalized shared crate provides.
+reference, and the layered GKR reduction the generalized shared crate provides; the
+family parameterization that carries the netlist past BLAKE2s to BLAKE3's chunk
+compression (`blake3`, `specs/blake3-chunk-family.md`); the depth-1 carry-hint
+variant of the carry-hint zerocheck (`specs/carry-hint-zerocheck.md`); and the
+chained multi-block ABI (`specs/multi-block-port-calls.md`).
 
 ## The fixed netlist
 
@@ -29,6 +33,52 @@ the SHA-256 sumcheck past its 256-word table, owed in that crate's README and it
 spec, is what carries it. `blake2s::netlist()` builds it; the tests pin the counts,
 accept honest compressions against the RFC 7693 reference and the `blake2` crate,
 and reject tampered advice.
+
+## The family parameterization
+
+`blake2s::Family` is the G machinery parameterized: the round count, the IV,
+the message permutation taken round-robin, the boundary words folded into the
+working state's second half with their fold modes, and the feedforward's
+shape. BLAKE2s folds its counter halves and final-block flag into the IV by
+XOR and XORs the chaining value out of the feedforward; BLAKE3's chunk
+compression (`blake3::CHUNK`) replaces four IV words with the counter halves,
+block length and flags and leaves the chaining value out. `compress_family`,
+`netlist_family` and their hinted twins are the family-generic core; BLAKE2b
+(64-bit words) is later work on a wider template.
+
+The BLAKE3 chunk record: 56 G calls, 224 advice words (7,168 advice bits, the
+book's own BLAKE3 row), a 260-word boundary inside the 512-word table, depth 2
+with 10,416 ANDs. The single-chunk digest (messages up to 1,024 bytes: the
+chunk's blocks, `CHUNK_START` on the first, `CHUNK_END | ROOT` and the valid
+byte count on the last) matches the `blake3` reference crate, pinned by
+tests. The tree above one chunk — parent nodes and extended output — is the
+module's recorded future work.
+
+## The carry-hint variant
+
+`blake2s::netlist_family_carry_hint` builds the depth-1 netlist: the record
+additionally commits two partial sums per G call — `t1 = v[a] + v[b]` and
+`t3 = s1 + b1`, the prefixes of the two three-addend sums — so every checked
+sum is a two-addend check between boundary words and no gate reads a wire.
+BLAKE2s' boundary grows from 355 to 515 words (the 512-word table doubles to
+1,024) and BLAKE3's from 260 to 372, still inside the 512-word table; the AND
+counts are unchanged (14,880 and 10,416). The `prove_carry_hint` and
+`verify_carry_hint` entry points ride the same family-generic reduction under
+their own domain labels; the report's carry-hint sections record the measured
+trade. The Lean side needs no new composition: the shared
+`partialSum_threeAddend` turns the chained two-addend checks into the same
+word equations `blake2s_composition_sound` covers.
+
+## The chained multi-block ABI
+
+`chain::ChainInput` is the multi-block call's guest shape — the initial
+chaining value, the blocks, the first and final counters, the final-block
+flag — and `witness::generate_honest_chain` lays its `K` rows with the link
+`cv^{j+1} = out^j`: only the first chaining value is read from RAM and only
+the last output written back, the interior ones riding consecutive rows of
+the committed table under the same 512-word-per-row bound. The tests pin the
+link and the chained digest against the `blake2` reference; the port-reduction
+integration follows the BLAKE2s family spec.
 
 ## The reduction
 

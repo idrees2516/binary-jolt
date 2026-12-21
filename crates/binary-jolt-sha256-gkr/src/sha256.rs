@@ -321,3 +321,206 @@ fn feedforward_gates(builder: &mut Builder) {
         builder.add_check(&result, &cv_word, final_reg);
     }
 }
+
+/// Words one carry-hint compression commits and reads: the record's 208 plus
+/// 544 carry-hint words, 752 in all.
+pub const HINT_BOUNDARY_WORDS: usize = BOUNDARY_WORDS + HINT_WORDS;
+
+/// Carry-hint words one compression commits: the record's sums plus the depth-1
+/// hints, 544 words.
+pub const HINT_WORDS: usize = ROUNDS_HINTS + SCHEDULE_HINTS;
+
+/// Boundary word index of the first carry-hint word, after the outputs.
+pub const HINTS: usize = OUT + 8;
+
+/// Round hint words: seven per round, `t1` through `t4`, `Ch`, `Maj` and the
+/// `a`-chain partial sum.
+pub const ROUND_HINTS: usize = 7;
+
+/// Rounds whose hints are committed.
+pub const ROUNDS_HINTS: usize = 64 * ROUND_HINTS;
+
+/// Schedule hint words: two per schedule word, the two partial sums.
+pub const SCHEDULE_HINTS: usize = 48 * 2;
+
+/// The hinted sequences of one compression: the record's sequences plus the
+/// carry-hint words the depth-1 netlist commits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HintedTrace {
+    /// The record's honest sequences.
+    pub trace: Trace,
+    /// The round hints `[t1, t2, t3, t4, ch, maj, p1]` of rounds `1..=64`.
+    pub round_hints: [[u32; ROUND_HINTS]; 64],
+    /// The schedule hints `[q1, q2]` of schedule words `16..64`.
+    pub schedule_hints: [[u32; 2]; 48],
+}
+
+/// Compress one block under a chaining value, recording the record's sequences
+/// and the carry-hint words of the depth-1 netlist.
+///
+/// The hints split every multi-addend sum into two-addend checks: the round's
+/// `T` reduction becomes `t1 = h + Σ1(e)`, `t2 = t1 + Ch`, `t3 = t2 + K`,
+/// `t4 = t3 + W`, the two committed registers close with `e = a_{-3} + t4`
+/// and `a = p1 + Maj` under `p1 = t4 + Σ0(a)`, and every schedule word
+/// `W_k = σ1(W_{k-2}) + W_{k-7} + σ0(W_{k-15}) + W_{k-16}` becomes
+/// `q1 = σ1 + W_{k-7}`, `q2 = q1 + σ0`, `W_k = q2 + W_{k-16}`.
+#[must_use]
+pub fn compress_with_hints(cv: &[u32; 8], block: &[u32; 16]) -> HintedTrace {
+    let mut w = [0u32; 64];
+    w[..16].copy_from_slice(block);
+    let mut schedule_hints = [[0u32; 2]; 48];
+    for t in 16..64 {
+        let sigma1 = sigma1(w[t - 2]);
+        let q1 = sigma1.wrapping_add(w[t - 7]);
+        let q2 = q1.wrapping_add(sigma0(w[t - 15]));
+        w[t] = q2.wrapping_add(w[t - 16]);
+        schedule_hints[t - 16] = [q1, q2];
+    }
+    let (mut a, mut b, mut c, mut d) = (cv[0], cv[1], cv[2], cv[3]);
+    let (mut e, mut f, mut g, mut h) = (cv[4], cv[5], cv[6], cv[7]);
+    let mut a_seq = [0u32; 64];
+    let mut e_seq = [0u32; 64];
+    let mut round_hints = [[0u32; ROUND_HINTS]; 64];
+    for t in 0..64 {
+        let ch = (e & f) ^ (!e & g);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let t1 = h
+            .wrapping_add(big_sigma1(e))
+            .wrapping_add(ch)
+            .wrapping_add(K[t])
+            .wrapping_add(w[t]);
+        let t2 = big_sigma0(a).wrapping_add(maj);
+        // The T reduction's partial sums, in the order the netlist checks them.
+        let p1 = h.wrapping_add(big_sigma1(e));
+        let p2 = p1.wrapping_add(ch);
+        let p3 = p2.wrapping_add(K[t]);
+        let p4 = p3.wrapping_add(w[t]);
+        let p5 = t1.wrapping_add(big_sigma0(a));
+        round_hints[t] = [p1, p2, p3, p4, ch, maj, p5];
+        debug_assert_eq!(p4, t1, "the partial sums recombine to the round's T");
+        h = g;
+        g = f;
+        f = e;
+        e = d.wrapping_add(t1);
+        d = c;
+        c = b;
+        b = a;
+        a = t1.wrapping_add(t2);
+        a_seq[t] = a;
+        e_seq[t] = e;
+    }
+    let out = [
+        cv[0].wrapping_add(a_seq[63]),
+        cv[1].wrapping_add(a_seq[62]),
+        cv[2].wrapping_add(a_seq[61]),
+        cv[3].wrapping_add(a_seq[60]),
+        cv[4].wrapping_add(e_seq[63]),
+        cv[5].wrapping_add(e_seq[62]),
+        cv[6].wrapping_add(e_seq[61]),
+        cv[7].wrapping_add(e_seq[60]),
+    ];
+    let trace = Trace {
+        w,
+        a: a_seq,
+        e: e_seq,
+        out,
+    };
+    HintedTrace {
+        trace,
+        round_hints,
+        schedule_hints,
+    }
+}
+
+/// Build the fixed SHA-256 carry-hint netlist, the depth-1 variant.
+///
+/// The record's advice is unchanged — `a_1..a_64`, `e_1..e_64`, `W_16..W_63`
+/// at words 24..200 — and the boundary appends 544 carry-hint words after the
+/// outputs: seven per round and two per schedule word, in the order
+/// [`compress_with_hints`] records them. Every checked sum is then a
+/// two-addend check between boundary words, the `Ch` and `Maj` hint words
+/// carry their own AND checks, and no gate reads a wire: **the circuit has
+/// depth 1 with 22,696 ANDs**, the XOR and rotation relations riding the
+/// layer's linear gates — the lincheck — as before.
+#[must_use]
+pub fn netlist_carry_hint() -> Netlist {
+    let mut builder = Builder::new();
+    for s in 1..=64 {
+        round_hint_gates(&mut builder, s);
+    }
+    for k in 16..64 {
+        schedule_hint_gates(&mut builder, k);
+    }
+    feedforward_gates(&mut builder);
+    crate::builder::finish(HINT_BOUNDARY_WORDS, builder)
+}
+
+/// The hint word forms of round `s`, one-based: `t1`, `t2`, `t3`, `t4`, `Ch`,
+/// `Maj` and `p1`, seven words at `HINTS + (s - 1) * 7`.
+fn round_hint_words(s: usize) -> [WordForms; ROUND_HINTS] {
+    std::array::from_fn(|j| word_form(HINTS + (s - 1) * ROUND_HINTS + j))
+}
+
+/// The hint word forms of schedule word `k`: `q1` and `q2`, at
+/// `HINTS + 448 + (k - 16) * 2`.
+fn schedule_hint_words(k: usize) -> [WordForms; 2] {
+    std::array::from_fn(|j| word_form(HINTS + ROUNDS_HINTS + (k - 16) * 2 + j))
+}
+
+/// The carry-hint gates of round `s`, one-based: every partial sum is a
+/// boundary word checked by a two-addend relation, and the `Ch` and `Maj`
+/// hint words carry their own depth-1 AND checks.
+fn round_hint_gates(builder: &mut Builder, s: usize) {
+    let round = i32::try_from(s).unwrap_or(1);
+    let e_now = Sequences::e_form(round - 1);
+    let e_prev = Sequences::e_form(round - 2);
+    let e_prev2 = Sequences::e_form(round - 3);
+    let e_prev3 = Sequences::e_form(round - 4);
+    let a_now = Sequences::a_form(round - 1);
+    let a_prev = Sequences::a_form(round - 2);
+    let a_prev2 = Sequences::a_form(round - 3);
+    let a_prev3 = Sequences::a_form(round - 4);
+    let k_word = constant_word(K[s - 1]);
+    let w_now = Sequences::w_form(s - 1);
+    let [t1, t2, t3, t4, ch, maj, p1] = round_hint_words(s);
+
+    // Ch(e, f, g) = e·(f ⊕ g) ⊕ g: the hint word carries the AND check.
+    builder.add_and_check(&ch, &e_now, &xor_words(&e_prev, &e_prev2), &e_prev2);
+    // Maj(a, b, c) = (a ⊕ c)(b ⊕ c) ⊕ c: the same shape.
+    builder.add_and_check(
+        &maj,
+        &xor_words(&a_now, &a_prev2),
+        &xor_words(&a_prev, &a_prev2),
+        &a_prev2,
+    );
+
+    // The T reduction as four two-addend partial sums.
+    let sigma1 = big_sigma1_form(&e_now);
+    builder.add_check(&t1, &e_prev3, &sigma1);
+    builder.add_check(&t2, &t1, &ch);
+    builder.add_check(&t3, &t2, &k_word);
+    builder.add_check(&t4, &t3, &w_now);
+
+    // The register updates: e_s = a_{s-3} + t4 and a_s = p1 + Maj under
+    // p1 = t4 + Σ0(a).
+    let e_result = word_form(E + s - 1);
+    builder.add_check(&e_result, &a_prev3, &t4);
+    let sigma0 = big_sigma0_form(&a_now);
+    builder.add_check(&p1, &t4, &sigma0);
+    let a_result = word_form(A + s - 1);
+    builder.add_check(&a_result, &p1, &maj);
+}
+
+/// The carry-hint gates of schedule word `k`: two partial sums and the
+/// committed word's own two-addend check.
+fn schedule_hint_gates(builder: &mut Builder, k: usize) {
+    let sigma1 = sigma1_form(&Sequences::w_form(k - 2));
+    let w7 = Sequences::w_form(k - 7);
+    let sigma0 = sigma0_form(&Sequences::w_form(k - 15));
+    let w16 = Sequences::w_form(k - 16);
+    let [q1, q2] = schedule_hint_words(k);
+    builder.add_check(&q1, &sigma1, &w7);
+    builder.add_check(&q2, &q1, &sigma0);
+    let result = Sequences::w_form(k);
+    builder.add_check(&result, &q2, &w16);
+}

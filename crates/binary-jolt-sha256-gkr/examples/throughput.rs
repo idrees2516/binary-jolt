@@ -15,8 +15,13 @@
 
 use binary_jolt_sha256_gkr::packed;
 use binary_jolt_sha256_gkr::sha256::netlist as build_netlist;
-use binary_jolt_sha256_gkr::sumcheck::{prove, prove_timed, verify};
-use binary_jolt_sha256_gkr::{generate_honest, CompressInput, TestChallenger};
+use binary_jolt_sha256_gkr::sha256::netlist_carry_hint as build_hint_netlist;
+use binary_jolt_sha256_gkr::sumcheck::{
+    prove, prove_carry_hint, prove_timed, verify, verify_carry_hint,
+};
+use binary_jolt_sha256_gkr::{
+    generate_honest, generate_honest_carry_hint, CompressInput, TestChallenger,
+};
 use std::fmt::Write as _;
 use std::time::Instant;
 
@@ -454,7 +459,7 @@ fn main() {
     println!("\nthe reduction end to end (prove and verify):");
     json.key("reduction");
     json.arr();
-    for log_instances in sweep {
+    for &log_instances in &sweep {
         let n = 1usize << log_instances;
         let inputs: Vec<CompressInput> = (0..n).map(|_| rng.compress_input()).collect();
         let start = Instant::now();
@@ -620,6 +625,95 @@ fn main() {
         json.uint(prove_muls);
         json.key("verify_muls");
         json.uint(verify_muls);
+        json.end();
+    }
+
+    json.end();
+
+    // The carry-hint variant: the depth-1 netlist of the carry-hint zerocheck.
+    println!("\nthe carry-hint variant, depth 1 (prove and verify):");
+    let hint_net = build_hint_netlist();
+    println!(
+        "  netlist  : depth {}, {} ANDs, boundary {} words padding to the {}-word table ({} word coordinates)",
+        hint_net.depth(),
+        hint_net.and_count(),
+        hint_net.boundary_words,
+        hint_net.boundary_pad(),
+        hint_net.boundary_log()
+    );
+    json.key("carry_hint");
+    json.arr();
+    for &log_instances in &sweep {
+        let n = 1usize << log_instances;
+        let inputs: Vec<CompressInput> = (0..n)
+            .map(|_| CompressInput {
+                cv: {
+                    let words = rng.next();
+                    let mut cv = [0u32; 8];
+                    for (i, word) in cv.iter_mut().enumerate() {
+                        *word = (words >> (4 * i)) as u32 | rng.next() as u32;
+                    }
+                    cv
+                },
+                block: std::array::from_fn(|i| (rng.next() as u32).wrapping_add(i as u32)),
+            })
+            .collect();
+        let witness = match generate_honest_carry_hint(log_instances, &inputs) {
+            Ok(witness) => witness,
+            Err(error) => {
+                println!("  witness generation failed: {error:?}");
+                std::process::exit(1);
+            }
+        };
+        let prove_t = measure(WARMUP, budget, || {
+            let mut prover = TestChallenger::new();
+            let start = Instant::now();
+            match prove_carry_hint(&mut prover, log_instances, &witness) {
+                Ok(_) => elapsed(start),
+                Err(_) => f64::NAN,
+            }
+        });
+        let mut verifier = TestChallenger::new();
+        let proof = match prove_carry_hint(&mut verifier, log_instances, &witness) {
+            Ok(proof) => proof,
+            Err(_) => std::process::exit(1),
+        };
+        let verify_t = measure(WARMUP, budget, || {
+            let mut verifier = TestChallenger::new();
+            let start = Instant::now();
+            match verify_carry_hint(log_instances, &proof, &mut verifier) {
+                Ok(_) => elapsed(start),
+                Err(_) => f64::NAN,
+            }
+        });
+        let elements = proof_elements(&proof);
+        println!(
+            "  2^{log_instances} instances ({n}): prove {}, verify {}, {:.1} compressions per prove-second, {elements} field elements",
+            line("s", &prove_t),
+            line("s", &verify_t),
+            n as f64 / prove_t.median
+        );
+        json.obj();
+        json.key("log_instances");
+        json.uint(log_instances as u64);
+        json.key("instances");
+        json.uint(n as u64);
+        json.key("prove_s");
+        json.num(prove_t.median);
+        json.key("prove_iqr_s");
+        json.num(prove_t.p75 - prove_t.p25);
+        json.key("prove_reps");
+        json.uint(prove_t.reps as u64);
+        json.key("verify_s");
+        json.num(verify_t.median);
+        json.key("verify_iqr_s");
+        json.num(verify_t.p75 - verify_t.p25);
+        json.key("verify_reps");
+        json.uint(verify_t.reps as u64);
+        json.key("compressions_per_prove_second");
+        json.num(n as f64 / prove_t.median);
+        json.key("proof_elements");
+        json.uint(elements as u64);
         json.end();
     }
     json.end();

@@ -882,7 +882,7 @@ If no schedule fits the budget, it tries a shared block of slots.
 | [`Piop/Sha256/Defs/Word.lean`](BinaryJoltQed/Piop/Sha256/Defs/Word.lean) | The thirty-two-bit word operations | hand-written |
 | [`Piop/Sha256/Proofs/Bridge.lean`](BinaryJoltQed/Piop/Sha256/Proofs/Bridge.lean) | The gate-level bridge the composition still owes | hand-written |
 | [`Piop/Sha256/Proofs/Composition.lean`](BinaryJoltQed/Piop/Sha256/Proofs/Composition.lean) | The composition of the checked SHA-256 compression | hand-written |
-| [`Piop/Sha256/Proofs/Soundness.lean`](BinaryJoltQed/Piop/Sha256/Proofs/Soundness.lean) | The soundness of the checked sums | hand-written |
+| [`Piop/Sha256/Proofs/Soundness.lean`](BinaryJoltQed/Piop/Sha256/Proofs/Soundness.lean) | The soundness of the checked sums, with the carry-hint split | hand-written |
 | [`Piop/SpartanOuter/Protocol.lean`](BinaryJoltQed/Piop/SpartanOuter/Protocol.lean) | Spartan's outer Sum-check as a protocol | hand-written |
 | [`Piop/SpartanOuter/ProtocolSpec.lean`](BinaryJoltQed/Piop/SpartanOuter/ProtocolSpec.lean) | Message and challenge types and soundness error of Spartan's outer Sum-check | hand-written |
 | [`Piop/SpartanOuter/Refinement.lean`](BinaryJoltQed/Piop/SpartanOuter/Refinement.lean) | Agreement with the executable verifier of Spartan's outer Sum-check | hand-written |

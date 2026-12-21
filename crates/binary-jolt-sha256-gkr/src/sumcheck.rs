@@ -787,6 +787,77 @@ pub fn verify<T: Challenger>(
     )
 }
 
+/// The SHA-256 carry-hint family's transcript domain label, distinct from the
+/// record-minimal family's.
+pub const SHA256_GKR_HINT_DOMAIN: &[u8] = b"binary-jolt-sha256-gkr-hints-v1";
+
+/// Prove that the committed boundary follows the SHA-256 compression, on the
+/// depth-1 carry-hint netlist.
+///
+/// Bind the commitment digest to the challenger before calling. The rows are
+/// the 752-word carry-hint rows of
+/// [`generate_honest_carry_hint`](crate::generate_honest_carry_hint).
+///
+/// # Errors
+/// Returns [`ProveError`] for a batch outside the admitted range or a witness whose
+/// length does not match the batch.
+pub fn prove_carry_hint<T: Challenger>(
+    challenger: &mut T,
+    log_instances: usize,
+    witness: &HonestWitness,
+) -> Result<Proof, ProveError> {
+    prove_netlist(
+        challenger,
+        log_instances,
+        &crate::sha256::netlist_carry_hint(),
+        SHA256_GKR_HINT_DOMAIN,
+        &witness.boundary.words,
+    )
+}
+
+/// Prove on the carry-hint netlist, returning the phase timings of the run.
+///
+/// The same reduction as [`prove_carry_hint`], with [`Timings`] for the
+/// host-calibration measurements.
+///
+/// # Errors
+/// Returns the same errors as [`prove_carry_hint`].
+pub fn prove_timed_carry_hint<T: Challenger>(
+    challenger: &mut T,
+    log_instances: usize,
+    witness: &HonestWitness,
+) -> Result<(Proof, Timings), ProveError> {
+    prove_timed_netlist(
+        challenger,
+        log_instances,
+        &crate::sha256::netlist_carry_hint(),
+        SHA256_GKR_HINT_DOMAIN,
+        &witness.boundary.words,
+    )
+}
+
+/// Verify a carry-hint reduction proof and return the opening on `Q`.
+///
+/// Bind the same commitment digest to the challenger before calling. Authenticate
+/// the returned [`Opening`] against the committed table before accepting.
+///
+/// # Errors
+/// Returns [`VerifierError`] for a malformed proof, a sumcheck that does not
+/// balance, or a claim inconsistent with the netlist.
+pub fn verify_carry_hint<T: Challenger>(
+    log_instances: usize,
+    proof: &Proof,
+    challenger: &mut T,
+) -> Result<Opening, VerifierError> {
+    verify_netlist(
+        log_instances,
+        &crate::sha256::netlist_carry_hint(),
+        SHA256_GKR_HINT_DOMAIN,
+        proof,
+        challenger,
+    )
+}
+
 /// Verify a reduction proof of any netlist family and return the opening on `Q`:
 /// the SHA-256 wrapper binds this crate's netlist, the BLAKE2s crate its own.
 ///

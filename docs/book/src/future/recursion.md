@@ -178,6 +178,26 @@ outgoing residual stays affine in every address and bit coordinate.
 - **Mixed children** would let a Node verify chunks and Node proofs together, and streaming would
   fold each leaf into the root as chunks finish.
 
+### Hashing the recursion with the SHA-256 and BLAKE2s precompiles
+
+The Node's own work is largely hashing: Merkle paths over child receipts, transcript digests and
+the two-digest statement all ride one hash per node. Hashing them with the SHA-256 and BLAKE2s
+precompile families this branch added — one cycle per compression, the depth-1 carry-hint variant
+where the batch floor suits it ([More precompiles](precompiles.md),
+[The carry-hint zerocheck](../../../specs/carry-hint-zerocheck.md)) — cuts the recursion overhead
+the native verifier as a guest pays: where the child profile spent rows on Keccak-f calls for
+digest bookkeeping, the hash families' records are about a quarter of Keccak's per call. The
+transcript and Merkle paths stay Keccak where the outer proof binds them — only the guest-visible
+digests move, and the multi-block port call
+([Chained multi-block port calls](../../../specs/multi-block-port-calls.md)) keeps a whole
+message's compressions inside one table traversal.
+
+The longer-term path stays as it was: Binary Jolt's WHIR proofs over \(\mathbb F_{2^{128}}\) hash
+with Keccak/SHA3, which is the post-quantum choice. If Ethereum L1 later lowers gas for hash-based
+verification or adds native STARK/WHIR precompiles, those proofs are already aligned for direct
+on-chain verification without a trusted setup; until then the recursion above — flat or recursive
+— keeps the on-chain check a signature-sized verification.
+
 ### Signature aggregation
 
 An aggregation tree reuses the Node with a different statement. The existing aggregation guest is

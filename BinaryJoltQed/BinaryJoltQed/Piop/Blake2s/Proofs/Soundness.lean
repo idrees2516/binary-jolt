@@ -23,6 +23,12 @@ word functions on the committed bits, `bitValue` of the XOR and rotation forms
 — is the remaining obligation this development records in `owed-proofs.txt`,
 the same one the SHA-256 composition records.
 
+The carry-hint netlists (`specs/carry-hint-zerocheck.md`) need no separate
+composition: their checks yield the same word equations `h1` through `h4`,
+the three-addend ones through the shared `partialSum_threeAddend`
+(`BinaryJoltQed/Piop/Sha256/Proofs/Soundness.lean`), so this module's
+`blake2s_composition_sound` covers them verbatim.
+
 ## Main statements
 
 * `gUpdate_eq`: the four sums' equations force one G call.

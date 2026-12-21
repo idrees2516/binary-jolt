@@ -5,8 +5,9 @@
 //! forms, one per bit ([`WordForms`]); the free functions assemble boundary
 //! words, constants, XORs and the rotations and shifts of one word. The
 //! [`Builder`] places the gates: [`add_gate`] for a wire word, [`add_check`]
-//! and [`add_check3`] for the carry-checked sums, [`add_zero_check`] for a
-//! linear zero constraint, and [`finish`] closes the netlist.
+//! and [`add_check3`] for the carry-checked sums, [`add_and_check`] for a
+//! committed hint word's AND relation, [`add_zero_check`] for a linear zero
+//! constraint, and [`finish`] closes the netlist.
 //!
 //! Every modular sum is checked by carry relations instead of computed. A
 //! two-addend sum `s = x + y mod 2^32` is checked by the linear carry vector
@@ -204,6 +205,27 @@ impl Builder {
     pub fn add_check3(&mut self, s: &WordForms, x: &WordForms, y: &WordForms, z: &WordForms) {
         let (u, v) = self.csa(x, y, z);
         self.add_check(s, &u, &shift_word(&v));
+    }
+
+    /// The check gates for a committed hint word `o = a·b ⊕ c`, one AND per
+    /// bit, all thirty-two: a hint word is data, not a carry, so no bit is
+    /// dropped. The check reads `o ⊕ c` as its affine part, so every input is
+    /// boundary-linear when the forms are — the shape the depth-1 carry-hint
+    /// netlists give their `Ch` and `Maj` words.
+    pub fn add_and_check(&mut self, o: &WordForms, a: &WordForms, b: &WordForms, c: &WordForms) {
+        for bit in 0..WORD {
+            let affine = o[bit].xor(&c[bit]);
+            let forms = [&a[bit], &b[bit], &affine];
+            let layer = 1 + Self::wire_depth(&forms);
+            let layers = self.layers_for(layer);
+            layers[layer - 1].gates.push(Gate {
+                layer,
+                a: a[bit].clone(),
+                b: b[bit].clone(),
+                c: affine,
+                out: None,
+            });
+        }
     }
 
     /// The zero-check gates for a linear word: each bit's form is constrained

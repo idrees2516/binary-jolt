@@ -336,6 +336,7 @@ version = "0.1.0"
 dependencies = [
  "binary-jolt-sha256-gkr",
  "blake2",
+ "blake3",
 ]
 
 [[package]]

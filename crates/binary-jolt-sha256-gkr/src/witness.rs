@@ -96,3 +96,50 @@ pub fn generate_honest(
         boundary: Boundary { words: rows },
     })
 }
+
+/// Generate the honest carry-hint boundary for a batch of `2^log_instances`
+/// compressions, the depth-1 netlist's rows: the record's 208 words plus the
+/// 544 carry-hint words, 752 in all, zero-padded to the 1024-word table.
+///
+/// The padding instances are the same honest calls [`generate_honest`] uses.
+///
+/// # Errors
+/// Returns [`ProveError::InputLength`] when more inputs than instances are supplied.
+pub fn generate_honest_carry_hint(
+    log_instances: usize,
+    inputs: &[CompressInput],
+) -> Result<HonestWitness, ProveError> {
+    let n = 1usize << log_instances;
+    if inputs.len() > n {
+        return Err(ProveError::InputLength);
+    }
+    let mut rows = Vec::new();
+    rows.try_reserve_exact(n).map_err(|_| ProveError::Memory)?;
+    for i in 0..n {
+        let input = inputs.get(i).cloned().unwrap_or(CompressInput {
+            cv: IV,
+            block: [0; 16],
+        });
+        let hinted = crate::sha256::compress_with_hints(&input.cv, &input.block);
+        let trace = &hinted.trace;
+        let mut row = vec![0u32; crate::sha256::HINT_BOUNDARY_WORDS];
+        row[..8].copy_from_slice(&input.cv);
+        row[8..24].copy_from_slice(&input.block);
+        row[24..88].copy_from_slice(&trace.a);
+        row[88..152].copy_from_slice(&trace.e);
+        row[152..200].copy_from_slice(&trace.w[16..64]);
+        row[200..208].copy_from_slice(&trace.out);
+        for (t, hints) in hinted.round_hints.iter().enumerate() {
+            row[crate::sha256::HINTS + t * crate::sha256::ROUND_HINTS..][..7]
+                .copy_from_slice(hints);
+        }
+        for (k, hints) in hinted.schedule_hints.iter().enumerate() {
+            row[crate::sha256::HINTS + crate::sha256::ROUNDS_HINTS + k * 2..][..2]
+                .copy_from_slice(hints);
+        }
+        rows.push(row);
+    }
+    Ok(HonestWitness {
+        boundary: Boundary { words: rows },
+    })
+}

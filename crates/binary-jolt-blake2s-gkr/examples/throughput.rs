@@ -13,8 +13,16 @@
 #![expect(clippy::print_stdout, reason = "an example reports its measurements")]
 #![expect(clippy::too_many_lines, reason = "a benchmark harness reads long")]
 
-use binary_jolt_blake2s_gkr::blake2s::netlist as build_netlist;
-use binary_jolt_blake2s_gkr::{generate_honest, prove, prove_timed, verify, CompressInput};
+use binary_jolt_blake2s_gkr::blake2s::{
+    netlist as build_netlist, netlist_carry_hint as build_hint_netlist,
+};
+use binary_jolt_blake2s_gkr::blake3;
+use binary_jolt_blake2s_gkr::chain::message_chain;
+use binary_jolt_blake2s_gkr::{
+    generate_honest, generate_honest_blake3_chunk, generate_honest_carry_hint,
+    generate_honest_chain, prove, prove_blake3, prove_carry_hint, prove_timed, verify,
+    verify_blake3, verify_carry_hint, CompressInput,
+};
 use binary_jolt_sha256_gkr::TestChallenger;
 use std::fmt::Write as _;
 use std::time::Instant;
@@ -358,7 +366,7 @@ fn main() {
     println!("\nthe reduction end to end (prove and verify):");
     json.key("reduction");
     json.arr();
-    for log_instances in sweep {
+    for &log_instances in &sweep {
         let n = 1usize << log_instances;
         let inputs: Vec<CompressInput> = (0..n).map(|i| rng.compress_input(i + 1 == n)).collect();
         let start = Instant::now();
@@ -501,6 +509,242 @@ fn main() {
         json.end();
         json.end();
         json.end();
+    }
+    json.end();
+
+    // The carry-hint variant: the depth-1 netlist of the carry-hint zerocheck.
+    println!("\nthe carry-hint variant, depth 1 (prove and verify):");
+    let hint_net = build_hint_netlist();
+    println!(
+        "  netlist  : depth {}, {} ANDs, boundary {} words padding to the {}-word table ({} word coordinates)",
+        hint_net.depth(),
+        hint_net.and_count(),
+        hint_net.boundary_words,
+        hint_net.boundary_pad(),
+        hint_net.boundary_log()
+    );
+    json.key("carry_hint");
+    json.arr();
+    for &log_instances in &sweep {
+        let n = 1usize << log_instances;
+        let inputs: Vec<CompressInput> = (0..n).map(|i| rng.compress_input(i + 1 == n)).collect();
+        let witness = match generate_honest_carry_hint(log_instances, &inputs) {
+            Ok(witness) => witness,
+            Err(error) => {
+                println!("  witness generation failed: {error:?}");
+                std::process::exit(1);
+            }
+        };
+        let prove_t = measure(WARMUP, budget, || {
+            let mut prover = TestChallenger::new();
+            let start = Instant::now();
+            match prove_carry_hint(&mut prover, log_instances, &witness) {
+                Ok(_) => elapsed(start),
+                Err(_) => f64::NAN,
+            }
+        });
+        let mut verifier = TestChallenger::new();
+        let proof = match prove_carry_hint(&mut verifier, log_instances, &witness) {
+            Ok(proof) => proof,
+            Err(_) => std::process::exit(1),
+        };
+        let verify_t = measure(WARMUP, budget, || {
+            let mut verifier = TestChallenger::new();
+            let start = Instant::now();
+            match verify_carry_hint(log_instances, &proof, &mut verifier) {
+                Ok(_) => elapsed(start),
+                Err(_) => f64::NAN,
+            }
+        });
+        let elements = proof_elements(&proof);
+        println!(
+            "  2^{log_instances} instances ({n}): prove {}, verify {}, {:.1} compressions per prove-second, {elements} field elements",
+            line("s", &prove_t),
+            line("s", &verify_t),
+            n as f64 / prove_t.median
+        );
+        json.obj();
+        json.key("log_instances");
+        json.uint(log_instances as u64);
+        json.key("instances");
+        json.uint(n as u64);
+        json.key("prove_s");
+        json.num(prove_t.median);
+        json.key("prove_iqr_s");
+        json.num(prove_t.p75 - prove_t.p25);
+        json.key("prove_reps");
+        json.uint(prove_t.reps as u64);
+        json.key("verify_s");
+        json.num(verify_t.median);
+        json.key("verify_iqr_s");
+        json.num(verify_t.p75 - verify_t.p25);
+        json.key("verify_reps");
+        json.uint(verify_t.reps as u64);
+        json.key("compressions_per_prove_second");
+        json.num(n as f64 / prove_t.median);
+        json.key("proof_elements");
+        json.uint(elements as u64);
+        json.end();
+    }
+    json.end();
+
+    // The BLAKE3 chunk family on the same template.
+    println!("\nthe BLAKE3 chunk family (prove and verify):");
+    let blake3_net = blake3::netlist();
+    println!(
+        "  netlist  : depth {}, {} ANDs, boundary {} words padding to the {}-word table ({} word coordinates)",
+        blake3_net.depth(),
+        blake3_net.and_count(),
+        blake3_net.boundary_words,
+        blake3_net.boundary_pad(),
+        blake3_net.boundary_log()
+    );
+    json.key("blake3");
+    json.arr();
+    for &log_instances in sweep.iter().take(4) {
+        let n = 1usize << log_instances;
+        let inputs: Vec<blake3::CompressInput> = (0..n)
+            .map(|i| {
+                let mut cv = [0u32; 8];
+                for (j, word) in cv.iter_mut().enumerate() {
+                    *word = (rng.next() as u32).wrapping_add(j as u32);
+                }
+                blake3::CompressInput {
+                    cv,
+                    block: std::array::from_fn(|k| (rng.next() as u32).wrapping_add(k as u32)),
+                    t: 0,
+                    len: 64,
+                    flags: if i + 1 == n {
+                        blake3::CHUNK_START | blake3::CHUNK_END
+                    } else {
+                        0
+                    },
+                }
+            })
+            .collect();
+        let witness = match generate_honest_blake3_chunk(log_instances, &inputs) {
+            Ok(witness) => witness,
+            Err(error) => {
+                println!("  witness generation failed: {error:?}");
+                std::process::exit(1);
+            }
+        };
+        let prove_t = measure(WARMUP, budget, || {
+            let mut prover = TestChallenger::new();
+            let start = Instant::now();
+            match prove_blake3(&mut prover, log_instances, &witness) {
+                Ok(_) => elapsed(start),
+                Err(_) => f64::NAN,
+            }
+        });
+        let mut verifier = TestChallenger::new();
+        let proof = match prove_blake3(&mut verifier, log_instances, &witness) {
+            Ok(proof) => proof,
+            Err(_) => std::process::exit(1),
+        };
+        let verify_t = measure(WARMUP, budget, || {
+            let mut verifier = TestChallenger::new();
+            let start = Instant::now();
+            match verify_blake3(log_instances, &proof, &mut verifier) {
+                Ok(_) => elapsed(start),
+                Err(_) => f64::NAN,
+            }
+        });
+        let elements = proof_elements(&proof);
+        println!(
+            "  2^{log_instances} instances ({n}): prove {}, verify {}, {:.1} compressions per prove-second, {elements} field elements",
+            line("s", &prove_t),
+            line("s", &verify_t),
+            n as f64 / prove_t.median
+        );
+        json.obj();
+        json.key("log_instances");
+        json.uint(log_instances as u64);
+        json.key("instances");
+        json.uint(n as u64);
+        json.key("prove_s");
+        json.num(prove_t.median);
+        json.key("prove_iqr_s");
+        json.num(prove_t.p75 - prove_t.p25);
+        json.key("prove_reps");
+        json.uint(prove_t.reps as u64);
+        json.key("verify_s");
+        json.num(verify_t.median);
+        json.key("verify_iqr_s");
+        json.num(verify_t.p75 - verify_t.p25);
+        json.key("verify_reps");
+        json.uint(verify_t.reps as u64);
+        json.key("compressions_per_prove_second");
+        json.num(n as f64 / prove_t.median);
+        json.key("proof_elements");
+        json.uint(elements as u64);
+        json.end();
+    }
+    json.end();
+
+    // The chained multi-block ABI: one proof covering a sixteen-block chain.
+    println!("\nthe chained multi-block ABI (one proof, a sixteen-block chain):");
+    json.key("chain");
+    json.obj();
+    {
+        let blocks = 16usize;
+        let message: Vec<u8> = (0..blocks * 64).map(|b| (b % 251) as u8).collect();
+        let mut h0 = binary_jolt_blake2s_gkr::blake2s::IV;
+        h0[0] ^= 0x0101_0000 ^ 32;
+        let chain = message_chain(h0, &message);
+        let witness = match generate_honest_chain(4, std::slice::from_ref(&chain)) {
+            Ok(witness) => witness,
+            Err(error) => {
+                println!("  witness generation failed: {error:?}");
+                std::process::exit(1);
+            }
+        };
+        let prove_t = measure(WARMUP, budget, || {
+            let mut prover = TestChallenger::new();
+            let start = Instant::now();
+            match prove(&mut prover, 4, &witness) {
+                Ok(_) => elapsed(start),
+                Err(_) => f64::NAN,
+            }
+        });
+        let mut verifier = TestChallenger::new();
+        let proof = match prove(&mut verifier, 4, &witness) {
+            Ok(proof) => proof,
+            Err(_) => std::process::exit(1),
+        };
+        let verify_t = measure(WARMUP, budget, || {
+            let mut verifier = TestChallenger::new();
+            let start = Instant::now();
+            match verify(4, &proof, &mut verifier) {
+                Ok(_) => elapsed(start),
+                Err(_) => f64::NAN,
+            }
+        });
+        let elements = proof_elements(&proof);
+        println!(
+            "  {blocks} blocks, one proof: prove {}, verify {}, {:.1} blocks per prove-second, {elements} field elements",
+            line("s", &prove_t),
+            line("s", &verify_t),
+            blocks as f64 / prove_t.median
+        );
+        json.key("blocks");
+        json.uint(blocks as u64);
+        json.key("prove_s");
+        json.num(prove_t.median);
+        json.key("prove_iqr_s");
+        json.num(prove_t.p75 - prove_t.p25);
+        json.key("prove_reps");
+        json.uint(prove_t.reps as u64);
+        json.key("verify_s");
+        json.num(verify_t.median);
+        json.key("verify_iqr_s");
+        json.num(verify_t.p75 - verify_t.p25);
+        json.key("verify_reps");
+        json.uint(verify_t.reps as u64);
+        json.key("blocks_per_prove_second");
+        json.num(blocks as f64 / prove_t.median);
+        json.key("proof_elements");
+        json.uint(elements as u64);
     }
     json.end();
 
