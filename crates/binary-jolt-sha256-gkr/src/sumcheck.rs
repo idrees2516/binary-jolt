@@ -154,6 +154,28 @@ fn fold(table: &mut Vec<F128>, r: F128) {
     table.truncate(half);
 }
 
+/// Fold a bit-valued table's leading (least significant) variable to `r` in
+/// place, through the four constants the fold of bits can take.
+///
+/// The fold of bits `e, o` is `e + r · (e + o)`, which is zero when both
+/// clear, `r` when only the odd entry is set, one when both are set (equal
+/// bits' difference vanishes) and `1 + r` when only the even entry is set —
+/// four constants, so the zeroth round's bit tables fold without the general
+/// fold's field multiplication per entry.
+fn fold_bits(table: &mut Vec<F128>, r: F128) {
+    let half = table.len() / 2;
+    for k in 0..half {
+        let (e, o) = (table[2 * k], table[2 * k + 1]);
+        table[k] = match (e != zero(), o != zero()) {
+            (true, true) => one(),
+            (true, false) => one() + r,
+            (false, true) => r,
+            (false, false) => zero(),
+        };
+    }
+    table.truncate(half);
+}
+
 /// The number of sumcheck variables of a gate count.
 fn var_log(count: usize) -> usize {
     count.next_power_of_two().ilog2() as usize
@@ -235,19 +257,37 @@ fn lift(bits: &[bool]) -> Vec<F128> {
         .collect()
 }
 
-/// The even-cell products of two bit tables, one field multiplication per sixteen
-/// pairs through the RMFE-packed kernel.
+/// The even-cell bit products of two form tables: the four products the
+/// zeroth round's message needs, one field multiplication per sixteen pairs
+/// each through the RMFE-packed kernel.
 ///
-/// Pair `k`'s product is `a[2k] · b[2k]`, the even entries the zeroth sumcheck
-/// round's `m_0` and `m_1` coefficients need; the packed kernel computes the
-/// whole table with `len/16` field multiplications.
-fn round_zero_products(a: &[bool], b: &[bool]) -> Vec<F128> {
+/// Pair `k`'s products are `a[2k] · b[2k]`, `a[2k] · db`, `da · b[2k]` and
+/// `da · db`, where `da` and `db` are the pair differences. Every product the
+/// zeroth round's cubic message carries is one of these four or the carry bit
+/// `c0` and `dc`, so the round runs on the packed tables alone.
+#[derive(Clone, Debug, Default)]
+struct RoundZeroProducts {
+    /// `a0 · b0`.
+    p: Vec<bool>,
+    /// `a0 · db`.
+    e1: Vec<bool>,
+    /// `da · b0`.
+    e2: Vec<bool>,
+    /// `da · db`.
+    e3: Vec<bool>,
+}
+
+fn round_zero_products(a: &[bool], b: &[bool]) -> RoundZeroProducts {
     let even_a: Vec<bool> = a.iter().step_by(2).copied().collect();
     let even_b: Vec<bool> = b.iter().step_by(2).copied().collect();
-    packed::and_packed(&even_a, &even_b)
-        .iter()
-        .map(|&bit| F128::from_raw(u128::from(u8::from(bit))))
-        .collect()
+    let da: Vec<bool> = a.chunks(2).map(|pair| pair[0] ^ pair[1]).collect();
+    let db: Vec<bool> = b.chunks(2).map(|pair| pair[0] ^ pair[1]).collect();
+    RoundZeroProducts {
+        p: packed::and_packed(&even_a, &even_b),
+        e1: packed::and_packed(&even_a, &db),
+        e2: packed::and_packed(&da, &even_b),
+        e3: packed::and_packed(&da, &db),
+    }
 }
 
 /// The gamma-mixed weight table over the (instance, gate) space.
@@ -277,10 +317,13 @@ fn weight_table(claims: &[(&Claim, F128)], gate_pad: usize) -> Vec<F128> {
 
 /// One cubic table-folding sumcheck over the (instance, gate) space; the gate
 /// variables bind first. The tables fold in half per round. The zeroth round
-/// runs over the full cube, where the form tables are bits: its even-cell
-/// products `a_0 · b_0` arrive precomputed through the RMFE-packed kernel
-/// (`products`, one entry per pair), so that round spends one field
-/// multiplication per sixteen cells on them instead of one per cell.
+/// runs over the full cube, where the form tables are bits and the round is
+/// multiplication-free: its four bit products arrive precomputed through the
+/// RMFE-packed kernel (`RoundZeroProducts`, one field multiplication per
+/// sixteen pairs each), every weighted term adds the weight exactly when its
+/// bit is set, and the bit tables fold through the constants of
+/// [`fold_bits`] — only the weight table's fold keeps its per-entry
+/// multiplication.
 struct LayerSumcheck {
     messages: Vec<[F128; 4]>,
     challenges: Vec<F128>,
@@ -295,11 +338,11 @@ fn layer_sumcheck<T: Challenger>(
     a: Vec<F128>,
     b: Vec<F128>,
     c: Vec<F128>,
-    products: Vec<F128>,
+    products: RoundZeroProducts,
     rounds: usize,
 ) -> LayerSumcheck {
     debug_assert_eq!(
-        products.len(),
+        products.p.len(),
         w.len() / 2,
         "one even-cell product per pair"
     );
@@ -311,29 +354,61 @@ fn layer_sumcheck<T: Challenger>(
         let half = w.len() / 2;
         let mut message = [zero(), zero(), zero(), zero()];
         if round == 0 {
-            // The full cube: bit-valued forms and packed products. The product and
-            // carry bits make their weighted terms the weight itself or zero —
-            // in characteristic two, `w0 · (p + c0)` with `p, c0 ∈ {0, 1}` adds
-            // `w0` exactly when its bit is set — so those message terms cost no
-            // field multiplication at all.
+            // The full cube: bit-valued forms, packed products, no field
+            // multiplication. The cubic message over the pair is
+            // `w(X)·a(X)·b(X) + w(X)·c(X)` with `w(X) = w0 + X·dw` and the
+            // bit differences `da`, `db`, `dc`; its products of bits — `p`,
+            // `e1`, `e2`, `e3` — arrive through the packed kernel, and in
+            // characteristic two each weighted term is the weight itself or
+            // zero, so the round only adds: `m1`'s `w0 · (a0·db + da·b0 +
+            // dc)` is three conditional adds of `w0`, `m2`'s and `m3`'s
+            // terms likewise.
             for k in 0..half {
                 let (w0, w1) = (w[2 * k], w[2 * k + 1]);
-                let (a0, a1) = (a[2 * k], a[2 * k + 1]);
-                let (b0, b1) = (b[2 * k], b[2 * k + 1]);
-                let (c0, c1) = (c[2 * k], c[2 * k + 1]);
-                let (dw, da, db, dc) = (w1 + w0, a1 + a0, b1 + b0, c1 + c0);
-                let p = products[k];
-                if p != zero() {
+                let dw = w1 + w0;
+                let c0 = c[2 * k] != zero();
+                let dc = c[2 * k] != c[2 * k + 1];
+                let (p, e1, e2, e3) = (
+                    products.p[k],
+                    products.e1[k],
+                    products.e2[k],
+                    products.e3[k],
+                );
+                if p {
                     message[0] += w0;
                     message[1] += dw;
                 }
-                if c0 != zero() {
+                if c0 {
                     message[0] += w0;
                     message[1] += dw;
                 }
-                message[1] += w0 * (a0 * db + da * b0) + w0 * dc;
-                message[2] += w0 * da * db + dw * (a0 * db + da * b0) + dw * dc;
-                message[3] += dw * da * db;
+                // `m1 += w0 · (e1 + e2 + dc)`.
+                if e1 {
+                    message[1] += w0;
+                }
+                if e2 {
+                    message[1] += w0;
+                }
+                if dc {
+                    message[1] += w0;
+                }
+                // `m2 += w0 · e3 + dw · (e1 + e2 + dc)`.
+                if e3 {
+                    message[2] += w0;
+                }
+                if e1 {
+                    message[2] += dw;
+                }
+                if e2 {
+                    message[2] += dw;
+                }
+                if dc {
+                    message[2] += dw;
+                }
+                // `m3 += dw · e3`.
+                if e3 {
+                    message[3] += dw;
+                }
             }
         } else {
             for k in 0..half {
@@ -353,8 +428,17 @@ fn layer_sumcheck<T: Challenger>(
         }
         let r = challenger.challenge();
         challenges.push(r);
-        for table in &mut tables {
-            fold(table, r);
+        if round == 0 {
+            // The form tables are bits: their fold takes the constants of
+            // [`fold_bits`]. Only the weight table keeps the general fold.
+            fold(&mut tables[0], r);
+            fold_bits(&mut tables[1], r);
+            fold_bits(&mut tables[2], r);
+            fold_bits(&mut tables[3], r);
+        } else {
+            for table in &mut tables {
+                fold(table, r);
+            }
         }
         messages.push(message);
     }
@@ -723,27 +807,38 @@ fn prove_impl<T: Challenger>(
             let (q0, q1) = (q[2 * k], q[2 * k + 1]);
             let (dw, dq) = (w1 + w0, q1 + q0);
             if round == 0 {
-                // The boundary is bits: `w0 · q0` and `dw · q0` are the weights
-                // themselves or zero, so round zero's message carries them
+                // The boundary is bits: every weighted term is the weight
+                // itself or zero — the quadratic's `dw · dq` included, its
+                // `dq` a bit — so round zero's message carries all of them
                 // without a field multiplication.
                 if q0 != zero() {
                     message[0] += w0;
                     message[1] += dw;
                 }
-                message[1] += w0 * dq;
+                if dq != zero() {
+                    message[1] += w0;
+                    message[2] += dw;
+                }
             } else {
                 message[0] += w0 * q0;
                 message[1] += w0 * dq + dw * q0;
+                message[2] += dw * dq;
             }
-            message[2] += dw * dq;
         }
         for v in &message {
             challenger.observe(v);
         }
         let r = challenger.challenge();
         challenges.push(r);
-        for table in &mut tables {
-            fold(table, r);
+        if round == 0 {
+            // The Q table is bits: its fold takes the constants of
+            // [`fold_bits`]. Only the weight table keeps the general fold.
+            fold(&mut tables[0], r);
+            fold_bits(&mut tables[1], r);
+        } else {
+            for table in &mut tables {
+                fold(table, r);
+            }
         }
         messages.push(message);
     }
