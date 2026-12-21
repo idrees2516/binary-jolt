@@ -84,7 +84,7 @@ fn honest_compression_is_accepted() {
         let cv: [u32; 8] = rng.words(8).try_into().unwrap();
         let block: [u32; 16] = rng.words(16).try_into().unwrap();
         let trace = compress(&cv, &block);
-        let mut row = [0u32; BOUNDARY_WORDS];
+        let mut row = vec![0u32; BOUNDARY_WORDS];
         row[..8].copy_from_slice(&cv);
         row[8..24].copy_from_slice(&block);
         row[24..88].copy_from_slice(&trace.a);
@@ -138,7 +138,7 @@ fn tampered_advice_is_rejected() {
     let cv: [u32; 8] = rng.words(8).try_into().unwrap();
     let block: [u32; 16] = rng.words(16).try_into().unwrap();
     let trace = compress(&cv, &block);
-    let mut row = [0u32; BOUNDARY_WORDS];
+    let mut row = vec![0u32; BOUNDARY_WORDS];
     row[..8].copy_from_slice(&cv);
     row[8..24].copy_from_slice(&block);
     row[24..88].copy_from_slice(&trace.a);
@@ -185,8 +185,11 @@ fn prover_and_verifier_round_trip() {
 
     // The caller's authentication: the boundary table's extension at the opening
     // point equals the claimed value.
-    let table = witness.boundary.bit_table(log_instances);
-    assert_eq!(opening.point.len(), log_instances + 13);
+    let net = netlist();
+    let table = witness
+        .boundary
+        .bit_table(log_instances, net.boundary_pad());
+    assert_eq!(opening.point.len(), log_instances + net.boundary_log());
     let evaluated = evaluate_extension(&table, &opening.point, log_instances);
     assert_eq!(evaluated, opening.value, "the opening is authentic");
 }

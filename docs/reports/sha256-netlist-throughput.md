@@ -1,15 +1,17 @@
 # SHA-256 compression netlist: kernel and reduction throughput
 
 This report records the throughput of the fixed SHA-256 compression netlist's
-RMFE-packed product kernel and its layered GKR reduction, as the per-host
-calibration the book's open items ask for (`docs/book/src/future/open-items.md`,
-Measurements). It replaces the earlier single-run sheet for the same hosts: every
-number below is a median over an adaptive repetition count with the interquartile
-range beside it, and every field-multiplication count is exact, measured through
-`jolt-field`'s `binary-mul-count` counters. The RMFE kernel now rides inside the
-reduction itself — the round-zero product table of every layer's sumcheck — so the
-kernel's measured gain appears in the end-to-end prove numbers, not only in the
-isolated kernel.
+RMFE-packed product kernel and its layered GKR reduction, and of the BLAKE2s
+family that rides the same generalized reduction (`binary-jolt-blake2s-gkr`), as
+the per-host calibration the book's open items ask for
+(`docs/book/src/future/open-items.md`, Measurements). It replaces the earlier
+single-run sheet for the same hosts: every number below is a median over an
+adaptive repetition count with the interquartile range beside it, and every
+field-multiplication count is exact, measured through `jolt-field`'s
+`binary-mul-count` counters. The RMFE kernel now rides inside the reduction
+itself — the round-zero product table of every layer's sumcheck — so the kernel's
+measured gain appears in the end-to-end prove numbers, not only in the isolated
+kernel.
 
 ## Method
 
@@ -146,6 +148,49 @@ rounds, the Keccak GKR's own machinery (`crates/binary-jolt-keccak-gkr`), which
 would carry the packing past round zero into every round; that is the next step
 the README records.
 
+## The BLAKE2s family through the generalized reduction
+
+The BLAKE2s crate is the second consumer of the shared reduction: the same
+family-generic sumcheck, the same RMFE-packed round zero, its own netlist of depth
+2 with 14,880 ANDs (186 per G call), and the boundary table that prompted the
+generalization — 355 words zero-padding to the 512-word table, fourteen word
+coordinates against SHA-256's thirteen. The harness is
+`binary-jolt-blake2s-gkr`'s `examples/throughput.rs`, the same adaptive method
+(fifteen-second budget, at least five repetitions, medians with interquartile
+ranges). These rows are the small host; the batch is `2^n` BLAKE2s compressions,
+`--profile build-fast`, one thread.
+
+| Batch | prove (s) | verify (s) | Compressions per prove-second | Proof elements | Opening coordinates |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 2^2 (4) | 0.097 (±0.001, 25) | 0.054 | 41 | 188 | 16 |
+| 2^3 (8) | 0.146 (±0.001, 25) | 0.053 | 55 | 199 | 17 |
+| 2^4 (16) | 0.230 (±0.002, 25) | 0.051 | 69 | 210 | 18 |
+| 2^6 (64) | 0.775 (±0.007, 20) | 0.051 | 83 | 232 | 20 |
+| 2^8 (256) | 3.055 (±0.046, 5) | 0.052 | 84 | 254 | 22 |
+| 2^10 (1024) | 12.275 (±0.039, 5) | 0.051 | 83 | 276 | 24 |
+
+The rate plateaus at 83 – 84 compressions per prove-second from `2^6` on, the
+small host's own SHA-256 plateau (84 at `2^10`), though the circuits differ in
+opposite directions: BLAKE2s has forty percent fewer ANDs (14,880 against
+24,552) but the wider boundary table (16,384 bit coordinates against 8,192) and
+a heaviest layer twice SHA-256's at the same batch (16,384 padded gates against
+8,192 at `2^3`), so the sumcheck rounds and the boundary phase grow what the
+AND count saves. The verifier is flat at 0.051 – 0.054 s across the sweep, its
+work the netlist's fixed structure — and slightly above SHA-256's 0.028 – 0.043 s
+because the boundary sumcheck folds 14 word coordinates of twice-wider claim
+vectors; the proofs are 188 – 276 field elements with the opening point
+`log_instances + 14` coordinates.
+
+Phase attribution of the `2^10` prove: netlist evaluation 19.9%, boundary
+sumcheck 12.7%, and the two layers — layer 2 (the boundary-linear checks):
+weight / forms / packed products / rounds / buses = 0.5 / 9.4 / 0.4 / 12.2 /
+2.1%; layer 1 (the carry-save wires and the `s2`, `s4` checks): 1.8 / 14.5 /
+0.9 / 24.1 / 1.4%. The two layers' sumcheck rounds carry ~36% of the prove
+against SHA-256's ~53% over five layers — the depth-2 shape concentrates the
+rounds where the packing cannot help — and the packed product tables stay under
+one percent per layer, the kernel's own signature: the multiplications they
+replaced are gone.
+
 ## Reproduce
 
 ```sh
@@ -154,4 +199,7 @@ cargo run --profile build-fast -p binary-jolt-sha256-gkr --features test-utils \
   --example throughput -- --json=throughput.json          # timings
 cargo run --profile build-fast -p binary-jolt-sha256-gkr --features test-utils,mul-count \
   --example throughput -- --json=throughput-counts.json    # exact counts
+cargo nextest run --locked -p binary-jolt-blake2s-gkr
+cargo run --profile build-fast -p binary-jolt-blake2s-gkr \
+  --example throughput -- --json=blake2s-throughput.json   # timings
 ```

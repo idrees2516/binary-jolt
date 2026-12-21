@@ -26,3 +26,4 @@ Every specification directly under `specs/` uses a closed status vocabulary:
 | Spec | Status | Scope | Supersession |
 |---|---|---|---|
 | [SHA-256 family on the Keccak port-call ABI](sha-256-port-calls.md) | `proposed` | The SHA-256 precompile families: family kinds, instruction encodings, the record with the committed sums in place of Keccak's checkpoint state, the GKR batch and the transcript order | |
+| [BLAKE2s family on the Keccak port-call ABI](blake2s-port-calls.md) | `proposed` | The BLAKE2s precompile families: family kinds, instruction encodings, the record with the G-call sums in place of Keccak's checkpoint state, the 512-word boundary table's GKR batch and the transcript order | |

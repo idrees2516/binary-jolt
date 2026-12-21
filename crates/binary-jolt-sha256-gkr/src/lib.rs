@@ -9,6 +9,11 @@
 //! whose shifted inputs leave bit zero constant fold away entirely. The count matches the
 //! design's own 24,552 exactly.
 //!
+//! The netlist model ([`netlist`]), the word-level gate builder ([`builder`]) and the
+//! reduction itself are the family template: the BLAKE2s crate
+//! (`binary-jolt-blake2s-gkr`) is the second consumer, and its 355-word boundary is why
+//! the reduction generalizes past the 256-word table.
+//!
 //! # Model
 //!
 //! The netlist follows the model of [`binary-jolt-keccak-gkr`]: a batch of `2^n`
@@ -26,8 +31,12 @@
 //! opening on `Q`: per layer one cubic sumcheck over (instance, gate) indices with a
 //! weight table that mixes the residual zero-tests of the layer's check gates with the
 //! claims absorbed from the layers above, and one final sumcheck that collapses the
-//! boundary claims into a single point opening. The round computation is the
-//! straightforward table-folding version, deliberately clear over fast;
+//! boundary claims into a single point opening. The reduction is family-generic —
+//! [`sumcheck::prove_netlist`] and its companions take any netlist, its transcript
+//! domain label and its boundary rows, and the table width follows the netlist's
+//! `boundary_words` through [`netlist::Netlist::boundary_pad`] — so the same core
+//! serves the BLAKE2s family's 512-word table. The round computation is the
+//! table-folding version, deliberately clear over fast;
 //! [`rmfe`] and [`packed`] port the Keccak GKR's reverse multiplication-friendly
 //! embedding so the AND products of the heaviest round and of witness evaluation ride
 //! sixteen gates per field multiplication, the model for making wide layers
@@ -44,6 +53,7 @@
 #![deny(missing_docs)]
 #![warn(clippy::match_same_arms, clippy::unnecessary_wraps)]
 
+pub mod builder;
 mod error;
 pub mod netlist;
 pub mod packed;
@@ -56,7 +66,10 @@ pub use error::{ProveError, ShapeError, VerifierError};
 pub use jolt_field::F128;
 #[cfg(feature = "test-utils")]
 pub use sumcheck::test_challenger::TestChallenger;
-pub use sumcheck::{prove, prove_timed, verify, Challenger, Opening, Proof, Timings};
+pub use sumcheck::{
+    prove, prove_netlist, prove_timed, prove_timed_netlist, verify, verify_netlist, Challenger,
+    Opening, Proof, Timings,
+};
 pub use witness::{generate_honest, Boundary, CompressInput, HonestWitness};
 
 /// Words one compression commits and reads: 8 chaining words, 16 block words, 176 advice

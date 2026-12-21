@@ -9,6 +9,7 @@ members = [
   "crates/binary-jolt-keccak-gkr",
   "crates/binary-jolt-keccak/rv-census/layout",
   "crates/binary-jolt-sha256-gkr",
+  "crates/binary-jolt-blake2s-gkr",
   "crates/binary-jolt-lean-gen",
   "crates/binary-jolt-verifier",
   "crates/binary-jolt-planner",
@@ -151,6 +152,7 @@ sha2 = "0.11"
 sha3 = "=0.12.0"
 keccak = "0.2.0"
 shake = { version = "=0.1.0", default-features = false }
+blake2 = "0.10.6"
 blake3 = { version = "1.8.5" }
 spongefish = { version = "=0.8.0", default-features = false }
 

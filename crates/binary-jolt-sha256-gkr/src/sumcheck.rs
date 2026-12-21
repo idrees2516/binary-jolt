@@ -1,37 +1,47 @@
-//! The layered GKR reduction of the SHA-256 compression netlist.
+//! The layered GKR reduction of a fixed compression netlist, family-generic.
 //!
 //! One batch of `2^n` compressions shares one boundary table `Q(instance, word, bit)`,
-//! zero-padded to 256 words per instance. After the caller binds its commitment
-//! digest, both sides sample the instance point `rho`. Then, per layer from the top
-//! down, the protocol runs one cubic sumcheck over the (instance, gate) indices
-//! whose weight table gamma-mixes the layer's residual zero-test with the claims
-//! absorbed from the layers above. The sumcheck binds the gate variables first and
-//! the instance variables after, least significant bit first. Its final claims
-//! `a(tau)`, `b(tau)` and `c(tau)` decompose, through the netlist's affine
-//! coefficients, into claims on the shallower wire buses and the boundary. After the
-//! bottom layer, one quadratic sumcheck collapses the accumulated boundary claims
-//! into a single point opening on `Q`, which [`verify`] returns for the caller to
-//! authenticate against its commitment.
+//! each instance's words zero-padded to a power of two — SHA-256's 208 words to 256,
+//! BLAKE2s' 355 to 512 — so the table's word coordinate stays a whole number of
+//! variables. After the caller binds its commitment digest, both sides sample the
+//! instance point `rho`. Then, per layer from the top down, the protocol runs one
+//! cubic sumcheck over the (instance, gate) indices whose weight table gamma-mixes
+//! the layer's residual zero-test with the claims absorbed from the layers above.
+//! The sumcheck binds the gate variables first and the instance variables after,
+//! least significant bit first. Its final claims `a(tau)`, `b(tau)` and `c(tau)`
+//! decompose, through the netlist's affine coefficients, into claims on the shallower
+//! wire buses and the boundary. After the bottom layer, one quadratic sumcheck
+//! collapses the accumulated boundary claims into a single point opening on `Q`,
+//! which [`verify_netlist`] returns for the caller to authenticate against its
+//! commitment.
 //!
-//! The round computation is the straightforward table-folding version, deliberately
-//! clear over fast: the prover materializes the weight and form-value tables once
-//! per layer and folds them in half each round. See [`crate::packed`] for the
-//! RMFE-packed product kernel that carries sixteen gates per field multiplication,
-//! the model for making wide layers competitive. The kernel rides inside the
-//! reduction: the heaviest round of each layer's sumcheck — the one over the full
-//! `(instance, gate)` cube, where the form tables are still bits — forms its
-//! even-cell products `a_0 · b_0` through the packed kernel, one field
-//! multiplication per sixteen cells, so a `2^16`-wide layer spends 4,096 products
-//! where the scalar path spends 65,536. The coefficients the messages carry are
-//! unchanged, so the protocol and the verifier are exactly the scalar ones.
+//! [`prove_netlist`] and its companions take any netlist, its transcript domain
+//! label and its boundary rows; the table width follows the netlist's
+//! `boundary_words` through [`Netlist::boundary_pad`](crate::netlist::Netlist::boundary_pad).
+//! The SHA-256 wrappers [`prove`], [`prove_timed`] and [`verify`] bind the
+//! SHA-256 netlist and its domain; the BLAKE2s crate binds its own through the
+//! same entry points.
+//!
+//! The round computation is the table-folding version, clear over clever but no
+//! longer purely scalar: the prover materializes the weight and form-value tables
+//! once per layer and folds them in half each round — in place, into their front
+//! halves. See [`crate::packed`] for the RMFE-packed product kernel that carries
+//! sixteen gates per field multiplication, the model for making wide layers
+//! competitive. The kernel rides inside the reduction: the zeroth round of every
+//! layer's sumcheck — the one over the full `(instance, gate)` cube, where the
+//! form tables are still bits — forms its even-cell products `a_0 · b_0` through
+//! the packed kernel, one field multiplication per sixteen cells, so a
+//! `2^16`-wide layer spends 4,096 products where the scalar path spends 65,536.
+//! The coefficients the messages carry are unchanged, so the protocol and the
+//! verifier are exactly the scalar ones.
 
 use crate::error::{ProveError, VerifierError};
 use crate::netlist::{Netlist, Term};
 use crate::sha256::netlist as sha256_netlist;
-use crate::{packed, Boundary, HonestWitness, BOUNDARY_BITS, F128, MAX_LOG_INSTANCES};
+use crate::{packed, HonestWitness, F128, MAX_LOG_INSTANCES};
 use std::time::Instant;
 
-/// The transcript domain label.
+/// The SHA-256 family's transcript domain label.
 pub const SHA256_GKR_DOMAIN: &[u8] = b"binary-jolt-sha256-gkr-v1";
 
 /// The challenger contract: injective observations, uniform challenges.
@@ -49,8 +59,8 @@ pub trait Challenger {
 /// A returned opening: authenticate `Q` at `point` against `value`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Opening {
-    /// The opening point: the instance coordinates first (least significant first),
-    /// then the thirteen coordinates of `word * 32 + bit`.
+    /// The opening point: the instance coordinates first (least significant
+    /// first), then the word coordinates of `word * 32 + bit`.
     pub point: Vec<F128>,
     /// The claimed multilinear evaluation.
     pub value: F128,
@@ -150,8 +160,8 @@ fn var_log(count: usize) -> usize {
 }
 
 /// The shared protocol head: both sides observe the domain and the batch dimension.
-fn observe_head<T: Challenger>(challenger: &mut T, log_instances: usize) {
-    challenger.observe_bytes(SHA256_GKR_DOMAIN);
+fn observe_head<T: Challenger>(challenger: &mut T, domain: &[u8], log_instances: usize) {
+    challenger.observe_bytes(domain);
     challenger.observe(&F128::from_raw(u128::try_from(log_instances).unwrap_or(0)));
 }
 
@@ -163,19 +173,17 @@ fn sample_point<T: Challenger>(challenger: &mut T, vars: usize) -> Vec<F128> {
 /// One instance's boundary bits and wire buses.
 #[derive(Clone)]
 struct InstanceValues {
-    /// The boundary bits, `BOUNDARY_BITS` of them.
+    /// The boundary bits, `net.boundary_words * 32` of them.
     boundary_bits: Vec<bool>,
     /// The wire buses, `buses[layer][slot]`.
     buses: Vec<Vec<bool>>,
 }
 
-/// Evaluate the netlist for every instance of a boundary.
-fn evaluate_all(net: &Netlist, boundary: &Boundary) -> Vec<InstanceValues> {
-    boundary
-        .words
-        .iter()
+/// Evaluate the netlist for every instance of a boundary's rows.
+fn evaluate_all(net: &Netlist, rows: &[Vec<u32>]) -> Vec<InstanceValues> {
+    rows.iter()
         .map(|row| {
-            let mut boundary_bits = vec![false; BOUNDARY_BITS];
+            let mut boundary_bits = vec![false; net.boundary_words * 32];
             for (word, value) in row.iter().enumerate() {
                 for bit in 0..32 {
                     boundary_bits[word * 32 + bit] = (value >> bit) & 1 == 1;
@@ -369,7 +377,7 @@ fn decompose(net: &Netlist, layer: usize, bound_gate: &[F128]) -> (Vec<[Vec<F128
             let pad = if t + 1 < targets {
                 net.layers[t].gates.len().next_power_of_two()
             } else {
-                256 * 32
+                net.boundary_pad() * 32
             };
             std::array::from_fn(|_| vec![zero(); pad])
         })
@@ -442,7 +450,7 @@ fn boundary_claim_value(
         let mut inner = zero();
         let bits = &instance.boundary_bits;
         for (v, weight) in weights.iter().enumerate() {
-            if v < BOUNDARY_BITS && bits[v] {
+            if v < bits.len() && bits[v] {
                 inner += *weight;
             }
         }
@@ -475,7 +483,13 @@ pub fn prove<T: Challenger>(
     log_instances: usize,
     witness: &HonestWitness,
 ) -> Result<Proof, ProveError> {
-    prove_impl(challenger, log_instances, witness, None)
+    prove_netlist(
+        challenger,
+        log_instances,
+        &sha256_netlist(),
+        SHA256_GKR_DOMAIN,
+        &witness.boundary.words,
+    )
 }
 
 /// Prove, returning the phase timings of the run.
@@ -491,8 +505,60 @@ pub fn prove_timed<T: Challenger>(
     log_instances: usize,
     witness: &HonestWitness,
 ) -> Result<(Proof, Timings), ProveError> {
+    prove_timed_netlist(
+        challenger,
+        log_instances,
+        &sha256_netlist(),
+        SHA256_GKR_DOMAIN,
+        &witness.boundary.words,
+    )
+}
+
+/// Prove that the committed rows follow the netlist's compression, for any
+/// netlist family: the SHA-256 wrappers bind this crate's netlist, the BLAKE2s
+/// crate binds its own through the same entry point.
+///
+/// Bind the commitment digest to the challenger before calling. The proof opens
+/// `Q` at the point returned by [`verify_netlist`]; the caller authenticates the
+/// value.
+///
+/// # Errors
+/// Returns [`ProveError`] for a batch outside the admitted range or rows whose
+/// count does not match the batch.
+pub fn prove_netlist<T: Challenger>(
+    challenger: &mut T,
+    log_instances: usize,
+    net: &Netlist,
+    domain: &[u8],
+    rows: &[Vec<u32>],
+) -> Result<Proof, ProveError> {
+    prove_impl(challenger, log_instances, net, domain, rows, None)
+}
+
+/// Prove, returning the phase timings of the run, for any netlist family.
+///
+/// The same reduction as [`prove_netlist`], with [`Timings`] for the
+/// host-calibration measurements the book's open items ask for; the
+/// instrumentation observes no challenges and changes no messages.
+///
+/// # Errors
+/// Returns the same errors as [`prove_netlist`].
+pub fn prove_timed_netlist<T: Challenger>(
+    challenger: &mut T,
+    log_instances: usize,
+    net: &Netlist,
+    domain: &[u8],
+    rows: &[Vec<u32>],
+) -> Result<(Proof, Timings), ProveError> {
     let mut timings = Timings::default();
-    let proof = prove_impl(challenger, log_instances, witness, Some(&mut timings))?;
+    let proof = prove_impl(
+        challenger,
+        log_instances,
+        net,
+        domain,
+        rows,
+        Some(&mut timings),
+    )?;
     Ok((proof, timings))
 }
 
@@ -525,24 +591,25 @@ pub struct LayerTimings {
 fn prove_impl<T: Challenger>(
     challenger: &mut T,
     log_instances: usize,
-    witness: &HonestWitness,
+    net: &Netlist,
+    domain: &[u8],
+    rows: &[Vec<u32>],
     mut timings: Option<&mut Timings>,
 ) -> Result<Proof, ProveError> {
     if log_instances > MAX_LOG_INSTANCES {
         return Err(ProveError::Shape);
     }
     let n = 1usize << log_instances;
-    if witness.boundary.words.len() != n {
+    if rows.len() != n {
         return Err(ProveError::InputLength);
     }
-    observe_head(challenger, log_instances);
+    observe_head(challenger, domain, log_instances);
     let rho = sample_point(challenger, log_instances);
     let rho_table = eq_table(&rho);
 
-    let net = sha256_netlist();
     let depth = net.depth();
     let start = Instant::now();
-    let instances = evaluate_all(&net, &witness.boundary);
+    let instances = evaluate_all(net, rows);
     let evaluate_ns = start.elapsed().as_nanos() as u64;
     let checks = net.check_positions();
 
@@ -575,7 +642,7 @@ fn prove_impl<T: Challenger>(
         let w = weight_table(&weighted, gate_pad);
         let weight_ns = start.elapsed().as_nanos() as u64;
         let start = Instant::now();
-        let [a_bits, b_bits, c_bits] = form_bit_tables(&net, &instances, layer - 1, gate_pad);
+        let [a_bits, b_bits, c_bits] = form_bit_tables(net, &instances, layer - 1, gate_pad);
         let forms_ns = start.elapsed().as_nanos() as u64;
         let start = Instant::now();
         let products = round_zero_products(&a_bits, &b_bits);
@@ -594,12 +661,12 @@ fn prove_impl<T: Challenger>(
         }
 
         let start = Instant::now();
-        let (coeffs, _consts) = decompose(&net, layer, &bound_gate);
+        let (coeffs, _consts) = decompose(net, layer, &bound_gate);
         let inst_table = eq_table(&bound_inst);
         let mut buses: Vec<F128> = Vec::new();
         for (t, _claim) in [&sumcheck.a, &sumcheck.b, &sumcheck.c].iter().enumerate() {
             for bus in 1..layer {
-                let v = wire_bus_value(&instances, bus, &coeffs[bus - 1][t], &inst_table, &net);
+                let v = wire_bus_value(&instances, bus, &coeffs[bus - 1][t], &inst_table, net);
                 challenger.observe(&v);
                 buses.push(v);
                 pools[bus].push(Claim {
@@ -634,7 +701,8 @@ fn prove_impl<T: Challenger>(
         }
     }
 
-    let boundary_pad = 256 * 32;
+    let boundary_pad = net.boundary_pad() * 32;
+    let word_log = net.boundary_log();
     let start = Instant::now();
     let claims = std::mem::take(&mut pools[0]);
     let gammas: Vec<F128> = claims.iter().map(|_| challenger.challenge()).collect();
@@ -642,7 +710,7 @@ fn prove_impl<T: Challenger>(
     let w = weight_table(&weighted, boundary_pad);
     let q = boundary_q_table(&instances, boundary_pad);
 
-    let rounds = log_instances + 13;
+    let rounds = log_instances + word_log;
     let mut messages = Vec::new();
     let mut challenges = Vec::new();
     let mut tables = [w, q];
@@ -710,15 +778,39 @@ pub fn verify<T: Challenger>(
     proof: &Proof,
     challenger: &mut T,
 ) -> Result<Opening, VerifierError> {
+    verify_netlist(
+        log_instances,
+        &sha256_netlist(),
+        SHA256_GKR_DOMAIN,
+        proof,
+        challenger,
+    )
+}
+
+/// Verify a reduction proof of any netlist family and return the opening on `Q`:
+/// the SHA-256 wrapper binds this crate's netlist, the BLAKE2s crate its own.
+///
+/// Bind the same commitment digest to the challenger before calling. Authenticate
+/// the returned [`Opening`] against the committed table before accepting.
+///
+/// # Errors
+/// Returns [`VerifierError`] for a malformed proof, a sumcheck that does not
+/// balance, or a claim inconsistent with the netlist.
+pub fn verify_netlist<T: Challenger>(
+    log_instances: usize,
+    net: &Netlist,
+    domain: &[u8],
+    proof: &Proof,
+    challenger: &mut T,
+) -> Result<Opening, VerifierError> {
     if log_instances > MAX_LOG_INSTANCES {
         return Err(VerifierError::Shape);
     }
-    let net = sha256_netlist();
     let depth = net.depth();
     if proof.layers.len() != depth {
         return Err(VerifierError::MessageCount);
     }
-    observe_head(challenger, log_instances);
+    observe_head(challenger, domain, log_instances);
     let rho = sample_point(challenger, log_instances);
     let rho_table = eq_table(&rho);
     let checks = net.check_positions();
@@ -796,7 +888,7 @@ pub fn verify<T: Challenger>(
             return Err(VerifierError::ClaimMismatch);
         }
 
-        let (coeffs, consts) = decompose(&net, layer, &bound_gate);
+        let (coeffs, consts) = decompose(net, layer, &bound_gate);
         if layer_proof.buses.len() != 3 * layer {
             return Err(VerifierError::MessageCount);
         }
@@ -840,7 +932,8 @@ pub fn verify<T: Challenger>(
         .iter()
         .zip(&gammas)
         .fold(zero(), |acc, (claim, g)| acc + *g * claim.value);
-    let rounds = log_instances + 13;
+    let word_log = net.boundary_log();
+    let rounds = log_instances + word_log;
     if proof.boundary.messages.len() != rounds {
         return Err(VerifierError::MessageCount);
     }
@@ -857,7 +950,7 @@ pub fn verify<T: Challenger>(
         let r = challenger.challenge();
         challenges.push(r);
         value = message[0] + message[1] * r + message[2] * r * r;
-        if round < 13 {
+        if round < word_log {
             for vector in &mut gate_vectors {
                 fold(vector, r);
             }
@@ -875,8 +968,8 @@ pub fn verify<T: Challenger>(
     if value != w_val * proof.boundary.value {
         return Err(VerifierError::ClaimMismatch);
     }
-    let mut point: Vec<F128> = challenges[13..].to_vec();
-    point.extend_from_slice(&challenges[..13]);
+    let mut point: Vec<F128> = challenges[word_log..].to_vec();
+    point.extend_from_slice(&challenges[..word_log]);
     Ok(Opening {
         point,
         value: proof.boundary.value,

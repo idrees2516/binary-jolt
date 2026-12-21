@@ -1,0 +1,23 @@
+[package]
+name = "binary-jolt-blake2s-gkr"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+authors = ["Jolt Contributors"]
+repository = "https://github.com/a16z/binary-jolt"
+homepage = "https://github.com/a16z/binary-jolt"
+publish = false
+description = "Fixed BLAKE2s compression netlist and its layered GKR reduction"
+
+[dependencies]
+binary-jolt-sha256-gkr = { path = "../binary-jolt-sha256-gkr" }
+
+[dev-dependencies]
+blake2 = { workspace = true }
+binary-jolt-sha256-gkr = { path = "../binary-jolt-sha256-gkr", features = [
+  "test-utils",
+] }
+
+[lints]
+workspace = true

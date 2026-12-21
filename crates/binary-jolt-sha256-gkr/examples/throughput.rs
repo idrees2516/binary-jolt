@@ -490,7 +490,7 @@ fn main() {
         });
 
         let elements = proof_elements(&proof);
-        let opening_coords = 13 + log_instances;
+        let opening_coords = build_netlist().boundary_log() + log_instances;
 
         // One instrumented run for the phase attribution.
         let mut instrumented = TestChallenger::new();

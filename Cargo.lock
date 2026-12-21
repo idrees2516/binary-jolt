@@ -331,6 +331,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "binary-jolt-blake2s-gkr"
+version = "0.1.0"
+dependencies = [
+ "binary-jolt-sha256-gkr",
+ "blake2",
+]
+
+[[package]]
 name = "binary-jolt-census-layout"
 version = "0.1.0"
 dependencies = [
