@@ -168,7 +168,7 @@ dependencies = [
  "fnv",
  "hashbrown 0.15.5",
  "itertools 0.13.0",
- "num-bigint",
+ "num-bigint 0.4.8",
  "num-integer",
  "num-traits",
  "rayon",
@@ -189,7 +189,7 @@ dependencies = [
  "digest 0.10.7",
  "educe",
  "itertools 0.13.0",
- "num-bigint",
+ "num-bigint 0.4.8",
  "num-traits",
  "paste",
  "rayon",
@@ -210,7 +210,7 @@ name = "ark-ff-macros"
 version = "0.5.0"
 source = "git+https://github.com/a16z/arkworks-algebra?branch=dev%2Ftwist-shout#c9058afa3a01cbe76edf59ae919e6ab6629d2e6f"
 dependencies = [
- "num-bigint",
+ "num-bigint 0.4.8",
  "num-traits",
  "proc-macro2",
  "quote",
@@ -240,7 +240,7 @@ dependencies = [
  "ark-std",
  "arrayvec",
  "digest 0.10.7",
- "num-bigint",
+ "num-bigint 0.4.8",
  "rayon",
 ]
 
@@ -292,7 +292,7 @@ dependencies = [
  "jolt-field",
  "jolt-program",
  "jolt-riscv",
- "num-bigint",
+ "num-bigint 0.5.1",
  "proptest",
  "rand 0.8.7",
  "rand_chacha",
@@ -400,7 +400,7 @@ dependencies = [
  "jolt-poly",
  "jolt-sumcheck",
  "jolt-transcript",
- "num-bigint",
+ "num-bigint 0.5.1",
  "num-traits",
  "proptest",
  "rand 0.8.7",
@@ -487,7 +487,7 @@ dependencies = [
  "binary-jolt-kzg-gkr",
  "binary-jolt-precompile-gkr",
  "jolt-field",
- "num-bigint",
+ "num-bigint 0.5.1",
  "thiserror",
 ]
 
@@ -515,7 +515,7 @@ dependencies = [
  "binary-jolt-modexp-gkr",
  "binary-jolt-precompile-gkr",
  "jolt-field",
- "num-bigint",
+ "num-bigint 0.5.1",
  "thiserror",
 ]
 
@@ -599,7 +599,7 @@ dependencies = [
  "jolt-verifier",
  "keccak-rv-verifier-guest",
  "libc",
- "num-bigint",
+ "num-bigint 0.5.1",
  "nvtx",
  "object 0.41.1",
  "postcard",
@@ -669,7 +669,7 @@ version = "0.1.0"
 dependencies = [
  "binary-jolt-xbigint",
  "k256",
- "num-bigint",
+ "num-bigint 0.5.1",
  "p256",
  "sha3",
 ]
@@ -716,7 +716,7 @@ dependencies = [
  "jolt-program",
  "jolt-riscv",
  "keccak",
- "num-bigint",
+ "num-bigint 0.5.1",
  "rand 0.8.7",
  "rayon",
  "thiserror",
@@ -774,7 +774,7 @@ dependencies = [
  "jolt-transcript",
  "jolt-verifier",
  "keccak",
- "num-bigint",
+ "num-bigint 0.5.1",
  "rayon",
  "serde",
  "serde_json",
@@ -1726,7 +1726,7 @@ dependencies = [
  "jolt-field",
  "jolt-poly",
  "jolt-transcript",
- "num-bigint",
+ "num-bigint 0.4.8",
  "num-integer",
  "num-traits",
  "rand_core 0.6.4",
@@ -1865,7 +1865,7 @@ dependencies = [
  "ark-serialize",
  "ark-std",
  "arrayvec",
- "num-bigint",
+ "num-bigint 0.4.8",
  "num-integer",
  "num-rational",
  "num-traits",
@@ -2349,7 +2349,7 @@ version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "35bd024e8b2ff75562e5f34e7f4905839deb4b22955ef5e73d2fea1b9813cb23"
 dependencies = [
- "num-bigint",
+ "num-bigint 0.4.8",
  "num-complex",
  "num-integer",
  "num-iter",
@@ -2359,9 +2359,19 @@ dependencies = [
 
 [[package]]
 name = "num-bigint"
-version = "0.4.6"
+version = "0.4.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a5e44f723f1133c9deac646763579fdb3ac745e418f2a7af9cd0c431da1f20b9"
+checksum = "c89e69e7e0f03bea5ef08013795c25018e101932225a656383bd384495ecc367"
+dependencies = [
+ "num-integer",
+ "num-traits",
+]
+
+[[package]]
+name = "num-bigint"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "93e7820bc0a80a0238e650327316f929ba18d5be054b647490a3a6a339f3e7c0"
 dependencies = [
  "num-integer",
  "num-traits",
@@ -2402,7 +2412,7 @@ version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f83d14da390562dca69fc84082e73e548e1ad308d24accdedd2720017cb37824"
 dependencies = [
- "num-bigint",
+ "num-bigint 0.4.8",
  "num-integer",
  "num-traits",
 ]
