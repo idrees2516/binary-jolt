@@ -142,6 +142,8 @@ import BinaryJoltQed.Machine.Run.Statements
 import BinaryJoltQed.Machine
 import BinaryJoltQed.NumberTheory.ChebyshevExplicit
 import BinaryJoltQed.NumberTheory.PrimeIntervals
+import BinaryJoltQed.Piop.Blake2s.Defs.Compress
+import BinaryJoltQed.Piop.Blake2s.Proofs.Soundness
 import BinaryJoltQed.Piop.Composition.Configured.Defs.Arithmetic
 import BinaryJoltQed.Piop.Composition.Configured.Defs.Bridge
 import BinaryJoltQed.Piop.Composition.Configured.Defs.Correspondence
@@ -890,7 +892,11 @@ import BinaryJoltQed.Piop.Router.Slots.Proofs.Security
 import BinaryJoltQed.Piop.Router.Slots.Statements
 import BinaryJoltQed.Piop.ScaleClaim
 import BinaryJoltQed.Piop.Sha256.Defs.Carry
+import BinaryJoltQed.Piop.Sha256.Defs.Compress
 import BinaryJoltQed.Piop.Sha256.Defs.Netlist
+import BinaryJoltQed.Piop.Sha256.Defs.Word
+import BinaryJoltQed.Piop.Sha256.Proofs.Bridge
+import BinaryJoltQed.Piop.Sha256.Proofs.Composition
 import BinaryJoltQed.Piop.Sha256.Proofs.Soundness
 import BinaryJoltQed.Piop.SpartanOuter.Protocol
 import BinaryJoltQed.Piop.SpartanOuter.ProtocolSpec

@@ -51,8 +51,14 @@ relations make each checked vector the true carry vector by induction from `c_0 
 call then force the true G by induction on the G calls of a round and on the ten
 rounds — each G reads its `v` words as committed sums or rotations of them, and
 the initialization mixes only the boundary; the feedforward checks fix the outputs.
-A Lean proof of this lemma, in the form of the Keccak development's and the
-SHA-256 crate's owed lemma, is owed next.
+The Lean development proves this argument: the shared carry and carry-save bridges
+of the SHA-256 crate (`carryChain_twoAddend`, `carrySave_threeAddend`) and
+`gUpdate_eq` with `blake2s_composition_sound`
+(`BinaryJoltQed/Piop/Blake2s/Proofs/Soundness.lean`, the per-G-call congruence and
+the eighty-call induction against the honest reference of `Defs/Compress.lean`) are
+proved; the shared gate-level form-evaluation bridges
+(`BinaryJoltQed/Piop/Sha256/Proofs/Bridge.lean`) are the remaining obligations
+`owed-proofs.txt` records.
 
 ## Checks
 

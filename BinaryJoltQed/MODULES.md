@@ -127,6 +127,8 @@ If no schedule fits the budget, it tries a shared block of slots.
 | [`Spec/Statements.lean`](BinaryJoltQed/Spec/Statements.lean) | Statements about the relation, canonical rows and the honest header | hand-written |
 | [`Spec/Statements/Exponent.lean`](BinaryJoltQed/Spec/Statements/Exponent.lean) | The exponent schedule of an admitted plan | hand-written |
 | [`Spec/Statements/Machine.lean`](BinaryJoltQed/Spec/Statements/Machine.lean) | The public instance and the machine run | hand-written |
+| [`Piop/Blake2s/Defs/Compress.lean`](BinaryJoltQed/Piop/Blake2s/Defs/Compress.lean) | The honest BLAKE2s compression at word level | hand-written |
+| [`Piop/Blake2s/Proofs/Soundness.lean`](BinaryJoltQed/Piop/Blake2s/Proofs/Soundness.lean) | The composition of the checked BLAKE2s compression | hand-written |
 | [`Piop/Composition/Configured/Defs/Arithmetic.lean`](BinaryJoltQed/Piop/Composition/Configured/Defs/Arithmetic.lean) | The BitZ front and physical placement of a configured plan with M records | hand-written |
 | [`Piop/Composition/Configured/Defs/Bridge.lean`](BinaryJoltQed/Piop/Composition/Configured/Defs/Bridge.lean) | The integer bridge of a configured plan with M records | hand-written |
 | [`Piop/Composition/Configured/Defs/Correspondence.lean`](BinaryJoltQed/Piop/Composition/Configured/Defs/Correspondence.lean) | Matching the challenges of a configured path to Rust's phases | hand-written |
@@ -875,7 +877,11 @@ If no schedule fits the budget, it tries a shared block of slots.
 | [`Piop/Router/Slots/Statements.lean`](BinaryJoltQed/Piop/Router/Slots/Statements.lean) | Statements about the router slots batch | hand-written |
 | [`Piop/ScaleClaim.lean`](BinaryJoltQed/Piop/ScaleClaim.lean) | Scaling an equality-weighted Sum-check claim | hand-written |
 | [`Piop/Sha256/Defs/Carry.lean`](BinaryJoltQed/Piop/Sha256/Defs/Carry.lean) | The carry relations of the checked sums | hand-written |
+| [`Piop/Sha256/Defs/Compress.lean`](BinaryJoltQed/Piop/Sha256/Defs/Compress.lean) | The honest SHA-256 compression at word level | hand-written |
 | [`Piop/Sha256/Defs/Netlist.lean`](BinaryJoltQed/Piop/Sha256/Defs/Netlist.lean) | The netlist model: AND gates between GF(2)-affine maps | hand-written |
+| [`Piop/Sha256/Defs/Word.lean`](BinaryJoltQed/Piop/Sha256/Defs/Word.lean) | The thirty-two-bit word operations | hand-written |
+| [`Piop/Sha256/Proofs/Bridge.lean`](BinaryJoltQed/Piop/Sha256/Proofs/Bridge.lean) | The gate-level bridge the composition still owes | hand-written |
+| [`Piop/Sha256/Proofs/Composition.lean`](BinaryJoltQed/Piop/Sha256/Proofs/Composition.lean) | The composition of the checked SHA-256 compression | hand-written |
 | [`Piop/Sha256/Proofs/Soundness.lean`](BinaryJoltQed/Piop/Sha256/Proofs/Soundness.lean) | The soundness of the checked sums | hand-written |
 | [`Piop/SpartanOuter/Protocol.lean`](BinaryJoltQed/Piop/SpartanOuter/Protocol.lean) | Spartan's outer Sum-check as a protocol | hand-written |
 | [`Piop/SpartanOuter/ProtocolSpec.lean`](BinaryJoltQed/Piop/SpartanOuter/ProtocolSpec.lean) | Message and challenge types and soundness error of Spartan's outer Sum-check | hand-written |
