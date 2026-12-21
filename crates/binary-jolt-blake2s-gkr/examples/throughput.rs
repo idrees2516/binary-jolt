@@ -269,6 +269,24 @@ impl Jw {
     }
 }
 
+/// The process's high-water resident size, in KiB, or zero where the
+/// platform has no procfs.
+fn peak_rss_kib() -> u32 {
+    #[cfg(target_os = "linux")]
+    {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("VmHWM:") {
+                let kib: String = rest.chars().filter(|c| c.is_ascii_digit()).collect();
+                if let Ok(kib) = kib.parse() {
+                    return kib;
+                }
+            }
+        }
+    }
+    0
+}
+
 fn main() {
     let mut json_path: Option<String> = None;
     let mut quick = false;
@@ -745,6 +763,57 @@ fn main() {
         json.num(blocks as f64 / prove_t.median);
         json.key("proof_elements");
         json.uint(elements as u64);
+    }
+    json.end();
+
+    // The port call and the four numbers every change tracks: guest cycles
+    // per call (the vectorized port's own invariant against the software
+    // baseline it replaces), prover time per compression (the sweep's own
+    // medians), peak prover RAM (the process's high-water RSS across the
+    // sweeps), and proof size with verifier time (the sweep's). The first
+    // and third are this section's own measurements; the second and fourth
+    // are the tables above.
+    println!("\nthe port call and the four numbers per change:");
+    json.key("four_numbers");
+    json.obj();
+    {
+        let blake2s_port = binary_jolt_blake2s_gkr::portcall::software_cycles(
+            &binary_jolt_blake2s_gkr::blake2s::Family::BLAKE2S,
+        );
+        let blake2s_port_chain = binary_jolt_blake2s_gkr::portcall::software_cycles_chain(
+            &binary_jolt_blake2s_gkr::blake2s::Family::BLAKE2S,
+            16,
+        );
+        println!(
+            "  guest cycles per compression : {} (port) against {} (software baseline), {:.0}x",
+            binary_jolt_blake2s_gkr::portcall::PORT_CYCLES,
+            blake2s_port,
+            blake2s_port / binary_jolt_blake2s_gkr::portcall::PORT_CYCLES
+        );
+        println!(
+            "  guest cycles per 16-block call: {} (port) against {} (software baseline), {:.0}x",
+            binary_jolt_blake2s_gkr::portcall::PORT_CYCLES,
+            blake2s_port_chain,
+            blake2s_port_chain / binary_jolt_blake2s_gkr::portcall::PORT_CYCLES
+        );
+        let peak_rss_kib = peak_rss_kib();
+        println!(
+            "  peak prover RAM               : {} MiB (VmHWM across the sweeps)",
+            peak_rss_kib / 1024
+        );
+        println!(
+            "  proof size and verifier time  : the sweeps' own tables (field elements, verify medians)"
+        );
+        json.key("port_cycles_per_compression");
+        json.uint(binary_jolt_blake2s_gkr::portcall::PORT_CYCLES);
+        json.key("software_cycles_per_compression");
+        json.uint(blake2s_port);
+        json.key("port_cycles_per_sixteen_block_call");
+        json.uint(binary_jolt_blake2s_gkr::portcall::PORT_CYCLES);
+        json.key("software_cycles_per_sixteen_block_call");
+        json.uint(blake2s_port_chain);
+        json.key("peak_rss_kib");
+        json.uint(u64::from(peak_rss_kib));
     }
     json.end();
 
