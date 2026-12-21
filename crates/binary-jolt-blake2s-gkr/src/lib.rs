@@ -52,6 +52,7 @@
 pub mod blake2s;
 pub mod blake3;
 pub mod chain;
+pub mod layout;
 pub mod portcall;
 pub mod witness;
 
@@ -66,6 +67,7 @@ pub use blake2s::{Family, FamilyHintedTrace, FamilyTrace, FoldMode};
 pub use blake2s::{ADVICE_BITS, ADVICE_WORDS};
 pub use blake3::{netlist as blake3_netlist, netlist_carry_hint as blake3_netlist_carry_hint};
 pub use chain::{chained_compress, message_chain, ChainInput};
+pub use layout::{GpuLayout, Plane};
 pub use portcall::{
     chain_span_words, out, port_call, port_call_chain, software_cycles,
     software_cycles_chain, span_words, BLOCK, CV, FOLDS, PORT_CYCLES,
