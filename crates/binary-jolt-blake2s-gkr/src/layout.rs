@@ -233,6 +233,7 @@ impl GpuLayout {
 
 #[cfg(test)]
 mod tests {
+    #![expect(clippy::unwrap_used, reason = "a test fails by panicking")]
     use super::*;
     use crate::witness::{generate_honest, CompressInput};
 

@@ -6,9 +6,10 @@ the same family template as [`binary-jolt-sha256-gkr`](../binary-jolt-sha256-gkr
 with a test that the circuit accepts honest compression values against the RFC 7693
 reference, and the layered GKR reduction the generalized shared crate provides; the
 family parameterization that carries the netlist past BLAKE2s to BLAKE3's chunk
-compression (`blake3`, `specs/blake3-chunk-family.md`); the depth-1 carry-hint
-variant of the carry-hint zerocheck (`specs/carry-hint-zerocheck.md`); and the
-chained multi-block ABI (`specs/multi-block-port-calls.md`).
+compression (`blake3`, `specs/blake3-chunk-family.md`) and past u32 words to
+BLAKE2b and EIP-152's BLAKE2F (`wide`, `specs/blake2b-port-calls.md`); the depth-1
+carry-hint variant of the carry-hint zerocheck (`specs/carry-hint-zerocheck.md`);
+and the chained multi-block ABI (`specs/multi-block-port-calls.md`).
 
 ## The fixed netlist
 
@@ -43,8 +44,7 @@ shape. BLAKE2s folds its counter halves and final-block flag into the IV by
 XOR and XORs the chaining value out of the feedforward; BLAKE3's chunk
 compression (`blake3::CHUNK`) replaces four IV words with the counter halves,
 block length and flags and leaves the chaining value out. `compress_family`,
-`netlist_family` and their hinted twins are the family-generic core; BLAKE2b
-(64-bit words) is later work on a wider template.
+`netlist_family` and their hinted twins are the family-generic core.
 
 The BLAKE3 chunk record: 56 G calls, 224 advice words (7,168 advice bits, the
 book's own BLAKE3 row), a 260-word boundary inside the 512-word table, depth 2
@@ -53,6 +53,43 @@ chunk's blocks, `CHUNK_START` on the first, `CHUNK_END | ROOT` and the valid
 byte count on the last) matches the `blake3` reference crate, pinned by
 tests. The tree above one chunk — parent nodes and extended output — is the
 module's recorded future work.
+
+## The u64 arm: BLAKE2b and EIP-152's BLAKE2F
+
+`wide::WideFamily` is the same G machinery over u64 words — twelve rounds, the
+SHA-512 IV, the same ten-row sigma round-robin, the counter's halves and
+final-block flag XOR-folded into `v[12..15]`, rotations 32/24/16/63 — and one
+parameter set serves both BLAKE2b and EIP-152's BLAKE2F exactly: the precompile's
+`f` byte is the final-block flag `f0`, the last-node flag `f1` is not an EIP-152
+input and stays zero, and both feedforwards are `h'_i = cv_i ⊕ v_i ⊕ v_{i+8}`
+(`specs/blake2b-port-calls.md`).
+
+The boundary rides the shared reduction's 32-bit table unchanged through the
+**paired-word relabeling**: a u64 word occupies two consecutive table words,
+its low half at `2w` and its high half at `2w + 1`, so the forms, the witness
+rows and the opening's word coordinates all address 32-bit table words and the
+relabeled netlist is cost-exact — the record's 419 u64 words are 838 table
+words padding to the 1,024-word table, 32,768 boundary bits, fifteen word
+coordinates, the count a true 512-word u64 table would carry.
+
+The record commits the four sums of every G call (96 calls, 384 u64 words,
+24,576 advice bits); every sum is checked by carry relations over 64-bit words
+through the module's wide-word builder, the u64 twin of the shared crate's:
+378 ANDs per G call — 36,288 at depth 2. The carry-hint variant commits
+`t1 = v[a] + v[b]` and `t3 = s1 + b1` per G call (611 u64 words, 1,222 table
+words padding to 2,048) and checks all six adds per call as two-addend sums:
+depth 1, the same 36,288 ANDs. The EIP-152 213-byte ABI decodes
+(`blake2f_calldata`) with the EIP's own vectors pinned — rounds 0, 1, 12 with
+both flag values and the malformed-input errors — and the BLAKE2b-512 digest
+matches the `blake2` reference; the 24-round variant builds through
+`WideFamily::blake2f(24)`. The one-cycle port call spans 35 u64 words with the
+1,187-cycle software baseline it replaces; the chained ABI covers whole
+messages over 128-byte blocks. `wide_layout`'s planes lay the u64 rows out for
+the device — the boundary plane padding in u64 words, the column planes
+contiguous and power-of-two-strided, the paired boundary and the u64 rows the
+same witness pinned exact by tests. The measurements, and the u64 half of the
+BitZ-versus-carry-hint comparison this arm feeds, are
+`docs/reports/bitz-vs-carry-hints.md`.
 
 ## The carry-hint variant
 
@@ -101,14 +138,19 @@ relations make each checked vector the true carry vector by induction from `c_0 
 call then force the true G by induction on the G calls of a round and on the ten
 rounds — each G reads its `v` words as committed sums or rotations of them, and
 the initialization mixes only the boundary; the feedforward checks fix the outputs.
-The Lean development proves this argument: the shared carry and carry-save bridges
+The wide family carries the same argument over u64 words: the same carry induction
+at sixty-four bits, the twelve rounds of the same G, and the paired-word boundary
+whose forms are the u64 word's bits in two halves — `wide`'s doc and
+`docs/reports/bitz-vs-carry-hints.md` record the geometry. The Lean development
+proves the u32 side: the shared carry and carry-save bridges
 of the SHA-256 crate (`carryChain_twoAddend`, `carrySave_threeAddend`) and
 `gUpdate_eq` with `blake2s_composition_sound`
 (`BinaryJoltQed/Piop/Blake2s/Proofs/Soundness.lean`, the per-G-call congruence and
 the eighty-call induction against the honest reference of `Defs/Compress.lean`) are
-proved; the shared gate-level form-evaluation bridges
-(`BinaryJoltQed/Piop/Sha256/Proofs/Bridge.lean`) are the remaining obligations
-`owed-proofs.txt` records.
+proved, with the three Fin transport lemmas of
+`BinaryJoltQed/Piop/Sha256/Proofs/Bridge/` closing the word-level gap. The u64
+mirror — the wide compression's composition over u64 words, the sixty-four-bit
+transports and the paired-word value lemma — is what `owed-proofs.txt` records.
 
 ## Checks
 

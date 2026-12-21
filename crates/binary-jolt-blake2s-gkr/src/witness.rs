@@ -285,3 +285,145 @@ pub fn generate_honest_chain(
         boundary: Boundary { words: rows },
     })
 }
+
+// The wide family: BLAKE2b and EIP-152's BLAKE2F over u64 words: one call
+// is [`crate::wide::CompressInput`].
+
+/// The wide family's honest witness: the u64 rows and their paired 32-bit
+/// table words.
+///
+/// The rows are the natural u64 view — the device layout's input — and the
+/// boundary carries the same rows as paired 32-bit table words (low half
+/// at `2w`, high at `2w + 1`) the shared reduction's boundary table
+/// commits: the two views are the same witness.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WideWitness {
+    /// The rows in u64 words, one per instance: 419 for the record's rows,
+    /// 611 for the carry-hint rows.
+    pub rows: Vec<Vec<u64>>,
+    /// The same rows as paired 32-bit table words, the shared reduction's
+    /// boundary.
+    pub boundary: Boundary,
+}
+
+/// The rows of a wide family's batch: one row per call, the record's layout,
+/// with the carry-hint words appended after the outputs when hinted.
+fn wide_family_rows(
+    fam: &crate::wide::WideFamily,
+    log_instances: usize,
+    calls: &[crate::wide::CompressInput],
+    padding: &crate::wide::CompressInput,
+    hinted: bool,
+) -> Result<Vec<Vec<u64>>, ProveError> {
+    let n = 1usize << log_instances;
+    if calls.len() > n {
+        return Err(ProveError::InputLength);
+    }
+    let mut rows = Vec::new();
+    rows.try_reserve_exact(n).map_err(|_| ProveError::Memory)?;
+    for i in 0..n {
+        let call = calls.get(i).unwrap_or(padding);
+        let trace = crate::wide::compress_wide_family_with_hints(
+            fam,
+            &call.cv,
+            &call.block,
+            &call.fold_words(),
+        );
+        let advice = fam.advice();
+        let out = fam.out();
+        let boundary = fam.boundary_words() + if hinted { 2 * fam.g_calls() } else { 0 };
+        let mut row = vec![0u64; boundary];
+        row[..8].copy_from_slice(&call.cv);
+        row[8..24].copy_from_slice(&call.block);
+        row[24..24 + fam.folds.len()].copy_from_slice(&call.fold_words());
+        for (j, sums) in trace.trace.sums.iter().enumerate() {
+            row[advice + j * 4..advice + j * 4 + 4].copy_from_slice(sums);
+        }
+        row[out..out + 8].copy_from_slice(&trace.trace.out);
+        if hinted {
+            let hints = fam.boundary_words();
+            for (j, hint) in trace.hints.iter().enumerate() {
+                row[hints + 2 * j..hints + 2 * j + 2].copy_from_slice(hint);
+            }
+        }
+        rows.push(row);
+    }
+    Ok(rows)
+}
+
+/// Generate the honest boundary for a batch of `2^log_instances` BLAKE2b
+/// compressions: 419-u64-word rows, paired into 838 table words padding to
+/// the 1,024-word table.
+///
+/// Instances beyond the input list compress the initial chaining value under
+/// a zero block with a zero counter as the last block, the padding the
+/// protocol treats like any honest call.
+///
+/// # Errors
+/// Returns [`ProveError::InputLength`] when more inputs than instances are supplied.
+pub fn generate_honest_wide(
+    log_instances: usize,
+    inputs: &[crate::wide::CompressInput],
+) -> Result<WideWitness, ProveError> {
+    generate_honest_wide_family(
+        &crate::wide::WideFamily::BLAKE2B,
+        log_instances,
+        inputs,
+        false,
+    )
+}
+
+/// Generate the honest boundary for a batch of `2^log_instances`
+/// compressions under an arbitrary wide family, the record's rows: the
+/// 24-round BLAKE2F variant's witness, 803 u64 words per row.
+///
+/// # Errors
+/// Returns [`ProveError::InputLength`] when more inputs than instances are supplied.
+pub fn generate_honest_wide_family(
+    fam: &crate::wide::WideFamily,
+    log_instances: usize,
+    inputs: &[crate::wide::CompressInput],
+    hinted: bool,
+) -> Result<WideWitness, ProveError> {
+    let rows = wide_family_rows(fam, log_instances, inputs, &wide_padding(), hinted)?;
+    Ok(pair_witness(rows))
+}
+
+/// Generate the honest carry-hint boundary for a batch of `2^log_instances`
+/// BLAKE2b compressions, the depth-1 netlist's rows: the record's 419 u64
+/// words plus the 192 carry-hint words, 611 in all — 1,222 table words
+/// padding to the 2,048-word table.
+///
+/// # Errors
+/// Returns [`ProveError::InputLength`] when more inputs than instances are supplied.
+pub fn generate_honest_wide_carry_hint(
+    log_instances: usize,
+    inputs: &[crate::wide::CompressInput],
+) -> Result<WideWitness, ProveError> {
+    generate_honest_wide_family(
+        &crate::wide::WideFamily::BLAKE2B,
+        log_instances,
+        inputs,
+        true,
+    )
+}
+
+/// The padding call of a wide batch: the BLAKE2b initialization vector under
+/// a zero block with a zero counter as the last block.
+fn wide_padding() -> crate::wide::CompressInput {
+    crate::wide::CompressInput {
+        cv: crate::wide::IV,
+        block: [0; 16],
+        t: 0,
+        last: true,
+    }
+}
+
+/// Pair the wide family's u64 rows into the 32-bit table-word boundary.
+fn pair_witness(rows: Vec<Vec<u64>>) -> WideWitness {
+    let words = rows.iter().map(|row| crate::wide::pack_row(row)).collect();
+    WideWitness {
+        rows,
+        boundary: Boundary { words },
+    }
+}

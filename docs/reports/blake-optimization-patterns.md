@@ -4,9 +4,11 @@ This report records the first landing of the extreme-optimization patterns the
 original Binary Jolt repo stacks across its layers, applied to this tree's
 BLAKE precompiles, their prover kernel and the recursion guest. Five of the
 six patterns land with measured numbers; the sixth — the BitZ-versus-carry-hint
-benchmark — is scoped here as the next step, because its honest execution
-(measure, don't guess) rides the BLAKE2b u64 netlist that is the next item of
-the precompile roadmap.
+benchmark — landed its carry-hint half with the BLAKE2b u64 netlist this
+branch adds and its BitZ half is scoped precisely as the next step, because
+its honest execution (measure, don't guess) rides the family's integration
+into the prover's BitZ. The comparison's own record is
+`docs/reports/bitz-vs-carry-hints.md`.
 
 ## Pattern 1: one-cycle vectorized memory ports
 
@@ -116,28 +118,55 @@ same four numbers in one run.
 The remaining benchmark the roadmap owes: for BLAKE2b's u64 additions and
 ModExp's modular arithmetic, measure multi-level BitZ integer checks against
 the depth-1 carry-hint zerocheck — witness bits × sumcheck cost, no guessing.
-The plan, in the order the measurements become honest:
 
-1. **The u64 family parameterization.** BLAKE2b is the third instance of the
-   BLAKE template but the first over u64 words (rotations 32/24/16/63, twelve
-   rounds, 128-byte blocks): a `WideFamily` beside `Family`, its own boundary
-   layout (355 u64 words, the table's word-width parameterized), its G sums
-   at u64.
-2. **The depth-1 carry-hint variant** for the u64 adds — the existing
-   machinery's word-width generalization — measured through the same
-   throughput harness as this report's Pattern-2 numbers.
-3. **The BitZ side** through the repo's own machinery — `binary-jolt-integer`
+**The BLAKE2b u64 netlist this branch adds lands the carry-hint side**:
+`binary-jolt-blake2s-gkr`'s `wide` module carries the family — BLAKE2b and
+EIP-152's BLAKE2F are the same compression, the EIP's `f` byte the
+final-block flag and the last-node flag not an input — with the record
+netlist at depth 2 (36,288 ANDs, 378 per G call over u64 words), the
+depth-1 carry-hint netlist (the same AND count, 611-u64-word rows), the
+one-cycle port (1,187× the software baseline per compression), the chained
+multi-block ABI over 128-byte blocks, the GPU plane layout, and the
+EIP-152 vectors pinned (`specs/blake2b-port-calls.md`, the geometry and
+the measurements in `docs/reports/bitz-vs-carry-hints.md`). The plan's
+own steps, updated:
+
+1. **The u64 family parameterization — landed.** The `WideFamily` beside
+   `Family`, its boundary layout (419 u64 words per compression, the
+   paired-word relabeling to the 32-bit table words that makes the shared
+   reduction serve the wide family cost-exactly), its G sums at u64 and
+   its netlists proved end to end, the EIP-152 ABI decoded against the
+   EIP's vectors and the 24-round variant built through the same
+   parameterization.
+2. **The depth-1 carry-hint variant for the u64 adds — landed and
+   measured** through the same throughput harness: the depth-1 netlist
+   proves as fast as the record's depth-2 across the sweep (0.214 against
+   0.227 s at 2^2, 0.312 against 0.316 s at 2^3, 1.635 against 1.589 s at
+   2^6) with a third smaller proofs (133–161 against 199–243 field
+   elements) and the verifier consistently faster (0.125–0.128 against
+   0.141–0.144 s), at the price of 45.9% more committed bits per
+   compression — 67.9 bits per u64 add all-in. The full tables ride the
+   example's JSON and the comparison report.
+3. **The BitZ side through the repo's own machinery — `binary-jolt-integer`
    and the verifier's bitz module, the `real_programs_bitz` target of the
-   prover's bench — on the same add shape, its witness bits and per-level
-   sumcheck cost taken from the implementation, not modeled.
+   prover's bench — on the same add shape: the geometry is now written
+   precisely** (the equation `A + B = O + 2^64 W`, one 64-bit advice word
+   per add, the two F_q sum-checks, the multi-level machinery and the
+   bridge, `docs/reports/bitz-vs-carry-hints.md`), and its live
+   measurement rides the wide family's integration into the prover — a
+   wide-add record class and a guest — the same integration the BLAKE2s
+   family itself owes its spec, so the comparison is a run, not a build.
 4. **The comparison sheet**: witness bits × measured sumcheck cost, both
-   sides, at the same batch geometry, landing in this report.
+   sides, at the same batch geometry, landing in the comparison report
+   once item 3's wiring lands.
 
 The decision the sheet decides: whether BLAKE2b's u64 adds and ModExp's
 modular steps prove cheaper as carry-hinted depth-1 zerochecks (the depth-1
-route BLAKE2s takes) or as multi-level BitZ integer checks (the route the
-original repo's 256-bit modular math takes). Both are implemented in this
-tree for u32 shapes; the u64 comparison is the measurement that picks.
+route BLAKE2s takes, now measured for the u64 arm) or as multi-level BitZ
+integer checks (the route the original repo's 256-bit modular math takes).
+Both are implemented in this tree for u64 shapes; the carry-hint side for
+the wide family this branch, the BitZ side for its own classes; the u64
+comparison is the measurement that picks, and its protocol is written.
 
 ## Reproduce
 

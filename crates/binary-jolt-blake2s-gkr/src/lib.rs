@@ -54,6 +54,8 @@ pub mod blake3;
 pub mod chain;
 pub mod layout;
 pub mod portcall;
+pub mod wide;
+pub mod wide_layout;
 pub mod witness;
 
 pub use binary_jolt_sha256_gkr::sumcheck::{Challenger, Opening, Proof, Timings};
@@ -72,9 +74,26 @@ pub use portcall::{
     chain_span_words, out, port_call, port_call_chain, software_cycles,
     software_cycles_chain, span_words, BLOCK, CV, FOLDS, PORT_CYCLES,
 };
+pub use wide::{
+    blake2f, blake2f_calldata, chained_compress as chained_compress_wide,
+    compress as compress_wide, digest as digest_blake2b, message_chain as message_chain_wide,
+    netlist as blake2b_netlist, netlist_carry_hint as blake2b_netlist_carry_hint,
+    Blake2fCall, Blake2fError, CompressInput as WideCompressInput, WideChainInput,
+    WideFamily, WideFamilyHintedTrace, WideFamilyTrace, WideTrace, G_CALLS as WIDE_G_CALLS,
+    HINT_BOUNDARY_WORDS as WIDE_HINT_BOUNDARY_WORDS, ROUNDS as WIDE_ROUNDS,
+};
+pub use wide::{
+    chain_span_words as wide_chain_span_words, out_at as wide_out_at, port_call as port_call_wide,
+    port_call_chain as port_call_chain_wide, software_cycles as software_cycles_wide,
+    software_cycles_chain as software_cycles_chain_wide, span_words as wide_span_words,
+    PORT_CYCLES as WIDE_PORT_CYCLES,
+};
+pub use wide_layout::{Plane as WidePlane, WideGpuLayout};
 pub use witness::{
     generate_honest, generate_honest_blake3_chunk, generate_honest_blake3_chunk_carry_hint,
-    generate_honest_carry_hint, generate_honest_chain, CompressInput, HonestWitness,
+    generate_honest_carry_hint, generate_honest_chain, generate_honest_wide,
+    generate_honest_wide_carry_hint, generate_honest_wide_family, CompressInput, HonestWitness,
+    WideWitness,
 };
 
 /// The transcript domain label, distinct from the SHA-256 family's.
@@ -89,6 +108,13 @@ pub const BLAKE3_GKR_DOMAIN: &[u8] = b"binary-jolt-blake3-gkr-v1";
 
 /// The BLAKE3 chunk carry-hint family's transcript domain label.
 pub const BLAKE3_GKR_HINT_DOMAIN: &[u8] = b"binary-jolt-blake3-gkr-hints-v1";
+
+/// The BLAKE2b family's transcript domain label, distinct from the u32
+/// families'.
+pub const BLAKE2B_GKR_DOMAIN: &[u8] = b"binary-jolt-blake2b-gkr-v1";
+
+/// The BLAKE2b carry-hint family's transcript domain label.
+pub const BLAKE2B_GKR_HINT_DOMAIN: &[u8] = b"binary-jolt-blake2b-gkr-hints-v1";
 
 /// Prove that the committed boundary follows the BLAKE2s compression.
 ///
@@ -246,6 +272,87 @@ pub fn verify_blake3<T: Challenger>(
         log_instances,
         &blake3::netlist(),
         BLAKE3_GKR_DOMAIN,
+        proof,
+        challenger,
+    )
+}
+
+/// Prove that the committed boundary follows the BLAKE2b compression, the
+/// u64 arm's record netlist.
+///
+/// The witness's rows are the 419-u64-word rows of
+/// [`generate_honest_wide`], paired into 838 table words padding to the
+/// 1,024-word table.
+///
+/// # Errors
+/// Returns [`ProveError`] for a batch outside the admitted range or a witness whose
+/// length does not match the batch.
+pub fn prove_wide<T: Challenger>(
+    challenger: &mut T,
+    log_instances: usize,
+    witness: &WideWitness,
+) -> Result<Proof, ProveError> {
+    binary_jolt_sha256_gkr::sumcheck::prove_netlist(
+        challenger,
+        log_instances,
+        &wide::netlist(),
+        BLAKE2B_GKR_DOMAIN,
+        &witness.boundary.words,
+    )
+}
+
+/// Verify a BLAKE2b reduction proof and return the opening on `Q`.
+///
+/// # Errors
+/// Returns [`VerifierError`] for a malformed proof, a sumcheck that does not
+/// balance, or a claim inconsistent with the netlist.
+pub fn verify_wide<T: Challenger>(
+    log_instances: usize,
+    proof: &Proof,
+    challenger: &mut T,
+) -> Result<Opening, VerifierError> {
+    binary_jolt_sha256_gkr::sumcheck::verify_netlist(
+        log_instances,
+        &wide::netlist(),
+        BLAKE2B_GKR_DOMAIN,
+        proof,
+        challenger,
+    )
+}
+
+/// Prove on the BLAKE2b carry-hint netlist, the depth-1 variant: the rows
+/// are the 611-u64-word rows of [`generate_honest_wide_carry_hint`].
+///
+/// # Errors
+/// Returns the same errors as [`prove_wide`].
+pub fn prove_wide_carry_hint<T: Challenger>(
+    challenger: &mut T,
+    log_instances: usize,
+    witness: &WideWitness,
+) -> Result<Proof, ProveError> {
+    binary_jolt_sha256_gkr::sumcheck::prove_netlist(
+        challenger,
+        log_instances,
+        &wide::netlist_carry_hint(),
+        BLAKE2B_GKR_HINT_DOMAIN,
+        &witness.boundary.words,
+    )
+}
+
+/// Verify a BLAKE2b carry-hint reduction proof and return the opening on
+/// `Q`.
+///
+/// # Errors
+/// Returns the same errors as [`verify_wide`].
+pub fn verify_wide_carry_hint<T: Challenger>(
+    log_instances: usize,
+    proof: &Proof,
+    challenger: &mut T,
+) -> Result<Opening, VerifierError> {
+    binary_jolt_sha256_gkr::sumcheck::verify_netlist(
+        log_instances,
+        &wide::netlist_carry_hint(),
+        BLAKE2B_GKR_HINT_DOMAIN,
         proof,
         challenger,
     )

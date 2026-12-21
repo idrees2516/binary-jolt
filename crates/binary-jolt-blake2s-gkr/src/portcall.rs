@@ -29,6 +29,10 @@
 //! removes, the number the book's families chapter records as the cycle
 //! bloat vectorized memory ports eliminate.
 
+// The span-length assert at each port call's head pins the lengths the
+// slice conversions check; a failed expect is this module's own bug.
+#![expect(clippy::expect_used, reason = "the span's own length assert pins the conversion")]
+
 use crate::blake2s::{compress_family, Family};
 use crate::chain::{chained_compress, ChainInput};
 
@@ -180,6 +184,7 @@ pub fn software_cycles_chain(fam: &Family, blocks: usize) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #![expect(clippy::unwrap_used, reason = "a test fails by panicking")]
     use super::*;
     use crate::blake2s::Family;
     use crate::blake3;

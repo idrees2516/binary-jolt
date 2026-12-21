@@ -20,8 +20,9 @@ use binary_jolt_blake2s_gkr::blake3;
 use binary_jolt_blake2s_gkr::chain::message_chain;
 use binary_jolt_blake2s_gkr::{
     generate_honest, generate_honest_blake3_chunk, generate_honest_carry_hint,
-    generate_honest_chain, prove, prove_blake3, prove_carry_hint, prove_timed, verify,
-    verify_blake3, verify_carry_hint, CompressInput,
+    generate_honest_chain, generate_honest_wide, generate_honest_wide_carry_hint, prove,
+    prove_blake3, prove_carry_hint, prove_timed, prove_wide, prove_wide_carry_hint, verify,
+    verify_blake3, verify_carry_hint, verify_wide, verify_wide_carry_hint, CompressInput,
 };
 use binary_jolt_sha256_gkr::TestChallenger;
 use std::fmt::Write as _;
@@ -766,6 +767,178 @@ fn main() {
     }
     json.end();
 
+    // The u64 arm: BLAKE2b and EIP-152's BLAKE2F on the wide family —
+    // the record netlist, then the depth-1 carry-hint netlist, the same
+    // sweep and the same medians, the u64 half of the BitZ-versus-carry-hint
+    // comparison the optimization-patterns report records.
+    println!("\nthe u64 arm: BLAKE2b, record netlist (prove and verify):");
+    let wide_net = binary_jolt_blake2s_gkr::wide::netlist();
+    println!(
+        "  netlist  : depth {}, {} ANDs, boundary {} table words (419 u64 words, paired) padding to the {}-word table ({} word coordinates)",
+        wide_net.depth(),
+        wide_net.and_count(),
+        wide_net.boundary_words,
+        wide_net.boundary_pad(),
+        wide_net.boundary_log()
+    );
+    json.key("blake2b");
+    json.arr();
+    for &log_instances in sweep.iter().take(4) {
+        let n = 1usize << log_instances;
+        let inputs: Vec<binary_jolt_blake2s_gkr::wide::CompressInput> = (0..n)
+            .map(|i| {
+                binary_jolt_blake2s_gkr::wide::CompressInput {
+                    cv: std::array::from_fn(|w| {
+                        rng.next().wrapping_add(u64::try_from(w).unwrap_or(0))
+                    }),
+                    block: std::array::from_fn(|w| {
+                        rng.next().wrapping_add(u64::try_from(w * 0x100 + i).unwrap_or(0))
+                    }),
+                    t: 128 * u128::try_from(i + 1).unwrap_or(0),
+                    last: i + 1 == n,
+                }
+            })
+            .collect();
+        let witness = match generate_honest_wide(log_instances, &inputs) {
+            Ok(witness) => witness,
+            Err(error) => {
+                println!("  witness generation failed: {error:?}");
+                std::process::exit(1);
+            }
+        };
+        let prove_t = measure(WARMUP, budget, || {
+            let mut prover = TestChallenger::new();
+            let start = Instant::now();
+            match prove_wide(&mut prover, log_instances, &witness) {
+                Ok(_) => elapsed(start),
+                Err(_) => f64::NAN,
+            }
+        });
+        let mut verifier = TestChallenger::new();
+        let proof = match prove_wide(&mut verifier, log_instances, &witness) {
+            Ok(proof) => proof,
+            Err(_) => std::process::exit(1),
+        };
+        let verify_t = measure(WARMUP, budget, || {
+            let mut verifier = TestChallenger::new();
+            let start = Instant::now();
+            match verify_wide(log_instances, &proof, &mut verifier) {
+                Ok(_) => elapsed(start),
+                Err(_) => f64::NAN,
+            }
+        });
+        let elements = proof_elements(&proof);
+        println!(
+            "  2^{log_instances} instances ({n}): prove {}, verify {}, {:.1} compressions per prove-second, {elements} field elements",
+            line("s", &prove_t),
+            line("s", &verify_t),
+            n as f64 / prove_t.median
+        );
+        json.obj();
+        json.key("log_instances");
+        json.uint(log_instances as u64);
+        json.key("instances");
+        json.uint(n as u64);
+        json.key("prove_s");
+        json.num(prove_t.median);
+        json.key("prove_iqr_s");
+        json.num(prove_t.p75 - prove_t.p25);
+        json.key("verify_s");
+        json.num(verify_t.median);
+        json.key("verify_iqr_s");
+        json.num(verify_t.p75 - verify_t.p25);
+        json.key("compressions_per_prove_second");
+        json.num(n as f64 / prove_t.median);
+        json.key("proof_elements");
+        json.uint(elements as u64);
+        json.end();
+    }
+    json.end();
+
+    println!("\nthe u64 arm: BLAKE2b, depth-1 carry-hint netlist (prove and verify):");
+    let hint_net = binary_jolt_blake2s_gkr::wide::netlist_carry_hint();
+    println!(
+        "  netlist  : depth {}, {} ANDs, boundary {} table words (611 u64 words, paired) padding to the {}-word table ({} word coordinates)",
+        hint_net.depth(),
+        hint_net.and_count(),
+        hint_net.boundary_words,
+        hint_net.boundary_pad(),
+        hint_net.boundary_log()
+    );
+    json.key("blake2b_carry_hint");
+    json.arr();
+    for &log_instances in sweep.iter().take(4) {
+        let n = 1usize << log_instances;
+        let inputs: Vec<binary_jolt_blake2s_gkr::wide::CompressInput> = (0..n)
+            .map(|i| {
+                binary_jolt_blake2s_gkr::wide::CompressInput {
+                    cv: std::array::from_fn(|w| {
+                        rng.next().wrapping_add(u64::try_from(w).unwrap_or(0))
+                    }),
+                    block: std::array::from_fn(|w| {
+                        rng.next().wrapping_add(u64::try_from(w * 0x100 + i).unwrap_or(0))
+                    }),
+                    t: 128 * u128::try_from(i + 1).unwrap_or(0),
+                    last: i + 1 == n,
+                }
+            })
+            .collect();
+        let witness = match generate_honest_wide_carry_hint(log_instances, &inputs) {
+            Ok(witness) => witness,
+            Err(error) => {
+                println!("  witness generation failed: {error:?}");
+                std::process::exit(1);
+            }
+        };
+        let prove_t = measure(WARMUP, budget, || {
+            let mut prover = TestChallenger::new();
+            let start = Instant::now();
+            match prove_wide_carry_hint(&mut prover, log_instances, &witness) {
+                Ok(_) => elapsed(start),
+                Err(_) => f64::NAN,
+            }
+        });
+        let mut verifier = TestChallenger::new();
+        let proof = match prove_wide_carry_hint(&mut verifier, log_instances, &witness) {
+            Ok(proof) => proof,
+            Err(_) => std::process::exit(1),
+        };
+        let verify_t = measure(WARMUP, budget, || {
+            let mut verifier = TestChallenger::new();
+            let start = Instant::now();
+            match verify_wide_carry_hint(log_instances, &proof, &mut verifier) {
+                Ok(_) => elapsed(start),
+                Err(_) => f64::NAN,
+            }
+        });
+        let elements = proof_elements(&proof);
+        println!(
+            "  2^{log_instances} instances ({n}): prove {}, verify {}, {:.1} compressions per prove-second, {elements} field elements",
+            line("s", &prove_t),
+            line("s", &verify_t),
+            n as f64 / prove_t.median
+        );
+        json.obj();
+        json.key("log_instances");
+        json.uint(log_instances as u64);
+        json.key("instances");
+        json.uint(n as u64);
+        json.key("prove_s");
+        json.num(prove_t.median);
+        json.key("prove_iqr_s");
+        json.num(prove_t.p75 - prove_t.p25);
+        json.key("verify_s");
+        json.num(verify_t.median);
+        json.key("verify_iqr_s");
+        json.num(verify_t.p75 - verify_t.p25);
+        json.key("compressions_per_prove_second");
+        json.num(n as f64 / prove_t.median);
+        json.key("proof_elements");
+        json.uint(elements as u64);
+        json.end();
+    }
+    json.end();
+
     // The port call and the four numbers every change tracks: guest cycles
     // per call (the vectorized port's own invariant against the software
     // baseline it replaces), prover time per compression (the sweep's own
@@ -796,6 +969,19 @@ fn main() {
             blake2s_port_chain,
             blake2s_port_chain / binary_jolt_blake2s_gkr::portcall::PORT_CYCLES
         );
+        let blake2b_port = binary_jolt_blake2s_gkr::wide::software_cycles(
+            &binary_jolt_blake2s_gkr::wide::WideFamily::BLAKE2B,
+        );
+        println!(
+            "  guest cycles per BLAKE2b compression: {} (port) against {} (software baseline), {:.0}x",
+            binary_jolt_blake2s_gkr::wide::PORT_CYCLES,
+            blake2b_port,
+            blake2b_port / binary_jolt_blake2s_gkr::wide::PORT_CYCLES
+        );
+        json.key("wide_port_cycles_per_compression");
+        json.uint(binary_jolt_blake2s_gkr::wide::PORT_CYCLES);
+        json.key("wide_software_cycles_per_compression");
+        json.uint(blake2b_port);
         let peak_rss_kib = peak_rss_kib();
         println!(
             "  peak prover RAM               : {} MiB (VmHWM across the sweeps)",

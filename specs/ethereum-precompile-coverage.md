@@ -10,14 +10,18 @@
 ## Summary
 
 Binary Jolt already proves Keccak-f, SHA3, secp256k1, P-256 and BN254 natively;
-hashing workloads gained SHA-256, BLAKE2s and BLAKE3 this branch. Full
+hashing workloads gained SHA-256, BLAKE2s and BLAKE3 this branch, and EIP-152's
+BLAKE2F half gained the BLAKE2b u64 netlist (`binary-jolt-blake2s-gkr`'s `wide`
+module, `specs/blake2b-port-calls.md`) — the EIP's own test vectors pinned, the
+netlist's reduction proved end to end. Full
 Ethereum execution proving still lacks three precompiles: ModExp (EIP-198,
 variable-length big-int modular exponentiation), KZG point evaluation
 (EIP-4844, BLS12-381) and RIPEMD-160 (EIP-152's other half). This spec is the
 coverage roadmap: the netlist shapes, how each rides the existing machinery
 (BitZ integer checks for ModExp, the BN254 layer's companion for KZG, the
-SHA-256 template for RIPEMD), and the order of work. Nothing here is
-implemented; each lands as its own spec when it starts.
+SHA-256 template for RIPEMD), and the order of work. Nothing here beyond the
+BLAKE2F netlist is integrated into the prover; each lands as its own spec
+when it starts.
 
 ## Intent
 
