@@ -146,7 +146,7 @@ dependencies = [
 [[package]]
 name = "ark-bn254"
 version = "0.5.0"
-source = "git+https://github.com/a16z/arkworks-algebra?branch=dev%2Ftwist-shout#b8f0f5129501c42c8a934f4832746d335c8f8ca1"
+source = "git+https://github.com/a16z/arkworks-algebra?branch=dev%2Ftwist-shout#c9058afa3a01cbe76edf59ae919e6ab6629d2e6f"
 dependencies = [
  "ark-ec",
  "ark-ff",
@@ -157,7 +157,7 @@ dependencies = [
 [[package]]
 name = "ark-ec"
 version = "0.5.0"
-source = "git+https://github.com/a16z/arkworks-algebra?branch=dev%2Ftwist-shout#b8f0f5129501c42c8a934f4832746d335c8f8ca1"
+source = "git+https://github.com/a16z/arkworks-algebra?branch=dev%2Ftwist-shout#c9058afa3a01cbe76edf59ae919e6ab6629d2e6f"
 dependencies = [
  "ahash",
  "ark-ff",
@@ -178,7 +178,7 @@ dependencies = [
 [[package]]
 name = "ark-ff"
 version = "0.5.0"
-source = "git+https://github.com/a16z/arkworks-algebra?branch=dev%2Ftwist-shout#b8f0f5129501c42c8a934f4832746d335c8f8ca1"
+source = "git+https://github.com/a16z/arkworks-algebra?branch=dev%2Ftwist-shout#c9058afa3a01cbe76edf59ae919e6ab6629d2e6f"
 dependencies = [
  "allocative 0.3.6",
  "ark-ff-asm",
@@ -199,7 +199,7 @@ dependencies = [
 [[package]]
 name = "ark-ff-asm"
 version = "0.5.0"
-source = "git+https://github.com/a16z/arkworks-algebra?branch=dev%2Ftwist-shout#b8f0f5129501c42c8a934f4832746d335c8f8ca1"
+source = "git+https://github.com/a16z/arkworks-algebra?branch=dev%2Ftwist-shout#c9058afa3a01cbe76edf59ae919e6ab6629d2e6f"
 dependencies = [
  "quote",
  "syn 2.0.119",
@@ -208,7 +208,7 @@ dependencies = [
 [[package]]
 name = "ark-ff-macros"
 version = "0.5.0"
-source = "git+https://github.com/a16z/arkworks-algebra?branch=dev%2Ftwist-shout#b8f0f5129501c42c8a934f4832746d335c8f8ca1"
+source = "git+https://github.com/a16z/arkworks-algebra?branch=dev%2Ftwist-shout#c9058afa3a01cbe76edf59ae919e6ab6629d2e6f"
 dependencies = [
  "num-bigint",
  "num-traits",
@@ -220,7 +220,7 @@ dependencies = [
 [[package]]
 name = "ark-poly"
 version = "0.5.0"
-source = "git+https://github.com/a16z/arkworks-algebra?branch=dev%2Ftwist-shout#b8f0f5129501c42c8a934f4832746d335c8f8ca1"
+source = "git+https://github.com/a16z/arkworks-algebra?branch=dev%2Ftwist-shout#c9058afa3a01cbe76edf59ae919e6ab6629d2e6f"
 dependencies = [
  "ahash",
  "ark-ff",
@@ -234,7 +234,7 @@ dependencies = [
 [[package]]
 name = "ark-serialize"
 version = "0.5.0"
-source = "git+https://github.com/a16z/arkworks-algebra?branch=dev%2Ftwist-shout#b8f0f5129501c42c8a934f4832746d335c8f8ca1"
+source = "git+https://github.com/a16z/arkworks-algebra?branch=dev%2Ftwist-shout#c9058afa3a01cbe76edf59ae919e6ab6629d2e6f"
 dependencies = [
  "ark-serialize-derive",
  "ark-std",
@@ -247,7 +247,7 @@ dependencies = [
 [[package]]
 name = "ark-serialize-derive"
 version = "0.5.0"
-source = "git+https://github.com/a16z/arkworks-algebra?branch=dev%2Ftwist-shout#b8f0f5129501c42c8a934f4832746d335c8f8ca1"
+source = "git+https://github.com/a16z/arkworks-algebra?branch=dev%2Ftwist-shout#c9058afa3a01cbe76edf59ae919e6ab6629d2e6f"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -530,6 +530,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "binary-jolt-precompile-gkr"
+version = "0.1.0"
+dependencies = [
+ "binary-jolt-precompile-gkr",
+ "binary-jolt-sha256-gkr",
+ "jolt-field",
+ "thiserror",
+]
+
+[[package]]
 name = "binary-jolt-prover"
 version = "0.1.0"
 dependencies = [
@@ -618,6 +628,17 @@ dependencies = [
  "tempfile",
  "tracer",
  "tracing",
+]
+
+[[package]]
+name = "binary-jolt-ripemd160-gkr"
+version = "0.1.0"
+dependencies = [
+ "binary-jolt-precompile-gkr",
+ "binary-jolt-ripemd160-gkr",
+ "jolt-field",
+ "ripemd",
+ "thiserror",
 ]
 
 [[package]]
@@ -2735,6 +2756,15 @@ checksum = "f8dd2a808d456c4a54e300a23e9f5a67e122c3024119acbfd73e3bf664491cb2"
 dependencies = [
  "hmac",
  "subtle",
+]
+
+[[package]]
+name = "ripemd"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4dd4211456b4172d7e44261920c25acf07367c4f04bb5f5d54fc21b090d9b159"
+dependencies = [
+ "digest 0.11.3",
 ]
 
 [[package]]

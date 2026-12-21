@@ -1,0 +1,26 @@
+[package]
+name = "binary-jolt-precompile-gkr"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+authors = ["Jolt Contributors"]
+repository = "https://github.com/a16z/binary-jolt"
+homepage = "https://github.com/a16z/binary-jolt"
+publish = false
+description = "The shared GKR kernel of the precompile family: the netlist model and its layered reduction"
+
+[features]
+default = []
+test-utils = []
+
+[dev-dependencies]
+binary-jolt-sha256-gkr = { path = "../binary-jolt-sha256-gkr", features = ["test-utils"] }
+binary-jolt-precompile-gkr = { path = ".", features = ["test-utils"] }
+
+[dependencies]
+jolt-field = { workspace = true, features = ["binary"] }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,0 +1,33 @@
+[package]
+name = "binary-jolt-ripemd160-gkr"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+authors = ["Jolt Contributors"]
+repository = "https://github.com/a16z/binary-jolt"
+homepage = "https://github.com/a16z/binary-jolt"
+publish = false
+description = "The RIPEMD-160 compression netlist and its layered GKR reduction (the EVM's 0x03 precompile)"
+
+[features]
+default = []
+test-utils = ["binary-jolt-precompile-gkr/test-utils"]
+
+[dependencies]
+binary-jolt-precompile-gkr = { path = "../binary-jolt-precompile-gkr" }
+jolt-field = { workspace = true, features = ["binary"] }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+ripemd = { workspace = true }
+binary-jolt-ripemd160-gkr = { path = ".", default-features = false, features = [
+  "test-utils",
+] }
+
+[lints]
+workspace = true
+
+[package.metadata.cargo-machete]
+# This self dev-dependency activates the test challenger for tests; no Rust import is needed.
+ignored = ["binary-jolt-ripemd160-gkr"]
