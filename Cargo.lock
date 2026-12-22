@@ -310,6 +310,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "binary-jolt-beep"
+version = "0.1.0"
+dependencies = [
+ "binary-jolt-beep",
+ "binary-jolt-sha256-gkr",
+ "jolt-field",
+ "thiserror",
+]
+
+[[package]]
 name = "binary-jolt-bench-prod"
 version = "0.1.0"
 dependencies = [
@@ -389,6 +399,13 @@ dependencies = [
 [[package]]
 name = "binary-jolt-cuda-test-probes"
 version = "0.1.0"
+
+[[package]]
+name = "binary-jolt-falcon-gkr"
+version = "0.1.0"
+dependencies = [
+ "binary-jolt-sha256-gkr",
+]
 
 [[package]]
 name = "binary-jolt-integer"

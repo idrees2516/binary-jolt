@@ -10,6 +10,8 @@ members = [
   "crates/binary-jolt-keccak/rv-census/layout",
   "crates/binary-jolt-sha256-gkr",
   "crates/binary-jolt-blake2s-gkr",
+  "crates/binary-jolt-beep",
+  "crates/binary-jolt-falcon-gkr",
   "crates/binary-jolt-precompile-gkr",
   "crates/binary-jolt-ripemd160-gkr",
   "crates/binary-jolt-modexp-gkr",

@@ -1,7 +1,10 @@
 # One fully qualified declaration name per line, sorted. Remove each name when proved.
+BinaryJoltQed.Piop.Beep.beep_fold_sound
 BinaryJoltQed.Piop.Blake2b.blake2b_composition_sound
 BinaryJoltQed.Piop.Blake2b.gUpdate64_eq
 BinaryJoltQed.Piop.Blake2b.not64_bridge
 BinaryJoltQed.Piop.Blake2b.pairedWord_value
 BinaryJoltQed.Piop.Blake2b.rotr64_bridge
 BinaryJoltQed.Piop.Blake2b.xor64_bridge
+BinaryJoltQed.Piop.Falcon.falcon_norm_sound
+BinaryJoltQed.Piop.Falcon.falcon_ntt_sound

@@ -1,0 +1,22 @@
+[package]
+name = "binary-jolt-falcon-gkr"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+authors = ["Jolt Contributors"]
+repository = "https://github.com/a16z/binary-jolt"
+homepage = "https://github.com/a16z/binary-jolt"
+publish = false
+description = "Falcon-512 lattice signature verification netlist and its layered GKR reduction"
+
+[dependencies]
+binary-jolt-sha256-gkr = { path = "../binary-jolt-sha256-gkr" }
+
+[dev-dependencies]
+binary-jolt-sha256-gkr = { path = "../binary-jolt-sha256-gkr", features = [
+  "test-utils",
+] }
+
+[lints]
+workspace = true
