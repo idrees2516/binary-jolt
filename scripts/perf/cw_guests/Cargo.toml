@@ -6,7 +6,9 @@ publish = false
 
 [dependencies]
 commonware-cryptography = { path = "../../../../research/monorepo/cryptography", features = ["std"] }
+commonware-cryptography-slh-dsa = { path = "../../../../research/monorepo/cryptography/slh-dsa", features = ["std"] }
 commonware-utils = { path = "../../../../research/monorepo/utils" }
+commonware-math = { path = "../../../../research/monorepo/math" }
 pq-sig-guest = { path = "../../../crates/binary-jolt-prover/benches/guests/pq-sig/guest" }
 
 # The paths above resolve from this crate's directory: `research/monorepo` is a clone of

@@ -350,6 +350,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "binary-jolt-bls12381-gkr"
+version = "0.1.0"
+dependencies = [
+ "binary-jolt-bls12381-gkr",
+ "binary-jolt-precompile-gkr",
+ "jolt-field",
+ "thiserror",
+]
+
+[[package]]
 name = "binary-jolt-census-layout"
 version = "0.1.0"
 dependencies = [

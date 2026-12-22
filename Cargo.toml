@@ -16,6 +16,7 @@ members = [
   "crates/binary-jolt-ripemd160-gkr",
   "crates/binary-jolt-modexp-gkr",
   "crates/binary-jolt-kzg-gkr",
+  "crates/binary-jolt-bls12381-gkr",
   "crates/binary-jolt-lean-gen",
   "crates/binary-jolt-verifier",
   "crates/binary-jolt-planner",

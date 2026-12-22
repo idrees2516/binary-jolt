@@ -1,6 +1,7 @@
 //! Commonware's signature and consensus artifacts as guest statements: Ed25519 verification
-//! with ZIP215 semantics under the `union_unique` namespace framing, and Simplex finalization
-//! certificates over an Ed25519 roster under the `N3f1` fault model.
+//! with ZIP215 semantics under the `union_unique` namespace framing, SLH-DSA-SHA2-128s —
+//! the hash-based scheme commonware's `Verifier` pins — under the same framing, and Simplex
+//! finalization certificates over an Ed25519 roster under the `N3f1` fault model.
 //!
 //! The byte conventions follow the pq-sig guests: the public input holds the public claims,
 //! the advice holds the untrusted signatures, both end with the [`END`] marker, and the
@@ -12,6 +13,7 @@ pub mod point;
 pub mod scalar;
 pub mod sha512;
 pub mod simplex;
+pub mod slh;
 
 use crate::keccak::{KECCAK_PAD, Sponge, out_byte, zeroed};
 

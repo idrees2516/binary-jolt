@@ -2,7 +2,7 @@
 //! `commonware-cryptography` implementation (see `scripts/perf/cw_guests`): every valid
 //! fixture verifies, and one flipped byte anywhere in the claims, advice or roster is caught.
 
-use pq_sig_guest::cw::{ed25519, simplex};
+use pq_sig_guest::cw::{ed25519, simplex, slh};
 use pq_sig_guest::keccak::{Input, padded_words};
 
 type Guest = fn(&Input<'_>, &Input<'_>) -> Option<[u8; 32]>;
@@ -53,6 +53,33 @@ fn simplex_certificate_fixture_verifies() {
 fn ed25519_batch_fixture_verifies() {
     let (input, advice, expected) = fixture("cw-ed25519");
     assert_eq!(run(&input, &advice, simplex::ed25519_batch), Some(expected));
+}
+
+// keep: (g) the commonware SLH-DSA-SHA2-128s fixture — signed by the real commonware crate through the
+// `union_unique` framing — verifies, and one flipped byte anywhere in the claims or advice is caught
+#[test]
+fn slh_batch_fixture_verifies() {
+    let (input, advice, expected) = fixture("cw-slh-dsa");
+    assert_eq!(run(&input, &advice, slh::slh_batch), Some(expected));
+}
+
+// keep: (g) the commonware SLH-DSA fixture rejects one flipped bit in every claim byte and every
+// twelfth advice byte: each must fail
+#[test]
+fn slh_batch_rejects_mutations() {
+    for which in [0usize, 1] {
+        let (input, advice, _) = fixture("cw-slh-dsa");
+        let len = match which {
+            0 => input.len(),
+            _ => advice.len() - 8,
+        };
+        for at in (0..len).step_by(if which == 0 { 1 } else { 12 }) {
+            assert!(
+                !flipped("cw-slh-dsa", slh::slh_batch, which, at, 0),
+                "which {which} at {at} passed"
+            );
+        }
+    }
 }
 
 #[test]

@@ -41,3 +41,7 @@ path = "src/bin/cw-ed25519.rs"
 [[bin]]
 name = "cw-simplex-cert"
 path = "src/bin/cw-simplex-cert.rs"
+
+[[bin]]
+name = "cw-slh-dsa"
+path = "src/bin/cw-slh-dsa.rs"

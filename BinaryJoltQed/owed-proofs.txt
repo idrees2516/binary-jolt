@@ -6,5 +6,11 @@ BinaryJoltQed.Piop.Blake2b.not64_bridge
 BinaryJoltQed.Piop.Blake2b.pairedWord_value
 BinaryJoltQed.Piop.Blake2b.rotr64_bridge
 BinaryJoltQed.Piop.Blake2b.xor64_bridge
+BinaryJoltQed.Piop.Bls12381.final_exp_sound
+BinaryJoltQed.Piop.Bls12381.fp12_inv_sound
+BinaryJoltQed.Piop.Bls12381.fp12_mul_sound
+BinaryJoltQed.Piop.Bls12381.fp2_mul_sound
+BinaryJoltQed.Piop.Bls12381.fp6_mul_sound
+BinaryJoltQed.Piop.Bls12381.miller_loop_sound
 BinaryJoltQed.Piop.Falcon.falcon_norm_sound
 BinaryJoltQed.Piop.Falcon.falcon_ntt_sound

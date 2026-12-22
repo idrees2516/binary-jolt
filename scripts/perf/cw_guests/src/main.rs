@@ -1,13 +1,17 @@
 //! Writes the commonware guests' public input, untrusted advice and expected digest, signing
-//! with the real commonware `ed25519` implementation from the monorepo clone, and
+//! with the real commonware `ed25519` and SLH-DSA implementations from the monorepo clone, and
 //! cross-checking the guest statement on the host before writing.
 //!
 //! `cw-fixtures OUT_DIR` writes `OUT_DIR/cw-simplex-cert/{input,advice,expected}.bin` (a
-//! 3-of-4 Simplex finalization certificate over a deterministic subject) and
-//! `OUT_DIR/cw-ed25519/{input,advice,expected}.bin` (a batch of raw Ed25519 verifications).
+//! 3-of-4 Simplex finalization certificate over a deterministic subject),
+//! `OUT_DIR/cw-ed25519/{input,advice,expected}.bin` (a batch of raw Ed25519 verifications) and
+//! `OUT_DIR/cw-slh-dsa/{input,advice,expected}.bin` (a commonware SLH-DSA-SHA2-128s signature,
+//! the hash-based scheme, verified under the `union_unique` framing).
 
 use commonware_cryptography::{ed25519, Signer as _};
-use pq_sig_guest::cw::{keccak256, simplex};
+use commonware_cryptography_slh_dsa::{PrivateKey as SlhPrivateKey, SlhDsaSha2_128s};
+use commonware_math::algebra::Random as _;
+use pq_sig_guest::cw::{keccak256, simplex, slh};
 use pq_sig_guest::keccak::{Input, padded_words};
 
 /// The number of validators: 3f+1 with f = 1, so the certificate needs 3 signatures.
@@ -132,6 +136,34 @@ fn main() {
         &batch_advice,
         batch_expected,
         simplex::ed25519_batch,
+    );
+
+    // The SLH-DSA batch: one commonware SLH-DSA-SHA2-128s signature — the hash-based scheme —
+    // under the `cw-slh` namespace, `union_unique`-framed by commonware's own `Signer`.
+    let mut rng = commonware_utils::test_rng();
+    let slh_signer = SlhPrivateKey::<SlhDsaSha2_128s>::random(&mut rng);
+    let slh_public = slh_signer.public_key();
+    let slh_message: Vec<u8> = (0..40u8).map(|k| 0x5A ^ k).collect();
+    let slh_signature = slh_signer.sign(b"cw-slh", &slh_message);
+    let mut slh_claims = Vec::new();
+    varint(1, &mut slh_claims);
+    varint(b"cw-slh".len() as u64, &mut slh_claims);
+    slh_claims.extend_from_slice(b"cw-slh");
+    slh_claims.extend_from_slice(slh_public.as_ref());
+    varint(slh_message.len() as u64, &mut slh_claims);
+    slh_claims.extend_from_slice(&slh_message);
+    slh_claims.push(0);
+    slh_claims.extend_from_slice(&pq_sig_guest::END.to_le_bytes());
+    let mut slh_advice = Vec::new();
+    slh_advice.extend_from_slice(slh_signature.as_ref());
+    slh_advice.extend_from_slice(&pq_sig_guest::END.to_le_bytes());
+    let slh_expected = keccak256(&slh_claims[..slh_claims.len() - 9]);
+    write(
+        format!("{out}/cw-slh-dsa"),
+        &slh_claims,
+        &slh_advice,
+        slh_expected,
+        slh::slh_batch,
     );
 }
 

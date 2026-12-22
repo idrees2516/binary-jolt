@@ -40,8 +40,8 @@ pub const BOUNDARY_WORDS: usize = FIELD_LAYOUT.words();
 /// The BLS12-381 base field modulus, little-endian 32-bit limbs.
 #[rustfmt::skip]
 pub const BLS12_381_P: [u32; FIELD_LIMBS] = [
-    0xb9fe_ffff, 0xffff_fffb, 0xffff_ffff, 0xffff_ffff, 0xffff_ffff, 0xffff_ffff,
-    0xffff_ffff, 0xffff_ffff, 0xffff_ffff, 0xffff_ffff, 0xffff_ffff, 0x1a01_111e,
+    0xffff_aaab, 0xb9fe_ffff, 0xb153_ffff, 0x1eab_fffe, 0xf6b0_f624, 0x6730_d2a0,
+    0xf385_12bf, 0x6477_4b84, 0x434b_acd7, 0x4b1b_a7b6, 0x397f_e69a, 0x1a01_11ea,
 ];
 
 /// One field element as limbs.

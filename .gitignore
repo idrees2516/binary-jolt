@@ -89,3 +89,6 @@ scripts/ci-local.sh
 
 # mdBook output
 /docs/book/book/
+
+# The perf fixture generators' build artifacts stay outside the main workspace's target.
+scripts/perf/*/target/
