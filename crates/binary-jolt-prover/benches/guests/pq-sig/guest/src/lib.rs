@@ -13,6 +13,7 @@ extern crate alloc;
 use alloc::vec::Vec;
 
 mod block;
+pub mod cw;
 pub mod keccak;
 pub mod lean;
 mod path;
