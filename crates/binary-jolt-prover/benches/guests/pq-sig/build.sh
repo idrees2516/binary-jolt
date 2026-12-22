@@ -37,7 +37,7 @@ guest_flags=(
 )
 # CARGO_ENCODED_RUSTFLAGS separates flags with 0x1f, so a path with spaces stays one flag.
 encoded_flags=$(IFS=$'\x1f'; printf '%s' "${guest_flags[*]}")
-bins=(lean-agg lean-agg-large slh-dsa-shake-128s slh-dsa-sha2-128s cw-ed25519 cw-simplex-cert cw-slh-dsa)
+bins=(lean-agg lean-agg-large slh-dsa-shake-128s slh-dsa-sha2-128s cw-ed25519 cw-simplex-cert cw-slh-dsa quasi-strip-70 quasi-cohort-187)
 # The repository's rust-toolchain.toml picks the toolchain, whatever the caller's directory.
 cd -- "${guest_sources}"
 RUSTC_BOOTSTRAP=1 CARGO_ENCODED_RUSTFLAGS="${encoded_flags}" \

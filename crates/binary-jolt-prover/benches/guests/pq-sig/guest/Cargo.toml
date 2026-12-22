@@ -45,3 +45,11 @@ path = "src/bin/cw-simplex-cert.rs"
 [[bin]]
 name = "cw-slh-dsa"
 path = "src/bin/cw-slh-dsa.rs"
+
+[[bin]]
+name = "quasi-strip-70"
+path = "src/bin/quasi-strip-70.rs"
+
+[[bin]]
+name = "quasi-cohort-187"
+path = "src/bin/quasi-cohort-187.rs"

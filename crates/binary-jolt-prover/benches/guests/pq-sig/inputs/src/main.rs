@@ -17,6 +17,7 @@ use lean_xmss::{
     Message as XmssMessage, SECRET_KEY_LEN,
 };
 use pq_sig_guest::keccak::{Input, padded_words};
+use pq_sig_guest::quasi::{self, COHORT_187, Profile, STRIPED_70};
 use pq_sig_guest::slh::MESSAGE_LEN;
 use pq_sig_guest::{END, aggregate_inputs};
 use rand::{Rng, SeedableRng, rngs::StdRng};
@@ -70,8 +71,14 @@ fn main() -> Result<(), Box<dyn Error>> {
             out.into(),
             pq_sig_guest::slh::verify_batch_sha2_128s,
         ),
+        [scheme, out] if scheme == "quasi-strip-70" => {
+            quasi(&STRIPED_70, out.into())
+        }
+        [scheme, out] if scheme == "quasi-cohort-187" => {
+            quasi(&COHORT_187, out.into())
+        }
         [xmss, sphincs, out] => lean_agg(xmss.parse()?, sphincs.parse()?, out.into()),
-        _ => Err("usage: pq-sig-inputs (XMSS SPHINCS | slh-dsa-shake-128s COUNT | slh-dsa-sha2-128s COUNT) OUT_DIR".into()),
+        _ => Err("usage: pq-sig-inputs (XMSS SPHINCS | slh-dsa-shake-128s COUNT | slh-dsa-sha2-128s COUNT | quasi-strip-70 | quasi-cohort-187) OUT_DIR".into()),
     }
 }
 
@@ -148,6 +155,29 @@ fn lean_agg(xmss: usize, sphincs: usize, out: PathBuf) -> Result<(), Box<dyn Err
         &sphincs.iter().map(|s| &s[..]).collect::<Vec<_>>(),
     );
     let verdict = pq_sig_guest::aggregate(&view(&input), &view(&advice));
+    write(&out, &input, &advice, expected, verdict)
+}
+
+/// One QUASI qAttest for the profile: a deterministic statement, one leanQOTS signer per party (seed
+/// `Trunc_20(Keccak-256("QUASI-party" ‖ party))`), and the first `2f + 1` parties as the quorum. The guest's
+/// verifier must agree with the host on the digest.
+fn quasi(profile: &Profile, out: PathBuf) -> Result<(), Box<dyn Error>> {
+    use pq_sig_guest::quasi::qots::Signer;
+
+    let mut statement = vec![0x7A; profile.m()];
+    statement[..8].copy_from_slice(&0x51AD_51AD_u64.to_le_bytes());
+    let keys: Vec<_> = (0..profile.n)
+            .map(|party| {
+            let mut message = b"QUASI-party".to_vec();
+            message.extend_from_slice(&(party as u64).to_le_bytes());
+            let digest = keccak256::hash(&message);
+            Signer::new(&digest[..20], profile.d())
+        })
+        .collect();
+    let quorum: Vec<usize> = (0..profile.quorum()).collect();
+    let (input, advice) = quasi::attest_inputs(profile, &statement, &keys, &quorum);
+    let expected = keccak256::hash(&input[..input.len() - 8]);
+    let verdict = pq_sig_guest::quasi::attest(&view(&input), &view(&advice), profile);
     write(&out, &input, &advice, expected, verdict)
 }
 
