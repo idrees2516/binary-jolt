@@ -126,6 +126,42 @@ fn tampered_step_is_rejected() {
     assert!(verify(0, &proof, &mut verifier).is_err(), "the tampered record is caught");
 }
 
+/// The G2 generator's coordinates and the G1 generator's, the blst serializations.
+const G1: (&str, &str) = (
+    "0x17f1d3a73197d7942695638c4fa9ac0fc3688c4f9774b905a14e3a3f171bac586c55e83ff97a1aeffb3af00adb22c6bb",
+    "0x08b3f481e3aaa0f1a09e30ed741d8ae4fcf5e095d5d00af600db18cb2c04b3edd03cc744a2888ae40caa232946c5e7e1",
+);
+const G2: ([&str; 2], [&str; 2]) = (
+    [
+        "0x024aa2b2f08f0a91260805272dc51051c6e47ad4fa403b02b4510b647ae3d1770bac0326a805bbefd48056c8c121bdb8",
+        "0x13e02b6052719f607dacd3a088274f65596bd0d09920b61ab5da61bbdc7f5049334cf11213945d57e5ac7d055d042b7e",
+    ],
+    [
+        "0x0ce5d527727d6e118cc9cdc6da2e351aadfd9baa8cbdd3a76d429a695160d12c923ac9cc3baca289e193548608b82801",
+        "0x0606c4a02ea734cc32acd2b02bc28b99cb3e287e85a763af267492ab572e99ab3f370d275cec1da1aaa9075ff05f79be",
+    ],
+);
+
+/// A two-record batch drawn from the Miller loop's own trace proves and verifies
+/// in the shared kernel: the pairing's field multiplications are the same step
+/// netlist's instances, the ate walk's trace is GKR-provable as it stands.
+#[test]
+fn miller_loop_records_round_trip() {
+    let q_x = [field_from_hex(G2.0[0]), field_from_hex(G2.0[1])];
+    let q_y = [field_from_hex(G2.1[0]), field_from_hex(G2.1[1])];
+    let p = (field_from_hex(G1.0), field_from_hex(G1.1));
+    let (_, records) = binary_jolt_bls12381_gkr::pairing::miller_loop((&q_x, &q_y), (&p.0, &p.1));
+    assert!(records.len() > 1_000, "the ate walk's trace is rich: {}", records.len());
+    let batch: Vec<_> = records.iter().skip(records.len() / 2).take(2).cloned().collect();
+    let witness = generate_honest(&batch).unwrap();
+    let mut prover = TestChallenger::new();
+    prover.observe_bytes(b"pairing-trace-digest");
+    let proof = prove(&mut prover, 1, &witness).unwrap();
+    let mut verifier = TestChallenger::new();
+    verifier.observe_bytes(b"pairing-trace-digest");
+    verify(1, &proof, &mut verifier).unwrap();
+}
+
 fn fold(table: &[F128], r: F128) -> Vec<F128> {
     table
         .chunks(2)

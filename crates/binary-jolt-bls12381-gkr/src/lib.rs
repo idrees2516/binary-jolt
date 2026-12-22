@@ -2,6 +2,11 @@
 //! and duodecic extensions of the base field — and the ate pairing walk over it, as
 //! layered GKR reductions over GF(2^128) through the precompile family's shared kernel.
 //!
+//! This crate is the interim finality wrapper, held at parity with the same cutover
+//! zisk v1.5.0-alpha made — not the destination: the signature route this system
+//! carries is fully hash-based (see `docs/reports/pq-hash-signatures.md`), the BLS
+//! tower stays exactly as long as the ecosystem's transition state does.
+//!
 //! The EVM's Prague `0x0f` pairing check consumes the pairing
 //! `∏ e(Pi, Qi) = 1` over the BLS12-381 curve, the same cutover the zisk final SNARK
 //! made from BN254; this crate proves the arithmetic the check's own statement runs:

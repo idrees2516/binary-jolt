@@ -92,3 +92,6 @@ scripts/ci-local.sh
 
 # The perf fixture generators' build artifacts stay outside the main workspace's target.
 scripts/perf/*/target/
+
+# The pq-sig guest build artifacts (ELFs, inputs generator) stay outside the workspace target.
+crates/binary-jolt-prover/benches/guests/target/
