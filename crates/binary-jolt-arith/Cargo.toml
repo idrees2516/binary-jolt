@@ -11,11 +11,14 @@ workspace = true
 [features]
 allocative = ["dep:allocative"]
 test-utils = []
+# Part 1D: Frobenius-collapsed one-hot collision check (Magnetar §4.4).
+frobenius = ["dep:binary-jolt-sumcheck"]
 
 [dependencies]
 allocative = { workspace = true, optional = true }
 binary-jolt-isa = { workspace = true, features = ["serialization"] }
 jolt-field = { workspace = true, features = ["binary"] }
+binary-jolt-sumcheck = { workspace = true, optional = true }
 jolt-riscv = { workspace = true }
 num-bigint = { workspace = true }
 thiserror.workspace = true

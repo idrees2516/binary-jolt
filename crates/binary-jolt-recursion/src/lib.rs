@@ -5,6 +5,8 @@
 extern crate self as binary_jolt_recursion;
 
 mod block_stream;
+#[cfg(feature = "ivc-scheduler")]
+pub mod ivc;
 pub mod ethblock_memory;
 pub mod guest;
 mod node;

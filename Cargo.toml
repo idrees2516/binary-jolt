@@ -3,6 +3,7 @@ resolver = "2"
 members = [
   "crates/binary-jolt-xbigint",
   "crates/binary-jolt-arith",
+  "crates/binary-jolt-sumcheck",
   "crates/binary-jolt-isa",
   "crates/binary-jolt-integer",
   "crates/binary-jolt-keccak-f",
@@ -228,6 +229,7 @@ tracer = { git = "https://github.com/a16z/jolt", branch = "extension-points", de
 jolt-claims = { git = "https://github.com/a16z/jolt", branch = "extension-points" }
 jolt-protocol-traits = { git = "https://github.com/a16z/jolt", branch = "extension-points" }
 jolt-field = { git = "https://github.com/a16z/jolt", branch = "extension-points", default-features = false }
+binary-jolt-sumcheck = { path = "crates/binary-jolt-sumcheck" }
 jolt-verifier = { git = "https://github.com/a16z/jolt", branch = "extension-points" }
 jolt-kernels = { git = "https://github.com/a16z/jolt", branch = "extension-points" }
 jolt-kernel-algorithms = { git = "https://github.com/a16z/jolt", branch = "extension-points", default-features = false }

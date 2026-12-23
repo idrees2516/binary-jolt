@@ -289,6 +289,7 @@ version = "0.1.0"
 dependencies = [
  "allocative 0.4.0",
  "binary-jolt-isa",
+ "binary-jolt-sumcheck",
  "jolt-field",
  "jolt-program",
  "jolt-riscv",
@@ -553,10 +554,13 @@ dependencies = [
  "binary-jolt-arith",
  "binary-jolt-keccak-f",
  "binary-jolt-kernels",
+ "binary-jolt-sumcheck",
  "binary-jolt-transcript",
  "binary-jolt-verifier",
  "jolt-field",
  "jolt-transcript",
+ "rand 0.8.7",
+ "rand_chacha",
  "rayon",
  "sha3",
  "thiserror",
@@ -675,6 +679,7 @@ dependencies = [
  "sha2 0.11.0",
  "sha3",
  "tempfile",
+ "thiserror",
  "tracer",
  "tracing",
 ]
@@ -708,6 +713,16 @@ dependencies = [
  "binary-jolt-sha256-gkr",
  "jolt-field",
  "sha2 0.11.0",
+ "thiserror",
+]
+
+[[package]]
+name = "binary-jolt-sumcheck"
+version = "0.1.0"
+dependencies = [
+ "jolt-field",
+ "rand 0.8.7",
+ "rand_chacha",
  "thiserror",
 ]
 

@@ -32,6 +32,8 @@ mod arch;
 pub mod backend;
 #[forbid(unsafe_code)]
 pub mod bridge;
+#[cfg(feature = "mosaic")]
+pub mod mosaic;
 #[forbid(unsafe_code)]
 pub mod commit;
 #[forbid(unsafe_code)]

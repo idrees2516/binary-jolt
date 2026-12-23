@@ -30,6 +30,8 @@ pub mod cycle;
 pub mod decode;
 pub mod device_trace;
 pub mod family;
+#[cfg(feature = "frobenius")]
+pub mod frobenius;
 pub mod integer;
 pub mod keccak;
 pub mod lanes;

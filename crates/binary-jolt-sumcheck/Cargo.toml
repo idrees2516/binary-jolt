@@ -1,0 +1,22 @@
+[package]
+name = "binary-jolt-sumcheck"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Unified sum-check runner: MSB and LSB layouts, round hooks, member batching"
+
+[lints]
+workspace = true
+
+[features]
+default = []
+# Gadget members used by the Phase-0 property suites (frobenius, mosaic lift).
+gadgets = []
+
+[dependencies]
+jolt-field = { workspace = true, features = ["binary"] }
+thiserror.workspace = true
+
+[dev-dependencies]
+rand.workspace = true
+rand_chacha.workspace = true

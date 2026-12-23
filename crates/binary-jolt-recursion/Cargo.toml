@@ -9,6 +9,9 @@ description = "In-process Binary Jolt continuation recursion"
 workspace = true
 
 [features]
+# Part 2A/2B/2C: the Bentley–Saxe interval-merging IVC scheduler with
+# host-only pending state and the Ivc-for-P vs streaming-NP scope wall.
+ivc-scheduler = []
 cuda-plan = ["dep:binary-jolt-cuda"]
 cuda = ["cuda-plan", "binary-jolt-cuda/cuda"]
 nvtx = ["binary-jolt-prover/nvtx"]
@@ -57,6 +60,7 @@ object.workspace = true
 postcard = { workspace = true, features = ["use-std"] }
 rayon.workspace = true
 serde.workspace = true
+thiserror.workspace = true
 serde_json = { workspace = true, features = ["std"] }
 sha2.workspace = true
 tempfile = "=3.27.0"
