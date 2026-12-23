@@ -7,7 +7,7 @@
 
 use binary_jolt_router::routing::{prove_inc, prove_routing, verify_inc, verify_routing};
 use binary_jolt_router::tensor::{IncTimeline, RoutingTable, ShiftKind};
-use binary_jolt_router::{Challenger, TestChallenger};
+use binary_jolt_router::TestChallenger;
 
 /// A tiny deterministic generator for test inputs.
 struct Rng(u64);

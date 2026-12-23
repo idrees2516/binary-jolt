@@ -4,8 +4,7 @@
 //! over word cubes of growing width — prove and verify, with the increment
 //! check of a store timeline at the widest memory. Every timing is the
 //! median of an adaptive run count (a warmup, then repetitions within a
-//! time budget, at least five), with the interquartile range, minimum and
-//! maximum beside it. `--json PATH` writes the same numbers
+//! time budget, at least five), with the interquartile range beside it. `--json PATH` writes the same numbers
 //! machine-readably; `--quick` shrinks the sweep.
 #![expect(clippy::print_stdout, reason = "an example reports its measurements")]
 #![expect(clippy::too_many_lines, reason = "a benchmark harness reads long")]
@@ -49,8 +48,6 @@ struct Stats {
     median: f64,
     p25: f64,
     p75: f64,
-    min: f64,
-    max: f64,
 }
 
 fn stats(mut samples: Vec<f64>) -> Stats {
@@ -64,8 +61,6 @@ fn stats(mut samples: Vec<f64>) -> Stats {
         median: samples[samples.len() / 2],
         p25: at(0.25),
         p75: at(0.75),
-        min: samples[0],
-        max: samples[samples.len() - 1],
     }
 }
 

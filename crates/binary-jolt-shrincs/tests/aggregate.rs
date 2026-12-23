@@ -267,8 +267,9 @@ fn tampering_rejected() {
     let mut set = SignedSet::new(0x5eed_7777, "another message");
     set.signature.chunks[0] = chain(&set.signature.chunks[0], 1);
     let mut challenger = TestChallenger::new();
+    let result = prove_aggregate(&mut challenger, &[set.item()]);
     assert!(matches!(
-        prove_aggregate(&mut challenger, &[set.item()]).unwrap_err(),
-        binary_jolt_shrincs::ProveError::Verification
+        result,
+        Err(binary_jolt_shrincs::ProveError::Verification)
     ));
 }

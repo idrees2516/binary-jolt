@@ -85,8 +85,6 @@ struct Stats {
     median: f64,
     p25: f64,
     p75: f64,
-    min: f64,
-    max: f64,
 }
 
 fn stats(mut samples: Vec<f64>) -> Stats {
@@ -100,8 +98,6 @@ fn stats(mut samples: Vec<f64>) -> Stats {
         median: samples[samples.len() / 2],
         p25: at(0.25),
         p75: at(0.75),
-        min: samples[0],
-        max: samples[samples.len() - 1],
     }
 }
 
