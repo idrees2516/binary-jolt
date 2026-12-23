@@ -11,6 +11,8 @@ members = [
   "crates/binary-jolt-sha256-gkr",
   "crates/binary-jolt-magnetar",
   "crates/binary-jolt-flock",
+  "crates/binary-jolt-router",
+  "crates/binary-jolt-shrincs",
   "crates/binary-jolt-lean-gen",
   "crates/binary-jolt-verifier",
   "crates/binary-jolt-planner",
@@ -233,6 +235,8 @@ binary-jolt-xbigint = { path = "./crates/binary-jolt-xbigint" }
 binary-jolt-sha256-gkr = { path = "./crates/binary-jolt-sha256-gkr" }
 binary-jolt-magnetar = { path = "./crates/binary-jolt-magnetar" }
 binary-jolt-flock = { path = "./crates/binary-jolt-flock" }
+binary-jolt-router = { path = "./crates/binary-jolt-router" }
+binary-jolt-shrincs = { path = "./crates/binary-jolt-shrincs" }
 binary-jolt-arith = { path = "./crates/binary-jolt-arith" }
 binary-jolt-integer = { path = "./crates/binary-jolt-integer" }
 binary-jolt-verifier = { path = "./crates/binary-jolt-verifier" }

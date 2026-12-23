@@ -297,4 +297,9 @@ prover's side. Two reference reductions of the fixed SHA-256 compression netlist
 batch's shape on a pinned circuit: `binary-jolt-sha256-gkr`'s layered GKR, and the flat
 paths — `binary-jolt-magnetar`'s Virtual Spartan (the outer zero-check over all rows and the
 single inner sum-check over the flat witness) and `binary-jolt-flock`'s zero-check kernels —
-whose measurements `docs/reports/` records against the layered GKR's.
+whose measurements `docs/reports/` records against the layered GKR's. `binary-jolt-router`
+holds the sparse routing tensors — the shift extension and the sub-word stores with their
+`Inc` marks — and the routing checks that serve the flat lanes, the signature-aggregation
+lane `binary-jolt-shrincs` first: the Winternitz one-time signatures over the one-compression
+SHA-256 whose chain links are the compression instances, aggregated — the verification work,
+not the bytes — through one compression proof and one routing proof.

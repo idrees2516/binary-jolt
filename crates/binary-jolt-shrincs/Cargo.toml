@@ -1,0 +1,35 @@
+[package]
+name = "binary-jolt-shrincs"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+authors = ["Jolt Contributors"]
+repository = "https://github.com/a16z/binary-jolt"
+homepage = "https://github.com/a16z/binary-jolt"
+publish = false
+description = "The SHRINCS/SHA-256 signature-aggregation benchmark: hash-based one-time signatures and their quasi-aggregation through the compression proofs"
+
+[features]
+default = []
+test-utils = []
+
+[dependencies]
+binary-jolt-sha256-gkr = { workspace = true }
+binary-jolt-magnetar = { workspace = true }
+binary-jolt-router = { workspace = true }
+jolt-field = { workspace = true, features = ["binary"] }
+thiserror = { workspace = true }
+sha2 = { workspace = true }
+
+[dev-dependencies]
+binary-jolt-shrincs = { path = ".", default-features = false, features = [
+  "test-utils",
+] }
+
+[lints]
+workspace = true
+
+[package.metadata.cargo-machete]
+# This self dev-dependency activates the test challenger for tests; no Rust import is needed.
+ignored = ["binary-jolt-shrincs"]
