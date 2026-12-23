@@ -226,7 +226,7 @@ fn weighted_message(w: &[F128], s: &[F128], round_zero: bool) -> [F128; 3] {
         for k in 0..half {
             let (w0, w1) = (w[2 * k], w[2 * k + 1]);
             let dw = w1 + w0;
-            let s0 = (s[2 * k] == one());
+            let s0 = s[2 * k] == one();
             let ds = (s[2 * k + 1] == one()) ^ (s[2 * k] == one());
             if s0 {
                 message[0] += w0;

@@ -208,10 +208,20 @@ pub fn routing_tables(
     log_instances: usize,
     links: &[Link],
 ) -> (Vec<bool>, Vec<bool>) {
-    let boundary_bits = boundary.bit_table(log_instances);
+    let _ = log_instances;
+    let stride = 256 * 32;
+    // The boundary's bit view: one row of 208 words per instance, the
+    // least significant bit of each word first.
+    let mut boundary_bits = vec![false; boundary.words.len() * stride];
+    for (j, row) in boundary.words.iter().enumerate() {
+        for (word, value) in row.iter().enumerate() {
+            for bit in 0..32 {
+                boundary_bits[j * stride + word * 32 + bit] = value >> bit & 1 == 1;
+            }
+        }
+    }
     let instances = links.len();
     let ends = links.iter().filter(|link| link.end.is_some()).count();
-    let stride = 256 * 32;
 
     // The source table: every link's output column, zero-padded.
     let sources = (instances * 256).next_power_of_two().max(2);
