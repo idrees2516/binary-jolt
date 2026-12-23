@@ -153,7 +153,7 @@ impl Jw {
     }
 
     fn key(&mut self, key: &str) {
-        if !self.out.ends_with('{') && !self.out.ends_with('[') {
+        if self.out.ends_with('}') || self.out.ends_with(']') {
             self.out.push(',');
         }
         self.out.push('"');
@@ -188,10 +188,16 @@ impl Jw {
     }
 
     fn obj(&mut self) {
+        if self.out.ends_with('}') || self.out.ends_with(']') {
+            self.out.push(',');
+        }
         self.out.push('{');
     }
 
     fn arr(&mut self) {
+        if self.out.ends_with('}') || self.out.ends_with(']') {
+            self.out.push(',');
+        }
         self.out.push('[');
     }
 
