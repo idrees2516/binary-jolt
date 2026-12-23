@@ -131,9 +131,9 @@ impl DualR1cs {
     /// under a zero block, the padding the witness generation treats like any
     /// honest call.
     #[must_use]
-    pub fn padding_row() -> [u32; BOUNDARY_WORDS] {
+    pub fn padding_row() -> Vec<u32> {
         let trace = compress(&IV, &[0; 16]);
-        let mut row = [0u32; BOUNDARY_WORDS];
+        let mut row = vec![0u32; BOUNDARY_WORDS];
         row[..8].copy_from_slice(&IV);
         row[24..88].copy_from_slice(&trace.a);
         row[88..152].copy_from_slice(&trace.e);
