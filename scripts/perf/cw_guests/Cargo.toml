@@ -1,0 +1,19 @@
+[package]
+name = "cw-guest-fixtures"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+commonware-cryptography = { path = "../../../../research/monorepo/cryptography", features = ["std"] }
+commonware-cryptography-slh-dsa = { path = "../../../../research/monorepo/cryptography/slh-dsa", features = ["std"] }
+commonware-utils = { path = "../../../../research/monorepo/utils" }
+commonware-math = { path = "../../../../research/monorepo/math" }
+pq-sig-guest = { path = "../../../crates/binary-jolt-prover/benches/guests/pq-sig/guest" }
+
+# The paths above resolve from this crate's directory: `research/monorepo` is a clone of
+# https://github.com/commonwarexyz/monorepo next to the repository, and `pq-sig-guest` is
+# the guest crate whose statements the fixtures exercise. Adjust the two paths if your
+# layout differs; see README.md.
+
+[workspace]

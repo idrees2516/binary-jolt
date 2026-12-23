@@ -1,16 +1,20 @@
 //! Honest witnesses: the boundary table of a batch of compressions.
 //!
-//! One instance contributes 208 words: the chaining value at words 0..8, the block at
-//! words 8..24, the advice `a_1..a_64`, `e_1..e_64`, `W_16..W_63` at words 24..200 and
-//! the outputs at words 200..208. The caller commits these words as the bit table
-//! `Q(instance, word, bit)` with least-significant bits first, zero-padded to 256 words
-//! so the table has `log_instances + 13` coordinates.
+//! One SHA-256 instance contributes 208 words: the chaining value at words 0..8,
+//! the block at words 8..24, the advice `a_1..a_64`, `e_1..e_64`, `W_16..W_63`
+//! at words 24..200 and the outputs at words 200..208. The rows are family
+//! shaped — the BLAKE2s crate fills the same [`Boundary`] with its 355-word
+//! rows through its own `generate_honest` — and the caller commits them as the
+//! bit table `Q(instance, word, bit)` with least-significant bits first, each
+//! row zero-padded to the netlist's padded word count so the table has a whole
+//! number of word coordinates: `log_instances + 13` for SHA-256, fourteen for
+//! BLAKE2s.
 
 use crate::error::ProveError;
 use crate::sha256::{compress, IV};
 use crate::{BOUNDARY_WORDS, F128};
 
-/// One compression call: a chaining value and a block.
+/// One SHA-256 compression call: a chaining value and a block.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompressInput {
     /// The input chaining value.
@@ -19,11 +23,11 @@ pub struct CompressInput {
     pub block: [u32; 16],
 }
 
-/// The boundary words of a batch, one row of 208 words per instance.
+/// The boundary words of a batch, one row per instance.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Boundary {
-    /// `words[instance]` is that instance's 208 words.
-    pub words: Vec<[u32; BOUNDARY_WORDS]>,
+    /// `words[instance]` is that instance's row, the family's word count long.
+    pub words: Vec<Vec<u32>>,
 }
 
 /// An honest boundary: every row is a compression's committed sequences.
@@ -34,13 +38,15 @@ pub struct HonestWitness {
 }
 
 impl Boundary {
-    /// The bit table `Q(instance, word, bit)` as field elements, each instance's
-    /// `BOUNDARY_BITS` bits with the least significant bit of each word first and the
-    /// word row zero-padded to 256 words.
+    /// The bit table `Q(instance, word, bit)` as field elements: each instance's
+    /// bits with the least significant bit of each word first, the row
+    /// zero-padded to `boundary_pad` words so the word coordinate stays a whole
+    /// number of variables. The caller authenticates the reduction's opening
+    /// against this table.
     #[must_use]
-    pub fn bit_table(&self, log_instances: usize) -> Vec<F128> {
+    pub fn bit_table(&self, log_instances: usize, boundary_pad: usize) -> Vec<F128> {
         let n = 1usize << log_instances;
-        let padded_bits = 256 * 32;
+        let padded_bits = boundary_pad * 32;
         let mut table = vec![F128::from_raw(0); n * padded_bits];
         for (i, row) in self.words.iter().enumerate() {
             for (word, value) in row.iter().enumerate() {
@@ -56,8 +62,8 @@ impl Boundary {
 
 /// Generate the honest boundary for a batch of `2^log_instances` compressions.
 ///
-/// Instances beyond the input list compress the initial chaining value under a zero
-/// block, the padding the protocol treats like any honest call.
+/// Instances beyond the input list compress the initial chaining value under a
+/// zero block, the padding the protocol treats like any honest call.
 ///
 /// # Errors
 /// Returns [`ProveError::InputLength`] when more inputs than instances are supplied.
@@ -77,13 +83,60 @@ pub fn generate_honest(
             block: [0; 16],
         });
         let trace = compress(&input.cv, &input.block);
-        let mut row = [0u32; BOUNDARY_WORDS];
+        let mut row = vec![0u32; BOUNDARY_WORDS];
         row[..8].copy_from_slice(&input.cv);
         row[8..24].copy_from_slice(&input.block);
         row[24..88].copy_from_slice(&trace.a);
         row[88..152].copy_from_slice(&trace.e);
         row[152..200].copy_from_slice(&trace.w[16..64]);
         row[200..208].copy_from_slice(&trace.out);
+        rows.push(row);
+    }
+    Ok(HonestWitness {
+        boundary: Boundary { words: rows },
+    })
+}
+
+/// Generate the honest carry-hint boundary for a batch of `2^log_instances`
+/// compressions, the depth-1 netlist's rows: the record's 208 words plus the
+/// 544 carry-hint words, 752 in all, zero-padded to the 1024-word table.
+///
+/// The padding instances are the same honest calls [`generate_honest`] uses.
+///
+/// # Errors
+/// Returns [`ProveError::InputLength`] when more inputs than instances are supplied.
+pub fn generate_honest_carry_hint(
+    log_instances: usize,
+    inputs: &[CompressInput],
+) -> Result<HonestWitness, ProveError> {
+    let n = 1usize << log_instances;
+    if inputs.len() > n {
+        return Err(ProveError::InputLength);
+    }
+    let mut rows = Vec::new();
+    rows.try_reserve_exact(n).map_err(|_| ProveError::Memory)?;
+    for i in 0..n {
+        let input = inputs.get(i).cloned().unwrap_or(CompressInput {
+            cv: IV,
+            block: [0; 16],
+        });
+        let hinted = crate::sha256::compress_with_hints(&input.cv, &input.block);
+        let trace = &hinted.trace;
+        let mut row = vec![0u32; crate::sha256::HINT_BOUNDARY_WORDS];
+        row[..8].copy_from_slice(&input.cv);
+        row[8..24].copy_from_slice(&input.block);
+        row[24..88].copy_from_slice(&trace.a);
+        row[88..152].copy_from_slice(&trace.e);
+        row[152..200].copy_from_slice(&trace.w[16..64]);
+        row[200..208].copy_from_slice(&trace.out);
+        for (t, hints) in hinted.round_hints.iter().enumerate() {
+            row[crate::sha256::HINTS + t * crate::sha256::ROUND_HINTS..][..7]
+                .copy_from_slice(hints);
+        }
+        for (k, hints) in hinted.schedule_hints.iter().enumerate() {
+            row[crate::sha256::HINTS + crate::sha256::ROUNDS_HINTS + k * 2..][..2]
+                .copy_from_slice(hints);
+        }
         rows.push(row);
     }
     Ok(HonestWitness {

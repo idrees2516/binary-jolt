@@ -46,7 +46,8 @@ memory-port reduction and one GKR batch per family.
 
 ### Non-Goals
 
-- SHA-512, BLAKE2s, BLAKE2b and BLAKE3 circuits (later, on the same template).
+- SHA-512, BLAKE2b and BLAKE3 circuits (later, on the same template; BLAKE2s
+  moved to its own spec, `specs/blake2s-port-calls.md`, on the shared template).
 - Zero-knowledge; proofs remain transparent.
 - CUDA kernels for the new families.
 
@@ -88,7 +89,10 @@ packing-bound round computation keeping the batch linear in calls. The book's
 - **Netlist**: `binary-jolt-sha256-gkr` defines the layered netlist of AND gates
   between GF(2)-affine maps and the fixed SHA-256 compression circuit; the general
   layered GKR there is the dependency the book names, and the SHA-256 family is its
-  first consumer.
+  first consumer. The reduction is family-generic — the table width follows the
+  netlist's `boundary_words` through `Netlist::boundary_pad`, so the same core
+  serves the BLAKE2s family's 512-word table (`specs/blake2s-port-calls.md`), the
+  generalization past this family's 256-word table the crate's README owed.
 - **Family**: two add-on bits and new family kinds for the SHA-2 gate; ADVICE code
   blocks and instruction encodings follow the Keccak family's registration path.
 - **Record**: follows the Keccak record with the committed sums in place of the

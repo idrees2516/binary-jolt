@@ -153,6 +153,22 @@ impl Netlist {
         self.layers.len()
     }
 
+    /// The boundary table's word width: the boundary words padded to a power
+    /// of two, so the table `Q(instance, word, bit)` has a power-of-two word
+    /// coordinate. SHA-256's 208 words pad to 256, BLAKE2s' 355 to 512.
+    #[must_use]
+    pub fn boundary_pad(&self) -> usize {
+        self.boundary_words.next_power_of_two()
+    }
+
+    /// The boundary table's word coordinates: the base-two logarithm of the
+    /// padded bit count `boundary_pad() * 32`, thirteen for SHA-256's 256
+    /// padded words, fourteen for BLAKE2s' 512.
+    #[must_use]
+    pub fn boundary_log(&self) -> usize {
+        (self.boundary_pad() * 32).ilog2() as usize
+    }
+
     /// Number of AND gates: gates whose two product inputs are both nonconstant.
     #[must_use]
     pub fn and_count(&self) -> usize {

@@ -13,9 +13,11 @@ extern crate alloc;
 use alloc::vec::Vec;
 
 mod block;
+pub mod cw;
 pub mod keccak;
 pub mod lean;
 mod path;
+pub mod quasi;
 pub mod slh;
 
 use keccak::{Input, keccak256_prefix};

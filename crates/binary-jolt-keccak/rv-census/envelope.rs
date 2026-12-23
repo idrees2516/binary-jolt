@@ -86,11 +86,13 @@ impl DeviceRef<'_> {
     }
 }
 
-pub struct Input {
+pub struct Input<'a> {
     pub k: usize,
     pub seed: u64,
     pub statement: PermutationStatement,
-    pub proof: Proof,
+    /// The proof, its nonce stream borrowed from the input tape itself: no
+    /// copy on the parse, the child-proof-as-raw-memory path.
+    pub proof: Proof<'a>,
     pub claims: Claims,
 }
 
@@ -144,8 +146,8 @@ impl<'a> Reader<'a> {
     }
 }
 
-impl Input {
-    pub fn parse(bytes: &[u8]) -> Result<Self, u64> {
+impl<'a> Input<'a> {
+    pub fn parse(bytes: &'a [u8]) -> Result<Self, u64> {
         if !(LENGTH_WORD_BYTES..=INPUT_LIMIT).contains(&bytes.len()) {
             return Err(10);
         }
@@ -177,7 +179,10 @@ impl Input {
         let messages = (0..messages)
             .map(|_| reader.field())
             .collect::<Result<Vec<_>, _>>()?;
-        let nonces = reader.take(nonces)?.to_vec();
+        // The nonces stay borrowed: the tape is the guest's read-only input
+        // aperture, and the copy a `to_vec` would make is exactly the
+        // deserialization copy the zero-copy guest path removes.
+        let nonces = reader.take(nonces)?;
         let claims = Claims {
             middle: Some(reader.opening(k + 12)?),
             inputs: reader.opening(k + 12)?,
@@ -192,7 +197,10 @@ impl Input {
             k,
             seed,
             statement,
-            proof: Proof { messages, nonces },
+            proof: Proof {
+                messages,
+                nonces: std::borrow::Cow::Borrowed(nonces),
+            },
             claims,
         })
     }

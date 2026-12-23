@@ -1,0 +1,32 @@
+[package]
+name = "binary-jolt-beep"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+authors = ["Jolt Contributors"]
+repository = "https://github.com/a16z/binary-jolt"
+homepage = "https://github.com/a16z/binary-jolt"
+publish = false
+description = "BEEP fold rounds for the ladder: m DEEP samples before every fold challenge"
+
+[features]
+default = []
+test-utils = ["binary-jolt-sha256-gkr/test-utils"]
+
+[dependencies]
+binary-jolt-sha256-gkr = { path = "../binary-jolt-sha256-gkr" }
+jolt-field = { workspace = true, features = ["binary"] }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+binary-jolt-beep = { path = ".", default-features = false, features = [
+  "test-utils",
+] }
+
+[lints]
+workspace = true
+
+[package.metadata.cargo-machete]
+# This self dev-dependency activates the test challenger for tests; no Rust import is needed.
+ignored = ["binary-jolt-beep"]

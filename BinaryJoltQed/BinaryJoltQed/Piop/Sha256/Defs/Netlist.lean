@@ -22,9 +22,9 @@ namespace BinaryJoltQed.Piop.Sha256
 Mirrors `netlist::Term`. -/
 inductive Term where
   /-- Bit `bit` of boundary word `word`. -/
-  | boundary (word bit : ℕ)
+  | boundary (word bit : Nat)
   /-- Wire slot `slot` of layer `layer`'s bus. -/
-  | wire (layer slot : ℕ)
+  | wire (layer slot : Nat)
   deriving Repr
 
 /-- An affine form over GF(2): the XOR of some terms plus a constant flip.
@@ -37,13 +37,13 @@ structure Form where
   deriving Repr
 
 /-- The value of a term under a boundary and wire assignment. -/
-def Term.eval (t : Term) (boundary : ℕ → Bool) (buses : ℕ → ℕ → Bool) : Bool :=
+def Term.eval (t : Term) (boundary : Nat → Bool) (buses : Nat → Nat → Bool) : Bool :=
   match t with
   | Term.boundary word bit => boundary (32 * word + bit)
   | Term.wire layer slot => buses layer slot
 
 /-- The value of a form: the XOR of its terms' values plus the constant flip. -/
-def Form.eval (f : Form) (boundary : ℕ → Bool) (buses : ℕ → ℕ → Bool) : Bool :=
+def Form.eval (f : Form) (boundary : Nat → Bool) (buses : Nat → Nat → Bool) : Bool :=
   f.flip.xor (f.terms.foldr (fun t acc => acc.xor (t.eval boundary buses)) false)
 
 /-- A gate `o = a · b ⊕ c`, with an optional wire output slot. Mirrors
@@ -56,15 +56,15 @@ structure Gate where
   /-- The additive term. -/
   c : Form
   /-- The wire slot this gate feeds, or none for a check gate. -/
-  out : Option ℕ
+  out : Option Nat
   deriving Repr
 
 /-- The gate's output under an assignment: `a · b ⊕ c`. -/
-def Gate.output (g : Gate) (boundary : ℕ → Bool) (buses : ℕ → ℕ → Bool) : Bool :=
+def Gate.output (g : Gate) (boundary : Nat → Bool) (buses : Nat → Nat → Bool) : Bool :=
   ((g.a.eval boundary buses && g.b.eval boundary buses)).xor (g.c.eval boundary buses)
 
 /-- A check gate holds under an assignment when its output is zero. -/
-def Gate.holds (g : Gate) (boundary : ℕ → Bool) (buses : ℕ → ℕ → Bool) : Prop :=
+def Gate.holds (g : Gate) (boundary : Nat → Bool) (buses : Nat → Nat → Bool) : Prop :=
   g.output boundary buses = false
 
 end BinaryJoltQed.Piop.Sha256

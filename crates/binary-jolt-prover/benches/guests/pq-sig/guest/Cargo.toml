@@ -33,3 +33,23 @@ path = "src/bin/slh-dsa-shake-128s.rs"
 [[bin]]
 name = "slh-dsa-sha2-128s"
 path = "src/bin/slh-dsa-sha2-128s.rs"
+
+[[bin]]
+name = "cw-ed25519"
+path = "src/bin/cw-ed25519.rs"
+
+[[bin]]
+name = "cw-simplex-cert"
+path = "src/bin/cw-simplex-cert.rs"
+
+[[bin]]
+name = "cw-slh-dsa"
+path = "src/bin/cw-slh-dsa.rs"
+
+[[bin]]
+name = "quasi-strip-70"
+path = "src/bin/quasi-strip-70.rs"
+
+[[bin]]
+name = "quasi-cohort-187"
+path = "src/bin/quasi-cohort-187.rs"

@@ -70,7 +70,7 @@ use binary_jolt_verifier::snapshot::SnapshotIdentity;
 pub use binary_jolt_verifier::stages::hosted::{HostSchedule, PrefixExit};
 #[cfg(not(target_os = "zkvm"))]
 pub use binary_jolt_verifier::stages::link::{
-    keccak::{Proof as KeccakNativeProof, RoutedClaims, Routing, SplitTargets},
+    keccak::{KeccakNativeProof, RoutedClaims, Routing, SplitTargets},
     keccak_port::{
         link::{EarlyLink, LinkGeometry},
         KeccakPortRecord, KeccakPortShape,

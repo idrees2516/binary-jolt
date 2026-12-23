@@ -6,18 +6,24 @@
 //! read as older values of the same two, the schedule words `W_16..W_63`, and the
 //! output words.
 //!
-//! The netlist checks every modular sum instead of computing it. A two-addend sum
+//! The netlist is built through the family-generic [`crate::builder`], the word
+//! forms and carry-checked sums BLAKE2s builds its circuit with too. Every modular
+//! sum is checked by carry relations instead of computed. A two-addend sum
 //! `s = x + y mod 2^32` is checked by the linear carry vector `c_i = s_i ⊕ x_i ⊕ y_i`
 //! with `c_0 = 0` and the per-bit relation `(s_i ⊕ y_i)(s_i ⊕ x_i) = c_i ⊕ c_{i+1}`,
-//! one AND per bit, and a `k`-addend sum reduces to two with `k − 2` carry-save adders
-//! `u = x ⊕ y ⊕ z`, `v = z ⊕ (x ⊕ z)(y ⊕ z)`, each one AND per bit. The trimmed form
-//! drops the ANDs for the top bit of every carry-save word (its doubled `2v` carries
-//! that bit into the dropped carry-out) and the top-bit product of every final check
-//! (it would constrain the dropped carry-out); the two carry-save gates per round
-//! whose shifted inputs leave bit zero constant fold away entirely. The resulting
-//! count, 24,552 ANDs, matches the design's own estimate exactly.
+//! one AND per bit, and a `k`-addend sum reduces to two with `k − 2` carry-save
+//! adders `u = x ⊕ y ⊕ z`, `v = z ⊕ (x ⊕ z)(y ⊕ z)`, each one AND per bit. The
+//! trimmed form drops the ANDs for the top bit of every carry-save word (its doubled
+//! `2v` carries that bit into the dropped carry-out) and the top-bit product of
+//! every final check (it would constrain the dropped carry-out); the two
+//! carry-save gates per round whose shifted inputs leave bit zero constant fold
+//! away entirely. The resulting count, **24,552 ANDs at depth 5**, matches the
+//! design's own estimate exactly.
 
-use crate::netlist::{Form, Gate, Layer, Netlist, Term};
+use crate::builder::{
+    constant_word, rotr_form, shift_word, shr_form, word_form, xor_words, Builder, WordForms,
+};
+use crate::netlist::Netlist;
 
 /// Round constants, FIPS 180-4.
 #[rustfmt::skip]
@@ -37,9 +43,6 @@ pub const K: [u32; 64] = [
 pub const IV: [u32; 8] = [
     0x6a09_e667, 0xbb67_ae85, 0x3c6e_f372, 0xa54f_f53a, 0x510e_527f, 0x9b05_688c, 0x1f83_d9ab, 0x5be0_cd19,
 ];
-
-/// Bits per word.
-pub const WORD: usize = 32;
 
 /// The committed and read words of one compression, 208 in all: 8 chaining words, 16
 /// block words, 176 advice words, 8 output words.
@@ -161,177 +164,24 @@ const fn big_sigma1(x: u32) -> u32 {
     x.rotate_right(6) ^ x.rotate_right(11) ^ x.rotate_right(25)
 }
 
-/// The word forms of one boundary word.
-type WordForms = [Form; WORD];
-
-fn word_form(word: usize) -> WordForms {
-    std::array::from_fn(|bit| Form::bit(word, bit))
-}
-
-fn constant_word(value: u32) -> WordForms {
-    std::array::from_fn(|bit| Form::constant((value >> bit) & 1 == 1))
-}
-
-fn xor_words(x: &WordForms, y: &WordForms) -> WordForms {
-    std::array::from_fn(|bit| x[bit].xor(&y[bit]))
-}
-
-fn xor3_words(x: &WordForms, y: &WordForms, z: &WordForms) -> WordForms {
-    xor_words(&xor_words(x, y), z)
-}
-
-/// `ROTR^n(x)`: result bit `b` is bit `(b + n) mod 32` of `x`.
-fn rotr_form(x: &WordForms, n: usize) -> WordForms {
-    std::array::from_fn(|bit| x[(bit + n) % WORD].clone())
-}
-
-/// `SHR^n(x)`: result bit `b` is bit `b + n` of `x`, zero above.
-fn shr_form(x: &WordForms, n: usize) -> WordForms {
-    std::array::from_fn(|bit| {
-        if bit + n < WORD {
-            x[bit + n].clone()
-        } else {
-            Form::constant(false)
-        }
-    })
-}
-
 fn big_sigma0_form(x: &WordForms) -> WordForms {
     let (r2, r13, r22) = (rotr_form(x, 2), rotr_form(x, 13), rotr_form(x, 22));
-    xor3_words(&r2, &r13, &r22)
+    xor_words(&xor_words(&r2, &r13), &r22)
 }
 
 fn big_sigma1_form(x: &WordForms) -> WordForms {
     let (r6, r11, r25) = (rotr_form(x, 6), rotr_form(x, 11), rotr_form(x, 25));
-    xor3_words(&r6, &r11, &r25)
+    xor_words(&xor_words(&r6, &r11), &r25)
 }
 
 fn sigma0_form(x: &WordForms) -> WordForms {
     let (r7, r18, s3) = (rotr_form(x, 7), rotr_form(x, 18), shr_form(x, 3));
-    xor3_words(&r7, &r18, &s3)
+    xor_words(&xor_words(&r7, &r18), &s3)
 }
 
 fn sigma1_form(x: &WordForms) -> WordForms {
     let (r17, r19, s10) = (rotr_form(x, 17), rotr_form(x, 19), shr_form(x, 10));
-    xor3_words(&r17, &r19, &s10)
-}
-
-/// `2v`: the carry word of a carry-save adder, shifted one bit left. The top bit of
-/// `v` leaves the word, so its AND is never built.
-fn shift_word(v: &WordForms) -> WordForms {
-    std::array::from_fn(|bit| {
-        if bit == 0 {
-            Form::constant(false)
-        } else {
-            v[bit - 1].clone()
-        }
-    })
-}
-
-/// A netlist under construction with one gate list per layer.
-struct Builder {
-    layers: Vec<Layer>,
-}
-
-impl Builder {
-    fn new(depth: usize) -> Self {
-        Self {
-            layers: (0..depth)
-                .map(|_| Layer {
-                    gates: Vec::new(),
-                    wires: 0,
-                })
-                .collect(),
-        }
-    }
-
-    /// The deepest wire layer the kept forms read, zero for boundary-only forms.
-    fn wire_depth(forms: &[&Form]) -> usize {
-        forms
-            .iter()
-            .flat_map(|form| form.terms.iter())
-            .filter_map(|term| match *term {
-                Term::Boundary { .. } => None,
-                Term::Wire { layer, .. } => Some(layer),
-            })
-            .max()
-            .unwrap_or(0)
-    }
-
-    /// Add the wire gate `o = a·b ⊕ c` for the bits in `keep`. Returns the output's
-    /// word forms, constant outside `keep`.
-    fn add_gate(
-        &mut self,
-        a: &WordForms,
-        b: &WordForms,
-        c: &WordForms,
-        keep: &[usize],
-    ) -> WordForms {
-        let forms: Vec<&Form> = keep
-            .iter()
-            .flat_map(|&bit| [&a[bit], &b[bit], &c[bit]])
-            .collect();
-        let layer = 1 + Self::wire_depth(&forms);
-        let mut out: WordForms = std::array::from_fn(|_| Form::constant(false));
-        for &bit in keep {
-            let slot = self.layers[layer - 1].wires;
-            self.layers[layer - 1].gates.push(Gate {
-                layer,
-                a: a[bit].clone(),
-                b: b[bit].clone(),
-                c: c[bit].clone(),
-                out: Some(slot),
-            });
-            self.layers[layer - 1].wires += 1;
-            out[bit] = Form {
-                terms: vec![Term::Wire { layer, slot }],
-                flip: false,
-            };
-        }
-        out
-    }
-
-    /// Add the check gates for `s = x + y mod 2^32`: one AND relation per bit but the
-    /// top one, whose product would constrain the dropped carry-out, and the linear
-    /// constraint `c_0 = 0`.
-    fn add_check(&mut self, s: &WordForms, x: &WordForms, y: &WordForms) {
-        for bit in 0..WORD - 1 {
-            let c_here = s[bit].xor(&x[bit]).xor(&y[bit]);
-            let c_next = s[bit + 1].xor(&x[bit + 1]).xor(&y[bit + 1]);
-            let a = s[bit].xor(&y[bit]);
-            let b = s[bit].xor(&x[bit]);
-            let c = c_here.xor(&c_next);
-            let layer = 1 + Self::wire_depth(&[&a, &b, &c]);
-            self.layers[layer - 1].gates.push(Gate {
-                layer,
-                a,
-                b,
-                c,
-                out: None,
-            });
-        }
-        let c0 = s[0].xor(&x[0]).xor(&y[0]);
-        let one = Form::constant(true);
-        let zero = Form::constant(false);
-        let layer = 1 + Self::wire_depth(&[&c0, &one, &zero]);
-        self.layers[layer - 1].gates.push(Gate {
-            layer,
-            a: c0,
-            b: one,
-            c: zero,
-            out: None,
-        });
-    }
-
-    /// One carry-save adder: `x + y + z = u + 2v` with the ANDs for the kept bits.
-    fn csa(&mut self, x: &WordForms, y: &WordForms, z: &WordForms) -> (WordForms, WordForms) {
-        let u = xor3_words(x, y, z);
-        let a = xor_words(x, z);
-        let b = xor_words(y, z);
-        let keep: Vec<usize> = (0..WORD - 1).collect();
-        let v = self.add_gate(&a, &b, z, &keep);
-        (u, v)
-    }
+    xor_words(&xor_words(&r17, &r19), &s10)
 }
 
 /// The boundary word forms of the sequences.
@@ -375,11 +225,11 @@ impl Sequences {
 /// The record's 176 advice words are `a_1..a_64` at words 24..88, `e_1..e_64` at
 /// words 88..152 and `W_16..W_63` at words 152..200; the chaining value and block
 /// occupy words 0..24 and the outputs words 200..208. The netlist checks all 64
-/// rounds side by side at depth 5 with 24,680 ANDs.
+/// rounds side by side at depth 5 with 24,552 ANDs, the design's own trimmed
+/// count.
 #[must_use]
 pub fn netlist() -> Netlist {
-    let depth = 5;
-    let mut builder = Builder::new(depth);
+    let mut builder = Builder::new();
     for s in 1..=64 {
         round_gates(&mut builder, s);
     }
@@ -387,15 +237,7 @@ pub fn netlist() -> Netlist {
         schedule_gates(&mut builder, k);
     }
     feedforward_gates(&mut builder);
-    // Wire gates before check gates, so a wire slot is its gate index and the
-    // sumcheck's gate space keeps wires contiguous.
-    for layer in &mut builder.layers {
-        layer.gates.sort_by_key(|gate| gate.out.is_none());
-    }
-    Netlist {
-        boundary_words: BOUNDARY_WORDS,
-        layers: builder.layers,
-    }
+    crate::builder::finish(BOUNDARY_WORDS, builder)
 }
 
 /// The gates of round `s`, one-based: `Ch`, `Maj`, the `T` reduction, and the two
@@ -413,19 +255,20 @@ fn round_gates(builder: &mut Builder, s: usize) {
     let a_prev3 = Sequences::a_form(round - 4);
     let k_word = constant_word(K[s - 1]);
     let w_now = Sequences::w_form(s - 1);
+    let bits: Vec<usize> = (0..crate::builder::WORD).collect();
 
     // Ch(e, f, g) = e·(f ⊕ g) ⊕ g, one AND per bit.
     let ch = {
         let a = e_now.clone();
         let b = xor_words(&e_prev, &e_prev2);
-        builder.add_gate(&a, &b, &e_prev2, &(0..WORD).collect::<Vec<_>>())
+        builder.add_gate(&a, &b, &e_prev2, &bits)
     };
 
     // Maj(a, b, c) = (a ⊕ c)(b ⊕ c) ⊕ c, one AND per bit.
     let maj = {
         let a = xor_words(&a_now, &a_prev2);
         let b = xor_words(&a_prev, &a_prev2);
-        builder.add_gate(&a, &b, &a_prev2, &(0..WORD).collect::<Vec<_>>())
+        builder.add_gate(&a, &b, &a_prev2, &bits)
     };
 
     // T = h + Σ1(e) + Ch(e, f, g) + K_{s-1} + W_{s-1}, with the registers entering
@@ -477,4 +320,207 @@ fn feedforward_gates(builder: &mut Builder) {
         let result = word_form(OUT + j);
         builder.add_check(&result, &cv_word, final_reg);
     }
+}
+
+/// Words one carry-hint compression commits and reads: the record's 208 plus
+/// 544 carry-hint words, 752 in all.
+pub const HINT_BOUNDARY_WORDS: usize = BOUNDARY_WORDS + HINT_WORDS;
+
+/// Carry-hint words one compression commits: the record's sums plus the depth-1
+/// hints, 544 words.
+pub const HINT_WORDS: usize = ROUNDS_HINTS + SCHEDULE_HINTS;
+
+/// Boundary word index of the first carry-hint word, after the outputs.
+pub const HINTS: usize = OUT + 8;
+
+/// Round hint words: seven per round, `t1` through `t4`, `Ch`, `Maj` and the
+/// `a`-chain partial sum.
+pub const ROUND_HINTS: usize = 7;
+
+/// Rounds whose hints are committed.
+pub const ROUNDS_HINTS: usize = 64 * ROUND_HINTS;
+
+/// Schedule hint words: two per schedule word, the two partial sums.
+pub const SCHEDULE_HINTS: usize = 48 * 2;
+
+/// The hinted sequences of one compression: the record's sequences plus the
+/// carry-hint words the depth-1 netlist commits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HintedTrace {
+    /// The record's honest sequences.
+    pub trace: Trace,
+    /// The round hints `[t1, t2, t3, t4, ch, maj, p1]` of rounds `1..=64`.
+    pub round_hints: [[u32; ROUND_HINTS]; 64],
+    /// The schedule hints `[q1, q2]` of schedule words `16..64`.
+    pub schedule_hints: [[u32; 2]; 48],
+}
+
+/// Compress one block under a chaining value, recording the record's sequences
+/// and the carry-hint words of the depth-1 netlist.
+///
+/// The hints split every multi-addend sum into two-addend checks: the round's
+/// `T` reduction becomes `t1 = h + Σ1(e)`, `t2 = t1 + Ch`, `t3 = t2 + K`,
+/// `t4 = t3 + W`, the two committed registers close with `e = a_{-3} + t4`
+/// and `a = p1 + Maj` under `p1 = t4 + Σ0(a)`, and every schedule word
+/// `W_k = σ1(W_{k-2}) + W_{k-7} + σ0(W_{k-15}) + W_{k-16}` becomes
+/// `q1 = σ1 + W_{k-7}`, `q2 = q1 + σ0`, `W_k = q2 + W_{k-16}`.
+#[must_use]
+pub fn compress_with_hints(cv: &[u32; 8], block: &[u32; 16]) -> HintedTrace {
+    let mut w = [0u32; 64];
+    w[..16].copy_from_slice(block);
+    let mut schedule_hints = [[0u32; 2]; 48];
+    for t in 16..64 {
+        let sigma1 = sigma1(w[t - 2]);
+        let q1 = sigma1.wrapping_add(w[t - 7]);
+        let q2 = q1.wrapping_add(sigma0(w[t - 15]));
+        w[t] = q2.wrapping_add(w[t - 16]);
+        schedule_hints[t - 16] = [q1, q2];
+    }
+    let (mut a, mut b, mut c, mut d) = (cv[0], cv[1], cv[2], cv[3]);
+    let (mut e, mut f, mut g, mut h) = (cv[4], cv[5], cv[6], cv[7]);
+    let mut a_seq = [0u32; 64];
+    let mut e_seq = [0u32; 64];
+    let mut round_hints = [[0u32; ROUND_HINTS]; 64];
+    for t in 0..64 {
+        let ch = (e & f) ^ (!e & g);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let t1 = h
+            .wrapping_add(big_sigma1(e))
+            .wrapping_add(ch)
+            .wrapping_add(K[t])
+            .wrapping_add(w[t]);
+        let t2 = big_sigma0(a).wrapping_add(maj);
+        // The T reduction's partial sums, in the order the netlist checks them.
+        let p1 = h.wrapping_add(big_sigma1(e));
+        let p2 = p1.wrapping_add(ch);
+        let p3 = p2.wrapping_add(K[t]);
+        let p4 = p3.wrapping_add(w[t]);
+        let p5 = t1.wrapping_add(big_sigma0(a));
+        round_hints[t] = [p1, p2, p3, p4, ch, maj, p5];
+        debug_assert_eq!(p4, t1, "the partial sums recombine to the round's T");
+        h = g;
+        g = f;
+        f = e;
+        e = d.wrapping_add(t1);
+        d = c;
+        c = b;
+        b = a;
+        a = t1.wrapping_add(t2);
+        a_seq[t] = a;
+        e_seq[t] = e;
+    }
+    let out = [
+        cv[0].wrapping_add(a_seq[63]),
+        cv[1].wrapping_add(a_seq[62]),
+        cv[2].wrapping_add(a_seq[61]),
+        cv[3].wrapping_add(a_seq[60]),
+        cv[4].wrapping_add(e_seq[63]),
+        cv[5].wrapping_add(e_seq[62]),
+        cv[6].wrapping_add(e_seq[61]),
+        cv[7].wrapping_add(e_seq[60]),
+    ];
+    let trace = Trace {
+        w,
+        a: a_seq,
+        e: e_seq,
+        out,
+    };
+    HintedTrace {
+        trace,
+        round_hints,
+        schedule_hints,
+    }
+}
+
+/// Build the fixed SHA-256 carry-hint netlist, the depth-1 variant.
+///
+/// The record's advice is unchanged — `a_1..a_64`, `e_1..e_64`, `W_16..W_63`
+/// at words 24..200 — and the boundary appends 544 carry-hint words after the
+/// outputs: seven per round and two per schedule word, in the order
+/// [`compress_with_hints`] records them. Every checked sum is then a
+/// two-addend check between boundary words, the `Ch` and `Maj` hint words
+/// carry their own AND checks, and no gate reads a wire: **the circuit has
+/// depth 1 with 22,696 ANDs**, the XOR and rotation relations riding the
+/// layer's linear gates — the lincheck — as before.
+#[must_use]
+pub fn netlist_carry_hint() -> Netlist {
+    let mut builder = Builder::new();
+    for s in 1..=64 {
+        round_hint_gates(&mut builder, s);
+    }
+    for k in 16..64 {
+        schedule_hint_gates(&mut builder, k);
+    }
+    feedforward_gates(&mut builder);
+    crate::builder::finish(HINT_BOUNDARY_WORDS, builder)
+}
+
+/// The hint word forms of round `s`, one-based: `t1`, `t2`, `t3`, `t4`, `Ch`,
+/// `Maj` and `p1`, seven words at `HINTS + (s - 1) * 7`.
+fn round_hint_words(s: usize) -> [WordForms; ROUND_HINTS] {
+    std::array::from_fn(|j| word_form(HINTS + (s - 1) * ROUND_HINTS + j))
+}
+
+/// The hint word forms of schedule word `k`: `q1` and `q2`, at
+/// `HINTS + 448 + (k - 16) * 2`.
+fn schedule_hint_words(k: usize) -> [WordForms; 2] {
+    std::array::from_fn(|j| word_form(HINTS + ROUNDS_HINTS + (k - 16) * 2 + j))
+}
+
+/// The carry-hint gates of round `s`, one-based: every partial sum is a
+/// boundary word checked by a two-addend relation, and the `Ch` and `Maj`
+/// hint words carry their own depth-1 AND checks.
+fn round_hint_gates(builder: &mut Builder, s: usize) {
+    let round = i32::try_from(s).unwrap_or(1);
+    let e_now = Sequences::e_form(round - 1);
+    let e_prev = Sequences::e_form(round - 2);
+    let e_prev2 = Sequences::e_form(round - 3);
+    let e_prev3 = Sequences::e_form(round - 4);
+    let a_now = Sequences::a_form(round - 1);
+    let a_prev = Sequences::a_form(round - 2);
+    let a_prev2 = Sequences::a_form(round - 3);
+    let a_prev3 = Sequences::a_form(round - 4);
+    let k_word = constant_word(K[s - 1]);
+    let w_now = Sequences::w_form(s - 1);
+    let [t1, t2, t3, t4, ch, maj, p1] = round_hint_words(s);
+
+    // Ch(e, f, g) = e·(f ⊕ g) ⊕ g: the hint word carries the AND check.
+    builder.add_and_check(&ch, &e_now, &xor_words(&e_prev, &e_prev2), &e_prev2);
+    // Maj(a, b, c) = (a ⊕ c)(b ⊕ c) ⊕ c: the same shape.
+    builder.add_and_check(
+        &maj,
+        &xor_words(&a_now, &a_prev2),
+        &xor_words(&a_prev, &a_prev2),
+        &a_prev2,
+    );
+
+    // The T reduction as four two-addend partial sums.
+    let sigma1 = big_sigma1_form(&e_now);
+    builder.add_check(&t1, &e_prev3, &sigma1);
+    builder.add_check(&t2, &t1, &ch);
+    builder.add_check(&t3, &t2, &k_word);
+    builder.add_check(&t4, &t3, &w_now);
+
+    // The register updates: e_s = a_{s-3} + t4 and a_s = p1 + Maj under
+    // p1 = t4 + Σ0(a).
+    let e_result = word_form(E + s - 1);
+    builder.add_check(&e_result, &a_prev3, &t4);
+    let sigma0 = big_sigma0_form(&a_now);
+    builder.add_check(&p1, &t4, &sigma0);
+    let a_result = word_form(A + s - 1);
+    builder.add_check(&a_result, &p1, &maj);
+}
+
+/// The carry-hint gates of schedule word `k`: two partial sums and the
+/// committed word's own two-addend check.
+fn schedule_hint_gates(builder: &mut Builder, k: usize) {
+    let sigma1 = sigma1_form(&Sequences::w_form(k - 2));
+    let w7 = Sequences::w_form(k - 7);
+    let sigma0 = sigma0_form(&Sequences::w_form(k - 15));
+    let w16 = Sequences::w_form(k - 16);
+    let [q1, q2] = schedule_hint_words(k);
+    builder.add_check(&q1, &sigma1, &w7);
+    builder.add_check(&q2, &q1, &sigma0);
+    let result = Sequences::w_form(k);
+    builder.add_check(&result, &q2, &w16);
 }

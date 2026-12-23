@@ -1,5 +1,9 @@
 //! Keccak: authenticate every native obligation through the shared cycle member.
 
+/// The Keccak GKR reduction proof in its owned form: the prover's nonce
+/// stream is always `Cow::Owned`, so the proof it emits needs no borrow.
+pub type KeccakNativeProof = Proof<'static>;
+
 pub mod framework;
 #[cfg(feature = "keccak-precompile")]
 pub mod hash;
@@ -76,10 +80,10 @@ impl SplitTargets {
 }
 
 #[derive(Clone, Debug)]
-pub struct Proof {
+pub struct Proof<'a> {
     pub output_lanes: Vec<[F128; 25]>,
     pub output_flags: Vec<[F128; 2]>,
-    pub reduction: ReductionProof,
+    pub reduction: ReductionProof<'a>,
     pub split: SplitTargets,
 }
 

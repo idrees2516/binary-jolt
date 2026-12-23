@@ -353,65 +353,106 @@ impl TLen {
     }
 }
 
+/// A streaming SHA-256 over byte parts, the generalized `H_msg` hasher: bytes absorb into a
+/// 64-byte big-endian block that compresses full, and `finish` pads Merkle-Damgård — the byte-level
+/// counterpart of [`TLen`]'s word-level stream, for message parts that stay unjoined.
+pub struct Sha256Stream {
+    state: [u32; 8],
+    block: [u32; 16],
+    /// The bytes of the current block, `0..64`.
+    at: usize,
+    bytes: u32,
+}
+
+impl Sha256Stream {
+    /// The hasher at the IV.
+    pub const fn new() -> Self {
+        Self {
+            state: SHA256_IV,
+            block: [0; 16],
+            at: 0,
+            bytes: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn absorb(&mut self, byte: u8) {
+        let word = self.at / 4;
+        self.block[word] = (self.block[word] << 8) | u32::from(byte);
+        self.at += 1;
+        if self.at == 64 {
+            compress(&mut self.state, self.block);
+            self.block = [0; 16];
+            self.at = 0;
+        }
+    }
+
+    /// Absorbs the bytes without joining them with the earlier ones.
+    pub fn push(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.absorb(byte);
+        }
+        self.bytes += bytes.len() as u32;
+    }
+
+    /// Absorbs the four bytes of `word`, big endian.
+    #[inline(always)]
+    pub fn push_word(&mut self, word: u32) {
+        self.push(&word.to_be_bytes());
+    }
+
+    /// Pads and finishes, returning the eight digest words.
+    pub fn finish(mut self) -> [u32; 8] {
+        self.absorb(0x80);
+        while self.at != 56 {
+            self.absorb(0);
+        }
+        self.block[14] = 0;
+        self.block[15] = self.bytes << 3;
+        compress(&mut self.state, self.block);
+        self.state
+    }
+}
+
+impl Default for Sha256Stream {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// `H_msg(R, PK.seed, PK.root, 0x00 || 0x00 || parts)` — the message digest of the 32-byte MGF1-SHA-256
+/// seed for a message that stays in parts: the stream `R || PK.seed || PK.root || 0x00 0x00 || M` hashed
+/// as `inner`, then the digest `R || PK.seed || inner || 0x00000000` — the MGF1 counter zero — whose
+/// first words are the digest `md`.
+fn h_msg_parts(r: &Value, seed: &Value, root: &Value, parts: &[&[u8]]) -> [u32; 8] {
+    let mut inner = Sha256Stream::new();
+    for &word in r.iter().chain(seed).chain(root) {
+        inner.push_word(word);
+    }
+    inner.push(&[0, 0]);
+    for &part in parts {
+        inner.push(part);
+    }
+    let inner = inner.finish();
+
+    let mut out = Sha256Stream::new();
+    for &word in r.iter().chain(seed) {
+        out.push_word(word);
+    }
+    for &word in inner.iter() {
+        out.push_word(word);
+    }
+    out.push(&[0, 0, 0, 0]);
+    out.finish()
+}
+
 /// `H_msg(R, PK.seed, PK.root, 0x00 || 0x00 || M)` for 32-byte `M`, returning the 8 big-endian words of MGF1-SHA-256.
 fn h_msg(r: &Value, seed: &Value, root: &Value, m: &[u32; 8]) -> [u32; 8] {
-    let mut inner = SHA256_IV;
-    compress(
-        &mut inner,
-        [
-            r[0],
-            r[1],
-            r[2],
-            r[3],
-            seed[0],
-            seed[1],
-            seed[2],
-            seed[3],
-            root[0],
-            root[1],
-            root[2],
-            root[3],
-            m[0] >> 16,
-            (m[0] << 16) | (m[1] >> 16),
-            (m[1] << 16) | (m[2] >> 16),
-            (m[2] << 16) | (m[3] >> 16),
-        ],
-    );
-    compress(
-        &mut inner,
-        [
-            (m[3] << 16) | (m[4] >> 16),
-            (m[4] << 16) | (m[5] >> 16),
-            (m[5] << 16) | (m[6] >> 16),
-            (m[6] << 16) | (m[7] >> 16),
-            (m[7] << 16) | 0x8000,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            82 * 8,
-        ],
-    );
-
-    let mut out = SHA256_IV;
-    compress(
-        &mut out,
-        [
-            r[0], r[1], r[2], r[3], seed[0], seed[1], seed[2], seed[3], inner[0], inner[1],
-            inner[2], inner[3], inner[4], inner[5], inner[6], inner[7],
-        ],
-    );
-    compress(
-        &mut out,
-        [0, 0x8000_0000, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 68 * 8],
-    );
-    out
+    let mut bytes = [0u8; 32];
+    for (chunk, &word) in bytes.chunks_exact_mut(4).zip(m) {
+        chunk.copy_from_slice(&word.to_be_bytes());
+    }
+    h_msg_parts(r, seed, root, &[&bytes])
 }
 
 #[inline(always)]
@@ -431,12 +472,18 @@ pub fn verify(input: &Input<'_>, pk: usize, msg: usize, sig: &[u64; SIGNATURE_WO
     if !(input.holds(pk, PK) && input.holds(msg, MESSAGE_LEN)) {
         return false;
     }
+    let m: &[u8] = &input.bytes()[msg..msg + MESSAGE_LEN];
+    verify_parts(input, pk, &[&m], sig)
+}
+
+/// Whether `sig` signs the message that the parts spell under `PK.seed | PK.root` at byte `pk`:
+/// `H_msg` hashes the parts unjoined, the commonware `union_unique` framing verified without copying.
+pub fn verify_parts(input: &Input<'_>, pk: usize, parts: &[&[u8]], sig: &[u64; SIGNATURE_WORDS]) -> bool {
+    if !input.holds(pk, PK) {
+        return false;
+    }
     let seed = lanes_to_be(input.lanes::<2>(pk));
     let root = lanes_to_be(input.lanes::<2>(pk + N));
-    let m_lanes = input.lanes::<4>(msg);
-    let m0 = lanes_to_be([m_lanes[0], m_lanes[1]]);
-    let m1 = lanes_to_be([m_lanes[2], m_lanes[3]]);
-    let m = [m0[0], m0[1], m0[2], m0[3], m1[0], m1[1], m1[2], m1[3]];
     let r = sig_value(sig, 0);
 
     let mut mid = SHA256_IV;
@@ -447,7 +494,7 @@ pub fn verify(input: &Input<'_>, pk: usize, msg: usize, sig: &[u64; SIGNATURE_WO
         ],
     );
 
-    let digest = h_msg(&r, &seed, &root, &m);
+    let digest = h_msg_parts(&r, &seed, &root, parts);
     let bytes = |from: usize, len: usize| {
         (from..from + len).fold(0u64, |v, b| v << 8 | u64::from(digest_byte(&digest, b)))
     };

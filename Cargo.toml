@@ -13,6 +13,14 @@ members = [
   "crates/binary-jolt-flock",
   "crates/binary-jolt-router",
   "crates/binary-jolt-shrincs",
+  "crates/binary-jolt-blake2s-gkr",
+  "crates/binary-jolt-beep",
+  "crates/binary-jolt-falcon-gkr",
+  "crates/binary-jolt-precompile-gkr",
+  "crates/binary-jolt-ripemd160-gkr",
+  "crates/binary-jolt-modexp-gkr",
+  "crates/binary-jolt-kzg-gkr",
+  "crates/binary-jolt-bls12381-gkr",
   "crates/binary-jolt-lean-gen",
   "crates/binary-jolt-verifier",
   "crates/binary-jolt-planner",
@@ -152,9 +160,11 @@ unused_results = "warn"
 [workspace.dependencies]
 # Cryptography and Math
 sha2 = "0.11"
+ripemd = "0.2.0"
 sha3 = "=0.12.0"
 keccak = "0.2.0"
 shake = { version = "=0.1.0", default-features = false }
+blake2 = "0.10.6"
 blake3 = { version = "1.8.5" }
 spongefish = { version = "=0.8.0", default-features = false }
 

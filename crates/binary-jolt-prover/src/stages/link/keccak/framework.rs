@@ -381,7 +381,7 @@ impl SharedKeccakDriver for DeferredKeccakDriver<'_, '_> {
 
 pub struct KeccakChain<'a> {
     partitions: Vec<PartitionHost<'a>>,
-    native: Option<(Proof, RoutedClaims)>,
+    native: Option<(Proof<'static>, RoutedClaims)>,
     ticks: Vec<u8>,
     events: &'a RamPortEvents,
     plan: Chains<'a>,
@@ -803,7 +803,7 @@ impl<'a> KeccakChain<'a> {
         Ok(())
     }
 
-    pub fn finish(self) -> Result<(KeccakPortProof, RoutedClaims), KeccakProverError> {
+    pub fn finish(self) -> Result<(KeccakPortProof<'static>, RoutedClaims), KeccakProverError> {
         let (native, mut claims) = self
             .native
             .ok_or_else(|| failure("Keccak GKR proof missing"))?;
