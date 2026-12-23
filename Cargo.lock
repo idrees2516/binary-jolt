@@ -393,6 +393,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "binary-jolt-frobenius"
+version = "0.1.0"
+dependencies = [
+ "binary-jolt-frobenius",
+ "binary-jolt-sha256-gkr",
+ "jolt-field",
+ "sha2 0.11.0",
+ "thiserror",
+]
+
+[[package]]
 name = "binary-jolt-integer"
 version = "0.1.0"
 dependencies = [
@@ -631,6 +642,17 @@ dependencies = [
  "tempfile",
  "tracer",
  "tracing",
+]
+
+[[package]]
+name = "binary-jolt-router"
+version = "0.1.0"
+dependencies = [
+ "binary-jolt-router",
+ "binary-jolt-sha256-gkr",
+ "jolt-field",
+ "sha2 0.11.0",
+ "thiserror",
 ]
 
 [[package]]

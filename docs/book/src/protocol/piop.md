@@ -296,5 +296,9 @@ router forms. `binary-jolt-verifier` checks each batch in a module under
 prover's side. Two reference reductions of the fixed SHA-256 compression netlist model this
 batch's shape on a pinned circuit: `binary-jolt-sha256-gkr`'s layered GKR, and the flat
 paths — `binary-jolt-magnetar`'s Virtual Spartan (the outer zero-check over all rows and the
-single inner sum-check over the flat witness) and `binary-jolt-flock`'s zero-check kernels —
-whose measurements `docs/reports/` records against the layered GKR's.
+single inner sum-check over the flat witness), `binary-jolt-flock`'s zero-check kernels, and
+`binary-jolt-router`'s routed reduction (the sparse routing tensor whose `R_st` and `R_sh`
+families route the wire bits away, so the committed table is the boundary bits alone) —
+whose measurements `docs/reports/` records against the layered GKR's, and
+`binary-jolt-frobenius`'s folded zero-check of the word level's packed residual through the
+exact Frobenius identities.
