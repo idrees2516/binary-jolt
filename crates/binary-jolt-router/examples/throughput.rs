@@ -208,6 +208,7 @@ fn main() {
     let _ = writeln!(report, "");
 
     let mut json = Jw::new();
+    json.obj();
     json.key("schema_version");
     json.uint(2);
     json.key("kind");
@@ -317,6 +318,7 @@ fn main() {
     json.uint(inc_stats.reps as u64);
     json.end_obj();
 
+    json.end_obj();
     println!("{report}");
     if let Some(path) = json_path {
         let _ = std::fs::write(path, json.finish());
