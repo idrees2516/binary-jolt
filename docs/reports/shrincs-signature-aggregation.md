@@ -36,14 +36,14 @@ point, the cost a real commitment would amortize to its query structure.
 
 | Signatures | Chain links | Instances | plain (s) | batch (s) | prove (s) | verify (s) | authenticate (s) | Proof elements |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 435 | 2^9 | 0.000025 | 0.000025 | 2.180 (IQR 0.011, 7) | 0.220 (IQR 0.0015, 25) | 0.478 | 280 |
-| 2 | 930 | 2^10 | 0.000055 | 0.000054 | 4.573 (IQR 0.040, 5) | 0.412 (IQR 0.0036, 25) | 0.922 | 293 |
+| 1 | 435 | 2^9 | 0.000026 | 0.000026 | 2.244 (IQR 0.008, 7) | 0.220 (IQR 0.0026, 25) | 0.480 | 280 |
+| 2 | 930 | 2^10 | 0.000055 | 0.000055 | 4.721 (IQR 0.034, 5) | 0.418 (IQR 0.0035, 25) | 0.921 | 293 |
 
 ## The trade, stated
 
 The plain baselines are what they are: one signature verifies in
 twenty-five microseconds — the host's SHA-256 is fast, and the batch pass
-is the same work in one loop. The aggregate lane costs two seconds of
+is the same work in one loop. The aggregate lane costs two and a quarter seconds of
 proving per signature and a fifth of a second of verification per
 signature-batch, plus the authentication. On this host's CPU, plain
 verification wins by four orders of magnitude, and the crossover this

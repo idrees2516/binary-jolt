@@ -30,12 +30,12 @@ twenty-four stores.
 
 | Target bits | prove (s) | Bits per prove-second | verify (s) |
 | ---: | ---: | ---: | ---: |
-| 512 | 0.000021 (IQR 0.0000001, 25) | 24,096,690 | 0.000006 (IQR 0.00000001, 25) |
-| 8,192 | 0.000406 (IQR 0.0000086, 25) | 20,178,834 | 0.000098 (IQR 0.0000001, 25) |
-| 131,072 | 0.008190 (IQR 0.000156, 25) | 16,008,791 | 0.001815 (IQR 0.0000365, 25) |
+| 512 | 0.000022 (IQR 0.0000000, 25) | 23,272,727 | 0.000006 (IQR 0.0000000, 25) |
+| 8,192 | 0.000425 (IQR 0.000019, 25) | 19,275,294 | 0.000102 (IQR 0.000001, 25) |
+| 131,072 | 0.008513 (IQR 0.000224, 25) | 15,397,601 | 0.001999 (IQR 0.000072, 25) |
 
-The routing check holds 16–24 million target bits per prove-second and
-72–88 million per verify-second across the sweep. Round zero is exact with
+The routing check holds 15–23 million target bits per prove-second and
+66–85 million per verify-second across the sweep. Round zero is exact with
 conditional adds only — the summand's non-`eq` factors are bits — so the
 prover's field multiplications sit entirely in the equality-table build and
 the deeper rounds' folding; the check is one to two orders of magnitude
@@ -46,10 +46,10 @@ router is the cheap plumbing between the witness and the folding.
 
 | Words | Stores | prove (s) |
 | ---: | ---: | ---: |
-| 64 | 24 | 0.000017 (IQR 0.00000004, 25) |
+| 64 | 24 | 0.000018 (IQR 0.0000000, 25) |
 
 The increment check of the `Inc` marks — one one-hot row per store — costs
-seventeen microseconds at this width: the timeline's residual is the XOR of
+eighteen microseconds at this width: the timeline's residual is the XOR of
 bit tables, so the whole check rides the conditional-add path of its round
 zero and the cheap folding beyond it.
 
