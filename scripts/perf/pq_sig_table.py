@@ -17,6 +17,8 @@ import random
 PROVE_S = {
     "lean-agg": [0.53064628, 0.547364803, 0.524553891, 0.508535647],
     "slh-dsa-shake-128s": [0.622985143, 0.583143663, 0.589216694, 0.571773564],
+    "quasi-strip-70": [6.262785599, 6.350682469, 6.200520005, 6.303050048],
+    "quasi-cohort-187": [8.085981231, 8.068874249, 8.02215324, 8.101447493],
     "cw-slh-dsa": [13.936010234, 13.993628626, 13.956987749, 13.913431989],
     "slh-dsa-sha2-128s": [14.059291709, 14.18818723, 14.161618456, 14.002907501],
     "cw-simplex-cert": [36.650886246, 36.440386025, 36.521142391, 36.392642212],
@@ -26,6 +28,8 @@ PROVE_S = {
 WITNESS_S = {
     "lean-agg": [0.009318066, 0.008801227, 0.008594997, 0.009067559],
     "slh-dsa-shake-128s": [0.013544067, 0.011920102, 0.011809494, 0.012076488],
+    "quasi-strip-70": [0.092575425, 0.094465295, 0.118290073, 0.098392784],
+    "quasi-cohort-187": [0.144257825, 0.142597235, 0.160590205, 0.139498254],
     "cw-slh-dsa": [0.625050038, 0.629919626, 0.617049452, 0.629522161],
     "slh-dsa-sha2-128s": [0.619718793, 0.616761243, 0.602287717, 0.608077258],
     "cw-simplex-cert": [1.324040657, 1.181503937, 1.161024363, 1.171762809],
@@ -35,6 +39,8 @@ WITNESS_S = {
 TRACE_S = {
     "lean-agg": [0.008058662, 0.007190855, 0.006897726, 0.00703298],
     "slh-dsa-shake-128s": [0.009484461, 0.009666441, 0.008557544, 0.009018117],
+    "quasi-strip-70": [0.086778757, 0.086406417, 0.089316474, 0.088977028],
+    "quasi-cohort-187": [0.137461612, 0.133064369, 0.116832474, 0.133274535],
     "cw-slh-dsa": [0.436021688, 0.434047248, 0.443059749, 0.442116116],
     "slh-dsa-sha2-128s": [0.457099006, 0.407164771, 0.419719448, 0.391745429],
     "cw-simplex-cert": [0.810256065, 0.818286338, 0.771146785, 0.814878039],
@@ -44,6 +50,8 @@ TRACE_S = {
 VERIFY_S = {
     "lean-agg": [0.004094619, 0.004122324, 0.004064555, 0.022948658],
     "slh-dsa-shake-128s": [0.004097317, 0.003976165, 0.020771561, 0.004040655],
+    "quasi-strip-70": [0.004746608, 0.004571408, 0.004781583, 0.004629021],
+    "quasi-cohort-187": [0.004659764, 0.004695864, 0.004621406, 0.004683854],
     "cw-slh-dsa": [0.00509775, 0.00505753, 0.015769079, 0.005116126],
     "slh-dsa-sha2-128s": [0.004977028, 0.005460077, 0.005048986, 0.005068884],
     "cw-simplex-cert": [0.007720323, 0.007672727, 0.007636815, 0.007634409],
@@ -53,6 +61,8 @@ VERIFY_S = {
 CONST = {
     "lean-agg": (62060, 1048, 329856, 16, 10864),
     "slh-dsa-shake-128s": (72138, 2025, 329872, 17, 7864),
+    "quasi-strip-70": (921093, 24011, 368712, 20, 3392),
+    "quasi-cohort-187": (1295465, 31949, 380672, 21, 6008),
     "cw-slh-dsa": (6895165, 1, 421104, 23, 7864),
     "slh-dsa-sha2-128s": (6991130, 1, 418352, 23, 7864),
     "cw-simplex-cert": (9932753, 2, 494816, 24, 330),
@@ -62,14 +72,16 @@ CONST = {
 LABEL = {
     "lean-agg": "leanEthereum XMSS + SPHINCS aggregation (hash-based, Keccak-native)",
     "slh-dsa-shake-128s": "RustCrypto SLH-DSA-SHAKE-128s, FIPS 205 (hash-based, Keccak-native)",
+    "quasi-strip-70": "QUASI striped qAttest, 70 parties f 23, 2 bytes a party (aggregate hash-based, Keccak-native)",
+    "quasi-cohort-187": "QUASI cohort qAttest, 187 parties f 62, 1 byte a party (aggregate hash-based, Keccak-native)",
     "cw-slh-dsa": "commonware SLH-DSA-SHA2-128s batch (hash-based, software SHA-256)",
     "slh-dsa-sha2-128s": "RustCrypto SLH-DSA-SHA2-128s, FIPS 205 (hash-based, software SHA-256)",
     "cw-simplex-cert": "commonware simplex certificate (hash-based, software SHA-256)",
     "cw-ed25519": "commonware ed25519 ZIP-215 (elliptic-curve baseline)",
 }
 BASELINE = "cw-ed25519"
-ORDER = ["lean-agg", "slh-dsa-shake-128s", "cw-slh-dsa", "slh-dsa-sha2-128s",
-         "cw-simplex-cert", "cw-ed25519"]
+ORDER = ["lean-agg", "slh-dsa-shake-128s", "quasi-strip-70", "quasi-cohort-187",
+         "cw-slh-dsa", "slh-dsa-sha2-128s", "cw-simplex-cert", "cw-ed25519"]
 
 
 def mean(xs):
