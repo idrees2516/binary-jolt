@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Created | 2026-12-22 |
-| Scope | the eight post-quantum signature guests in `benches/guests/pq-sig` — the six single-signature statements plus the two QUASI aggregate-signature statements — the commonware integration (`cw-*`), the pretzel-style proving benchmark, and the temporary BLS12-381 wrapper (`binary-jolt-bls12381-gkr`) that the hash-based lane replaces |
+| Scope | the eleven post-quantum signature guests in `benches/guests/pq-sig` — the six single-signature statements plus the five QUASI aggregate-signature statements (the two Section 4 constructions, the multi-cohort profiles beyond 187 parties and Construction 3) — the commonware integration (`cw-*`), the pretzel-style proving benchmark, the qAttest folding path through BEEP, and the temporary BLS12-381 wrapper (`binary-jolt-bls12381-gkr`) that the hash-based lane replaces |
 
 ## 1. The route
 
@@ -41,6 +41,9 @@ mask 19, 2 threads, 4 GiB RAM, the `ci` profile: opt-level 3, no LTO):
 | `slh-dsa-shake-128s` | RustCrypto SLH-DSA-SHAKE-128s, FIPS 205 (hash-based, Keccak-native) |
 | `quasi-strip-70` | QUASI striped qAttest: 70 parties, f 23, 2 bytes a party (aggregate hash-based, Keccak-native) |
 | `quasi-cohort-187` | QUASI cohort qAttest: 187 parties, f 62, 1 byte a party (aggregate hash-based, Keccak-native) |
+| `quasi-ternary-243` | QUASI Construction 3 qAttest: 243 parties, f 80, ternary-tree assignment, two parity bytes, 12 bytes a party (aggregate hash-based, Keccak-native) |
+| `quasi-cohorts-374` | QUASI multi-cohort qAttest: 374 parties, f 124, quorum 249, two cohorts (aggregate hash-based, Keccak-native) |
+| `quasi-cohorts-561` | QUASI multi-cohort qAttest: 561 parties, f 186, quorum 373, three cohorts (aggregate hash-based, Keccak-native) |
 | `cw-slh-dsa` | commonware SLH-DSA-SHA2-128s batch (hash-based, software SHA-256) |
 | `slh-dsa-sha2-128s` | RustCrypto SLH-DSA-SHA2-128s, FIPS 205 (hash-based, software SHA-256) |
 | `cw-simplex-cert` | commonware simplex certificate (hash-based, software SHA-256) |
@@ -68,6 +71,8 @@ times, and a percentile-bootstrap ratio against the ed25519 baseline:
 | `slh-dsa-shake-128s` | 72,138 | 2,025 | 17 | 7,864 | 0.59 ± 0.04 | 0.013x [0.013, 0.014] | 329,872 |
 | `quasi-strip-70` | 921,093 | 24,011 | 20 | 3,392 | 6.28 ± 0.10 | 0.139x [0.138, 0.140] | 368,712 |
 | `quasi-cohort-187` | 1,295,465 | 31,949 | 21 | 6,008 | 8.07 ± 0.05 | 0.179x [0.178, 0.179] | 380,672 |
+| `quasi-cohorts-374` | 2,495,288 | 63,642 | 22 | 11,960 | 15.79 ± 0.17 | 0.349x [0.347, 0.351] | 402,160 |
+| `quasi-cohorts-561` | 3,695,170 | 95,336 | 22 | 17,912 | 24.55 ± 0.32 | 0.543x [0.540, 0.548] | 413,480 |
 | `cw-slh-dsa` | 6,895,165 | 1 | 23 | 7,864 | 13.95 ± 0.05 | 0.309x [0.308, 0.309] | 421,104 |
 | `slh-dsa-sha2-128s` | 6,991,130 | 1 | 23 | 7,864 | 14.10 ± 0.14 | 0.312x [0.310, 0.314] | 418,352 |
 | `cw-simplex-cert` | 9,932,753 | 2 | 24 | 330 | 36.50 ± 0.18 | 0.808x [0.805, 0.810] | 494,816 |
@@ -81,6 +86,8 @@ Phases, same runs:
 | `slh-dsa-shake-128s` | 0.009 ± 0.001 | 0.012 ± 0.001 | 8.2 ± 13.3 ms |
 | `quasi-strip-70` | 0.088 ± 0.002 | 0.101 ± 0.019 | 4.7 ± 0.2 ms |
 | `quasi-cohort-187` | 0.130 ± 0.014 | 0.147 ± 0.015 | 4.7 ± 0.1 ms |
+| `quasi-cohorts-374` | 0.241 ± 0.017 | 0.403 ± 0.030 | 5.8 ± 0.9 ms |
+| `quasi-cohorts-561` | 0.351 ± 0.021 | 0.534 ± 0.049 | 5.9 ± 0.3 ms |
 | `cw-slh-dsa` | 0.439 ± 0.007 | 0.625 ± 0.010 | 7.8 ± 8.5 ms |
 | `slh-dsa-sha2-128s` | 0.419 ± 0.044 | 0.612 ± 0.013 | 5.1 ± 0.3 ms |
 | `cw-simplex-cert` | 0.804 ± 0.035 | 1.210 ± 0.122 | 7.7 ± 0.1 ms |
@@ -136,6 +143,44 @@ lemma — tested adversarially at every worst-case corrupt coalition — is
 what turns 2f + 1 qShares into a statement-sized proof of the whole
 committee's attestation.
 
+**Beyond 187 parties: the quorum is the codeword.** The paper's cohort
+partitioning keeps the 187-byte codeword and the one-byte qShare while the
+party count grows past the single codeword's bound: 374 parties (f 124,
+quorum 249, two cohorts) prove in 15.79 s at 2.50M cycles and 561 parties
+(f 186, quorum 373, three cohorts) in 24.55 s at 3.70M — 63,642 and 95,336
+Keccak-port calls, the paper's cost model exactly (quorum × 255 chain steps
+plus the digest), both at log T 22, proofs of 402 KB and 413 KB. The
+economics improve with `n`: at 561 parties the whole committee's attestation
+is one 413 KB proof — 737 B a party — and the verifier's 5.9 ms check covers
+561 parties at ~10.5 µs a party. Construction 3 completes the paper's set:
+short codewords on a ternary-tree assignment, two parity bytes, `d = 12` at
+243 parties.
+
+**Against Pretzel (the lattice lane).** Pretzel (ePrint 2026/2970;
+Module-LWE/Module-SIS, ML-DSA-shaped, 52–59 % smaller signatures than
+ML-DSA) is the strongest per-signature lattice lane, and the comparison to
+make is per attested party. Its verification runs at 0.74×/0.58×/0.50×
+ML-DSA's time across the three categories (the `a16z/pretzel`
+mldsa-comparison bench, AWS-LC ML-DSA on an M2 Pro); Dovetail (ePrint
+2026/3543) anchors ML-DSA-44 verification at ~37 µs — 27,000 verifications
+a second on an M5 Max — so a Pretzel-(3,3) verify is ~27 µs. A QUASI
+attestation beats that per party on the verification side: one proof
+verifies in 5.9 ms and covers a 561-party quorum — ~10.5 µs a party, about
+2.6× under a Pretzel signature's own native verify — and the check is a
+SNARK verification (the 127.133-bit level of a committed proof) rather than
+a lattice assumption re-check, so the whole committee's attestation stays
+one constant-time check whatever `n` grows to through the cohort
+partitioning. The prover pays for it: 24.55 s an attestation, 44 ms a
+party amortized — the produce/verify asymmetry Dovetail frames at 22–33× on
+ML-DSA batches, here ~4,200× on attestation time (one prover, one
+verifier). Sizes: 48 B a qShare against 1,361 B a Pretzel-(3,3) signature,
+one 413 KB proof an attestation, 737 B a party amortized. Both lanes are
+post-quantum — hash-based against lattice — and the aggregate one needs no
+trusted setup and no interactive preprocessing: the qShare is one
+hash-chain walk, and the coverage lemma — Lean-proved for the multi-cohort
+construction (`BinaryJoltQed/PqSig/Quasi/Cohorts.lean`) and adversarially
+tested for every profile — is what turns 2f + 1 qShares into one proof.
+
 ## 5. The optimization route (the "competitive with today's Ethereum" clause)
 
 - **Keccak-native commonware.** commonware's `slh-dsa` today is the SHA-2
@@ -154,12 +199,16 @@ committee's attestation.
   byte (`quasi-cohort-187`) or two (`quasi-strip-70`) each: the qAttest
   proof carries the whole quorum's attestation, so the committee's
   signing cost per party is ~510 Keccak chain steps and the proof's cost
-  is the ~6–8 s above, whatever `n` grows to through the paper's cohort
-  partitioning (the multi-cohort assignment beyond 187 parties is the
-  natural next statement; its codeword and qShare shape stay fixed). The
-  paper's Construction 3 — short codewords on a ternary-tree assignment,
-  two parity bytes and `d = 12` at 243 parties — trades larger qShares for
-  cheaper encoding and is the remaining unimplemented construction.
+  is the ~6–8 s above. Both follow-ups of the paper's roadmap are landed:
+  the cohort partitioning beyond 187 parties (`quasi-cohorts-374` and
+  `quasi-cohorts-561`, the codeword and qShare shapes fixed at the
+  187-byte codeword and one byte a party) and Construction 3
+  (`quasi-ternary-243`, short codewords on a ternary-tree assignment, two
+  parity bytes and `d = 12` at 243 parties, the leanQOTS WOTS arm at
+  `d ≥ 3`). The qAttests now also wire into the BEEP folding path
+  (`binary-jolt-beep`'s `attest` module): the attestation's claims fold
+  through the BEEP ladder over GF(2^128) with the qAttest digest binding
+  the transcript.
 - **Proof size through folding.** The ~330 KB floor is a single-shot WHIR
   commitment; the continuation machinery (the `advice_fixture` row's
   certified profiles, and BEEP's fold-round soundness over `GF(2^128)` for
@@ -187,6 +236,9 @@ guest-artifacts/pq-sig-inputs slh-dsa-sha2-128s 1    .../fixtures/slh-dsa-sha2-1
 guest-artifacts/pq-sig-inputs 1 1                   .../fixtures/lean-agg
 guest-artifacts/pq-sig-inputs quasi-strip-70         .../fixtures/quasi-strip-70
 guest-artifacts/pq-sig-inputs quasi-cohort-187       .../fixtures/quasi-cohort-187
+guest-artifacts/pq-sig-inputs quasi-ternary-243      .../fixtures/quasi-ternary-243
+guest-artifacts/pq-sig-inputs quasi-cohorts-374      .../fixtures/quasi-cohorts-374
+guest-artifacts/pq-sig-inputs quasi-cohorts-561      .../fixtures/quasi-cohorts-561
 
 # one record per run
 cargo run --profile ci -q -p binary-jolt-prover --features test-utils \
