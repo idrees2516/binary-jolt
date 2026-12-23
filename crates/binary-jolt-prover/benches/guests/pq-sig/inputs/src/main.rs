@@ -18,6 +18,8 @@ use lean_xmss::{
 };
 use pq_sig_guest::keccak::{Input, padded_words};
 use pq_sig_guest::quasi::{self, COHORT_187, Profile, STRIPED_70};
+use pq_sig_guest::quasi::cohorts::{self as multi, Cohorts};
+use pq_sig_guest::quasi::ternary::{self as ternary_mod, Ternary};
 use pq_sig_guest::slh::MESSAGE_LEN;
 use pq_sig_guest::{END, aggregate_inputs};
 use rand::{Rng, SeedableRng, rngs::StdRng};
@@ -77,8 +79,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         [scheme, out] if scheme == "quasi-cohort-187" => {
             quasi(&COHORT_187, out.into())
         }
+        [scheme, out] if scheme == "quasi-ternary-243" => {
+            quasi_ternary(&ternary_mod::TERNARY_243, out.into())
+        }
+        [scheme, out] if scheme == "quasi-cohorts-374" => quasi_cohorts(&multi::COHORTS_374, out.into()),
+        [scheme, out] if scheme == "quasi-cohorts-561" => quasi_cohorts(&multi::COHORTS_561, out.into()),
         [xmss, sphincs, out] => lean_agg(xmss.parse()?, sphincs.parse()?, out.into()),
-        _ => Err("usage: pq-sig-inputs (XMSS SPHINCS | slh-dsa-shake-128s COUNT | slh-dsa-sha2-128s COUNT | quasi-strip-70 | quasi-cohort-187) OUT_DIR".into()),
+        _ => Err("usage: pq-sig-inputs (XMSS SPHINCS | slh-dsa-shake-128s COUNT | slh-dsa-sha2-128s COUNT | quasi-strip-70 | quasi-cohort-187 | quasi-ternary-243 | quasi-cohorts-374 | quasi-cohorts-561) OUT_DIR".into()),
     }
 }
 
@@ -178,6 +185,56 @@ fn quasi(profile: &Profile, out: PathBuf) -> Result<(), Box<dyn Error>> {
     let (input, advice) = quasi::attest_inputs(profile, &statement, &keys, &quorum);
     let expected = keccak256::hash(&input[..input.len() - 8]);
     let verdict = pq_sig_guest::quasi::attest(&view(&input), &view(&advice), profile);
+    write(&out, &input, &advice, expected, verdict)
+}
+
+/// One Construction 3 qAttest for the profile: a deterministic statement, one leanQOTS signer per
+/// party (seed `Trunc_20(Keccak-256("QUASI-party" ‖ party))`, `d` chains), and the first `2f + 1`
+/// parties as the quorum. The guest's verifier must agree with the host on the digest.
+fn quasi_ternary(profile: &Ternary, out: PathBuf) -> Result<(), Box<dyn Error>> {
+    use pq_sig_guest::quasi::qots::Signer;
+
+    let mut statement = vec![0x7A; profile.m];
+    statement[..8].copy_from_slice(&0x51AD_51AD_u64.to_le_bytes());
+    let keys: Vec<_> = (0..profile.n())
+        .map(|party| {
+            let mut message = b"QUASI-party".to_vec();
+            message.extend_from_slice(&(party as u64).to_le_bytes());
+            let digest = keccak256::hash(&message);
+            Signer::new(&digest[..20], profile.d())
+        })
+        .collect();
+    let quorum: Vec<usize> = (0..profile.quorum()).collect();
+    let (input, advice) = ternary_mod::attest_inputs(profile, &statement, &keys, &quorum);
+    let expected = keccak256::hash(&input[..input.len() - 8]);
+    let verdict = ternary_mod::attest_ternary_243(&view(&input), &view(&advice));
+    write(&out, &input, &advice, expected, verdict)
+}
+
+/// One multi-cohort qAttest for the profile: a deterministic statement, one leanQOTS signer per
+/// party (seed `Trunc_20(Keccak-256("QUASI-party" ‖ party))`, `d = 1`), and the first `2f + 1`
+/// parties as the quorum. The guest's verifier must agree with the host on the digest.
+fn quasi_cohorts(profile: &Cohorts, out: PathBuf) -> Result<(), Box<dyn Error>> {
+    use pq_sig_guest::quasi::qots::Signer;
+
+    let mut statement = vec![0x7A; profile.m];
+    statement[..8].copy_from_slice(&0x51AD_51AD_u64.to_le_bytes());
+    let keys: Vec<_> = (0..profile.n)
+        .map(|party| {
+            let mut message = b"QUASI-party".to_vec();
+            message.extend_from_slice(&(party as u64).to_le_bytes());
+            let digest = keccak256::hash(&message);
+            Signer::new(&digest[..20], 1)
+        })
+        .collect();
+    let quorum: Vec<usize> = (0..profile.quorum()).collect();
+    let (input, advice) = multi::attest_inputs(profile, &statement, &keys, &quorum);
+    let expected = keccak256::hash(&input[..input.len() - 8]);
+    let verdict = if profile.n == 374 {
+        multi::attest_cohorts_374(&view(&input), &view(&advice))
+    } else {
+        multi::attest_cohorts_561(&view(&input), &view(&advice))
+    };
     write(&out, &input, &advice, expected, verdict)
 }
 

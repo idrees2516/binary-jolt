@@ -25,10 +25,19 @@
 //! |---|---|---|---|---|
 //! | [`STRIPED_70`] | 70 (23) | two stripes, 24 and 8 bytes, to length 70 | 2 | 47 |
 //! | [`COHORT_187`] | 187 (62) | one 32-byte stripe to length 187 | 1 | 125 |
+//!
+//! Beyond the single codeword's 187-party bound, the paper's cohort partitioning (its Section 4.2) keeps
+//! the codeword and qShare shapes fixed while the party count grows — [`cohorts::COHORTS_374`] (two
+//! cohorts, `f = 124`, quorum 249) and [`cohorts::COHORTS_561`] (three cohorts, `f = 186`, quorum 373) —
+//! and its Section 6, Construction 3, trades larger qShares for a small codeword on a ternary-tree
+//! assignment — [`ternary::TERNARY_243`]: 243 parties, two parity bytes, `m̂ = 34`, `d = 12`, `f = 80`,
+//! quorum 161.
 
+pub mod cohorts;
 pub mod gf256;
 pub mod qots;
 pub mod rs;
+pub mod ternary;
 
 pub use gf256::Field;
 use qots::{Value, cut};

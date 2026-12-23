@@ -70,6 +70,7 @@
 #![deny(missing_docs)]
 #![warn(clippy::match_same_arms, clippy::unnecessary_wraps)]
 
+pub mod attest;
 pub mod budget;
 pub mod evader;
 pub mod round;
@@ -77,6 +78,7 @@ pub mod round;
 pub use binary_jolt_sha256_gkr::{ProveError, ShapeError, VerifierError, F128, MAX_LOG_INSTANCES};
 pub use budget::{deep_error_bits, level_list_bound, LadderBudget, LevelParams};
 pub use evader::{eq_table, eq_tensor};
+pub use attest::{fold_qattest, qattest_table, verify_qattest, QAttestFold, QATTEST_DOMAIN};
 pub use round::{
     folded_answer, round_value, BeepLevel, BeepProof, Challenger, FinalWord, RoundRecord,
 };

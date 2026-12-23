@@ -14,3 +14,6 @@ BinaryJoltQed.Piop.Bls12381.fp6_mul_sound
 BinaryJoltQed.Piop.Bls12381.miller_loop_sound
 BinaryJoltQed.Piop.Falcon.falcon_norm_sound
 BinaryJoltQed.Piop.Falcon.falcon_ntt_sound
+BinaryJoltQed.PqSig.Ternary.assignedCount_bounds
+BinaryJoltQed.PqSig.Ternary.cohort_union_bound_lemma8
+BinaryJoltQed.PqSig.Ternary.theorem9_holes_bound

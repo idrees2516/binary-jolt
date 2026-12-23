@@ -3,10 +3,12 @@
 //! `H` maps 20-byte values to 20-byte values, `H(x) = Trunc_20(Keccak-256("QUASI-H1" ‖ x))`, one Keccak
 //! permutation per step, the value width matching the lean schemes' ([`crate::lean::Value`]). For `d = 1` a
 //! byte's value `v` is signed with two complementary chains of 255: the key is `sk_1, sk_2`, the public key
-//! `H^255(sk_1), H^255(sk_2)`, the signature `H^v(sk_1), H^{255−v}(sk_2)`. For `d = 2` the two bytes'
-//! chains stay 255 and a third chain, of 510, carries the checksum `510 − v_1 − v_2`. Verification advances
-//! each signature value to its public key: `(255 − v_1) + (255 − v_2) + (v_1 + v_2) = 510` permutation calls
-//! for `d = 2`, 255 for `d = 1`. A forgery needs a step backward along a chain, or a new preimage.
+//! `H^255(sk_1), H^255(sk_2)`, the signature `H^v(sk_1), H^{255−v}(sk_2)`. For `d ≥ 2` the paper keeps the
+//! value chains at 255 and authenticates the WOTS checksum on one longer chain: `H^{d·255 − v_1 − … − v_d}`
+//! of a secret whose public key sits at `H^{d·255}`, so verification advances each signature value to its
+//! public key in `(255 − v_1) + … + (255 − v_d) + (v_1 + … + v_d) = d · 255` permutation calls for any
+//! signed values — 510 for `d = 2`, 3,060 for `d = 12`, the Construction 3 share width. A forgery needs a
+//! step backward along a chain, or a new preimage.
 
 use core::mem::MaybeUninit;
 
@@ -22,25 +24,29 @@ pub const N: usize = 20;
 pub const CHAIN: u32 = 255;
 /// The length of the `d = 2` checksum chain: `2 · 255`, the pair's total.
 pub const CHECKSUM: u32 = 510;
+/// The maximum per-party byte count the instantiation supports: Construction 3's `d` at 243 parties.
+pub const MAX_D: usize = 12;
 
 /// The domain lane of `H`, `"QUASI-H1"`: it separates QOTS chains from every other use of Keccak-256.
 const DOMAIN: u64 = u64::from_le_bytes(*b"QUASI-H1");
 
-/// The chain length of secret `j`: value chains 255, the checksum chain (index 2) 510.
+/// The chain length of secret `j` of a `d`-symbol key: value chains 255, the checksum chain (index `d`)
+/// `d · 255`, the WOTS checksum's range.
 #[inline(always)]
-pub fn chain_len(index: usize) -> u32 {
-    if index == 2 {
-        CHECKSUM
+pub fn chain_len(index: usize, d: usize) -> u32 {
+    debug_assert!(d >= 1 && d <= MAX_D && index <= d);
+    if index == d {
+        CHAIN * d as u32
     } else {
         CHAIN
     }
 }
 
-/// The count of chains a `d`-symbol key holds: the complementary pair for one symbol, the two value
-/// chains and the checksum for two — `d + 1` either way.
+/// The count of chains a `d`-symbol key holds: the complementary pair for one symbol, the `d` value
+/// chains and the checksum chain otherwise — `d + 1` either way.
 #[inline(always)]
 pub fn chain_count(d: usize) -> usize {
-    debug_assert!(d <= 2);
+    debug_assert!(d >= 1 && d <= MAX_D);
     d + 1
 }
 
@@ -65,14 +71,14 @@ pub fn walk(mut x: Value, steps: u32) -> Value {
     x
 }
 
-/// Whether `tau` is a QOTS signature of `values` (the `d` assigned bytes, `d ∈ {1, 2}`) under `pk`. The
-/// verification walk is exactly `CHAIN` (one symbol) or `CHECKSUM` (two) permutations, whatever the values:
-/// for one symbol the chains are complementary — the signature is `H^v(sk_1), H^{255−v}(sk_2)`, so the
-/// first walks `255 − v` steps and the second `v`; for two symbols both value chains walk `255 − v_j`
-/// and the checksum chain `v_1 + v_2`. Host and guest call the same function.
+/// Whether `tau` is a QOTS signature of `values` (the `d` assigned bytes, `d ∈ {1, …, MAX_D}`) under `pk`. The
+/// verification walk is exactly `CHAIN` (one symbol) or `d · CHAIN` (two or more) permutations, whatever
+/// the values: for one symbol the chains are complementary — the signature is `H^v(sk_1), H^{255−v}(sk_2)`,
+/// so the first walks `255 − v` steps and the second `v`; for `d ≥ 2` each value chain walks `255 − v_j` and
+/// the checksum chain their sum. Host and guest call the same function.
 pub fn verify(pk: &[Value], values: &[u8], tau: &[Value]) -> bool {
     let d = values.len();
-    if d == 0 || d > 2 || pk.len() != chain_count(d) || tau.len() != chain_count(d) {
+    if d == 0 || d > MAX_D || pk.len() != chain_count(d) || tau.len() != chain_count(d) {
         return false;
     }
     if d == 1 {
@@ -85,8 +91,8 @@ pub fn verify(pk: &[Value], values: &[u8], tau: &[Value]) -> bool {
             return false;
         }
     }
-    let steps = u32::from(values[0]) + u32::from(values[1]);
-    same(&walk(tau[2], steps), &pk[2])
+    let steps: u32 = values.iter().map(|&v| u32::from(v)).sum();
+    same(&walk(tau[d], steps), &pk[d])
 }
 
 /// A signer's seeds and endpoints: `sk` holds `chain_count(d)` values, `pk` their chain ends.
@@ -118,18 +124,18 @@ impl Signer {
             let mut tail = [0u8; 8];
             tail[..4].copy_from_slice(&secret[16..20]);
             value[2] = u64::from_le_bytes(tail);
-            pk.push(walk(value, chain_len(j)));
+            pk.push(walk(value, chain_len(j, d)));
             sk.push(value);
         }
         Self { sk, pk }
     }
 
     /// The signature on `values` (the `d` assigned bytes): for one symbol the complementary pair
-    /// `H^v(sk_1), H^{255−v}(sk_2)`; for two symbols the forward value chains `H^{v_j}(sk_j)` and the
-    /// checksum chain `H^{510 − v_1 − v_2}(sk_chk)`.
+    /// `H^v(sk_1), H^{255−v}(sk_2)`; for two or more the forward value chains `H^{v_j}(sk_j)` and the
+    /// checksum chain `H^{d·255 − v_1 − … − v_d}(sk_chk)`.
     pub fn share(&self, values: &[u8]) -> Vec<Value> {
         let d = values.len();
-        debug_assert!(d <= 2 && self.sk.len() == chain_count(d));
+        debug_assert!(d >= 1 && d <= MAX_D && self.sk.len() == chain_count(d));
         if d == 1 {
             let v = u32::from(values[0]);
             let mut tau = Vec::with_capacity(2);
@@ -141,8 +147,8 @@ impl Signer {
         for (j, &v) in values.iter().enumerate() {
             tau.push(walk(self.sk[j], u32::from(v)));
         }
-        let steps = CHECKSUM - u32::from(values[0]) - u32::from(values[1]);
-        tau.push(walk(self.sk[2], steps));
+        let steps = CHAIN * d as u32 - values.iter().map(|&v| u32::from(v)).sum::<u32>();
+        tau.push(walk(self.sk[chain_count(d) - 1], steps));
         tau
     }
 }
@@ -176,6 +182,30 @@ mod tests {
             value(&digest[..20].try_into().unwrap())
         };
         assert_eq!(hash(&x), expected);
+    }
+
+    #[test]
+    fn twelve_symbol_signatures_verify_and_do_not_transfer() {
+        // d = 12, the Construction 3 share width: the value chains and the WOTS checksum of
+        // `12 · 255 = 3,060` total, whatever the values.
+        let signer = Signer::new(b"seed of the ternary key", 12);
+        let values: Vec<u8> = (0..12).map(|j| (j * 37 + 5) as u8).collect();
+        let tau = signer.share(&values);
+        assert_eq!(tau.len(), 13);
+        assert!(verify(&signer.pk, &values, &tau));
+        // Any word with a different byte in a value chain or a different checksum sum fails.
+        for j in 0..12 {
+            let mut other = values.clone();
+            other[j] ^= 0x5A;
+            assert!(!verify(&signer.pk, &other, &tau), "byte {j} changed");
+        }
+        let mut shifted = values.clone();
+        shifted.swap(0, 11);
+        assert!(!verify(&signer.pk, &shifted, &tau), "the sum moved");
+        // The verification walk is constant: `Σ(255 − v_j) + Σ v_j = 12 · 255`.
+        let value_steps: u32 = values.iter().map(|&v| CHAIN - u32::from(v)).sum();
+        let checksum_steps: u32 = values.iter().map(|&v| u32::from(v)).sum();
+        assert_eq!(value_steps + checksum_steps, CHAIN * 12);
     }
 
     #[test]
