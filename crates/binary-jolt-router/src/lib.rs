@@ -16,7 +16,7 @@
 //! multilinear opening of the source table, the caller's to authenticate.
 //! The `Inc` marks advance one one-hot row at a time; the timeline's
 //! increment check is one more degree-2 zero-check of the residual
-/// `marks' ⊕ marks ⊕ hit_row`.
+//! `marks' ⊕ marks ⊕ hit_row`.
 //!
 //! The routing checks' round-zero paths are exact without field
 //! multiplications — the summands' non-`eq` factors are bits, so their
