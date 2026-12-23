@@ -293,4 +293,8 @@ the mirror identity.
 router forms. `binary-jolt-verifier` checks each batch in a module under
 `binary_jolt_verifier::stages` and evaluates the public tables under
 `binary_jolt_verifier::public`. `binary-jolt-kernels` and `binary-jolt-prover` implement the
-prover's side.
+prover's side. Two reference reductions of the fixed SHA-256 compression netlist model this
+batch's shape on a pinned circuit: `binary-jolt-sha256-gkr`'s layered GKR, and the flat
+paths — `binary-jolt-magnetar`'s Virtual Spartan (the outer zero-check over all rows and the
+single inner sum-check over the flat witness) and `binary-jolt-flock`'s zero-check kernels —
+whose measurements `docs/reports/` records against the layered GKR's.

@@ -26,3 +26,5 @@ Every specification directly under `specs/` uses a closed status vocabulary:
 | Spec | Status | Scope | Supersession |
 |---|---|---|---|
 | [SHA-256 family on the Keccak port-call ABI](sha-256-port-calls.md) | `proposed` | The SHA-256 precompile families: family kinds, instruction encodings, the record with the committed sums in place of Keccak's checkpoint state, the GKR batch and the transcript order | |
+| [Magnetar's dual SIMD R1CS and Virtual Spartan on the fixed netlists](magnetar-virtual-spartan.md) | `proposed` | The dual SIMD R1CS over the shared bit-value witness, the lockstep outer sum-checks sharing the instance challenges, the single inner sum-check over the flat witness table, and the crate that models them | |
+| [Flock zero-check kernels on the SHA-256 throughput targets](flock-zerocheck.md) | `proposed` | The zero-check kernel over vanishing residual tables, the five per-layer checks on the flat table, and the final batching sum-check that leaves one opening | |
