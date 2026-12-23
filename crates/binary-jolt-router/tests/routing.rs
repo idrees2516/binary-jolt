@@ -181,7 +181,7 @@ fn message_schedule_round_trip() {
         }
         bits_words(&routed_sum)[0]
     };
-    for t in 16..48 {
+    for t in 16..64 {
         let scheduled = route_fn(w[t - 2], &sigma1_routing)
             ^ route_fn(w[t - 15], &sigma0_routing)
             ^ w[t - 16];

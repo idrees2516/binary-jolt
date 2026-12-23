@@ -140,10 +140,8 @@ pub fn chain_routing(links: &[Link]) -> RoutingTable {
         let target_base = j * 512;
         match link.head {
             Some(head) => {
-                for (b, byte) in head.iter().enumerate() {
-                    for bit in 0..8 {
-                        routing.set_constant(target_base + b * 8 + bit, byte >> bit & 1 == 1);
-                    }
+                for (p, bit) in chunk_boundary_bits(&head).iter().enumerate() {
+                    routing.set_constant(target_base + p, *bit);
                 }
             }
             None => {
@@ -172,15 +170,26 @@ pub fn chain_routing(links: &[Link]) -> RoutingTable {
     let mut end_slot = instances * 512;
     for link in links {
         if let Some(end) = link.end {
-            for (b, byte) in end.iter().enumerate() {
-                for bit in 0..8 {
-                    routing.set_constant(end_slot + b * 8 + bit, byte >> bit & 1 == 1);
-                }
+            for (p, bit) in chunk_boundary_bits(&end).iter().enumerate() {
+                routing.set_constant(end_slot + p, *bit);
             }
             end_slot += 256;
         }
     }
     routing
+}
+
+/// A chunk's boundary bit order: the block's first eight words — each
+/// the chunk's four bytes big-endian, the word's bits least significant
+/// first — as the flat boundary table lays them.
+fn chunk_boundary_bits(chunk: &[u8; CHUNK_BYTES]) -> Vec<bool> {
+    chunk
+        .chunks(4)
+        .flat_map(|bytes| {
+            let word = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            (0..32).map(move |bit| word >> bit & 1 == 1)
+        })
+        .collect()
 }
 
 /// The fixed pad tail of every link's block: bytes 32..64 of the padded
