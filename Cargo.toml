@@ -10,6 +10,8 @@ members = [
   "crates/binary-jolt-keccak/rv-census/layout",
   "crates/binary-jolt-sha256-gkr",
   "crates/binary-jolt-magnetar",
+  "crates/binary-jolt-twist",
+  "crates/binary-jolt-guan",
   "crates/binary-jolt-flock",
   "crates/binary-jolt-router",
   "crates/binary-jolt-shrincs",
@@ -244,6 +246,8 @@ jolt-riscv = { git = "https://github.com/a16z/jolt", branch = "extension-points"
 binary-jolt-xbigint = { path = "./crates/binary-jolt-xbigint" }
 binary-jolt-sha256-gkr = { path = "./crates/binary-jolt-sha256-gkr" }
 binary-jolt-magnetar = { path = "./crates/binary-jolt-magnetar" }
+binary-jolt-twist = { path = "./crates/binary-jolt-twist" }
+binary-jolt-guan = { path = "./crates/binary-jolt-guan" }
 binary-jolt-flock = { path = "./crates/binary-jolt-flock" }
 binary-jolt-router = { path = "./crates/binary-jolt-router" }
 binary-jolt-shrincs = { path = "./crates/binary-jolt-shrincs" }

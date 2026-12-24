@@ -1,0 +1,21 @@
+[package]
+name = "binary-jolt-guan"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+authors = ["Jolt Contributors"]
+repository = "https://github.com/a16z/binary-jolt"
+homepage = "https://github.com/a16z/binary-jolt"
+publish = false
+description = "The Guan IVC compiler's interval-merging scheduler, host-only pending material and witness guards"
+
+[features]
+default = []
+
+[dependencies]
+thiserror = { workspace = true }
+blake3 = { workspace = true }
+
+[lints]
+workspace = true

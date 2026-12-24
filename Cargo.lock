@@ -429,6 +429,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "binary-jolt-guan"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "thiserror",
+]
+
+[[package]]
 name = "binary-jolt-integer"
 version = "0.1.0"
 dependencies = [
@@ -823,6 +831,15 @@ dependencies = [
  "spongefish",
  "syn 3.0.10",
  "tracing",
+]
+
+[[package]]
+name = "binary-jolt-twist"
+version = "0.1.0"
+dependencies = [
+ "binary-jolt-twist",
+ "jolt-field",
+ "thiserror",
 ]
 
 [[package]]
