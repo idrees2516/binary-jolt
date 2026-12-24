@@ -123,11 +123,13 @@ jobs:
         run: >-
           cargo clippy --locked --all-targets
           -p binary-jolt-arith -p binary-jolt-bench-prod -p binary-jolt-keccak -p binary-jolt-keccak-gkr
-          -p binary-jolt-kernels -p binary-jolt-pcs -p binary-jolt-planner -p binary-jolt-prover
-          -p binary-jolt-trace -p binary-jolt-transcript -p binary-jolt-verifier
+          -p binary-jolt-flock -p binary-jolt-kernels -p binary-jolt-pcs -p binary-jolt-planner
+          -p binary-jolt-prover -p binary-jolt-trace -p binary-jolt-transcript -p binary-jolt-verifier
+          -p binary-jolt-sha256-gkr
           --features binary-jolt-prover/allocative,binary-jolt-prover/test-utils
           --features binary-jolt-keccak-gkr/test-utils,binary-jolt-arith/test-utils,binary-jolt-bench-prod/test-utils
           --features binary-jolt-keccak/prover,binary-jolt-kernels/test-utils
+          --features binary-jolt-flock/test-utils,binary-jolt-flock/stream-sumcheck
           --features binary-jolt-pcs/arch,binary-jolt-pcs/test-utils,binary-jolt-planner/test-utils
           --features binary-jolt-trace/test-utils,binary-jolt-transcript/test-codecs,binary-jolt-verifier/test-utils
       - name: Lint Binary Jolt verifier without prover features

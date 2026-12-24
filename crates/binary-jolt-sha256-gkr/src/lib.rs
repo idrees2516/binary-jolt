@@ -57,6 +57,7 @@
 
 pub mod builder;
 mod error;
+pub mod merkle;
 pub mod netlist;
 pub mod packed;
 pub mod rmfe;
@@ -66,6 +67,7 @@ pub mod witness;
 
 pub use error::{ProveError, ShapeError, VerifierError};
 pub use jolt_field::F128;
+pub use merkle::{MerkleStep, MERKLE_BOUNDARY_WORDS};
 #[cfg(feature = "test-utils")]
 pub use sumcheck::test_challenger::TestChallenger;
 pub use sumcheck::{
@@ -74,7 +76,8 @@ pub use sumcheck::{
     Timings,
 };
 pub use witness::{
-    generate_honest, generate_honest_carry_hint, Boundary, CompressInput, HonestWitness,
+    generate_honest, generate_honest_carry_hint, generate_honest_merkle, Boundary, CompressInput,
+    HonestWitness,
 };
 
 /// Words one compression commits and reads: 8 chaining words, 16 block words, 176 advice

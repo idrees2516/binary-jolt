@@ -143,3 +143,47 @@ pub fn generate_honest_carry_hint(
         boundary: Boundary { words: rows },
     })
 }
+
+/// Generate the honest Merkle-step boundary for a batch of `2^log_instances`
+/// steps, the family's 384-word rows: the two children, the mid digest, both
+/// compressions' advice and the parent.
+///
+/// The padding instances are the step of two zero child digests, the padding
+/// the protocol treats like any honest step.
+///
+/// # Errors
+/// Returns [`ProveError::InputLength`] when more steps than instances are
+/// supplied.
+pub fn generate_honest_merkle(
+    log_instances: usize,
+    steps: &[crate::merkle::MerkleStep],
+) -> Result<HonestWitness, ProveError> {
+    let n = 1usize << log_instances;
+    if steps.len() > n {
+        return Err(ProveError::InputLength);
+    }
+    let mut rows = Vec::new();
+    rows.try_reserve_exact(n).map_err(|_| ProveError::Memory)?;
+    for i in 0..n {
+        let step = steps.get(i).cloned().unwrap_or(crate::merkle::MerkleStep {
+            left: [0; 8],
+            right: [0; 8],
+        });
+        let [first, second] = crate::merkle::merkle_step_trace(&step);
+        let mut row = vec![0u32; crate::merkle::MERKLE_BOUNDARY_WORDS];
+        row[crate::merkle::LEFT..crate::merkle::LEFT + 8].copy_from_slice(&step.left);
+        row[crate::merkle::RIGHT..crate::merkle::RIGHT + 8].copy_from_slice(&step.right);
+        row[crate::merkle::MID..crate::merkle::MID + 8].copy_from_slice(&first.out);
+        row[24..88].copy_from_slice(&first.a);
+        row[88..152].copy_from_slice(&first.e);
+        row[152..200].copy_from_slice(&first.w[16..64]);
+        row[200..264].copy_from_slice(&second.a);
+        row[264..328].copy_from_slice(&second.e);
+        row[328..376].copy_from_slice(&second.w[16..64]);
+        row[crate::merkle::PARENT..crate::merkle::PARENT + 8].copy_from_slice(&second.out);
+        rows.push(row);
+    }
+    Ok(HonestWitness {
+        boundary: Boundary { words: rows },
+    })
+}
