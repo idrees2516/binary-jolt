@@ -295,7 +295,7 @@ dependencies = [
  "num-bigint",
  "proptest",
  "rand 0.8.7",
- "rand_chacha",
+ "rand_chacha 0.10.1",
  "serde_json",
  "thiserror",
  "tracer",
@@ -395,7 +395,7 @@ dependencies = [
  "keccak",
  "libc",
  "proptest",
- "rand_chacha",
+ "rand_chacha 0.10.1",
  "rayon",
  "serde_json",
  "sha2 0.11.0",
@@ -442,7 +442,7 @@ dependencies = [
  "num-traits",
  "proptest",
  "rand 0.8.7",
- "rand_chacha",
+ "rand_chacha 0.10.1",
  "rand_core 0.6.4",
  "rayon",
  "thiserror",
@@ -511,7 +511,7 @@ dependencies = [
  "jolt-sumcheck",
  "jolt-transcript",
  "jolt-utils",
- "rand_chacha",
+ "rand_chacha 0.10.1",
  "rayon",
  "thiserror",
  "tracing",
@@ -543,7 +543,7 @@ dependencies = [
  "jolt-riscv",
  "jolt-verifier",
  "rand 0.8.7",
- "rand_chacha",
+ "rand_chacha 0.10.1",
 ]
 
 [[package]]
@@ -2746,7 +2746,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "22f6172bdec972074665ed81ed53b71da00bfc44b65a753cfde883ec4c702a1a"
 dependencies = [
  "libc",
- "rand_chacha",
+ "rand_chacha 0.3.1",
  "rand_core 0.6.4",
 ]
 
@@ -2768,6 +2768,16 @@ checksum = "e6c10a63a0fa32252be49d21e7709d4d4baf8d231c2dbce1eaa8141b9b127d88"
 dependencies = [
  "ppv-lite86",
  "rand_core 0.6.4",
+]
+
+[[package]]
+name = "rand_chacha"
+version = "0.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "436542124ba846055e06bed3f40c2705a86c310daa8bb89c8304ff34f0e4a69c"
+dependencies = [
+ "ppv-lite86",
+ "rand_core 0.10.1",
 ]
 
 [[package]]
