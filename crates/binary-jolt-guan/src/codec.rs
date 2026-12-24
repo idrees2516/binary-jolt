@@ -1,12 +1,16 @@
-//! The artifact codec: canonical bytes for finished proofs, and the leak
-//! scan every encoding passes.
+//! The artifact codec: canonical bytes for finished proofs, the size
+//! counter over the same path, and the leak scan every encoding passes.
 //!
 //! The codec is the only encoding path in the crate — there is no serde
 //! dependency at all, so nothing host-side can serialize itself by
 //! accident. [`encode_artifact`] writes the artifact canonically —
-//! little-endian, length-prefixed, a fixed field order — and scans the
-//! bytes for the host material's canary before returning them; an
-//! artifact that would carry host-only material never leaves the prover.
+//! little-endian, length-prefixed, a fixed field order, the chain's
+//! merge policy pinned per material — and scans the bytes for the host
+//! material's canary before returning them; an artifact that would
+//! carry host-only material never leaves the prover.
+//! [`artifact_encoded_size`] runs the same encoding path over a size
+//! counter instead of a byte vector, so a proof's size is known at
+//! widths the bytes themselves would not fit in memory.
 //! [`decode_artifact`] parses with bounds checks only: every
 //! length-prefixed read must fit in the remaining bytes, and the
 //! admission nesting depth is capped, so no input allocates beyond its
@@ -19,13 +23,14 @@ use crate::pcd::{
     Admission, ChainMaterial, FoldReceipt, FrontierEntry, SecurityBasis, StepStatement,
     DIGEST_BYTES,
 };
-use crate::scheduler::Segment;
+use crate::scheduler::{MergePolicy, Segment};
 use crate::witness::WitnessLane;
 
 /// The codec's magic.
 pub const ARTIFACT_MAGIC: &[u8; 8] = b"GUANIVC1";
-/// The codec's format version.
-pub const ARTIFACT_VERSION: u32 = 1;
+/// The codec's format version: two since the material pins the merge
+/// policy.
+pub const ARTIFACT_VERSION: u32 = 2;
 /// The deepest admission nesting the codec carries — a decode guard
 /// against stack blowup, and the encode side's own bound.
 pub const MAX_ADMISSION_DEPTH: u32 = 64;
@@ -41,22 +46,44 @@ pub fn encode_artifact(
     guard: &HostLeakGuard,
 ) -> Result<Vec<u8>, ProveError> {
     let mut out = Vec::new();
-    out.extend_from_slice(ARTIFACT_MAGIC);
-    out.extend_from_slice(&ARTIFACT_VERSION.to_le_bytes());
-    encode_bytes(&mut out, &artifact.domain);
-    out.push(u8::from(artifact.material.lane == WitnessLane::Streaming));
-    match artifact.public_seed {
-        Some(seed) => {
-            out.push(1);
-            out.extend_from_slice(&seed);
-        }
-        None => out.push(0),
-    }
-    out.extend_from_slice(&artifact.public_digest);
-    out.push(artifact.basis.discriminant());
-    encode_material(&mut out, &artifact.material, 0)?;
+    write_artifact(&mut out, artifact)?;
     guard.scan(&out).map_err(|_| ProveError::HostLeak)?;
     Ok(out)
+}
+
+/// The artifact's canonical encoded size — the same path
+/// [`encode_artifact`] walks, over a counter instead of the bytes.
+///
+/// # Errors
+/// [`ProveError::AdmissionDepth`] when the admission nesting exceeds the
+/// codec's bound.
+pub fn artifact_encoded_size(artifact: &IvcArtifact) -> Result<u64, ProveError> {
+    let mut counter = Counter { bytes: 0 };
+    write_artifact(&mut counter, artifact)?;
+    Ok(counter.bytes)
+}
+
+/// Write the whole artifact to a sink: the header, then the material.
+fn write_artifact(sink: &mut dyn Sink, artifact: &IvcArtifact) -> Result<(), ProveError> {
+    sink.write(ARTIFACT_MAGIC);
+    sink.write(&ARTIFACT_VERSION.to_le_bytes());
+    sink.write(
+        &u64::try_from(artifact.domain.len())
+            .unwrap_or(u64::MAX)
+            .to_le_bytes(),
+    );
+    sink.write(&artifact.domain);
+    sink.write(&[u8::from(artifact.material.lane == WitnessLane::Streaming)]);
+    match artifact.public_seed {
+        Some(seed) => {
+            sink.write(&[1]);
+            sink.write(&seed);
+        }
+        None => sink.write(&[0]),
+    }
+    sink.write(&artifact.public_digest);
+    sink.write(&[artifact.basis.discriminant()]);
+    write_material(sink, &artifact.material, 0)
 }
 
 /// Decode an artifact from canonical bytes.
@@ -121,65 +148,91 @@ pub fn decode_artifact(bytes: &[u8]) -> Result<IvcArtifact, VerifierError> {
     })
 }
 
-/// Encode one material, recursively through its admissions.
-fn encode_material(out: &mut Vec<u8>, material: &ChainMaterial, depth: u32) -> Result<(), ProveError> {
+/// Write one material, recursively through its admissions.
+fn write_material(
+    sink: &mut dyn Sink,
+    material: &ChainMaterial,
+    depth: u32,
+) -> Result<(), ProveError> {
     if depth > MAX_ADMISSION_DEPTH {
         return Err(ProveError::AdmissionDepth);
     }
-    out.push(u8::from(material.lane == WitnessLane::Streaming));
-    out.extend_from_slice(&material.origin.to_le_bytes());
-    out.extend_from_slice(
+    write_policy(sink, material.policy);
+    sink.write(&[u8::from(material.lane == WitnessLane::Streaming)]);
+    sink.write(&material.origin.to_le_bytes());
+    sink.write(
         &u64::try_from(material.leaves.len())
             .unwrap_or(u64::MAX)
             .to_le_bytes(),
     );
     for leaf in &material.leaves {
-        out.extend_from_slice(&leaf.step.to_le_bytes());
-        out.extend_from_slice(&leaf.io_digest);
+        sink.write(&leaf.step.to_le_bytes());
+        sink.write(&leaf.io_digest);
     }
-    out.extend_from_slice(
+    sink.write(
         &u64::try_from(material.receipts.len())
             .unwrap_or(u64::MAX)
             .to_le_bytes(),
     );
     for receipt in &material.receipts {
-        encode_receipt(out, receipt);
+        write_receipt(sink, receipt);
     }
-    out.extend_from_slice(
+    sink.write(
         &u64::try_from(material.admissions.len())
             .unwrap_or(u64::MAX)
             .to_le_bytes(),
     );
     for admission in &material.admissions {
-        out.extend_from_slice(&admission.preceding_leaves.to_le_bytes());
-        encode_material(out, &admission.material, depth + 1)?;
+        sink.write(&admission.preceding_leaves.to_le_bytes());
+        write_material(sink, &admission.material, depth + 1)?;
     }
-    out.extend_from_slice(
+    sink.write(
         &u64::try_from(material.frontier.len())
             .unwrap_or(u64::MAX)
             .to_le_bytes(),
     );
     for entry in &material.frontier {
-        out.extend_from_slice(&entry.segment.start.to_le_bytes());
-        out.extend_from_slice(&entry.segment.end.to_le_bytes());
-        out.extend_from_slice(&entry.segment.height.to_le_bytes());
-        out.extend_from_slice(&entry.claim);
+        sink.write(&entry.segment.start.to_le_bytes());
+        sink.write(&entry.segment.end.to_le_bytes());
+        sink.write(&entry.segment.height.to_le_bytes());
+        sink.write(&entry.claim);
     }
     Ok(())
 }
 
-/// Encode one receipt.
-fn encode_receipt(out: &mut Vec<u8>, receipt: &FoldReceipt) {
-    out.extend_from_slice(&receipt.height.to_le_bytes());
-    out.extend_from_slice(&receipt.left_start.to_le_bytes());
-    out.extend_from_slice(&receipt.left_end.to_le_bytes());
-    out.extend_from_slice(&receipt.left_claim);
-    out.extend_from_slice(&receipt.right_start.to_le_bytes());
-    out.extend_from_slice(&receipt.right_end.to_le_bytes());
-    out.extend_from_slice(&receipt.right_claim);
-    out.extend_from_slice(&receipt.challenge);
-    out.extend_from_slice(&receipt.parent_claim);
-    out.push(receipt.basis.discriminant());
+/// Write the merge policy: the discriminant, then the deferred cap.
+fn write_policy(sink: &mut dyn Sink, policy: MergePolicy) {
+    sink.write(&[policy.discriminant()]);
+    if let MergePolicy::Deferred { max_open } = policy {
+        sink.write(&(max_open as u32).to_le_bytes());
+    }
+}
+
+/// Read the merge policy the material pins.
+fn read_policy(reader: &mut Reader<'_>) -> Result<MergePolicy, VerifierError> {
+    let flag = reader.u8().ok_or(VerifierError::Codec)?;
+    match flag {
+        0 => Ok(MergePolicy::Eager),
+        1 => {
+            let cap = reader.u32().ok_or(VerifierError::Codec)? as usize;
+            Ok(MergePolicy::Deferred { max_open: cap })
+        }
+        _ => Err(VerifierError::Codec),
+    }
+}
+
+/// Write one receipt.
+fn write_receipt(sink: &mut dyn Sink, receipt: &FoldReceipt) {
+    sink.write(&receipt.height.to_le_bytes());
+    sink.write(&receipt.left_start.to_le_bytes());
+    sink.write(&receipt.left_end.to_le_bytes());
+    sink.write(&receipt.left_claim);
+    sink.write(&receipt.right_start.to_le_bytes());
+    sink.write(&receipt.right_end.to_le_bytes());
+    sink.write(&receipt.right_claim);
+    sink.write(&receipt.challenge);
+    sink.write(&receipt.parent_claim);
+    sink.write(&[receipt.basis.discriminant()]);
 }
 
 /// Decode one material, recursively, depth-capped.
@@ -187,6 +240,7 @@ fn decode_material(reader: &mut Reader<'_>, depth: u32) -> Result<ChainMaterial,
     if depth > MAX_ADMISSION_DEPTH {
         return Err(VerifierError::Codec);
     }
+    let policy = read_policy(reader)?;
     let lane_flag = reader.u8().ok_or(VerifierError::Codec)?;
     let lane = match lane_flag {
         0 => WitnessLane::Deterministic,
@@ -199,8 +253,7 @@ fn decode_material(reader: &mut Reader<'_>, depth: u32) -> Result<ChainMaterial,
     for _ in 0..leaf_count {
         let step = reader.u64().ok_or(VerifierError::Codec)?;
         let io_raw = reader.take(DIGEST_BYTES).ok_or(VerifierError::Codec)?;
-        let io_digest: [u8; DIGEST_BYTES] =
-            io_raw.try_into().map_err(|_| VerifierError::Codec)?;
+        let io_digest: [u8; DIGEST_BYTES] = io_raw.try_into().map_err(|_| VerifierError::Codec)?;
         leaves.push(StepStatement { step, io_digest });
     }
     let mut receipts = Vec::new();
@@ -258,6 +311,7 @@ fn decode_material(reader: &mut Reader<'_>, depth: u32) -> Result<ChainMaterial,
     }
     Ok(ChainMaterial {
         lane,
+        policy,
         origin,
         leaves,
         receipts,
@@ -266,14 +320,30 @@ fn decode_material(reader: &mut Reader<'_>, depth: u32) -> Result<ChainMaterial,
     })
 }
 
-/// Encode a length-prefixed byte string.
-fn encode_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
-    out.extend_from_slice(
-        &u64::try_from(bytes.len())
-            .unwrap_or(u64::MAX)
-            .to_le_bytes(),
-    );
-    out.extend_from_slice(bytes);
+/// The encoding sink: the byte vector, or the size counter over the
+/// same path.
+trait Sink {
+    /// Write the bytes to the sink.
+    fn write(&mut self, bytes: &[u8]);
+}
+
+impl Sink for Vec<u8> {
+    fn write(&mut self, bytes: &[u8]) {
+        self.extend_from_slice(bytes);
+    }
+}
+
+/// The size counter: the encoding's length without the bytes.
+#[derive(Debug)]
+struct Counter {
+    /// The bytes written so far.
+    bytes: u64,
+}
+
+impl Sink for Counter {
+    fn write(&mut self, bytes: &[u8]) {
+        self.bytes += u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    }
 }
 
 /// A bounds-checked reader over the encoded bytes.
@@ -320,8 +390,7 @@ impl<'a> Reader<'a> {
     }
 
     fn digest(&mut self) -> Option<[u8; DIGEST_BYTES]> {
-        self.take(DIGEST_BYTES)
-            .and_then(|raw| raw.try_into().ok())
+        self.take(DIGEST_BYTES).and_then(|raw| raw.try_into().ok())
     }
 
     fn is_empty(&self) -> bool {
@@ -331,13 +400,11 @@ impl<'a> Reader<'a> {
 
 #[cfg(test)]
 mod tests {
-    #![expect(
-        clippy::unwrap_used,
-        reason = "a test fails by panicking"
-    )]
+    #![expect(clippy::unwrap_used, reason = "a test fails by panicking")]
 
-    use super::{decode_artifact, encode_artifact};
+    use super::{artifact_encoded_size, decode_artifact, encode_artifact};
     use crate::host::{canary_from_seed, HostLeakGuard};
+    use crate::scheduler::MergePolicy;
     use crate::witness::SeededDigestSource;
 
     #[test]
@@ -359,10 +426,56 @@ mod tests {
     }
 
     #[test]
+    fn a_deferred_artifact_round_trips_and_pins_its_policy() {
+        let source = SeededDigestSource::new([12u8; 32]);
+        let mut chain = crate::driver::DeterministicIvc::new(
+            b"codec-domain",
+            source.seed(),
+            canary_from_seed(9),
+        )
+        .with_policy(MergePolicy::Deferred { max_open: 4 });
+        for _ in 0..37 {
+            let _ = chain.push(&source).unwrap();
+        }
+        let artifact = chain.finish_rooted().unwrap();
+        let guard = HostLeakGuard::new(canary_from_seed(9));
+        let bytes = encode_artifact(&artifact, &guard).unwrap();
+        let decoded = decode_artifact(&bytes).unwrap();
+        assert_eq!(decoded, artifact);
+        assert_eq!(
+            decoded.material.policy,
+            MergePolicy::Deferred { max_open: 4 }
+        );
+        // The artifact verifies through the deferred replay.
+        let _ = crate::verify_deterministic(&decoded, &source).unwrap();
+    }
+
+    #[test]
+    fn the_size_counter_agrees_with_the_bytes() {
+        let source = SeededDigestSource::new([13u8; 32]);
+        let mut chain = crate::driver::DeterministicIvc::new(
+            b"codec-domain",
+            source.seed(),
+            canary_from_seed(9),
+        );
+        for _ in 0..20 {
+            let _ = chain.push(&source).unwrap();
+        }
+        let artifact = chain.finish_rooted().unwrap();
+        let guard = HostLeakGuard::new(canary_from_seed(9));
+        let bytes = encode_artifact(&artifact, &guard).unwrap();
+        let size = artifact_encoded_size(&artifact).unwrap();
+        assert_eq!(size, u64::try_from(bytes.len()).unwrap());
+    }
+
+    #[test]
     fn garbage_is_rejected_not_panicked() {
         let bad = decode_artifact(&[0u8; 64]);
         assert!(bad.is_err());
         let truncated = decode_artifact(b"GUANIVC1");
         assert!(truncated.is_err());
+        // The version byte of a stale artifact: rejected.
+        let stale = decode_artifact(b"GUANIVC1\x01");
+        assert!(stale.is_err());
     }
 }

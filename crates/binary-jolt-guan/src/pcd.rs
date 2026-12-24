@@ -38,7 +38,7 @@
 //! [`SecurityBasis`] annotation.
 
 use crate::error::VerifierError;
-use crate::scheduler::{IntervalScheduler, MergeEvent, Segment};
+use crate::scheduler::{IntervalScheduler, MergeEvent, MergePolicy, Segment};
 use crate::transcript::Transcript;
 use crate::witness::{StepSource, WitnessLane};
 
@@ -203,12 +203,15 @@ pub struct Admission {
 }
 
 /// A chain's material: the leaves pushed, the folds emitted, the
-/// admissions taken, and the frontier standing — everything a verifier
-/// needs to replay the chain's composition, standalone.
+/// admissions taken, the merge policy the chain ran, and the frontier
+/// standing — everything a verifier needs to replay the chain's
+/// composition, standalone.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChainMaterial {
     /// The lane the chain ran.
     pub lane: WitnessLane,
+    /// The merge policy the chain ran — the scheduler's replay form.
+    pub policy: MergePolicy,
     /// The chain's first step.
     pub origin: u64,
     /// The chain's own leaves, in push order.
@@ -229,6 +232,19 @@ impl ChainMaterial {
             Some(entry) => entry.segment.end,
             None => self.origin,
         }
+    }
+
+    /// The material's admission nesting depth: one for a flat material,
+    /// one above its deepest admission otherwise. The codec carries at
+    /// most [`crate::codec::MAX_ADMISSION_DEPTH`] levels, so a relay
+    /// rolls its chains over before the depth reaches the bound.
+    #[must_use]
+    pub fn admission_depth(&self) -> u32 {
+        self.admissions
+            .iter()
+            .map(|admission| admission.material.admission_depth())
+            .max()
+            .map_or(1, |deepest| deepest + 1)
     }
 }
 
@@ -300,7 +316,7 @@ pub fn walk_material(
     source: Option<&dyn StepSource>,
     mut transcript: Option<&mut Transcript>,
 ) -> Result<Vec<FrontierEntry>, VerifierError> {
-    let mut scheduler = IntervalScheduler::resume(material.origin);
+    let mut scheduler = IntervalScheduler::resume_with_policy(material.origin, material.policy);
     let mut frontier: Vec<FrontierEntry> = Vec::new();
     let mut leaf_index: usize = 0;
     let mut receipt_index: usize = 0;
@@ -479,10 +495,7 @@ fn apply_events(
 
 /// Whether the replayed frontier's segments equal the material's, in
 /// order.
-fn frontiers_match_segments(
-    replayed: &[FrontierEntry],
-    material: &[FrontierEntry],
-) -> bool {
+fn frontiers_match_segments(replayed: &[FrontierEntry], material: &[FrontierEntry]) -> bool {
     replayed.len() == material.len()
         && replayed
             .iter()
@@ -492,14 +505,9 @@ fn frontiers_match_segments(
 
 #[cfg(test)]
 mod tests {
-    #![expect(
-        clippy::unwrap_used,
-        reason = "a test fails by panicking"
-    )]
+    #![expect(clippy::unwrap_used, reason = "a test fails by panicking")]
 
-    use super::{
-        leaf_claim, verify_message, walk_material, ChainMaterial, FrontierEntry,
-    };
+    use super::{leaf_claim, verify_message, walk_material, ChainMaterial, FrontierEntry};
     use crate::witness::{SeededDigestSource, StepSource, WitnessLane};
 
     /// One material of a pure push chain, for the standalone laws.
@@ -522,7 +530,8 @@ mod tests {
             for event in scheduler.push_leaf() {
                 let right = frontier.pop().unwrap();
                 let left = frontier.pop().unwrap();
-                let challenge = super::fold_challenge(&event.left, &left.claim, &event.right, &right.claim);
+                let challenge =
+                    super::fold_challenge(&event.left, &left.claim, &event.right, &right.claim);
                 let parent_claim = super::fold_claim(&left.claim, &right.claim, &challenge);
                 receipts.push(super::FoldReceipt {
                     height: event.parent.height,
@@ -544,6 +553,7 @@ mod tests {
         }
         ChainMaterial {
             lane: WitnessLane::Deterministic,
+            policy: crate::scheduler::MergePolicy::Eager,
             origin: 0,
             leaves: (0..steps).map(|step| source.statement_at(step)).collect(),
             receipts,
@@ -556,8 +566,7 @@ mod tests {
     fn a_pure_chain_walks_and_verifies() {
         let material = pure_chain(10, [3u8; 32]);
         let source = SeededDigestSource::new([3u8; 32]);
-        let frontier =
-            walk_material(&material, Some(&source), None).map_err(|e| e.to_string());
+        let frontier = walk_material(&material, Some(&source), None).map_err(|e| e.to_string());
         assert!(frontier.is_ok());
         let frontier = frontier.unwrap();
         assert_eq!(frontier, material.frontier);
@@ -566,6 +575,7 @@ mod tests {
         // eight leaves ride seven receipts.
         let message = ChainMaterial {
             lane: material.lane,
+            policy: material.policy,
             origin: 0,
             leaves: material.leaves[..8].to_vec(),
             receipts: material.receipts[..7].to_vec(),
@@ -584,7 +594,10 @@ mod tests {
         let mut tampered = material.clone();
         tampered.leaves[3].io_digest[0] ^= 0x80;
         let walked = walk_material(&tampered, Some(&source), None);
-        assert_eq!(walked.err(), Some(crate::error::VerifierError::LeafMismatch));
+        assert_eq!(
+            walked.err(),
+            Some(crate::error::VerifierError::LeafMismatch)
+        );
     }
 
     #[test]
@@ -612,6 +625,9 @@ mod tests {
         let mut short = material.clone();
         short.receipts.truncate(2);
         let walked = walk_material(&short, None, None);
-        assert_eq!(walked.err(), Some(crate::error::VerifierError::ReceiptCount));
+        assert_eq!(
+            walked.err(),
+            Some(crate::error::VerifierError::ReceiptCount)
+        );
     }
 }

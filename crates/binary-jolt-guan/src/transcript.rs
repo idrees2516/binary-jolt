@@ -44,7 +44,11 @@ impl Transcript {
     /// on the deterministic lane, the public seed the statements derive
     /// from.
     #[must_use]
-    pub fn for_chain(domain: &[u8], lane: WitnessLane, public_seed: Option<[u8; STATE_BYTES]>) -> Self {
+    pub fn for_chain(
+        domain: &[u8],
+        lane: WitnessLane,
+        public_seed: Option<[u8; STATE_BYTES]>,
+    ) -> Self {
         let mut transcript = Self::new(domain);
         transcript.absorb_u64(b"guan-lane", lane.discriminant());
         if let Some(seed) = public_seed {
@@ -90,7 +94,11 @@ fn mix(tag: &[u8], state: &[u8; STATE_BYTES], label: &[u8], payload: &[u8]) -> [
         .update(tag)
         .update(state)
         .update(label)
-        .update(&u64::try_from(payload.len()).unwrap_or(u64::MAX).to_le_bytes())
+        .update(
+            &u64::try_from(payload.len())
+                .unwrap_or(u64::MAX)
+                .to_le_bytes(),
+        )
         .update(payload);
     let digest = hasher.finalize();
     let mut out = [0u8; STATE_BYTES];

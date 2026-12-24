@@ -2,16 +2,13 @@
 //! the guard stops tainted bytes, and the streaming lane's budget and
 //! release discipline holds.
 
-#![expect(
-    clippy::unwrap_used,
-    reason = "a test fails by panicking"
-)]
+#![expect(clippy::unwrap_used, reason = "a test fails by panicking")]
 
 use binary_jolt_guan::codec::encode_artifact;
-use binary_jolt_guan::{StepSource as _,
-    
+use binary_jolt_guan::{
     canary_from_seed, verify_streaming, DeterministicIvc, HostLeakGuard, PendingProverConfig,
-    ProveError, SeededDigestSource, StreamingInput, StreamingIvc, VerifierError, DIGEST_BYTES,
+    ProveError, SeededDigestSource, StepSource as _, StreamingInput, StreamingIvc, VerifierError,
+    DIGEST_BYTES,
 };
 
 /// A deterministic u64 generator, for witnesses.

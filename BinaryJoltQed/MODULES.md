@@ -1371,6 +1371,9 @@ If no schedule fits the budget, it tries a shared block of slots.
 | [`Tests/Ext/Gf128.lean`](BinaryJoltQed/Tests/Ext/Gf128.lean) | Xgf128 known-answer tests | hand-written |
 | [`Tests/Ext/Keccak.lean`](BinaryJoltQed/Tests/Ext/Keccak.lean) | Xkeccak known-answer tests | hand-written |
 | [`Tests/Piop/SpartanOuter.lean`](BinaryJoltQed/Tests/Piop/SpartanOuter.lean) | Spartan's outer Sum-check protocol against the executable verifier | hand-written |
+| [`Guan/Defs/Scheduler.lean`](BinaryJoltQed/Guan/Defs/Scheduler.lean) | The Guan IVC compiler's interval scheduler, in core Lean | hand-written |
+| [`Guan/Proofs/Scheduler.lean`](BinaryJoltQed/Guan/Proofs/Scheduler.lean) | The Guan scheduler's laws, proved | hand-written |
+| [`Guan/Proofs/Soundness.lean`](BinaryJoltQed/Guan/Proofs/Soundness.lean) | The fold algebra's binding under collision resistance | hand-written |
 | [`NumberTheory/ChebyshevExplicit.lean`](BinaryJoltQed/NumberTheory/ChebyshevExplicit.lean) | Chebyshev's factorial combination and explicit bounds for the prime sums | hand-written |
 | [`NumberTheory/PrimeIntervals.lean`](BinaryJoltQed/NumberTheory/PrimeIntervals.lean) | Unconditional prime counts for the sampling intervals | hand-written |
 | [`Trust/Noninteractive/Costs.lean`](BinaryJoltQed/Trust/Noninteractive/Costs.lean) | Phase prices and simulation losses | hand-written |

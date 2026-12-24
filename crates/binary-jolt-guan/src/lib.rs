@@ -9,6 +9,11 @@
 //!   frontier stays the binary expansion of the push count — at most
 //!   `⌊log2 n⌋ + 1` open segments, amortized one fold per increment, and
 //!   a balanced `⌊log2 n⌋`-deep fold tree instead of a linear chain.
+//!   The deferred policy
+//!   ([`scheduler::MergePolicy::Deferred`](crate::scheduler::MergePolicy))
+//!   is the retention-versus-depth trade: folds wait for the frontier's
+//!   cap, the fold count for an unfinished chain drops, and un-folded
+//!   intervals retain longer.
 //! - [`witness`](crate::witness) is the **witness-lane discipline**:
 //!   *deterministic IVC-for-P* — statements recompute from the public
 //!   source, the verifier trusts no artifact copy — against *streaming
@@ -26,10 +31,17 @@
 //!   fold, and [`pcd::ChainMaterial`], whose single-segment form
 //!   ([`pcd::PcdMessage`]) verifies standalone and continues inside
 //!   another chain: proof-carrying data.
+//! - [`relay`](crate::relay) is the **bounded PCD relay**: the flattening
+//!   that keeps a chain of chains inside the codec's nesting bound by
+//!   rolling chains over into a flat log of standalone messages, with
+//!   the relay's own public digest over the log — the DAG shape, not
+//!   the linear nest.
 //! - [`driver`](crate::driver) is the **IVC driver** wiring the lanes to
 //!   the scheduler, `finish` as the standing frontier, `finish_rooted`
 //!   folding the frontier into one root claim, and `adopt` taking a
 //!   verified message as the chain's continuation.
+//! - [`hooks`](crate::hooks) is the **fold hook**: where the caller's
+//!   real per-fold proofs ride — host-side only, never serialized.
 //! - [`transcript`](crate::transcript) is the **deterministic
 //!   Fiat–Shamir transcript** binding the whole log in order into the
 //!   artifact's public digest.
@@ -56,11 +68,13 @@
 #![deny(missing_docs)]
 #![warn(clippy::match_same_arms, clippy::unnecessary_wraps)]
 
-mod error;
 pub mod codec;
 pub mod driver;
+mod error;
+pub mod hooks;
 pub mod host;
 pub mod pcd;
+pub mod relay;
 pub mod scheduler;
 pub mod transcript;
 pub mod witness;
@@ -69,14 +83,16 @@ pub use driver::{
     verify_deterministic, verify_streaming, DeterministicIvc, IvcArtifact, StreamingIvc,
 };
 pub use error::{ProveError, SchedulerError, VerifierError};
+pub use hooks::{CountingHook, FoldHook};
 pub use host::{canary_from_seed, HostLeakGuard, PendingProverConfig, CANARY_LEN};
 pub use pcd::{
     fold_challenge, fold_claim, leaf_claim, verify_message, walk_material, Admission,
     ChainMaterial, FoldReceipt, FrontierEntry, PcdMessage, SecurityBasis, StepStatement,
     DIGEST_BYTES,
 };
+pub use relay::{verify_relay, PcdRelay, RelayArtifact};
 pub use scheduler::{
-    IntervalScheduler, MergeEvent, SchedulerMetrics, Segment, MAX_SEGMENT_HEIGHT,
+    IntervalScheduler, MergeEvent, MergePolicy, SchedulerMetrics, Segment, MAX_SEGMENT_HEIGHT,
 };
 pub use transcript::Transcript;
-pub use witness::{SeededDigestSource, StepSource, StreamingInput, WitnessLane};
+pub use witness::{SeededDigestSource, Sha256ChainSource, StepSource, StreamingInput, WitnessLane};

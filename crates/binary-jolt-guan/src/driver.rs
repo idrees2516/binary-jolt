@@ -28,13 +28,14 @@
 //!   chain behind it: the proof-carrying-data composition.
 
 use crate::error::{ProveError, VerifierError};
+use crate::hooks::FoldHook;
 use crate::host::{PendingProverConfig, CANARY_LEN};
 use crate::pcd::{
-    absorb_frontier, absorb_receipt, fold_challenge, fold_claim, leaf_claim, walk_material,
-    verify_message, Admission, ChainMaterial, FoldReceipt, FrontierEntry, PcdMessage,
-    SecurityBasis, StepStatement, DIGEST_BYTES,
+    absorb_frontier, absorb_receipt, fold_challenge, fold_claim, leaf_claim, verify_message,
+    walk_material, Admission, ChainMaterial, FoldReceipt, FrontierEntry, PcdMessage, SecurityBasis,
+    StepStatement, DIGEST_BYTES,
 };
-use crate::scheduler::{IntervalScheduler, MergeEvent, Segment};
+use crate::scheduler::{IntervalScheduler, MergeEvent, MergePolicy, Segment};
 use crate::transcript::Transcript;
 use crate::witness::{StepSource, StreamingInput, WitnessLane};
 
@@ -75,6 +76,7 @@ pub(crate) struct IvcDriver {
     domain: Vec<u8>,
     public_seed: Option<[u8; DIGEST_BYTES]>,
     scheduler: IntervalScheduler,
+    policy: MergePolicy,
     frontier: Vec<FrontierEntry>,
     ranges: Vec<LogRange>,
     transcript: Transcript,
@@ -83,6 +85,7 @@ pub(crate) struct IvcDriver {
     admissions: Vec<Admission>,
     host: PendingProverConfig,
     retained_cap: Option<usize>,
+    hook: Option<Box<dyn FoldHook>>,
 }
 
 impl IvcDriver {
@@ -93,11 +96,34 @@ impl IvcDriver {
         canary: [u8; CANARY_LEN],
         retained_cap: Option<usize>,
     ) -> Self {
+        Self::resumed(
+            lane,
+            domain,
+            public_seed,
+            canary,
+            retained_cap,
+            0,
+            MergePolicy::Eager,
+        )
+    }
+
+    /// The driver of a chain that starts at `origin` under `policy` — the
+    /// relay's continuation form.
+    fn resumed(
+        lane: WitnessLane,
+        domain: &[u8],
+        public_seed: Option<[u8; DIGEST_BYTES]>,
+        canary: [u8; CANARY_LEN],
+        retained_cap: Option<usize>,
+        origin: u64,
+        policy: MergePolicy,
+    ) -> Self {
         Self {
             lane,
             domain: domain.to_vec(),
             public_seed,
-            scheduler: IntervalScheduler::new(),
+            scheduler: IntervalScheduler::resume_with_policy(origin, policy),
+            policy,
             frontier: Vec::new(),
             ranges: Vec::new(),
             transcript: Transcript::for_chain(domain, lane, public_seed),
@@ -106,6 +132,7 @@ impl IvcDriver {
             admissions: Vec::new(),
             host: PendingProverConfig::new(canary),
             retained_cap,
+            hook: None,
         }
     }
 
@@ -145,7 +172,8 @@ impl IvcDriver {
     fn push_leaf(&mut self, statement: StepStatement) {
         let claim = leaf_claim(self.lane, &statement);
         self.transcript.absorb_u64(b"leaf-step", statement.step);
-        self.transcript.absorb_digest(b"leaf-io", &statement.io_digest);
+        self.transcript
+            .absorb_digest(b"leaf-io", &statement.io_digest);
         self.transcript.absorb_digest(b"leaf-claim", &claim);
         let leaf_count = u64::try_from(self.leaves.len()).unwrap_or(u64::MAX);
         let receipt_count = u64::try_from(self.receipts.len()).unwrap_or(u64::MAX);
@@ -172,7 +200,9 @@ impl IvcDriver {
     }
 
     /// Execute the scheduler's merges: fold the frontier's top two, emit
-    /// and absorb the receipt, release the closed interval's witnesses.
+    /// and absorb the receipt, release the closed interval's witnesses,
+    /// and call the fold hook — where the caller's real per-fold proofs
+    /// ride — before the receipt stands.
     fn execute_events(&mut self, events: &[MergeEvent]) {
         for event in events {
             let (right, left, right_range, left_range) = (
@@ -199,6 +229,9 @@ impl IvcDriver {
                     parent_claim,
                     basis: SecurityBasis::FiatShamirRom,
                 };
+                if let Some(hook) = self.hook.as_deref_mut() {
+                    hook.on_fold(event, &receipt);
+                }
                 self.receipts.push(receipt.clone());
                 absorb_receipt(&mut self.transcript, &receipt);
                 let parent_range = LogRange {
@@ -246,7 +279,8 @@ impl IvcDriver {
             .absorb_u64(b"admission-end", entry.segment.end);
         self.transcript
             .absorb_u64(b"admission-height", u64::from(entry.segment.height));
-        self.transcript.absorb_digest(b"admission-claim", &entry.claim);
+        self.transcript
+            .absorb_digest(b"admission-claim", &entry.claim);
         let leaf_count = u64::try_from(self.leaves.len()).unwrap_or(u64::MAX);
         let receipt_count = u64::try_from(self.receipts.len()).unwrap_or(u64::MAX);
         let admission_count = u64::try_from(self.admissions.len()).unwrap_or(u64::MAX);
@@ -279,6 +313,7 @@ impl IvcDriver {
     fn finish(mut self) -> Result<IvcArtifact, ProveError> {
         let material = ChainMaterial {
             lane: self.lane,
+            policy: self.policy,
             origin: self.scheduler.origin(),
             leaves: self.leaves,
             receipts: self.receipts,
@@ -305,6 +340,17 @@ impl IvcDriver {
 
     fn steps(&self) -> u64 {
         self.scheduler.covered()
+    }
+
+    /// The chain's origin — the resumed chain's first step.
+    fn origin(&self) -> u64 {
+        self.scheduler.origin()
+    }
+
+    /// The current material's admission nesting depth plus one — the
+    /// material itself — for the relay's rollover decision.
+    fn material_depth(&self) -> u32 {
+        self.nesting_depth() + 1
     }
 
     fn frontier(&self) -> &[FrontierEntry] {
@@ -341,18 +387,30 @@ impl IvcDriver {
             .get(range.admission_begin as usize..range.admission_end as usize)?
             .to_vec();
         for admission in &mut admissions {
-            admission.preceding_leaves = admission
-                .preceding_leaves
-                .checked_sub(range.leaf_begin)?;
+            admission.preceding_leaves =
+                admission.preceding_leaves.checked_sub(range.leaf_begin)?;
         }
         Some(ChainMaterial {
             lane: self.lane,
+            policy: self.policy,
             origin: entry.segment.start,
             leaves,
             receipts,
             admissions,
             frontier: vec![entry.clone()],
         })
+    }
+
+    /// The depth of the admissions the chain's material nests: the
+    /// deepest admission's own depth — zero when no admission stands. The
+    /// material itself is one deeper; the codec carries at most
+    /// [`crate::codec::MAX_ADMISSION_DEPTH`] levels.
+    fn nesting_depth(&self) -> u32 {
+        self.admissions
+            .iter()
+            .map(|admission| admission.material.admission_depth())
+            .max()
+            .unwrap_or(0)
     }
 }
 
@@ -377,6 +435,62 @@ impl DeterministicIvc {
                 None,
             ),
         }
+    }
+
+    /// A chain over `domain` that starts at `origin` — the relay's
+    /// continuation form: a fresh chain whose steps continue a finished
+    /// message's covered interval.
+    #[must_use]
+    pub fn new_resumed(
+        domain: &[u8],
+        public_seed: [u8; DIGEST_BYTES],
+        canary: [u8; CANARY_LEN],
+        origin: u64,
+    ) -> Self {
+        Self {
+            inner: IvcDriver::resumed(
+                WitnessLane::Deterministic,
+                domain,
+                Some(public_seed),
+                canary,
+                None,
+                origin,
+                MergePolicy::Eager,
+            ),
+        }
+    }
+
+    /// Run the chain under a merge policy — the eager reference or the
+    /// deferred Bentley–Saxe retention-versus-depth trade. A builder:
+    /// set before the chain's first push; a chain with pushes behind it
+    /// keeps the policy it ran.
+    #[must_use]
+    pub fn with_policy(mut self, policy: MergePolicy) -> Self {
+        self.inner = IvcDriver::resumed(
+            WitnessLane::Deterministic,
+            &self.inner.domain,
+            self.inner.public_seed,
+            self.inner.host.canary(),
+            self.inner.retained_cap,
+            self.inner.origin(),
+            policy,
+        );
+        self
+    }
+
+    /// Attach a fold hook — where the caller's real per-fold proofs
+    /// ride (the Virtual Spartan lane's). The hook is host-side only,
+    /// never serialized into any artifact.
+    #[must_use]
+    pub fn with_hook(mut self, hook: Box<dyn FoldHook>) -> Self {
+        self.inner.hook = Some(hook);
+        self
+    }
+
+    /// Take the fold hook back out — the host reads its observations
+    /// when the chain finishes.
+    pub fn take_hook(&mut self) -> Option<Box<dyn FoldHook>> {
+        self.inner.hook.take()
     }
 
     /// Push the next step's statement, recomputed from the source.
@@ -414,10 +528,25 @@ impl DeterministicIvc {
         self.inner.finish_rooted()
     }
 
-    /// The steps covered so far.
+    /// The steps covered so far — the absolute next step, the resumed
+    /// chain's origin included.
     #[must_use]
     pub fn steps(&self) -> u64 {
         self.inner.steps()
+    }
+
+    /// The chain's origin — the resumed chain's first step.
+    #[must_use]
+    pub fn origin(&self) -> u64 {
+        self.inner.origin()
+    }
+
+    /// The current material's admission nesting depth: one for a chain
+    /// with no admissions, one above the deepest admission otherwise —
+    /// the codec's bound applies.
+    #[must_use]
+    pub fn material_depth(&self) -> u32 {
+        self.inner.material_depth()
     }
 
     /// The standing frontier, bottom (largest) first.
@@ -450,20 +579,35 @@ impl StreamingIvc {
     /// A chain over `domain` that captures arriving witnesses host-side,
     /// bounded by `retained_cap` bytes (no bound when `None`).
     #[must_use]
-    pub fn new(
-        domain: &[u8],
-        canary: [u8; CANARY_LEN],
-        retained_cap: Option<usize>,
-    ) -> Self {
+    pub fn new(domain: &[u8], canary: [u8; CANARY_LEN], retained_cap: Option<usize>) -> Self {
         Self {
-            inner: IvcDriver::new(
-                WitnessLane::Streaming,
-                domain,
-                None,
-                canary,
-                retained_cap,
-            ),
+            inner: IvcDriver::new(WitnessLane::Streaming, domain, None, canary, retained_cap),
         }
+    }
+
+    /// Run the chain under a merge policy — the eager reference or the
+    /// deferred Bentley–Saxe retention-versus-depth trade. A builder:
+    /// set before the chain's first push.
+    #[must_use]
+    pub fn with_policy(mut self, policy: MergePolicy) -> Self {
+        self.inner = IvcDriver::resumed(
+            WitnessLane::Streaming,
+            &self.inner.domain,
+            self.inner.public_seed,
+            self.inner.host.canary(),
+            self.inner.retained_cap,
+            self.inner.origin(),
+            policy,
+        );
+        self
+    }
+
+    /// Attach a fold hook — where the caller's real per-fold proofs
+    /// ride. The hook is host-side only, never serialized.
+    #[must_use]
+    pub fn with_hook(mut self, hook: Box<dyn FoldHook>) -> Self {
+        self.inner.hook = Some(hook);
+        self
     }
 
     /// Push the next arriving statement and witness.
@@ -568,8 +712,11 @@ fn verify_artifact(
     artifact: &IvcArtifact,
     source: Option<&dyn StepSource>,
 ) -> Result<[u8; DIGEST_BYTES], VerifierError> {
-    let mut transcript =
-        Transcript::for_chain(&artifact.domain, artifact.material.lane, artifact.public_seed);
+    let mut transcript = Transcript::for_chain(
+        &artifact.domain,
+        artifact.material.lane,
+        artifact.public_seed,
+    );
     let frontier = walk_material(&artifact.material, source, Some(&mut transcript))?;
     absorb_frontier(&mut transcript, &frontier);
     let digest = transcript.challenge32(b"guan-public-digest");

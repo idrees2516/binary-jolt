@@ -1,4 +1,4 @@
-# The Guan IVC compiler: the scheduler's laws and the PCD composition's throughput
+# The Guan IVC compiler: the scheduler's laws, the PCD composition's throughput, and the paper's benchmark replicated
 
 This report records the throughput of the `binary-jolt-guan` crate: the Part 2
 pieces of the plan — the Bentley–Saxe online interval-merging scheduler, the
@@ -104,18 +104,122 @@ push rather than drop material, and eager merging keeps the retained
 witness at the one dangling step between folds — the budget is a backstop
 against oversized arrivals, measured in the tests.
 
+## The paper's benchmark, replicated
+
+The Guan paper's own implementation is benchmarked on iterated SHA-256;
+this sheet replicates that benchmark shape in this system: the workload
+is `Sha256ChainSource` — one SHA-256 iteration per step over a 32-byte
+state, the statement of step `i` the state after `i + 1` iterations —
+on the deterministic IVC-for-P lane, at the fixed trace lengths, with the
+contract metrics. The paper's own numbers are not quoted here: its ePrint
+listing was unreachable from this host, so the comparison is the
+workload, the lane and the widths, all replicated — and this system's
+numbers, measured. The harness is `--paper` (`--json=PATH` writes the
+same rows machine-readably after every row).
+
+| Steps | SHA-256 alone (s) | push (s) | steps/s | verify (s) | Receipts | Proof bytes | Peak RSS (MiB) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,048,576 | 0.054 | 2.328 (7 reps) | 450,713 | 2.310 (7 reps) | 1,048,575 | 214,958,106 | 418 |
+| 4,194,304 | 0.216 | 9.429 (5 reps) | 444,861 | 9.181 (5 reps) | 4,194,303 | 859,832,346 | 1,677 |
+| 8,388,608 | 0.432 | 18.784 (5 reps) | 446,576 | 18.484 (5 reps) | 8,388,607 | 1,719,664,666 | 3,337 |
+| 16,777,216 | — | — | — | — | — | — | skipped, insufficient memory |
+
+The bare workload runs at 19–20 million SHA-256 iterations per second;
+the composition holds 2.2 microseconds per increment across the three
+widths — the per-increment work is the workload's own digest plus the
+three transcript absorbs and the amortized one fold's receipt absorbs,
+all Blake3. Verification is the same sequence walked again with the
+statements recomputed from the verifier's own memoized source: the
+near-equality of push and verify is the IVC-for-P discipline measured at
+the paper's widths. The 2^24 width is skipped and recorded, never
+estimated: the artifact-holding shape of the reference algebra — `n − 1`
+receipts at ~205 bytes each — needs ~3.4 GiB at 2^23 and would need
+~6.9 GiB at 2^24, past the 4 GiB host. The O(1) publishable claim — the
+32-byte frontier digest — is width-independent; it is the verifiable log
+that is linear in the reference algebra.
+
+## The deferred-merge trade, measured
+
+The Bentley–Saxe retention-versus-depth trade, the open comparison of
+the earlier sheet: the deferred policy (cap 8) holds the frontier at
+eight segments and folds only at the cap.
+
+| Steps | eager push (s) | deferred push (s) | eager close (s) | deferred close (s) | Peak RSS eager/deferred (MiB) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,048,576 | 2.328 | 2.363 | 0.0087 | 0.0096 | 418 / 432 |
+| 4,194,304 | 9.429 | 9.440 | 0.0367 | 0.0369 | 1,677 / 1,700 |
+| 8,388,608 | 18.784 | 19.197 | 0.0875 | 0.0946 | 3,337 / 3,393 |
+
+The push times are within 2% of eager across all widths: the fold count
+during pushes is `n − 8` against eager's `n − popcount n` — barely
+fewer — and both are dominated by the same per-step hashing, so the
+composition's timing does not see the policy. What the policy changes is
+the shape, and the shape's laws are measured in the scheduler tests:
+the deferred frontier holds its cap (`min n 8` open segments), the fold
+tree skews — the tallest segment's height tracks the merge count, one
+growth per fold, against eager's `⌊log2 n⌋` — and a step's witness stays
+pending until one of the deferred folds closes it, against eager's
+release-with-the-pair-fold. At these widths the retention trade is
+neutral in time; it is a real difference for per-step witnesses that are
+expensive to hold (the R1CS instances the streaming lane will carry),
+which is the lane the aggregation sheet measures when it rides this
+scheduler.
+
+## The bounded PCD relay
+
+The codec carries admission nesting at most 64 levels deep. A relay —
+a chain of chains — would overflow that bound linearly; the `PcdRelay`
+flattens by rolling over: when the current chain's nesting approaches
+the bound it closes the chain into a standalone message, records it,
+and continues a fresh chain at the closed interval's end. The relay's
+artifact is the flat log of closed messages — each an ordinary
+artifact that verifies standalone, the intervals contiguous, the
+relay's own public digest a Blake3 cascade over the messages' segments
+and claims — with nothing nested deeper than the bound: the DAG shape,
+not the linear nest.
+
+The relay row of the quick sweep: at 4,096 steps, adopting a half-chain
+message, pushing the remaining half and closing flat costs 0.0057 s
+(IQR 0.0002) and the relay's end-to-end verification — every message
+verified standalone, the continuity checked, the digest recomputed —
+costs 0.0055 s (IQR 0.0001). The full-width relay row at 2^23 exceeded
+the host: the donor and the relay both hold artifacts in the harness's
+rep count, and the cgroup stopped the run — the width row above stands
+without it.
+
+## The Lean corpus
+
+`BinaryJoltQed/Guan/` proves the composition's exact-bookkeeping laws
+in core Lean, no Mathlib, no axiom beyond the kernel's own:
+
+- the eager frontier is the binary expansion of the push count — the
+  strictly ascending set bits whose weights sum to `n` exactly;
+- the eager fold tree is balanced — every open segment's height `h`
+  satisfies `2^h ≤ n`;
+- the coverage law — the frontier tiles the pushed steps, lengths
+  summing to `n`;
+- the merge-count law — `n = open segments + folds`;
+- the fold algebra's binding — leaf, challenge and parent claims
+  determine their inputs — carried by the hash's injectivity as a
+  hypothesis, the random-oracle statement with the assumption stated
+  where it is used.
+
+The deferred policy's laws stay with the Rust tests (the scheduler's
+identity sweeps); `lake build` checks the corpus, `gen_index.py --check`
+carries it in the module table, and no Guan name sits in
+`owed-proofs.txt`.
+
 ## Open items
 
-- The per-step proofs are the caller's: the driver's fold hooks are where
-  the Virtual Spartan lane's folding proofs ride, and the reference
-  receipts stand in for them until that lane lands on this scheduler.
+- The per-step proofs are the caller's: the driver's fold hooks
+  (`FoldHook`) are where the Virtual Spartan lane's folding proofs ride,
+  host-side only and never serialized, and the reference receipts stand
+  in for them until that lane lands on this scheduler.
 - The on-chain crossover measurement stays with the aggregation lane's own
   sheet — the IVC lane's on-chain claim is the 32-byte frontier digest;
   its gas sheet is owed separately.
-- The admission nesting is depth-capped at sixty-four by the codec; relay
-  chains deeper than that need the flattened form.
-- Deferred-merge scheduling — the Bentley–Saxe retention-versus-depth
-  trade — is unmeasured: the reference algebra's release-on-fold policy
-  holds retention at one witness, but real per-step witnesses (R1CS
-  instances the prover must hold until the interval's proof) change that
-  arithmetic, and the deferred schedule is the open comparison.
+- The deferred giant's height law and the deferred cap law are Rust-tested
+  identities, not yet Lean theorems; the eager corpus is.
+- The paper's own numbers remain unquoted from this host: the ePrint
+  listing was unreachable, so the replication above is the workload,
+  the lane and the widths — this system's numbers, all measured.

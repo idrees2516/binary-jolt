@@ -1,24 +1,39 @@
-//! The Guan IVC/PCD composition benchmark.
+//! The Guan IVC/PCD composition benchmarks.
 //!
-//! The two lanes' chains across a step-count sweep: push-plus-fold time
-//! per increment, the root close (the flush folds), the whole-artifact
-//! verification (the deterministic lane's recompute against the source,
-//! the streaming lane's walk), the artifact's canonical bytes through
-//! the leak-scanned codec, and the scheduler's frontier shape and merge
+//! Two suites live here.
+//!
+//! The **reference suite** (the default) measures the composition layer
+//! itself across a step-count sweep: push-plus-fold time per increment,
+//! the root close (the flush folds), the whole-artifact verification
+//! (the deterministic lane's recompute against the source, the
+//! streaming lane's walk), the artifact's canonical bytes through the
+//! leak-scanned codec, and the scheduler's frontier shape and merge
 //! counts. One composability row joins the sweep: the export of a
-//! completed segment, its standalone verification, and its adoption into
-//! a fresh chain. Every timing is the median of an adaptive run count (a
-//! warmup, then repetitions within a time budget, at least five), with
-//! the interquartile range beside it. `--json PATH` writes the same
-//! numbers machine-readably; `--quick` shrinks the sweep.
+//! completed segment, its standalone verification, and its adoption
+//! into a fresh chain.
+//!
+//! The **paper replication suite** (`--paper`) replicates the Guan
+//! paper's benchmark shape in this system: the workload is the paper's
+//! iterated SHA-256 chain, the lane is the deterministic IVC-for-P
+//! lane, and the sweep runs the fixed trace lengths 2^20, 2^22, 2^23
+//! and 2^24 with the contract metrics — prover time, verifier time,
+//! proof size, and peak RSS — beside the bare-workload baseline (the
+//! SHA-256 chain alone), the eager and the deferred merge policy, and
+//! the PCD relay row. A width whose artifact would not fit the host's
+//! available memory is skipped and recorded as such, never estimated.
+//!
+//! Every timing is the median of an adaptive run count (a warmup, then
+//! repetitions within a time budget, at least five), with the
+//! interquartile range beside it. `--json PATH` writes the same numbers
+//! machine-readably, after every row; `--quick` shrinks either sweep.
 #![expect(clippy::print_stdout, reason = "an example reports its measurements")]
 #![expect(clippy::too_many_lines, reason = "a benchmark harness reads long")]
 
-use binary_jolt_guan::codec::encode_artifact;
+use binary_jolt_guan::codec::{artifact_encoded_size, encode_artifact};
 use binary_jolt_guan::{
-    canary_from_seed, verify_deterministic, verify_message, verify_streaming, DeterministicIvc,
-    HostLeakGuard, SeededDigestSource, StreamingInput, StreamingIvc, StepSource as _,
-    DIGEST_BYTES,
+    canary_from_seed, verify_deterministic, verify_message, verify_relay, verify_streaming,
+    DeterministicIvc, HostLeakGuard, MergePolicy, PcdRelay, SeededDigestSource, Sha256ChainSource,
+    StepSource as _, StreamingInput, StreamingIvc, DIGEST_BYTES,
 };
 use std::fmt::Write as _;
 use std::time::Instant;
@@ -31,8 +46,17 @@ const MIN_REPS: usize = 5;
 const MAX_REPS: usize = 25;
 /// The time budget of one timing measurement, in seconds.
 const BUDGET: f64 = 15.0;
-/// The step-count sweep, in steps.
+/// The reference suite's step-count sweep, in steps.
 const SWEEP: [u64; 4] = [1_024, 4_096, 16_384, 65_536];
+/// The paper replication suite's fixed trace lengths, in steps:
+/// 2^20, 2^22, 2^23, 2^24.
+const PAPER_SWEEP: [u64; 4] = [1 << 20, 1 << 22, 1 << 23, 1 << 24];
+/// The bytes one step holds in the driver's artifact material: a
+/// receipt (~176 B) plus a leaf statement (40 B), the working slack
+/// ignored — the memory guard's estimate.
+const PAPER_BYTES_PER_STEP: u64 = 216;
+/// The deferred row's frontier cap.
+const PAPER_DEFERRED_CAP: usize = 8;
 
 /// A deterministic u64 generator.
 struct Rng(u64);
@@ -105,9 +129,7 @@ struct Jw {
 
 impl Jw {
     fn new() -> Self {
-        Self {
-            out: String::new(),
-        }
+        Self { out: String::new() }
     }
 
     fn needs_separator(&self) -> bool {
@@ -179,9 +201,54 @@ impl Jw {
     }
 }
 
+/// The process's peak resident set, in KiB, from the kernel's own
+/// high-water mark.
+fn peak_rss_kib() -> u64 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| {
+            status.lines().find_map(|line| {
+                let mut fields = line.split_whitespace();
+                match (fields.next(), fields.next()) {
+                    (Some("VmHWM:"), Some(value)) => value.parse::<u64>().ok(),
+                    _ => None,
+                }
+            })
+        })
+        .unwrap_or(0)
+}
+
+/// The host's available memory, in KiB, best effort.
+fn mem_available_kib() -> u64 {
+    std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|text| {
+            text.lines().find_map(|line| {
+                let mut fields = line.split_whitespace();
+                match (fields.next(), fields.next()) {
+                    (Some("MemAvailable:"), Some(value)) => value.parse::<u64>().ok(),
+                    _ => None,
+                }
+            })
+        })
+        .unwrap_or(0)
+}
+
+/// Write the paper suite's JSON document, valid at every row.
+fn write_paper_json(path: &str, host_json: &str, rows: &[String]) {
+    let mut doc = String::from("{\"schema_version\":2,\"kind\":\"guan-paper-replication\",");
+    doc.push_str("\"workload\":\"iterated-sha256\",\"host\":");
+    doc.push_str(host_json);
+    doc.push_str(",\"rows\":[");
+    doc.push_str(&rows.join(","));
+    doc.push_str("]}");
+    let _ = std::fs::write(path, doc);
+}
+
 fn main() {
     let mut json_path: Option<String> = None;
     let mut quick = false;
+    let mut paper = false;
     for arg in std::env::args().skip(1) {
         if let Some(path) = arg.strip_prefix("--json=") {
             json_path = Some(path.to_owned());
@@ -189,16 +256,12 @@ fn main() {
             json_path = Some("guan-ivc-pcd-throughput.json".to_owned());
         } else if arg == "--quick" {
             quick = true;
+        } else if arg == "--paper" {
+            paper = true;
         }
     }
-    let sweep: Vec<u64> = if quick {
-        vec![SWEEP[0]]
-    } else {
-        SWEEP.to_vec()
-    };
     let budget = if quick { 5.0 } else { BUDGET };
-    let cpus = std::thread::available_parallelism()
-        .map_or(1, |n| n.get());
+    let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
     let memory_kib = sysinfo_kib();
     let mut report = String::new();
     let _ = writeln!(
@@ -226,6 +289,19 @@ fn main() {
     json.end_obj();
     json.key("lanes");
     json.arr();
+
+    if paper {
+        let path = json_path.unwrap_or_else(|| "guan-paper-replication.json".to_owned());
+        run_paper_suite(&mut report, budget, quick, cpus, memory_kib, &path);
+        println!("{report}");
+        return;
+    }
+
+    let sweep: Vec<u64> = if quick {
+        vec![SWEEP[0]]
+    } else {
+        SWEEP.to_vec()
+    };
 
     for &steps in &sweep {
         let seed = [0xed; DIGEST_BYTES];
@@ -430,6 +506,361 @@ fn main() {
     if let Some(path) = json_path {
         let _ = std::fs::write(path, json.finish());
     }
+}
+
+/// The paper replication suite: the Guan paper's benchmark shape —
+/// iterated SHA-256 on the deterministic IVC-for-P lane — at the fixed
+/// trace lengths, with the contract metrics.
+fn run_paper_suite(
+    report: &mut String,
+    budget: f64,
+    quick: bool,
+    cpus: usize,
+    memory_kib: u64,
+    json_path: &str,
+) {
+    let sweep: Vec<u64> = if quick {
+        vec![1 << 10, 1 << 12]
+    } else {
+        PAPER_SWEEP.to_vec()
+    };
+    let _ = writeln!(
+        report,
+        "guan paper replication: iterated SHA-256, deterministic IVC-for-P lane"
+    );
+    let _ = writeln!(report);
+
+    // The host object for the paper JSON document.
+    let mut host = Jw::new();
+    host.obj();
+    host.key("logical_cpus");
+    host.uint(cpus as u64);
+    host.key("memory_kib");
+    host.uint(memory_kib);
+    host.key("memory_available_kib");
+    host.uint(mem_available_kib());
+    host.key("profile");
+    host.str("release (optimized)");
+    host.key("cgroup_limit_kib");
+    host.uint(cgroup_limit_kib());
+    host.end_obj();
+    let host_json = host.finish();
+
+    let mut rows: Vec<String> = Vec::new();
+    let seed = [0x9d; DIGEST_BYTES];
+    let canary = canary_from_seed(0x5eed_6a61);
+    let domain = b"guan-paper";
+
+    for &steps in &sweep {
+        // The memory guard: a row whose artifact would not fit the
+        // host's available memory is skipped and recorded, never
+        // estimated.
+        let need_kib = steps * PAPER_BYTES_PER_STEP / 1024;
+        let available_kib = mem_available_kib();
+        if steps > 0 && available_kib > 0 && need_kib * 2 > available_kib {
+            let _ = writeln!(
+                report,
+                "{steps} steps: skipped — the artifact's ~{} MiB holding estimate exceeds the {} MiB available",
+                need_kib / 1024,
+                available_kib / 1024
+            );
+            let mut row = Jw::new();
+            row.obj();
+            row.key("steps");
+            row.uint(steps);
+            row.key("status");
+            row.str("skipped-insufficient-memory");
+            row.key("holding_estimate_kib");
+            row.uint(need_kib);
+            row.key("memory_available_kib");
+            row.uint(available_kib);
+            row.end_obj();
+            rows.push(row.finish());
+            write_paper_json(json_path, &host_json, &rows);
+            continue;
+        }
+
+        // The bare workload baseline: the SHA-256 chain alone.
+        let bare_stats = measure(WARMUP, budget, || {
+            let source = Sha256ChainSource::new(seed);
+            let start = Instant::now();
+            let _ = source.state_from_scratch(steps);
+            elapsed(start)
+        });
+
+        // The eager row: push, close, verify, proof size, peak RSS.
+        let push_stats = measure(WARMUP, budget, || {
+            let source = Sha256ChainSource::new(seed);
+            let mut chain = DeterministicIvc::new(domain, source.seed(), canary);
+            let start = Instant::now();
+            for _ in 0..steps {
+                let _ = chain.push(&source);
+            }
+            elapsed(start)
+        });
+        let artifact = {
+            let source = Sha256ChainSource::new(seed);
+            let mut chain = DeterministicIvc::new(domain, source.seed(), canary);
+            for _ in 0..steps {
+                let _ = chain.push(&source);
+            }
+            chain.finish_rooted().ok()
+        };
+        let receipts = artifact
+            .as_ref()
+            .map_or(0, |artifact| artifact.material.receipts.len() as u64);
+        let close_stats = measure(WARMUP, budget, || {
+            let source = Sha256ChainSource::new(seed);
+            let mut chain = DeterministicIvc::new(domain, source.seed(), canary);
+            for _ in 0..steps {
+                let _ = chain.push(&source);
+            }
+            let start = Instant::now();
+            let _ = chain.finish_rooted();
+            elapsed(start)
+        });
+        let verify_stats = measure(WARMUP, budget, || {
+            let Some(artifact) = artifact.as_ref() else {
+                return f64::NAN;
+            };
+            let verifier_source = Sha256ChainSource::new(seed);
+            let start = Instant::now();
+            let _ = verify_deterministic(artifact, &verifier_source);
+            elapsed(start)
+        });
+        let artifact_bytes = artifact
+            .as_ref()
+            .and_then(|artifact| artifact_encoded_size(artifact).ok())
+            .unwrap_or(0);
+        let peak_after_row = peak_rss_kib();
+        let steps_per_push_second = steps as f64 / push_stats.median;
+        let _ = writeln!(
+            report,
+            "{steps} steps, eager: sha256 alone {} s, push {} s (IQR {}, {} reps, {} steps/s), close {} s, verify {} s (IQR {}, {} reps), {} receipts, {} proof bytes, peak RSS {} MiB",
+            bare_stats.median,
+            push_stats.median,
+            push_stats.p75 - push_stats.p25,
+            push_stats.reps,
+            steps_per_push_second,
+            close_stats.median,
+            verify_stats.median,
+            verify_stats.p75 - verify_stats.p25,
+            verify_stats.reps,
+            receipts,
+            artifact_bytes,
+            peak_after_row / 1024,
+        );
+
+        let mut row = Jw::new();
+        row.obj();
+        row.key("steps");
+        row.uint(steps);
+        row.key("status");
+        row.str("measured");
+        row.key("policy");
+        row.str("eager");
+        row.key("sha256_alone_s");
+        row.num(bare_stats.median);
+        row.key("push_s");
+        row.num(push_stats.median);
+        row.key("push_iqr_s");
+        row.num(push_stats.p75 - push_stats.p25);
+        row.key("push_reps");
+        row.uint(push_stats.reps as u64);
+        row.key("steps_per_push_second");
+        row.num(steps_per_push_second);
+        row.key("close_s");
+        row.num(close_stats.median);
+        row.key("verify_s");
+        row.num(verify_stats.median);
+        row.key("verify_iqr_s");
+        row.num(verify_stats.p75 - verify_stats.p25);
+        row.key("verify_reps");
+        row.uint(verify_stats.reps as u64);
+        row.key("receipts");
+        row.uint(receipts);
+        row.key("proof_bytes");
+        row.uint(artifact_bytes);
+        row.key("peak_rss_kib");
+        row.uint(peak_after_row);
+        row.end_obj();
+        rows.push(row.finish());
+        write_paper_json(json_path, &host_json, &rows);
+
+        // The deferred row: the same width under the deferred policy —
+        // the retention-versus-depth trade at the paper's widths.
+        let deferred_push_stats = measure(WARMUP, budget, || {
+            let source = Sha256ChainSource::new(seed);
+            let mut chain = DeterministicIvc::new(domain, source.seed(), canary).with_policy(
+                MergePolicy::Deferred {
+                    max_open: PAPER_DEFERRED_CAP,
+                },
+            );
+            let start = Instant::now();
+            for _ in 0..steps {
+                let _ = chain.push(&source);
+            }
+            elapsed(start)
+        });
+        let deferred_close_stats = measure(WARMUP, budget, || {
+            let source = Sha256ChainSource::new(seed);
+            let mut chain = DeterministicIvc::new(domain, source.seed(), canary).with_policy(
+                MergePolicy::Deferred {
+                    max_open: PAPER_DEFERRED_CAP,
+                },
+            );
+            for _ in 0..steps {
+                let _ = chain.push(&source);
+            }
+            let start = Instant::now();
+            let _ = chain.finish_rooted();
+            elapsed(start)
+        });
+        let deferred_peak = peak_rss_kib();
+        let _ = writeln!(
+            report,
+            "{steps} steps, deferred (cap {}): push {} s (IQR {}), close {} s, peak RSS {} MiB",
+            PAPER_DEFERRED_CAP,
+            deferred_push_stats.median,
+            deferred_push_stats.p75 - deferred_push_stats.p25,
+            deferred_close_stats.median,
+            deferred_peak / 1024,
+        );
+
+        let mut row = Jw::new();
+        row.obj();
+        row.key("steps");
+        row.uint(steps);
+        row.key("status");
+        row.str("measured");
+        row.key("policy");
+        row.str("deferred-8");
+        row.key("push_s");
+        row.num(deferred_push_stats.median);
+        row.key("push_iqr_s");
+        row.num(deferred_push_stats.p75 - deferred_push_stats.p25);
+        row.key("push_reps");
+        row.uint(deferred_push_stats.reps as u64);
+        row.key("close_s");
+        row.num(deferred_close_stats.median);
+        row.key("peak_rss_kib");
+        row.uint(deferred_peak);
+        row.end_obj();
+        rows.push(row.finish());
+        write_paper_json(json_path, &host_json, &rows);
+    }
+
+    // The relay row at the largest measured width: the PCD property at
+    // the paper's scale — half the steps pushed, a half-chain message
+    // adopted, the relay closed flat and verified end to end.
+    let measured: Vec<u64> = sweep
+        .iter()
+        .copied()
+        .filter(|&steps| {
+            let need_kib = steps * PAPER_BYTES_PER_STEP / 1024;
+            let available_kib = mem_available_kib();
+            steps == 0 || available_kib == 0 || need_kib * 2 <= available_kib
+        })
+        .collect();
+    if let Some(&steps) = measured.last() {
+        let relay_stats = measure(WARMUP, budget, || {
+            let source = Sha256ChainSource::new(seed);
+            let donor_source = Sha256ChainSource::new(seed);
+            let mut donor = DeterministicIvc::new(domain, donor_source.seed(), canary);
+            for _ in 0..steps / 2 {
+                let _ = donor.push(&donor_source);
+            }
+            let message = match donor.finish_rooted() {
+                Ok(artifact) => artifact.material,
+                Err(_) => return f64::NAN,
+            };
+            let start = Instant::now();
+            let mut relay = PcdRelay::new(domain, source.seed(), canary);
+            let _ = relay.adopt(&message);
+            for _ in steps / 2..steps {
+                let _ = relay.push(&source);
+            }
+            match relay.finish() {
+                Ok(_) => (),
+                Err(_) => return f64::NAN,
+            }
+            elapsed(start)
+        });
+        let relay_verify_stats = measure(WARMUP, budget, || {
+            let source = Sha256ChainSource::new(seed);
+            let donor_source = Sha256ChainSource::new(seed);
+            let mut donor = DeterministicIvc::new(domain, donor_source.seed(), canary);
+            for _ in 0..steps / 2 {
+                let _ = donor.push(&donor_source);
+            }
+            let message = match donor.finish_rooted() {
+                Ok(artifact) => artifact.material,
+                Err(_) => return f64::NAN,
+            };
+            let mut relay = PcdRelay::new(domain, source.seed(), canary);
+            let _ = relay.adopt(&message);
+            for _ in steps / 2..steps {
+                let _ = relay.push(&source);
+            }
+            let artifact = match relay.finish() {
+                Ok(artifact) => artifact,
+                Err(_) => return f64::NAN,
+            };
+            let verifier_source = Sha256ChainSource::new(seed);
+            let start = Instant::now();
+            let _ = verify_relay(&artifact, 0, &verifier_source);
+            elapsed(start)
+        });
+        let _ = writeln!(
+            report,
+            "relay at {steps} steps: adopt a half-chain, push the half, close flat {} s (IQR {}), relay verify {} s (IQR {})",
+            relay_stats.median,
+            relay_stats.p75 - relay_stats.p25,
+            relay_verify_stats.median,
+            relay_verify_stats.p75 - relay_verify_stats.p25,
+        );
+        let mut row = Jw::new();
+        row.obj();
+        row.key("steps");
+        row.uint(steps);
+        row.key("status");
+        row.str("measured");
+        row.key("policy");
+        row.str("pcd-relay");
+        row.key("relay_s");
+        row.num(relay_stats.median);
+        row.key("relay_iqr_s");
+        row.num(relay_stats.p75 - relay_stats.p25);
+        row.key("relay_reps");
+        row.uint(relay_stats.reps as u64);
+        row.key("relay_verify_s");
+        row.num(relay_verify_stats.median);
+        row.key("relay_verify_iqr_s");
+        row.num(relay_verify_stats.p75 - relay_verify_stats.p25);
+        row.key("relay_verify_reps");
+        row.uint(relay_verify_stats.reps as u64);
+        row.end_obj();
+        rows.push(row.finish());
+        write_paper_json(json_path, &host_json, &rows);
+    }
+
+    let _ = std::fs::write(json_path, {
+        let mut doc = String::from("{\"schema_version\":2,\"kind\":\"guan-paper-replication\",");
+        doc.push_str("\"workload\":\"iterated-sha256\",\"host\":");
+        doc.push_str(&host_json);
+        doc.push_str(",\"rows\":[");
+        doc.push_str(&rows.join(","));
+        doc.push_str("]}");
+        doc
+    });
+}
+
+/// The cgroup's memory limit, in KiB, best effort.
+fn cgroup_limit_kib() -> u64 {
+    std::fs::read_to_string("/sys/fs/cgroup/memory.max")
+        .ok()
+        .and_then(|text| text.trim().parse::<u64>().ok())
+        .map_or(0, |bytes| bytes / 1024)
 }
 
 /// The host's memory, in KiB, best effort.

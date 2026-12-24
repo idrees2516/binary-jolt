@@ -30,6 +30,71 @@ use crate::error::SchedulerError;
 /// increments is out of scope, and the bound keeps the merge metrics dense.
 pub const MAX_SEGMENT_HEIGHT: u32 = 63;
 
+/// The merge policy of the interval scheduler — the Bentley–Saxe
+/// retention-versus-depth trade.
+///
+/// The eager policy is the reference one: equal-height adjacent segments
+/// fold the moment both stand, so the frontier is exactly the binary
+/// expansion of the push count, the fold tree is balanced `⌊log2 n⌋`
+/// deep, and a step's witness releases with the first fold covering it.
+/// The deferred policy folds only when the frontier would exceed its
+/// `max_open` segments — the lazy-counter form — so the standing
+/// frontier holds up to `max_open` segments and the fold count for an
+/// unfinished chain drops to `n − max_open`-ish, at the price of the
+/// skewed fold tree: the tallest segment's height tracks the merge
+/// count (one growth per fold), not `log2 n`, and a step's witness
+/// stays pending until one of the deferred folds closes it — the
+/// retention-versus-depth trade, both sides real.
+///
+/// The policy is bookkeeping, not cryptography: both policies keep the
+/// coverage law (the open segments contiguously cover the pushes), and
+/// the walk replays whichever policy the material pins. Deferred
+/// heights are not bounded by [`MAX_SEGMENT_HEIGHT`]: the bound is the
+/// admitted segments' guard; a deferred chain's own parents may rise as
+/// high as its merge count, and the merge metrics' per-height table
+/// grows with them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MergePolicy {
+    /// Fold the moment two adjacent open segments share a height.
+    Eager,
+    /// Fold only when the frontier would exceed `max_open` segments;
+    /// the two smallest segments fold, the taller skewed parent staying
+    /// on the stack.
+    Deferred {
+        /// The most open segments the frontier may hold.
+        max_open: usize,
+    },
+}
+
+impl MergePolicy {
+    /// The policy's label, for reports and annotations.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Eager => "eager",
+            Self::Deferred { .. } => "deferred",
+        }
+    }
+
+    /// The codec's discriminant.
+    #[must_use]
+    pub fn discriminant(self) -> u8 {
+        match self {
+            Self::Eager => 0,
+            Self::Deferred { .. } => 1,
+        }
+    }
+
+    /// The deferred cap, or `None` on the eager policy.
+    #[must_use]
+    pub fn max_open(self) -> Option<usize> {
+        match self {
+            Self::Eager => None,
+            Self::Deferred { max_open } => Some(max_open),
+        }
+    }
+}
+
 /// One interval segment of the chain: the half-open step range
 /// `[start, end)` it covers and its height — a height-`h` segment spans
 /// `2^h` increments of the pure push chain.
@@ -103,8 +168,10 @@ pub struct IntervalScheduler {
     origin: u64,
     next: u64,
     /// The open segments, bottom (largest) first — heights strictly
-    /// decreasing to the top.
+    /// decreasing to the top under the eager policy.
     stack: Vec<Segment>,
+    /// The merge policy the chain runs.
+    policy: MergePolicy,
     pushes: u64,
     merges: u64,
     merges_by_height: Vec<u64>,
@@ -112,25 +179,51 @@ pub struct IntervalScheduler {
 }
 
 impl IntervalScheduler {
-    /// A scheduler whose chain starts at step zero.
+    /// A scheduler whose chain starts at step zero, merging eagerly.
     #[must_use]
     pub fn new() -> Self {
         Self::resume(0)
     }
 
+    /// A scheduler whose chain starts at step zero under `policy`.
+    #[must_use]
+    pub fn new_with_policy(policy: MergePolicy) -> Self {
+        Self::resume_with_policy(0, policy)
+    }
+
     /// A scheduler whose chain starts at `origin` — the resume point of a
-    /// standalone segment's replay.
+    /// standalone segment's replay — merging eagerly.
     #[must_use]
     pub fn resume(origin: u64) -> Self {
+        Self::resume_with_policy(origin, MergePolicy::Eager)
+    }
+
+    /// A scheduler whose chain starts at `origin` under `policy` — the
+    /// replay form for a material that pins its policy. A deferred cap
+    /// below one is normalized to one: the frontier always holds at
+    /// least the just-pushed segment.
+    #[must_use]
+    pub fn resume_with_policy(origin: u64, policy: MergePolicy) -> Self {
+        let policy = match policy {
+            MergePolicy::Deferred { max_open: 0 } => MergePolicy::Deferred { max_open: 1 },
+            other => other,
+        };
         Self {
             origin,
             next: origin,
             stack: Vec::new(),
+            policy,
             pushes: 0,
             merges: 0,
             merges_by_height: Vec::new(),
             max_height: 0,
         }
+    }
+
+    /// The merge policy the scheduler runs.
+    #[must_use]
+    pub fn policy(&self) -> MergePolicy {
+        self.policy
     }
 
     /// Push the next unit interval; the returned events are the merges it
@@ -220,19 +313,27 @@ impl IntervalScheduler {
         }
     }
 
-    /// The invariants that always hold: no two adjacent open segments
-    /// share a height (push-only chains keep the stronger strictly-
-    /// decreasing shape, the binary expansion), and the intervals
-    /// contiguously cover `[origin, covered)`.
+    /// The invariants that always hold: under the eager policy no two
+    /// adjacent open segments share a height (push-only chains keep the
+    /// stronger strictly-decreasing shape, the binary expansion); under
+    /// the deferred policy the frontier holds at most `max_open`
+    /// segments. Both policies keep the intervals contiguously covering
+    /// `[origin, covered)`.
     ///
     /// # Errors
     /// The first violated invariant, for tests and audits. The error's
     /// variant is only a signal — the violated law is in the docs above.
     pub fn check_invariants(&self) -> Result<(), SchedulerError> {
         let mut cursor = self.origin;
-        for window in self.stack.windows(2) {
-            if window[0].height == window[1].height {
-                return Err(SchedulerError::OpenEmpty);
+        if self.policy == MergePolicy::Eager {
+            for window in self.stack.windows(2) {
+                if window[0].height == window[1].height {
+                    return Err(SchedulerError::OpenEmpty);
+                }
+            }
+        } else if let Some(max_open) = self.policy.max_open() {
+            if self.stack.len() > max_open {
+                return Err(SchedulerError::OpenHeight);
             }
         }
         for segment in &self.stack {
@@ -269,33 +370,57 @@ impl IntervalScheduler {
         Ok(())
     }
 
-    /// Settle a freshly pushed segment: merge while the two top segments
-    /// share a height — the rule that keeps no two adjacent open segments
-    /// at one height, and the binary-expansion shape on push-only chains.
+    /// Settle a freshly pushed segment under the chain's policy: the
+    /// eager rule folds while the two top segments share a height — the
+    /// binary-expansion shape on push-only chains — and the deferred rule
+    /// folds the two top segments, whatever their heights, only while the
+    /// frontier exceeds its cap.
     fn settle(&mut self, segment: Segment) -> Vec<MergeEvent> {
         let mut events = Vec::new();
         self.stack.push(segment);
-        while self.stack.len() >= 2 {
-            let n = self.stack.len();
-            if self.stack[n - 2].height != self.stack[n - 1].height {
-                break;
+        match self.policy {
+            MergePolicy::Eager => {
+                while self.stack.len() >= 2 {
+                    let n = self.stack.len();
+                    if self.stack[n - 2].height != self.stack[n - 1].height {
+                        break;
+                    }
+                    let event = self.merge_top_two();
+                    events.push(event);
+                }
             }
-            let right = self.stack.remove(n - 1);
-            let left = self.stack.remove(n - 2);
-            let parent = Segment {
-                start: left.start,
-                end: right.end,
-                height: left.height + 1,
-            };
-            self.record_merge(parent.height);
-            events.push(MergeEvent {
-                left,
-                right,
-                parent,
-            });
-            self.stack.push(parent);
+            MergePolicy::Deferred { max_open } => {
+                while self.stack.len() > max_open {
+                    let event = self.merge_top_two();
+                    events.push(event);
+                }
+            }
         }
         events
+    }
+
+    /// Merge the two top segments into one parent — the parent height is
+    /// `max(left, right) + 1`: the balanced rule when the two children
+    /// share a height (the eager policy's equal pair) and the skewed rule
+    /// of the deferred folds and the final flush otherwise.
+    fn merge_top_two(&mut self) -> MergeEvent {
+        let n = self.stack.len();
+        let right = self.stack.remove(n - 1);
+        let left = self.stack.remove(n - 2);
+        let height = left.height.max(right.height) + 1;
+        let parent = Segment {
+            start: left.start,
+            end: right.end,
+            height,
+        };
+        self.record_merge(parent.height);
+        let event = MergeEvent {
+            left,
+            right,
+            parent,
+        };
+        self.stack.push(parent);
+        event
     }
 
     /// Count one merge at the parent's height.
@@ -322,12 +447,9 @@ impl Default for IntervalScheduler {
 
 #[cfg(test)]
 mod tests {
-    #![expect(
-        clippy::unwrap_used,
-        reason = "a test fails by panicking"
-    )]
+    #![expect(clippy::unwrap_used, reason = "a test fails by panicking")]
 
-    use super::{IntervalScheduler, MergeEvent, Segment};
+    use super::{IntervalScheduler, MergeEvent, MergePolicy, Segment};
 
     #[test]
     fn the_frontier_is_the_binary_expansion() {
@@ -337,9 +459,7 @@ mod tests {
             let frontier = scheduler.frontier();
             // n's binary digits, largest bit first: one segment per set
             // bit, bottom (largest) first.
-            let bits: Vec<u32> = (0..u64::BITS)
-                .filter(|b| n >> b & 1 == 1)
-                .collect();
+            let bits: Vec<u32> = (0..u64::BITS).filter(|b| n >> b & 1 == 1).collect();
             let mut bits = bits;
             bits.reverse();
             let heights: Vec<u32> = frontier.iter().map(|s| s.height).collect();
@@ -422,7 +542,10 @@ mod tests {
         assert_eq!(second.len(), 2);
         assert_eq!(scheduler.frontier().len(), 1);
         assert_eq!(scheduler.frontier()[0].height, 3);
-        assert_eq!((scheduler.frontier()[0].start, scheduler.frontier()[0].end), (0, 7));
+        assert_eq!(
+            (scheduler.frontier()[0].start, scheduler.frontier()[0].end),
+            (0, 7)
+        );
         scheduler.check_invariants().unwrap();
     }
 
@@ -436,5 +559,91 @@ mod tests {
         };
         let rejected = scheduler.push_open(stray);
         assert!(rejected.is_err());
+    }
+
+    #[test]
+    fn the_deferred_policy_holds_the_cap_and_covers() {
+        let mut scheduler =
+            IntervalScheduler::new_with_policy(MergePolicy::Deferred { max_open: 4 });
+        for n in 1u64..=1024 {
+            let _ = scheduler.push_leaf();
+            scheduler.check_invariants().unwrap();
+            assert!(scheduler.frontier().len() <= 4, "cap after {n} pushes");
+            assert_eq!(scheduler.covered(), n);
+        }
+        // The deferred frontier is not the binary expansion: at 1024
+        // pushes it holds four segments, not one.
+        assert_eq!(scheduler.frontier().len(), 4);
+        // The fold count for the standing frontier: merges = n − 4 here,
+        // against the eager policy's n − 1 at the power of two.
+        assert_eq!(scheduler.metrics().merges, 1024 - 4);
+        // The deferred fold tree is skewed, not balanced: the tallest
+        // segment grew one height per fold, so the height tracks the
+        // merge count — the depth side of the retention-versus-depth
+        // trade, measured.
+        assert_eq!(scheduler.metrics().max_height, 1024 - 4);
+    }
+
+    #[test]
+    fn the_deferred_policy_replays_deterministically() {
+        let one = {
+            let mut scheduler =
+                IntervalScheduler::new_with_policy(MergePolicy::Deferred { max_open: 3 });
+            for _ in 0..200 {
+                let _ = scheduler.push_leaf();
+            }
+            scheduler.frontier().to_vec()
+        };
+        let other = {
+            let mut scheduler =
+                IntervalScheduler::new_with_policy(MergePolicy::Deferred { max_open: 3 });
+            for _ in 0..200 {
+                let _ = scheduler.push_leaf();
+            }
+            scheduler.frontier().to_vec()
+        };
+        assert_eq!(one, other);
+        // A different cap is a different schedule.
+        let wider = {
+            let mut scheduler =
+                IntervalScheduler::new_with_policy(MergePolicy::Deferred { max_open: 8 });
+            for _ in 0..200 {
+                let _ = scheduler.push_leaf();
+            }
+            scheduler.frontier().to_vec()
+        };
+        assert_ne!(one, wider);
+    }
+
+    #[test]
+    fn the_deferred_policy_flushes_to_one_root() {
+        let mut scheduler =
+            IntervalScheduler::new_with_policy(MergePolicy::Deferred { max_open: 5 });
+        for _ in 0..100 {
+            let _ = scheduler.push_leaf();
+        }
+        let events = scheduler.flush_to_root();
+        assert_eq!(scheduler.frontier().len(), 1);
+        let root = scheduler.frontier()[0];
+        assert_eq!((root.start, root.end), (0, 100));
+        // The deferred frontier held five segments, so the flush closes
+        // four of them behind.
+        assert_eq!(events.len(), 4);
+        scheduler.check_invariants().unwrap();
+    }
+
+    #[test]
+    fn a_zero_cap_is_normalized_to_one() {
+        let mut scheduler =
+            IntervalScheduler::new_with_policy(MergePolicy::Deferred { max_open: 0 });
+        for _ in 0..8 {
+            let _ = scheduler.push_leaf();
+        }
+        // Every push beyond the first folds into the single standing
+        // segment: the frontier holds one skewed segment.
+        assert_eq!(scheduler.frontier().len(), 1);
+        assert_eq!(scheduler.frontier()[0].height, 7);
+        assert_eq!(scheduler.metrics().merges, 7);
+        scheduler.check_invariants().unwrap();
     }
 }

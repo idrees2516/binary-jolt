@@ -2,17 +2,13 @@
 //! standalone, one chain adopts another's completed segment and continues
 //! behind it, and tampering anywhere the composition carries is caught.
 
-#![expect(
-    clippy::unwrap_used,
-    reason = "a test fails by panicking"
-)]
+#![expect(clippy::unwrap_used, reason = "a test fails by panicking")]
 
-use binary_jolt_guan::{StepSource as _,
-    
-    canary_from_seed, fold_challenge, fold_claim, leaf_claim, verify_deterministic,
-    verify_message, verify_streaming, DeterministicIvc, FrontierEntry, PcdMessage,
-    ProveError, SeededDigestSource, Segment, StepStatement, StreamingInput, StreamingIvc,
-    FoldReceipt, SecurityBasis, DIGEST_BYTES,
+use binary_jolt_guan::{
+    canary_from_seed, fold_challenge, fold_claim, leaf_claim, verify_deterministic, verify_message,
+    verify_streaming, DeterministicIvc, FoldReceipt, FrontierEntry, MergePolicy, PcdMessage,
+    ProveError, SecurityBasis, SeededDigestSource, Segment, StepSource as _, StepStatement,
+    StreamingInput, StreamingIvc, DIGEST_BYTES,
 };
 
 /// A hand-built message of `count` leaves starting at step `start`: the
@@ -37,8 +33,7 @@ fn hand_message(source: &SeededDigestSource, start: u64, count: u64) -> PcdMessa
         for event in scheduler.push_leaf() {
             let right = frontier.pop().unwrap();
             let left = frontier.pop().unwrap();
-            let challenge =
-                fold_challenge(&event.left, &left.claim, &event.right, &right.claim);
+            let challenge = fold_challenge(&event.left, &left.claim, &event.right, &right.claim);
             let parent_claim = fold_claim(&left.claim, &right.claim, &challenge);
             receipts.push(FoldReceipt {
                 height: event.parent.height,
@@ -61,6 +56,7 @@ fn hand_message(source: &SeededDigestSource, start: u64, count: u64) -> PcdMessa
     assert_eq!(frontier.len(), 1, "a power-of-two count folds to one root");
     PcdMessage {
         lane,
+        policy: MergePolicy::Eager,
         origin: start,
         leaves: (start..start + count)
             .map(|step| source.statement_at(step))
@@ -131,7 +127,10 @@ fn adoption_rejects_gaps_lanes_and_unverified_messages() {
     // A message of the other lane.
     let mut stray_lane = hand_message(&source, 0, 2);
     stray_lane.lane = binary_jolt_guan::WitnessLane::Streaming;
-    assert_eq!(chain.adopt(&stray_lane).err(), Some(ProveError::LaneMismatch));
+    assert_eq!(
+        chain.adopt(&stray_lane).err(),
+        Some(ProveError::LaneMismatch)
+    );
 
     // A message whose receipts do not verify.
     let mut tampered = hand_message(&source, 0, 2);
@@ -195,10 +194,7 @@ fn adoption_nests_three_chains_deep() {
     }
     let artifact = c.finish_rooted().unwrap();
     assert_eq!(artifact.material.admissions.len(), 1);
-    assert_eq!(
-        artifact.material.admissions[0].material.admissions.len(),
-        1
-    );
+    assert_eq!(artifact.material.admissions[0].material.admissions.len(), 1);
     let _ = verify_deterministic(&artifact, &source).unwrap();
 
     // Tampering the innermost embedded leaf is caught by the recompute.
@@ -236,6 +232,7 @@ fn the_streaming_lane_composes_too() {
     let parent_claim = fold_claim(&left_claim, &right_claim, &challenge);
     let message = PcdMessage {
         lane,
+        policy: MergePolicy::Eager,
         origin: 0,
         leaves,
         receipts: vec![FoldReceipt {
