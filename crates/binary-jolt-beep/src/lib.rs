@@ -58,6 +58,21 @@
 //! * the query batching: `L' ceil(log2 Q) / |F|`, with `L'` the list bound of
 //!   the next level.
 //!
+//! # The v2 lane
+//!
+//! [`deep2`] and [`profiles`] are the BEEP update's lanes — "DEEP
+//! Revisited": the pinned order, in which the `m` DEEP sample points of a
+//! stage are drawn once and serve every fold of the stage — the DEEP
+//! claims traveling through the rounds by the zero-evader link checks,
+//! all other linear claims batched at the stage boundaries — and the
+//! parameterized query-and-folding profiles of the paper's example
+//! instantiations, with the strict unique-decoding-radius Ligerito
+//! profile alongside the Johnson and beyond-Johnson ones. The v1 lane
+//! above and the v2 lane coexist: the first draws fresh points every
+//! round and folds the DEEP answers' claims into the sumcheck with
+//! `zeta` coefficients, the second pins the points and keeps the DEEP
+//! claims separate, `m (log k + 1)` evaluations for an arity-`k` stage.
+//!
 //! # Security
 //!
 //! The reduction is a completeness- and soundness-critical protocol without a
@@ -72,16 +87,26 @@
 
 pub mod attest;
 pub mod budget;
+pub mod deep2;
 pub mod evader;
+pub mod profiles;
 pub mod round;
 
+pub use attest::{fold_qattest, qattest_table, verify_qattest, QAttestFold, QATTEST_DOMAIN};
 pub use binary_jolt_sha256_gkr::{ProveError, ShapeError, VerifierError, F128, MAX_LOG_INSTANCES};
 pub use budget::{deep_error_bits, level_list_bound, LadderBudget, LevelParams};
+pub use deep2::{deep_evals, Deep2Ladder, Deep2Proof, FinalWord as Deep2FinalWord};
 pub use evader::{eq_table, eq_tensor};
-pub use attest::{fold_qattest, qattest_table, verify_qattest, QAttestFold, QATTEST_DOMAIN};
+pub use profiles::{
+    best_split, dkt_count, fold_error_bits, fold_grinding_bits, select_threshold, Deep2Profile,
+    Eta, EvaderChain, Regime, SecurityBasis, Setting, SplitPlan, StagePlan,
+};
 pub use round::{
     folded_answer, round_value, BeepLevel, BeepProof, Challenger, FinalWord, RoundRecord,
 };
 
 /// The transcript domain label of the BEEP ladder.
 pub const BEEP_DOMAIN: &[u8] = b"binary-jolt-beep-v1";
+
+/// The transcript domain label of the BEEP v2 ladder.
+pub const BEEP2_DOMAIN: &[u8] = b"binary-jolt-beep-v2";

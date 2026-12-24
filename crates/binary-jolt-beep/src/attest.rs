@@ -100,7 +100,9 @@ pub fn verify_qattest<T: Challenger>(
     for (j, &claimed) in fold.point.iter().enumerate() {
         let drawn = challenger.challenge();
         if drawn != claimed {
-            return Err(format!("point coordinate {j} does not match the transcript"));
+            return Err(format!(
+                "point coordinate {j} does not match the transcript"
+            ));
         }
         let _ = log_words;
     }

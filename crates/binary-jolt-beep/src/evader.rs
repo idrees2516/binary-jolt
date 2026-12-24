@@ -7,13 +7,27 @@ use crate::F128;
 /// coordinate first: `eq(z)[q] = prod_j (z_j == q_j)`, the indicator of the
 /// vertex `q` under the point `z`.
 ///
+/// Built by the doubling recurrence `eq_k = eq_{k-1} ⊗ [1 + z_k, z_k]`
+/// — one product per entry, `O(2^log_len)` in all — instead of one
+/// product per entry per coordinate.
+///
 /// In characteristic two `(1 - z_j)` is `1 + z_j`, so the per-coordinate
 /// factor of vertex bit `b` is `b ? z_j : 1 + z_j`.
 #[must_use]
 pub fn eq_table(point: &[F128], log_len: usize) -> Vec<F128> {
-    (0..1usize << log_len)
-        .map(|q| vertex_weight(point, q))
-        .collect()
+    let mut table = vec![one(); 1];
+    for &z in point.iter().take(log_len) {
+        let not_z = one() + z;
+        let mut doubled = Vec::with_capacity(2 * table.len());
+        for &w in &table {
+            doubled.push(not_z * w);
+        }
+        for &w in &table {
+            doubled.push(z * w);
+        }
+        table = doubled;
+    }
+    table
 }
 
 /// The eq weight of one vertex `q` under the point `z`.
@@ -38,11 +52,8 @@ pub fn eq_tensor(point: &[F128]) -> Vec<[F128; 2]> {
 /// `<f, eq(z)>` with the coordinates least significant first.
 #[must_use]
 pub fn mle_at(f: &[F128], point: &[F128]) -> F128 {
-    let mut acc = zero();
-    for (q, &x) in f.iter().enumerate() {
-        acc += vertex_weight(point, q) * x;
-    }
-    acc
+    let eq = eq_table(point, f.len().trailing_zeros() as usize);
+    f.iter().zip(eq).map(|(&x, w)| w * x).fold(zero(), |a, b| a + b)
 }
 
 /// The DEEP answers of one fold round: `b_{i,g} = <f_g, eq(z_i)>` for every
@@ -64,15 +75,10 @@ pub fn deep_answers(f: &[F128], points: &[Vec<F128>]) -> Vec<F128> {
 /// `<f_lane, eq(z)>`: the multilinear extension of one lane of the table.
 fn lane_mle(f: &[F128], lane: usize, point: &[F128]) -> F128 {
     let half = f.len() / 2;
-    let factors = eq_tensor(point);
+    let eq = eq_table(point, half.trailing_zeros() as usize);
     let mut acc = zero();
     for q in 0..half {
-        let x = f[2 * q + lane];
-        let mut weight = one();
-        for (j, &[z, not_z]) in factors.iter().enumerate() {
-            weight *= if (q >> j) & 1 == 1 { z } else { not_z };
-        }
-        acc += weight * x;
+        acc += eq[q] * f[2 * q + lane];
     }
     acc
 }
