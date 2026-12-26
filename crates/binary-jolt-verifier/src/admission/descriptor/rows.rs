@@ -10,6 +10,8 @@ use super::{
     NativePolicy, RecordDomain, RecordKey, RegistrationDescriptor, ResourceCaps, SizeMasks,
     StatementCaps, REGISTERED_SET,
 };
+#[cfg(any(test, feature = "test-utils"))]
+use crate::whir::params::DEFAULT_SET_ID;
 use crate::admission::bounds::{
     MAX_COMPILATION_COEFFICIENT_ENTRIES, MAX_COMPILATION_TILES, MAX_POINTER_READ_ENTRIES,
 };
@@ -168,12 +170,26 @@ pub fn benchmark_for_configuration(
     mode: ProgramMode,
     scope: ContinuationScope,
 ) -> Result<RegistrationDescriptor, DomainError> {
+    benchmark_for_configuration_with_set(configuration, mode, scope, DEFAULT_SET_ID)
+}
+
+/// [`benchmark_for_configuration`] with an explicit trace parameter set: a registered
+/// `SetRole::Trace` id whose schedule rows carry the same certified ledger. Any other
+/// id is refused by descriptor parameter validation.
+#[cfg(feature = "test-utils")]
+pub fn benchmark_for_configuration_with_set(
+    configuration: Configuration,
+    mode: ProgramMode,
+    scope: ContinuationScope,
+    set: u8,
+) -> Result<RegistrationDescriptor, DomainError> {
     let mut sizes = benchmark_sizes(configuration);
     if scope == ContinuationScope::TestChunks {
         sizes.ram_bits = exponent_mask(configuration.min_log_ram() as u8, CHUNK_LOG_RAM_MAX);
     }
     let mut fields =
         exact_benchmark_fields(configuration, 1 << mode as u8, SHA3_HASH_SUITE, sizes)?;
+    fields.parameter_set = u16::from(set);
     fields.continuation_scope = scope;
     RegistrationDescriptor::new(fields)
 }

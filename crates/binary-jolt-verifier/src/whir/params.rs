@@ -112,10 +112,16 @@ const fn parameter_set(
 const PARAMETER_SET_1: ParameterSetRecord = parameter_set(1, "r1-s1", 1, 1, SetRole::Trace);
 const PARAMETER_SET_5: ParameterSetRecord = parameter_set(5, "r1-s2", 1, 2, SetRole::Trace);
 
+/// The rate-1/32 trace set for succinct openings: the byte-optimal schedule family on
+/// memory-constrained hosts, from the same certified manifest calculus as sets 1-6.
+const PARAMETER_SET_11: ParameterSetRecord = parameter_set(11, "r5-t1", 5, 1, SetRole::Trace);
+/// The rate-1/64 trace set: the smallest certified openings where codeword memory allows.
+const PARAMETER_SET_12: ParameterSetRecord = parameter_set(12, "r6-t1", 6, 1, SetRole::Trace);
+
 /// The parameter sets: rate `2^-log_inverse_rate` and level shrink `shrink`.
 /// Their schedules are the Johnson rows of `trace_johnson.rs`, keyed by `id`.
 /// Ids are append-only: a commitment's wire prefix and the preamble carry them.
-pub(super) const PARAMETER_SETS: [&ParameterSetRecord; 10] = [
+pub(super) const PARAMETER_SETS: [&ParameterSetRecord; 12] = [
     &PARAMETER_SET_1,
     &parameter_set(2, "r2-s1", 2, 1, SetRole::Trace),
     &parameter_set(3, "r3-s1", 3, 1, SetRole::Trace),
@@ -126,10 +132,34 @@ pub(super) const PARAMETER_SETS: [&ParameterSetRecord; 10] = [
     &parameter_set(8, "r6-s1", 6, 1, SetRole::Auxiliary),
     &parameter_set(9, "r7-s1", 7, 1, SetRole::Auxiliary),
     &parameter_set(10, "r8-s1", 8, 1, SetRole::Auxiliary),
+    &PARAMETER_SET_11,
+    &PARAMETER_SET_12,
 ];
 
 pub const DEFAULT_SET_ID: u8 = 5;
 const DEFAULT_PARAMETER_SET: &ParameterSetRecord = &PARAMETER_SET_5;
+
+/// The release-default working-set policy of the WHIR parameter-set succinctness
+/// upgrade: the registered trace set a host that streams an 8 GiB codeword selects
+/// by padded trace exponent. Every id is a registered trace set whose schedule rows
+/// certify through the same 2^-128 manifest ledger as the wire default: r6-t1 to
+/// t = 22 (its level-0 codeword spans 8 GiB there), r5-t1 at t = 23, r4-s1 beyond.
+pub const fn working_set_id(t: u32) -> u8 {
+    match t {
+        ..=22 => 12,
+        23 => 11,
+        _ => 4,
+    }
+}
+
+/// The streamed-host policy for hosts that stream >8 GiB codewords: r6-t1 runs to
+/// t = 24 (a 32 GiB level-0 codeword) and r5-t1 serves the exponents beyond it.
+pub const fn working_set_id_streamed(t: u32) -> u8 {
+    match t {
+        ..=24 => 12,
+        _ => 11,
+    }
+}
 
 /// A commitment parameter set, validated before scheduling.
 #[derive(Clone, Copy, Debug)]

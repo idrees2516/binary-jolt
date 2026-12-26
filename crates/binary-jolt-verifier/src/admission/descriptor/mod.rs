@@ -358,9 +358,16 @@ pub fn record_keys(configuration: Configuration) -> Result<Vec<RecordKey>, Domai
 
 const REGISTERED_SET: u16 = DEFAULT_SET_ID as u16;
 
+/// A registered trace-role set id: every schedule row of the set is certified by the
+/// same 2^-128 manifest ledger as the default, so the set carries no new soundness class.
+fn certified_trace_set(id: u16) -> bool {
+    u8::try_from(id).is_ok_and(|id| crate::whir::params::ParameterSet::trace(id).is_ok())
+}
+
 fn supported_set(fields: &DescriptorFields) -> bool {
     fields.parameter_set == 1
-        || (fields.commitment_backend == 1 && fields.parameter_set == REGISTERED_SET)
+        || (fields.commitment_backend == 1
+            && (fields.parameter_set == REGISTERED_SET || certified_trace_set(fields.parameter_set)))
 }
 
 impl RegistrationDescriptor {

@@ -215,6 +215,7 @@ fn tables_with_openings(
         .chain(certified.auxiliary())
         .cloned()
         .collect();
+    let coverage = committed_coverage(certified);
     Ok([
         Table {
             file: "trace_johnson.rs",
@@ -230,17 +231,34 @@ fn tables_with_openings(
         },
         Table {
             file: "committed_johnson.rs",
-            text: johnson_committed_text(openings)?,
+            text: johnson_committed_text(openings, &coverage)?,
         },
     ])
+}
+
+/// Each trace parameter set's largest certified trace exponent: rows past it are
+/// structurally absent (the level-0 domain would not fit), not missing coverage.
+fn committed_coverage(certified: &Certified) -> Vec<(u8, u32)> {
+    let mut coverage: Vec<(u8, u32)> = Vec::new();
+    for row in certified.traces().iter().chain(certified.auxiliary()) {
+        if let RowId::Trace { t, set } = row.id {
+            match coverage.iter_mut().find(|(id, _)| *id == set.id()) {
+                Some((_, last)) => *last = (*last).max(t),
+                None => coverage.push((set.id(), t)),
+            }
+        }
+    }
+    coverage.sort_unstable_by_key(|&(id, _)| id);
+    coverage
 }
 
 /// The committed selection table `committed_johnson.rs` for `openings`, which must cover
 /// every trace parameter set.
 pub fn johnson_committed_table(openings: &Openings) -> Result<Table, ExportError> {
+    let coverage = committed_coverage(openings.certified());
     Ok(Table {
         file: "committed_johnson.rs",
-        text: johnson_committed_text(openings.list())?,
+        text: johnson_committed_text(openings.list(), &coverage)?,
     })
 }
 
@@ -269,6 +287,7 @@ mod tests {
     use crate::cost::TRACE_EXPONENTS;
     use crate::emit::{parse_manifest, Manifest};
     use crate::report::openings;
+    use crate::search::has_row;
     use binary_jolt_verifier::commitment::BitsGeometry;
     use binary_jolt_verifier::grinding::GrindBits;
     use binary_jolt_verifier::whir::params::{ParameterSet, Schedule};
@@ -404,6 +423,10 @@ mod tests {
         let mut traces = Vec::new();
         for t in 1..=32 {
             for &set in &sets {
+                // A set's certified rows stop where its level-0 domain fits.
+                if !has_row(t, set) {
+                    continue;
+                }
                 let top = johnson_row(&manifest, t, set);
                 traces.push(top);
             }
@@ -412,8 +435,18 @@ mod tests {
             .map(|b_s| check_static(&manifest, b_s).unwrap())
             .collect();
         let openings = committed_openings(&traces, &statics, &sets);
+        let mut coverage: Vec<(u8, u32)> = Vec::new();
+        for row in &traces {
+            if let RowId::Trace { t, set } = row.id {
+                match coverage.iter_mut().find(|(id, _)| *id == set.id()) {
+                    Some((_, last)) => *last = (*last).max(t),
+                    None => coverage.push((set.id(), t)),
+                }
+            }
+        }
+        coverage.sort_unstable_by_key(|&(id, _)| id);
         assert!(
-            johnson_committed_text(&openings).unwrap()
+            johnson_committed_text(&openings, &coverage).unwrap()
                 == include_str!("../../binary-jolt-verifier/src/whir/committed_johnson.rs"),
             "stale Johnson committed table; run `{JOHNSON_COMMAND}`"
         );

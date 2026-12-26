@@ -61,13 +61,13 @@
       "path": "crates/binary-jolt-planner/data/family-level-inputs.json",
       "stage": "cpu",
       "generator": "mkdir -p \"$REGEN_OUT/crates/binary-jolt-verifier/src/admission/descriptor\" \"$REGEN_OUT/crates/binary-jolt-planner/data\"\nbash scripts/binary_jolt_family_level_inputs.sh --write \"$REGEN_OUT/crates/binary-jolt-planner/data/family-level-inputs.json\" \"$REGEN_OUT/crates/binary-jolt-verifier/src/admission/descriptor/soundness_generated.rs\"",
-      "sha256": "31286a9b48b4e292f83efdd10fe456c639833b17e3adee36b097776e83055729"
+      "sha256": "471b79a2445dadb3d457002f54d6cab0ebb84fe5f3b1a4eeaf7a8508d4966407"
     },
     {
       "path": "crates/binary-jolt-verifier/src/admission/descriptor/soundness_generated.rs",
       "stage": "cpu",
       "generator": "mkdir -p \"$REGEN_OUT/crates/binary-jolt-verifier/src/admission/descriptor\" \"$REGEN_OUT/crates/binary-jolt-planner/data\"\nbash scripts/binary_jolt_family_level_inputs.sh --write \"$REGEN_OUT/crates/binary-jolt-planner/data/family-level-inputs.json\" \"$REGEN_OUT/crates/binary-jolt-verifier/src/admission/descriptor/soundness_generated.rs\"",
-      "sha256": "3581aa09cf0c3ec9276b900e826219c804e9a15e3a7534dc7ac933891fef6b4e"
+      "sha256": "c8b2533db39a52d1e2e6f0b4e7949876844890359a10db7fd0a81862fe3be502"
     },
     {
       "path": "scripts/binary_jolt_transcript_policy.json",

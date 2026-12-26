@@ -229,7 +229,7 @@ fn commitment_decoding_follows_the_opening_schedule_for_every_parameter_set() {
 #[test]
 fn root_only_commitments_reject_legacy_samples_and_wrong_parameter_prefixes() {
     let geometry = BitsGeometry { log_rows: 6 };
-    for id in 1..=6 {
+    for id in [1, 2, 3, 4, 5, 6, 11, 12] {
         let parameters = ParameterSet::new(id).unwrap();
         let value = WhirCommitment {
             parameters,
@@ -243,7 +243,7 @@ fn root_only_commitments_reject_legacy_samples_and_wrong_parameter_prefixes() {
         bytes.extend_from_slice(&[0; 24]);
         assert!(WhirCommitment::read(&bytes, geometry).is_none());
     }
-    for id in [0, 1, 11, u8::MAX] {
+    for id in [0, 1, 13, u8::MAX] {
         let mut bytes = vec![0xff, id];
         bytes.extend_from_slice(&[23; 32]);
         assert!(WhirCommitment::read(&bytes, geometry).is_none());

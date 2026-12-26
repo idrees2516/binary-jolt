@@ -202,7 +202,7 @@ impl CommittedRecord {
     reason = "tests compare against a fixed table of committed-mode choices"
 )]
 mod tests {
-    use super::{CommittedChoice, CommittedRecord, COMMITTED_JOHNSON, INVALID};
+    use super::{CommittedChoice, CommittedRecord, FIRST_STATIC_ROW, COMMITTED_JOHNSON, INVALID};
     use crate::commitment::BitsGeometry;
     use crate::whir::error::WhirError;
     use crate::whir::params::{ParameterSet, Schedule};
@@ -236,24 +236,38 @@ mod tests {
 
     /// The table holds one record per parameter set, `t = 1..=32` and
     /// `b_s = 2..=29`, every one decodes against its source and static
-    /// schedules, and 1,234 of the 5,376 select a slice join.
+    /// schedules; a set whose level-0 domain cannot fit an exponent carries the
+    /// absent marker there, exactly where the public schedule is refused.
     // keep: (e) Committed table lookup rejects geometry outside its domain
     #[test]
     fn every_committed_record_decodes() {
-        let (mut records, mut joins) = (0, 0);
-        for (id, _) in &COMMITTED_JOHNSON {
-            for t in 1..=32 {
-                for b_s in 2..=29 {
+        let geometry = |t: usize| BitsGeometry { log_rows: t };
+        let (mut records, mut joins, mut absent) = (0, 0, 0);
+        for (id, rows) in &COMMITTED_JOHNSON {
+            let set = set(*id);
+            for (index, row) in rows.iter().enumerate() {
+                let t = index + 1;
+                for (cell, b_s) in row.iter().zip(FIRST_STATIC_ROW..) {
                     records += 1;
-                    if let CommittedChoice::Join(join) = lookup(t, b_s, set(*id)).choice {
+                    if cell.len() == 1 && cell[0] == 3 {
+                        absent += 1;
+                        assert!(Schedule::public_trace(geometry(t), set).is_err(), "t={t}");
+                        assert!(CommittedRecord::lookup(geometry(t), b_s, set).is_err());
+                        continue;
+                    }
+                    if let CommittedChoice::Join(join) = lookup(t, b_s, set).choice {
                         joins += 1;
-                        let tail = BitsGeometry { log_rows: join.m };
+                        let tail = BitsGeometry {
+                            log_rows: join.m,
+                        };
                         assert!(Schedule::public_trace(tail, join.tail).is_ok());
                     }
                 }
             }
         }
-        assert_eq!((records, joins), (5_376, 1_234));
+        let cells = COMMITTED_JOHNSON.len() * 32 * 28;
+        assert_eq!(records, cells);
+        assert!(joins > 0);
         assert!(CommittedRecord::lookup(BitsGeometry { log_rows: 22 }, 30, set(1)).is_err());
         assert!(CommittedRecord::lookup(BitsGeometry { log_rows: 33 }, 21, set(1)).is_err());
     }

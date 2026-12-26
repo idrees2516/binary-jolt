@@ -67,7 +67,10 @@ mod driver {
         program::{MachineConfig, ProgramMode},
         statement::{CheckedInputs, Statement, TraceExponent},
         verifier::{verify, ByteAdmission, Single, VerifyRequest},
-        whir::{params::TraceContext, WhirBits},
+        whir::{
+            params::{TraceContext, ParameterSet, DEFAULT_SET_ID, working_set_id},
+            WhirBits,
+        },
     };
     use common::{constants::RAM_START_ADDRESS, jolt_device::MemoryLayout};
     use jolt_program::execution::{JoltProgram, TraceInputs, TraceOutput};
@@ -101,6 +104,11 @@ mod driver {
         pub(crate) decode: Option<DecodeMode>,
         pub(crate) pq_io: bool,
         pub(crate) eth_memory: bool,
+        /// Registered trace parameter set id of the trace commitment: the working-set
+        /// policy pick for the padded trace exponent unless --whir-set overrides it.
+        pub(crate) whir_set: u8,
+        /// Whether --whir-set pinned the id explicitly.
+        pub(crate) whir_set_explicit: bool,
     }
 
     fn parse_cli() -> DynResult<Cli> {
@@ -125,6 +133,8 @@ mod driver {
             decode: None,
             pq_io: false,
             eth_memory: false,
+            whir_set: DEFAULT_SET_ID,
+            whir_set_explicit: false,
         };
         while let Some(arg) = args.next() {
             match arg.as_str() {
@@ -175,11 +185,35 @@ mod driver {
                 }
                 "--pq-io" => cli.pq_io = true,
                 "--eth-memory" => cli.eth_memory = true,
+                "--whir-set" => {
+                    cli.whir_set = next_arg(&mut args, "--whir-set")?.parse()?;
+                    cli.whir_set_explicit = true;
+                }
                 other => return Err(format!("unknown argument {other}").into()),
             }
         }
+        if !cli.whir_set_explicit {
+            // The release default: the working-set policy of the succinctness
+            // upgrade selects the trace set by the padded trace exponent.
+            cli.whir_set = match cli.pad_log_t {
+                Some(t) => working_set_id(u32::from(t)),
+                None => {
+                    return Err(
+                        "the working-set default requires --pad-log-t or an explicit --whir-set"
+                            .into(),
+                    )
+                }
+            };
+        }
         if cli.threads == 0 {
             return Err("--threads must be positive".into());
+        }
+        if ParameterSet::trace(cli.whir_set).is_err() {
+            return Err(format!(
+                "--whir-set {} is not a registered trace parameter set",
+                cli.whir_set
+            )
+            .into());
         }
         if cli.verify_threads == Some(0) {
             return Err("--verify-threads must be positive".into());
@@ -254,13 +288,19 @@ mod driver {
     /// The benchmark row admits traces through log T 26, but the certificate covers
     /// it only for configurations without Xbigint. Under release admission the
     /// others register their certified fixture row, which admits traces through log T 22.
+    /// A non-default trace parameter set registers through the same benchmark row.
     fn single_row(
         configuration: Configuration,
         mode: ProgramMode,
         policy: DescriptorPolicy,
+        whir_set: u8,
     ) -> DynResult<(RegistrationDescriptor, &'static str, Admission)> {
-        let benchmark =
-            rows::benchmark_for_configuration(configuration, mode, ContinuationScope::SingleOnly)?;
+        let benchmark = rows::benchmark_for_configuration_with_set(
+            configuration,
+            mode,
+            ContinuationScope::SingleOnly,
+            whir_set,
+        )?;
         match Admission::admit(policy, &benchmark.encode()) {
             Ok(admission) => Ok((benchmark, "benchmark", admission)),
             Err(AdmissionError::RouteUndefined) if policy == DescriptorPolicy::release() => {
@@ -283,7 +323,7 @@ mod driver {
             }
         });
         let (descriptor, row, admission) = if spec.advice.is_none() {
-            single_row(spec.configuration, spec.mode, policy)?
+            single_row(spec.configuration, spec.mode, policy, cli.whir_set)?
         } else {
             let (descriptor, row) = if scoped_block {
                 (

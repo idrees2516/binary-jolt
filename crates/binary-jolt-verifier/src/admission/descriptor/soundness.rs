@@ -4,7 +4,9 @@ use binary_jolt_arith::integer::MOpcode;
 use binary_jolt_arith::straddle::Family;
 use std::sync::LazyLock;
 
-use super::{DescriptorFields, Route, SizeMasks, StatementCaps, INTEGER_SLOT, REGISTERED_SET};
+use super::{
+    DescriptorFields, Route, SizeMasks, StatementCaps, INTEGER_SLOT, supported_set,
+};
 
 pub struct Certificate {
     /// Source catalogue before descriptor identities and replays changed at Q6.
@@ -107,9 +109,12 @@ impl Certificate {
 
     /// Called after parameter validation fixes the
     /// record key order. Each route determines exactly one continuation scope.
+    /// Any registered trace set is covered: its schedule rows certify through the same
+    /// 2^-128 manifest ledger as the default, and the set id travels in the descriptor
+    /// digest, the commitment prefix and the preamble.
     pub(super) fn covers(&self, fields: &DescriptorFields, route: Route) -> bool {
         fields.commitment_backend == 1
-            && fields.parameter_set == REGISTERED_SET
+            && supported_set(fields)
             && self.placement_rule_version == PLACEMENT_RULE_VERSION
             && domains((
                 fields.configuration.mask(),

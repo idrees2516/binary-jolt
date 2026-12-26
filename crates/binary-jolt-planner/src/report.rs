@@ -352,7 +352,7 @@ mod tests {
     fn one_set_composes_alone() {
         let certified = certified();
         let sets = trace_parameter_sets();
-        let openings = openings(&certified, &sets[5..]).unwrap();
+        let openings = openings(&certified, &sets[5..6]).unwrap();
         assert_eq!(
             compose_report(&openings).unwrap(),
             format!(

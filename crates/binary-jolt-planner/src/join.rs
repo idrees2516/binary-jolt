@@ -153,7 +153,11 @@ fn trace_sources<'a>(
     let incumbent = &traces[&(t, set.id())].0;
     let mut out = vec![(Source { set }, incumbent)];
     for &other in sets {
-        let parts = &traces[&(t, other.id())].0;
+        // Sets without a certified row at this exponent cannot source its join.
+        let Some(parts) = traces.get(&(t, other.id())) else {
+            continue;
+        };
+        let parts = &parts.0;
         if other != set && compatible(parts.row, incumbent.row) {
             out.push((Source { set: other }, parts));
         }
@@ -580,10 +584,21 @@ pub fn committed_openings(traces: &[Row], statics: &[Row], sets: &[ParameterSet]
         .collect();
     let trace_parts: Traces = trace_parts.into_iter().collect();
     let static_parts: Vec<_> = statics.par_iter().map(Parts::new).collect();
-    let tails = trace_parameter_sets();
+    // The join-tail family of the families resource envelope: rate 1/2 through 1/16 sets,
+    // whose certified level shapes fit the backend premises (k <= 5, c <= 24, d <= 24).
+    // High-rate trace sets still configure their own openings as incumbents.
+    let tails: Vec<_> = trace_parameter_sets()
+        .into_iter()
+        .filter(|set| set.log_inverse_rate() <= 4)
+        .collect();
     let mut jobs = Vec::new();
     for &set in sets {
         for t in TRACE_EXPONENTS.rev() {
+            // A set's certified rows stop at the geometry its level-0 domain fits
+            // (`has_row`), so skip the exponents past it instead of looking them up.
+            if !trace_parts.contains_key(&(t, set.id())) {
+                continue;
+            }
             for (i, b_s) in STATIC_ROW_EXPONENTS.enumerate() {
                 jobs.push((t, set, b_s, i));
             }

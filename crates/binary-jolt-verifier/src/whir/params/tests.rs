@@ -1,6 +1,6 @@
 use super::{
     CommitmentDescriptor, LevelKind, LevelParameters, ParameterSet, Queries, Schedule, SetRole,
-    DEFAULT_SET_ID, MAX_DOMAIN_VARIABLES,
+    DEFAULT_SET_ID, MAX_DOMAIN_VARIABLES, working_set_id, working_set_id_streamed,
 };
 use crate::commitment::{BitsGeometry, StaticGeometry};
 use crate::error::KeyError;
@@ -17,8 +17,9 @@ fn domain_cap_is_the_domain_table_bound() {
     assert!(DomainTable::<F128>::check_dimensions(0, MAX_DOMAIN_VARIABLES + 1).is_err());
 }
 
-/// Ids 1..=6 are the trace sets and 7..=10 the BitZ auxiliary sets r5-s1 to
-/// r8-s1. A native statement may configure only a trace set.
+/// Ids 1..=6 are the trace sets, 7..=10 the BitZ auxiliary sets r5-s1 to
+/// r8-s1, and 11..=12 the high-rate trace sets r5-t1 and r6-t1.
+/// A native statement may configure only a trace set.
 // keep: (e) Native configuration rejects auxiliary parameter sets
 #[test]
 fn only_trace_sets_are_configurable() {
@@ -28,7 +29,7 @@ fn only_trace_sets_are_configurable() {
     for id in 0..=u8::MAX {
         let role = ParameterSet::new(id).ok().map(ParameterSet::role);
         let expected = match id {
-            1..=6 => Some(SetRole::Trace),
+            1..=6 | 11..=12 => Some(SetRole::Trace),
             7..=10 => Some(SetRole::Auxiliary),
             _ => None,
         };
@@ -52,6 +53,32 @@ fn only_trace_sets_are_configurable() {
             Err(WhirError::UnsupportedParameterSet { id })
         );
     }
+    for (id, rate) in (11..=12).zip(5..=6) {
+        let set = ParameterSet::new(id).unwrap();
+        assert_eq!(
+            (set.name(), set.log_inverse_rate(), set.shrink()),
+            (format!("r{rate}-t1").as_str(), rate, 1)
+        );
+        assert_eq!(ParameterSet::trace(id).map(|set| set.id()), Ok(id));
+    }
+}
+
+/// The working-set policy tiers are registered trace sets that stay inside the 8 GiB
+/// streamed-codeword envelope, and the streamed variant extends r6-t1 past it.
+// keep: (e) The release-default working-set policy tiers are registered sets
+#[test]
+fn working_set_policy_tiers() {
+    for t in 1..=32u32 {
+        for id in [working_set_id(t), working_set_id_streamed(t)] {
+            assert!(ParameterSet::trace(id).is_ok(), "t={t} id={id}");
+        }
+    }
+    assert_eq!((working_set_id(20), working_set_id(22)), (12, 12));
+    assert_eq!((working_set_id(23), working_set_id(24)), (11, 4));
+    assert_eq!(
+        (working_set_id_streamed(23), working_set_id_streamed(24), working_set_id_streamed(25)),
+        (12, 12, 11)
+    );
 }
 
 fn exact_rows(

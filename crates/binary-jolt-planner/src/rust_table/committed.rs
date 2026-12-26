@@ -63,8 +63,13 @@ fn record(opening: &Opening) -> Result<Vec<u8>, ExportError> {
 }
 
 /// The table text: one array per trace parameter set in id order, one line per `t = 1..=32`
-/// and one record per `b_s = 2..=29` on it.
-pub(crate) fn johnson_committed_text(openings: &[Opening]) -> Result<String, ExportError> {
+/// and one record per `b_s = 2..=29` on it. Exponents past a set's certified coverage
+/// (its level-0 domain does not fit) carry the absent marker `&[3]`, which the verifier's
+/// record decoder rejects before any committed opening reads it.
+pub(crate) fn johnson_committed_text(
+    openings: &[Opening],
+    coverage: &[(u8, u32)],
+) -> Result<String, ExportError> {
     let by_key: HashMap<_, _> = openings
         .iter()
         .map(|o| ((o.set.id(), o.t, o.b_s), o))
@@ -80,15 +85,24 @@ pub(crate) fn johnson_committed_text(openings: &[Opening]) -> Result<String, Exp
     );
     for set in sets {
         let _ = writeln!(out, "    ({}, [", set.id());
+        // A set absent from the coverage list demands the full grid: it is a coverage
+        // regression, not a domain that cannot fit.
+        let covered = coverage
+            .iter()
+            .find(|(id, _)| *id == set.id())
+            .map_or(u32::MAX, |&(_, last)| last);
         for t in TRACE_EXPONENTS {
             let records = STATIC_ROW_EXPONENTS
                 .map(|b_s| {
                     let Some(opening) = by_key.get(&(set.id(), t, b_s)) else {
-                        return Err(ExportError::MissingOpening {
-                            t,
-                            set: set.id(),
-                            b_s,
-                        });
+                        if t <= covered {
+                            return Err(ExportError::MissingOpening {
+                                t,
+                                set: set.id(),
+                                b_s,
+                            });
+                        }
+                        return Ok("&[3]".to_string());
                     };
                     let bytes: Vec<_> = record(opening)?.iter().map(u8::to_string).collect();
                     Ok(format!("&[{}]", bytes.join(", ")))
