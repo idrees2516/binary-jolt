@@ -9,8 +9,9 @@ use std::time::Instant;
 
 use binary_jolt_planner::{
     check, compose_report, families_report, generate, jobs, johnson_committed_table,
-    johnson_tables_from, join_report, manifest_text, openings, parameter_sets, parse_manifest,
-    table, trace_parameter_sets, Table, JOHNSON_COMMAND,
+    johnson_tables_from, join_report, ledger_report, manifest_text, openings, parameter_sets,
+    parse_manifest, soundness_ledger_lean, table, trace_parameter_sets, Table,
+    JOHNSON_COMMAND,
 };
 use clap::Parser;
 use rayon::ThreadPoolBuilder;
@@ -53,6 +54,11 @@ struct Args {
     /// Print the composed soundness bounds.
     #[arg(long)]
     compose: bool,
+    /// Write the exact per-phase soundness ledger: the JSON lines to
+    /// `scripts/binary_jolt_phase_ledger.json` and the Lean lemma file to
+    /// `BinaryJoltQed/BinaryJoltQed/Protocol/Soundness/Ledger.lean`.
+    #[arg(long)]
+    ledger: bool,
     /// Certify and print the family opening envelope and backend resources.
     #[arg(long)]
     families: bool,
@@ -132,8 +138,9 @@ fn main() -> Result<(), Box<dyn Error>> {
             "Certificate proves feasibility, not global byte optimality or Rust conformance."
         )?;
     }
-    let selected_openings = if args.check || args.write_johnson || args.join || args.compose {
-        Some(openings(&certified, &sets)?)
+    let selected_openings =
+        if args.check || args.write_johnson || args.join || args.compose || args.ledger {
+            Some(openings(&certified, &sets)?)
     } else if args.families {
         Some(openings(&certified, &sets[..1])?)
     } else {
@@ -167,6 +174,23 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         if args.compose {
             write!(out, "{}", compose_report(openings)?)?;
+        }
+        if args.ledger {
+            let json = ledger_report(openings)?;
+            let json_path = "scripts/binary_jolt_phase_ledger.json";
+            fs::write(json_path, json)?;
+            writeln!(out, "{}", json_path)?;
+            let lean = soundness_ledger_lean(openings)?;
+            let lean_path = "BinaryJoltQed/BinaryJoltQed/Protocol/Soundness/Ledger.lean";
+            fs::create_dir_all(
+                "BinaryJoltQed/BinaryJoltQed/Protocol/Soundness",
+            )?;
+            fs::write(lean_path, lean)?;
+            writeln!(out, "{}", lean_path)?;
+            writeln!(
+                out,
+                "The ledger's per-phase 2^-128 bounds are decide-checked lemmas."
+            )?;
         }
         if args.families {
             write!(out, "{}", families_report(openings)?)?;

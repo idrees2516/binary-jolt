@@ -368,6 +368,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "binary-jolt-codec"
+version = "0.1.0"
+dependencies = [
+ "rand 0.8.7",
+ "rand_chacha",
+ "shake",
+]
+
+[[package]]
 name = "binary-jolt-cuda"
 version = "0.1.0"
 dependencies = [
@@ -516,6 +525,19 @@ dependencies = [
  "thiserror",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "binary-jolt-kestrel"
+version = "0.1.0"
+dependencies = [
+ "binary-jolt-codec",
+ "num-bigint",
+ "num-traits",
+ "rand 0.8.7",
+ "rand_chacha",
+ "shake",
+ "thiserror",
 ]
 
 [[package]]
