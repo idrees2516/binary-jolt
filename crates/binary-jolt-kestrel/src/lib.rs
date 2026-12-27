@@ -55,6 +55,14 @@
 //!   **the same policy machinery selects hash versus lattice per host class**,
 //!   with the flat lane's O(1)-memory committing dissolving the codeword
 //!   envelope the host classes managed.
+//! - **[`folding`]** — the k-layer folding with the per-layer denominator
+//!   reset, the paper's Section 4.2 protocol: the single-layer reduction of
+//!   knowledge composed `k` times at the [`ColumnStream`]/[`AjtaiPublic`]
+//!   seam — commit first, then the Kane–Nelson projection from the root's
+//!   digest (Lemma 4.4's non-circularity order), then the strict integer
+//!   witness handed up with its norm certified in the direct scope — the
+//!   norm ledger flat with the reset against the unreset comparator's
+//!   modulus cliff, both computed exactly.
 //! - **[`wire`]** — the canonical wire serialization of the lane's proofs:
 //!   the Table 17 codecs through the `binary-jolt-codec` crate — signed
 //!   bit-packing for uniform-width vectors, ZigZag plus adaptive
@@ -78,6 +86,7 @@
 pub mod conductor;
 pub mod fejer;
 pub mod flat;
+pub mod folding;
 pub mod ring;
 pub mod kn;
 pub mod lane;
@@ -88,6 +97,11 @@ pub mod wire;
 pub use flat::{
     AjtaiParams, AjtaiPublic, ColumnStream, Commitment, FlatColumns, FoldChallenges, OpenError,
     Opening, OwnedColumns,
+};
+pub use folding::{
+    FoldChallenge, FoldError, FoldingParams, FoldingProof, KestrelFolding, LayerBytes, LayerRecord,
+    NormLedger, CHALLENGE_DIFFERENCE_SQUARED_NORM, CHALLENGE_SQUARED_NORM, MAX_LAYERS,
+    RESET_GROWTH_SQUARED, UNRESET_FACTOR_SQUARED,
 };
 pub use kn::{KaneNelson, KnChain, Scope};
 pub use lane::{CommitmentLane, HostClass, release_lane};

@@ -131,9 +131,27 @@ pub const fn release_table() -> [(HostClass, CommitmentLane); 3] {
     ]
 }
 
+/// The lattice lane's folding profile per host class: the layer count the
+/// release default recommends when the lattice lane runs the k-layer
+/// protocol — the paper's 64-bit regime at `k = 3` for the class that
+/// provisioned for the lane, zero elsewhere (the hash lane does not
+/// fold through the lattice seam at all).
+///
+/// The profile is the policy the deep dive's Table 5 release-default
+/// machinery extends one level up again: the same class tiering that picks
+/// hash versus lattice also picks how deep the denominator-reset folding
+/// runs on the lane it selected.
+#[must_use]
+pub const fn folding_layers(class: HostClass) -> usize {
+    match class {
+        HostClass::WorkingSet | HostClass::Streamed => 0,
+        HostClass::LatticeProvisioned => crate::folding::MAX_LAYERS,
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{release_lane, release_table, CommitmentLane, HostClass};
+    use super::{folding_layers, release_lane, release_table, CommitmentLane, HostClass};
 
     // keep: (a) the release default keeps the hash lane on the codeword classes
     #[test]
@@ -167,5 +185,14 @@ mod tests {
             assert!(!lane.name().is_empty());
             assert!(!lane.security_basis().is_empty());
         }
+    }
+
+    // keep: (d) the folding profile: the lattice class folds the paper's
+    // regime, the hash classes do not fold the lattice seam at all
+    #[test]
+    fn the_folding_profile_follows_the_lane() {
+        assert_eq!(folding_layers(HostClass::LatticeProvisioned), 3);
+        assert_eq!(folding_layers(HostClass::WorkingSet), 0);
+        assert_eq!(folding_layers(HostClass::Streamed), 0);
     }
 }

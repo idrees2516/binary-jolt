@@ -138,8 +138,12 @@ impl KaneNelson {
         theta > 0 && theta * MODULUS_HEADROOM <= q
     }
 
-    /// The expected squared norm of the projection: `E[‖Jw‖²] = ‖w‖²` exactly,
-    /// Definition 3.7's identity — the sampler's correctness check.
+    /// The expected squared norm of the projection, scaled: the exact
+    /// moment identity is `E[‖Jw‖²] = 32·‖w‖²` — each of the 32 blocks
+    /// contributes `‖w‖²` in expectation, the rows of a block splitting
+    /// the columns uniformly (Definition 3.7; mechanized as the zero-
+    /// bucketing instance in `BinaryJoltQed/Kestrel/Kn.lean`). The
+    /// completeness constant `11 ≈ √32·1.94` rides that scale.
     #[must_use]
     pub fn expected_squared_norm(w: &[i64]) -> BigUint {
         Self::squared_norm(w)
