@@ -10,6 +10,7 @@ use crate::bitz::exponent::claims::{
     planned_equation_count, planned_row_scalings, schedule_equation_count,
 };
 use crate::bitz::leaves::combination_transcript_bytes;
+use crate::bitz::piop::prime_sends;
 
 use super::arith::Ratio;
 use super::aux::{choose_rate, AuxRoot, ExpectedBytes, RateChoice};
@@ -436,13 +437,12 @@ fn finish_schedule(
     }))
 }
 
-/// The integer PIOP's sent Fq elements: a pair per outer and inner round, `triples` triples
-/// and the bit evaluation `u`.
-fn fq_sends(log_records: u8, log_N: u8, triples: u64) -> Result<u64, PlanError> {
-    let rounds = u64::from(log_records) + u64::from(log_N);
-    triples
-        .checked_mul(3)
-        .and_then(|elements| elements.checked_add(2 * rounds + 1))
+/// The integer PIOP's sent Fq elements with `triples` triples, a ZK proof's
+/// including its residual.
+fn fq_sends(log_records: u8, log_N: u8, triples: u64, zk: bool) -> Result<u64, PlanError> {
+    let triples = usize::try_from(triples).map_err(|_| PlanError::Overflow)?;
+    prime_sends(log_records.into(), triples, log_N.into(), zk)
+        .try_fold(0u64, |sum, (_, lanes)| sum.checked_add(lanes as u64))
         .ok_or(PlanError::Overflow)
 }
 
@@ -456,7 +456,7 @@ impl ScheduleRequest {
             return Err(PlanError::ScheduleGeometry);
         }
         let (m, n) = (u64::from(self.log_records), u64::from(self.log_N));
-        let fq_elements = fq_sends(self.log_records, self.log_N, self.fq_rows)?;
+        let fq_elements = fq_sends(self.log_records, self.log_N, self.fq_rows, false)?;
         let fq_work = weigh(pricing.fq, self.fq_multiplications)?
             .checked_add(weigh(pricing.perm, m + n + 3)?)
             .ok_or(PlanError::Overflow)?;

@@ -8,7 +8,10 @@ mod arena;
 #[cfg(any(feature = "cuda", test))]
 #[expect(unsafe_code, reason = "the CUDA runtime FFI")]
 mod cuda;
-#[expect(unsafe_code, reason = "early batch launch and parity fixture")]
+#[cfg_attr(
+    any(feature = "cuda", all(test, feature = "test-utils")),
+    expect(unsafe_code, reason = "early batch launch and parity fixture")
+)]
 pub mod early;
 #[cfg(feature = "test-utils")]
 #[expect(unsafe_code, reason = "host reference kernels behind the C ABI")]

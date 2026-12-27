@@ -35,7 +35,7 @@ pub enum GpuError {
     #[error("device fault: {0}")]
     Device(CudaFault),
     /// The device's compute capability has no kernel image in this build.
-    #[error("compute capability {major}.{minor}; device code targets sm_89, sm_100, and sm_120")]
+    #[error("compute capability {major}.{minor}; device code targets sm_120")]
     Capability { major: u32, minor: u32 },
     /// Another proof context holds this device's arena.
     #[error("device {ordinal} already has a live proof context")]

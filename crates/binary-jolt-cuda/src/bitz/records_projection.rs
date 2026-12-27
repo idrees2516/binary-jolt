@@ -478,7 +478,6 @@ impl PlacedRows {
         };
         self.proof == proof
             && trace.belongs_to_proof(proof)
-            && trace.integer_records.is_none()
             && self.source.epoch != 0
             && self.source.trace_rows == 1u64 << placement.log_t()
             && self.placement == *placement

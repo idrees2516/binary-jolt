@@ -8,8 +8,6 @@ mod folded;
 pub(crate) mod launch;
 mod plan;
 
-#[cfg(all(test, feature = "cuda"))]
-pub(crate) use folded::hosted_reduction;
 pub(crate) use folded::FoldedReduction;
 
 #[path = "records_projection.rs"]

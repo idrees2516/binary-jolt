@@ -5,13 +5,8 @@
 //! interval without double-charging wall time.
 
 use super::Guard;
-use crate::device::budget::{
-    gf_read_slots, gf_value_slots, GF_READ_HISTORICAL_SLOTS, GF_VALUE_HISTORICAL_SLOTS,
-};
 
-const MIB: f64 = (1u64 << 20) as f64;
 const BANDWIDTH_B_PER_MS: f64 = 1.79e9;
-const PRODUCTS_PER_MS: f64 = 136.3e6;
 
 /// Historical 32 MiB checkpoint validation forecast (`w(32 MiB) = 0.064930063... ms`).
 pub const C_VALIDATE_HISTORICAL_BYTES: u64 = 32 << 20;
@@ -54,36 +49,4 @@ pub fn ram25_middle_foreground_guards(validate_predicted_ms: f64) -> (f64, [Guar
         RAM25_MIDDLE_FOREGROUND_BASE_MS,
     );
     (current, [historical])
-}
-
-/// GF25 Read work model (`70 + a - 1` slots from `joint.rs`) plus the fixed
-/// 67-slot historical baseline and displayed `75.785` ms guards.
-pub fn gf25_read_guards(t: u64, g: u64, slices: u16) -> Option<(f64, [Guard; 2])> {
-    let slots = gf_read_slots(slices)?;
-    let compute = 1.6 * (78.0 * t as f64 + 36.0 * g as f64 + 2.0 * MIB) / PRODUCTS_PER_MS;
-    let current = compute + 0.002 * f64::from(slots);
-    let guards = [
-        Guard::from_forecast(
-            "gf25.read.historical_67_slots",
-            compute + 0.002 * f64::from(GF_READ_HISTORICAL_SLOTS),
-        ),
-        Guard::from_forecast("gf25.read.historical_displayed", 75.785),
-    ];
-    Some((current, guards))
-}
-
-/// GF25 Value work model (`53 + b - 1` slots from `joint.rs`) plus the fixed
-/// 53-slot historical baseline and displayed `30.054` ms guards.
-pub fn gf25_value_guards(t: u64, g: u64, slices: u16) -> Option<(f64, [Guard; 2])> {
-    let slots = gf_value_slots(slices)?;
-    let compute = 1.6 * (36.0 * t as f64 + 4.0 * g as f64 + MIB) / PRODUCTS_PER_MS;
-    let current = compute + 0.002 * f64::from(slots);
-    let guards = [
-        Guard::from_forecast(
-            "gf25.value.historical_53_slots",
-            compute + 0.002 * f64::from(GF_VALUE_HISTORICAL_SLOTS),
-        ),
-        Guard::from_forecast("gf25.value.historical_displayed", 30.054),
-    ];
-    Some((current, guards))
 }

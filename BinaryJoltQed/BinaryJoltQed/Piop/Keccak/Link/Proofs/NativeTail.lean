@@ -48,7 +48,7 @@ theorem verifyTail_output (params : Params F) {shape : Piop.Keccak.Shape}
 
 /-- **The middle opening of a successful tail.** It is a word claim at the instance point and
 some slot point.
-`crates/binary-jolt-keccak-gkr/src/verify.rs:472`, `verify_tail_inner` -/
+`crates/binary-jolt-keccak-gkr/src/verify.rs:473`, `verify_tail_inner` -/
 theorem verifyTail_middle (params : Params F) {shape : Piop.Keccak.Shape}
     (output : OutputClaim shape F) (head : HeadChallenges shape F) (committed : F)
     (claim : Claim shape F) (messages : TailMessages shape F)

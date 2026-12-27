@@ -56,7 +56,7 @@ def layerBody (params : Params F128) (k : Fin shape.depth) :
 
 /-- **The claim after the product point.** It is the layer state, the point `s` and the product
 polynomial at `s`, as in `layerOpening`.
-`crates/binary-jolt-keccak-gkr/src/verify.rs:148` (`layer_prologue`, `poly_eval`) -/
+`crates/binary-jolt-keccak-gkr/src/verify.rs:149-152` (`layer_prologue`, `evaluate`) -/
 def layerFinish (params : Params F128)
     (m : LayerState shape F128 × (Fin params.rmfe.productBits → F128))
     (s : params.productPoints) : OpenedLayer shape :=

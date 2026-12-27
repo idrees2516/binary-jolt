@@ -123,7 +123,7 @@ one combined certificate read.
 
 How to read the argument: `pointerWidths logT` is the call pointer's digit widths. Lean takes it
 from the geometry mirrors, since the shape does not record it.
-`crates/binary-jolt-verifier/src/bitz/bridge/bigint_record.rs:56` (`claim_count_for`),
+`crates/binary-jolt-verifier/src/bitz/bridge/bigint_record.rs:61` (`claim_count_for`),
 `crates/binary-jolt-verifier/src/bitz/bigint/pointer.rs::BigintPointer::geometry` -/
 def bigintRecordOutputCount (pointerWidths : ℕ → List ℕ) (logT : ℕ) : ℕ :=
   (pointerWidths logT).length + 1

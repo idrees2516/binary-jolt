@@ -379,7 +379,8 @@ the accepted integer modulo `S`, adding two for the restricted support.
 Use at most two windows per scalar, including the first. Require S7 to
 provide `w - b >= 128` for this rule. Consume the next window on rejection
 without another nonce, then fail with `ChallengeExhausted` on a second
-rejection. This proposed exact sampler applies only after prime selection.
+rejection. This sampler applies to every ZK draw after prime selection,
+with `S = q` outside the residual rounds. Clear proofs keep their draws.
 Freeze both rejection paths. Because both endpoint multipliers depend on
 all four coordinates, S5 adapts the outside hiding-error analysis's fix for the two cover
 challenges (unverified), which excludes zero and one, by excluding zero and one on every coordinate
@@ -389,9 +390,17 @@ of `z` (P4 and P6).
 
 For a candidate schedule let `r_max` be the maximum row exponent including
 the pad reduction and merged terminal. Set `b = 128 - r_max` and require
-`q < 2^b` (computed from source). For each sent residue sample an
+`q < 2^b` (computed from source), once, before drawing any pad or
+recording any row. For each sent residue sample an
 independent uniform integer `p_i` in `[0, 2^(b+136))` (width per the outside hiding-error analysis, unverified,
 P4 and P6). Number residues by event, then by lane within each event.
+Draw each pad from the `integer-pad` stream of
+[S7, Seed streams and grinding](zk-formats.md#seed-streams-and-grinding)
+at its event's ordinal with its lane as the slot. The two endpoint pads
+belong to the endpoint event `(a,d)` below, slot 0 for `P_a` and 1 for `P_b`.
+The verifier's cursor checks each event's identity and width in send order
+and requires every event. It receives the endpoint as one width-two event,
+whose lanes are the free cells, so the endpoint reads no further pad.
 Store each pad in that order, least significant bit first, in a disjoint
 private input region of the trace codeword. Allocate outer coefficient
 pairs, triples in equation order, inner pairs, the query value, residual
@@ -506,10 +515,19 @@ The five-row power batch has degree at most four and uses `(4,q)`.
 A single draw here does not justify a unit loss. Include the new sites in
 prime selection, the grinding schedule and the transcript certificate.
 
-Until this batch lands, the verifier checks the exponent target in the
-prime-field domain after the auxiliary commitment and the partial read and
-before it absorbs the partials, and the binary exponent circuit runs in the
-stage domain from the public coefficient tensors.
+The bit query carries the batch. Its value is the affine form
+`u_* - sum_i lambda_i P_i` in the pads, so the exponent target check records
+the batched equation as its one row, and no row D1 through D4 is recorded on
+its own. The batch nonce follows the endpoint event in the body, and `theta`
+is the next draw, with no tag between them. Prime selection and the ZK
+planner take the batch loss from the runtime's constant. No ZK transcript
+certificate exists yet, and a clear proof draws no `theta`, so the batch site
+joins that certificate when ZK admission adds it.
+
+Until the reduction to one column lands, the verifier checks the exponent
+target in the prime-field domain after the auxiliary commitment and the
+partial read and before it absorbs the partials, and the binary exponent
+circuit runs in the stage domain from the public coefficient tensors.
 Both halves of a shared tick run in the stage domain: the Keccak product,
 terminals and term are domain values, and the routed Keccak claims stay domain
 values. Hidden BitZ and Keccak claims enter the batched claim linearly because

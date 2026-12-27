@@ -345,8 +345,51 @@ const MEMBERS: [(&str, Make); 4] = [
 ];
 
 fn carryless<const ROUNDS: u8, const CLASS: u8>() -> Box<dyn HostedProver> {
-    let descriptor = binary::oracle::descriptor(10, [0, ROUNDS + 1]);
-    binary::oracle::member(&descriptor, 0, CLASS, false).1
+    use binary_jolt_arith::family::binary::CarrylessRecord;
+    use binary_jolt_arith::{Addon, Configuration, Layout};
+    use binary_jolt_prover::stages::link::binary::{gf, BinaryRecordTable};
+    use binary_jolt_verifier::bitz::bridge::weights::Omega;
+    use binary_jolt_verifier::key::FamilyEntry;
+    use binary_jolt_verifier::stages::link::binary::{gf::RecordReduction, shapes};
+    use binary_jolt_verifier::stages::link::pointer::MirrorCoefficients;
+    use binary_jolt_verifier::statement::FamilyDescriptor;
+
+    let config = Configuration::RV64I.with(Addon::Xgf128).with(Addon::Zbc);
+    let layout = Layout::new_with_configuration(8, 8, 0, config).unwrap();
+    let desc =
+        FamilyDescriptor::new(&layout, 10, &FamilyEntry::of(config), &[0, ROUNDS + 1]).unwrap();
+    let shape = shapes(&desc).unwrap().remove(0);
+    let capacity = 1_usize << shape.records();
+    let live = match capacity {
+        1 | 2 => capacity,
+        4 => 3,
+        _ => capacity - 1,
+    };
+    let records = (0..live as u64)
+        .map(|i| CarrylessRecord::new(2 * i + 1, CLASS, !i, i ^ (1_u64 << 63)).unwrap())
+        .collect::<Vec<_>>();
+    let table = BinaryRecordTable::carryless(&records, &shape).unwrap();
+    let fields = |seed: u128, n| {
+        (0..n)
+            .map(|i| F128::from_raw((seed << 64) + i as u128))
+            .collect::<Vec<_>>()
+    };
+    let reduction = RecordReduction::new(
+        shape.clone(),
+        desc.binary()[0].rects.clone(),
+        live,
+        (
+            &fields(1, 6),
+            &fields(2, desc.log_T()),
+            &fields(3, desc.log_T()),
+        ),
+        (Omega::default(), F128::from_raw(47), F128::from_raw(31)),
+        F128::default(),
+        fields(5, shape.records()),
+        &fields(6, MirrorCoefficients::draws(shape.pointer())),
+    )
+    .unwrap();
+    gf::member(&reduction, &table).unwrap()
 }
 
 const ZBC_CASES: [(&str, Make); 8] = [
@@ -841,11 +884,6 @@ fn run_program(
     let run = run_host(schedule, &mut transcript, &mut values, &mut device).unwrap();
     let log = driver.log.take();
     (run, transcript, log)
-}
-
-pub(super) fn check_projection(member: Box<dyn HostedProver>) -> HostedOutcome {
-    let image = RecordImage::lower(&member.device_spec().unwrap(), member.degrees()).unwrap();
-    check_image(member, image)
 }
 
 // keep: (d) The product image must match CPU rounds, endpoint and transcript for every live prefix.

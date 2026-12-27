@@ -5,19 +5,80 @@ use super::{FamilyProgram, ProgramError};
 use binary_jolt_prover::stages::hosted::device::FamilyBankRecipe;
 use binary_jolt_verifier::stages::reduce::cycles::family::{FamilyMember, TensorRead, Window};
 use jolt_field::F128;
-use std::collections::{hash_map::Entry, HashMap};
+use std::collections::{HashMap, VecDeque};
+use std::sync::{OnceLock, PoisonError, RwLock};
 
 const HEADER: usize = 4;
+const PLAN_CACHE_LIMIT: usize = 32;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct BankKey {
+    row: u64,
+    column: usize,
+    log_rows: u32,
+    log_columns: u32,
+    slot_bits: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct PlanKey {
+    log_t: usize,
+    banks: Vec<BankKey>,
+}
+
+impl PlanKey {
+    fn new(member: &FamilyMember, recipes: &[FamilyBankRecipe]) -> Self {
+        Self {
+            log_t: member.log_t(),
+            banks: recipes
+                .iter()
+                .map(|recipe| BankKey {
+                    row: recipe.rect.row,
+                    column: recipe.rect.column,
+                    log_rows: recipe.rect.log_rows,
+                    log_columns: recipe.rect.log_columns,
+                    slot_bits: recipe.slot_bits,
+                })
+                .collect(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct PlanCache {
+    entries: HashMap<PlanKey, FamilyProgram>,
+    order: VecDeque<PlanKey>,
+}
+
+static PLAN_CACHE: OnceLock<RwLock<PlanCache>> = OnceLock::new();
 
 fn pair(low: usize, high: usize) -> F128 {
     F128::from_raw(low as u128 | ((high as u128) << 64))
+}
+
+fn read_len(read: &TensorRead) -> Option<usize> {
+    let mut len = 2usize;
+    for window in &read.windows {
+        let payload = match window {
+            Window::Table(_) | Window::SharedTable(_) => {
+                window.table_entries().unwrap_or_default().len()
+            }
+            Window::AffineEq { point, .. } => point.len().checked_add(1)?,
+            Window::Eq(point) => point.len(),
+            Window::SharedEq(point) => point.len(),
+            Window::PlacedEq(eq) => eq.point().len(),
+            Window::Vertex(vertex) => vertex.coordinates().len(),
+        };
+        len = len.checked_add(1)?.checked_add(payload)?;
+    }
+    Some(len)
 }
 
 /// Job geometry can be shared across draws, but the number and widths of
 /// reads contributing to those same banks can change.
 pub(super) struct RecipeLayout {
     pub(super) fields: usize,
-    offsets: HashMap<(usize, usize), usize>,
+    offsets: Vec<Vec<Option<usize>>>,
 }
 
 impl RecipeLayout {
@@ -28,7 +89,11 @@ impl RecipeLayout {
         let mut fields = HEADER
             .checked_mul(recipes.len())
             .ok_or(ProgramError::Overflow)?;
-        let mut offsets = HashMap::new();
+        let mut offsets: Vec<Vec<Option<usize>>> = member
+            .claims()
+            .iter()
+            .map(|claim| vec![None; claim.reads.len()])
+            .collect();
         for recipe in recipes {
             fields = recipe
                 .reads
@@ -38,14 +103,12 @@ impl RecipeLayout {
                 .and_then(|n| fields.checked_add(n))
                 .ok_or(ProgramError::Overflow)?;
             for &(claim, id) in &recipe.reads {
-                if let Entry::Vacant(entry) = offsets.entry((claim, id)) {
-                    let _ = entry.insert(fields);
-                    let read = &member.claims()[claim].reads[id];
-                    let mut end = Some(fields);
-                    visit_read(read, member.gammas()[claim], |part| {
-                        end = end.and_then(|n| n.checked_add(part.len()));
-                    });
-                    fields = end.ok_or(ProgramError::Overflow)?;
+                let slot = &mut offsets[claim][id];
+                if slot.is_none() {
+                    *slot = Some(fields);
+                    let added = read_len(&member.claims()[claim].reads[id])
+                        .ok_or(ProgramError::Overflow)?;
+                    fields = fields.checked_add(added).ok_or(ProgramError::Overflow)?;
                 }
             }
         }
@@ -66,8 +129,18 @@ impl FamilyProgram {
         member: &FamilyMember,
         recipes: &[FamilyBankRecipe],
     ) -> Result<Self, ProgramError> {
+        let key = PlanKey::new(member, recipes);
+        let cache = PLAN_CACHE.get_or_init(Default::default);
+        if let Some(hit) = cache
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entries
+            .get(&key)
+        {
+            return Ok(hit.clone());
+        }
         let log_t = member.log_t();
-        Self::geometry(
+        let program = Self::geometry(
             log_t,
             recipes.iter().map(|recipe| {
                 let rect = recipe.rect;
@@ -78,7 +151,18 @@ impl FamilyProgram {
                     rect.column / 64,
                 )
             }),
-        )
+        )?;
+        let mut guard = cache.write().unwrap_or_else(PoisonError::into_inner);
+        if !guard.entries.contains_key(&key) {
+            if guard.order.len() >= PLAN_CACHE_LIMIT {
+                if let Some(oldest) = guard.order.pop_front() {
+                    let _ = guard.entries.remove(&oldest);
+                }
+            }
+            guard.order.push_back(key.clone());
+            let _ = guard.entries.insert(key, program.clone());
+        }
+        Ok(program)
     }
 
     pub(super) fn matches(&self, member: &FamilyMember, recipes: &[FamilyBankRecipe]) -> bool {
@@ -124,7 +208,7 @@ impl FamilyProgram {
                 if read.variables() >= u64::BITS as usize {
                     return Err(ProgramError::Geometry(index));
                 }
-                let at = layout.offsets[&(claim, id)];
+                let at = layout.offsets[claim][id].ok_or(ProgramError::Overflow)?;
                 if at == image.len() {
                     visit_read(read, member.gammas()[claim], |part| {
                         image.extend_from_slice(part);

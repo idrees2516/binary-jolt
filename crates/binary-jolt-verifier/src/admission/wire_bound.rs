@@ -12,6 +12,7 @@ use crate::whir::{
     fold::FoldForm,
     join::{CommittedOpeningProof, JoinContext},
     join_schedule::Selection,
+    lanes::PACKING_FIELDS,
     params::{Level, ParameterSet, Queries, Schedule},
     wire::WhirOpeningProof,
 };
@@ -281,14 +282,20 @@ impl BackendWireBound {
         )
     }
 
-    /// The wire bound of a private trace schedule, whose opening
+    /// The wire bound of a private trace schedule, whose opening is the nonce of
+    /// each positive finalizer site, the [`PACKING_FIELDS`] and the opening that
     /// [`OpeningWireBound::for_schedule`] counts with its mask claims and base
     /// close.
     pub fn private(schedule: &Schedule) -> Result<PrivateWireBound, WireBoundError> {
-        if !schedule.masked() {
-            return Err(WireBoundError::OpeningEncoding);
+        let sites = schedule
+            .finalizer_sites()
+            .ok_or(WireBoundError::OpeningEncoding)?;
+        let mut opening = OpeningWireBound::for_schedule(schedule)?;
+        for bits in [sites.cells, sites.bits, sites.joint, sites.delta] {
+            opening.nonce(bits)?;
         }
-        let bound = Self::for_schedule(schedule)?;
+        opening.fields(count(PACKING_FIELDS)?)?;
+        let bound = Self::assemble(schedule.commit_samples(), opening)?;
         Ok(PrivateWireBound {
             framed_commitment_bytes: bound.framed_commitment_bytes,
             framed_opening_bytes: bound.framed_opening_bytes,

@@ -52,8 +52,7 @@ use crate::device::schedule::ram::output::{
     output_member, pack_words, reconstruct_words, OutputTables,
 };
 use crate::device::schedule::ram::ports::{
-    history::HistoryIdentity, indexed::IncomingImage, Built, IndexedPorts, Layout as PortLayout,
-    LiveSource, PortBinding, PreparedBuild, RamPortCounts, ResidentPorts,
+    Built, Layout as PortLayout, LiveSource, PreparedBuild, RamPortCounts, ResidentPorts,
 };
 use crate::device::schedule::ram::{
     self, FoldedCycle, FoldedOutput, Kind, RamInitial, RamPlan, RamRanges, RamStep, RamTrace,
@@ -298,55 +297,6 @@ impl CudaSession<'_> {
                 .ok_or_else(shape_error)?,
             value.program.as_ref().ok_or_else(shape_error)?,
         ))
-    }
-
-    /// Borrows one replay invocation through the last memory consumer.
-    pub fn bind_indexed_ports<S: BitsCommitmentProver>(
-        &self,
-        checked: &CheckedInputs<'_, S>,
-        expected: HistoryIdentity,
-        invocation: u64,
-        incoming: &IncomingImage,
-        source: IndexedPorts,
-    ) -> Result<PortBinding<'_>, ScheduleError> {
-        let output = !checked.continuation().is_some_and(|c| c.has_output());
-        let (read, value) = self.memory_programs(checked, output)?;
-        let id = source.identity();
-        let prep = checked.preprocessing();
-        if id.suite != prep.hash_suite()
-            || id.program != *prep.program().binding_digest()
-            || id.lowest_address != prep.program().metadata().lowest_address
-            || prep.descriptor_digest().map(|d| d.0) != Some(id.descriptor)
-        {
-            return Err(shape_error());
-        }
-        let layouts = self.shape.memory_layouts_for(checked.families());
-        layouts
-            .read
-            .as_ref()
-            .and_then(|r| r.ports.as_ref())
-            .ok_or_else(shape_error)?
-            .bind_indexed(expected, invocation, incoming, source, [read, value])
-    }
-}
-
-#[cfg(all(test, feature = "test-utils"))]
-impl Batch {
-    pub(crate) fn read_fixture(
-        shape: &mut Shape,
-        layout: &Layout,
-        ports: PortLayout,
-        counts: RamPortCounts,
-        output: bool,
-    ) -> Result<(Self, Program), ScheduleError> {
-        let read = ReadLayout::configured(shape, layout, None, Some((ports, counts)))?;
-        let (batch, program) = read
-            .batches
-            .into_iter()
-            .zip(read.programs)
-            .nth(usize::from(output))
-            .ok_or_else(shape_error)?;
-        Ok((batch, program.ok_or_else(shape_error)?))
     }
 }
 
@@ -754,12 +704,6 @@ fn admit<'a, S: BitsCommitmentProver>(
             ports: None,
         }));
     };
-    if ports.is_indexed(proof).map_err(device_error)? {
-        return Err(device_error(ScheduleError::Unsupported {
-            op_index: 0,
-            op: "indexed RAM requires the resident interpreter and register providers",
-        }));
-    }
     let Some(source) = paired_source(session, ports, checked, proof)? else {
         return Ok(None);
     };
@@ -817,13 +761,6 @@ where
         None => None,
     };
     let Some(ReadRoute { layout, ports }) = route else {
-        if let Some(p) = layout.and_then(|l| l.ports.as_ref()) {
-            if p.is_indexed(kernels.session().proof_scope())
-                .map_err(device_error)?
-            {
-                return Err(device_error(shape_error()));
-            }
-        }
         drop(compact_lease);
         drop(admit_span);
         return Err(session.fail_device_stage(BATCH));

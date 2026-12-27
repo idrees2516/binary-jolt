@@ -146,12 +146,10 @@ fn corrupt_receipts() {
     }
 }
 
-// keep: (c) C validation and GF25 Read/Value enforce both current and historical unrounded 2x guards.
+// keep: (c) C validation enforces both current and historical unrounded 2x guards.
 #[test]
 fn dual_historical_and_current_guards() -> Result<(), Box<dyn Error>> {
-    use super::guards::{
-        c_validate_guards, gf25_read_guards, gf25_value_guards, ram25_middle_foreground_guards,
-    };
+    use super::guards::{c_validate_guards, ram25_middle_foreground_guards};
 
     let (min_bytes, min_ms, _) = c_validate_guards(65_539, 0, 0, 0).ok_or("valid cap")?;
     assert_eq!(min_bytes, 38_799_088);
@@ -207,19 +205,5 @@ fn dual_historical_and_current_guards() -> Result<(), Box<dyn Error>> {
     assert!(!charge.within_guards);
     assert_eq!(charge.verdict(), "fail");
     assert_eq!(report.failed_completions(), vec![0]);
-
-    let (r1, rg1) = gf25_read_guards(1 << 26, 1 << 25, 1).ok_or("read 1")?;
-    let (r8, rg8) = gf25_read_guards(1 << 26, 1 << 25, 8).ok_or("read 8")?;
-    let (v1, vg) = gf25_value_guards(1 << 26, 1 << 25, 1).ok_or("value 1")?;
-    let (v5, _) = gf25_value_guards(1 << 26, 1 << 25, 5).ok_or("value 5")?;
-    assert!((r1 - 75.791_335).abs() < 1e-5 && (r8 - 75.805_335).abs() < 1e-5);
-    assert!((v1 - 30.053_884).abs() < 1e-5 && (v5 - 30.061_884).abs() < 1e-5);
-    assert!((rg1[0].predicted_ms - rg8[0].predicted_ms).abs() < 1e-12);
-    assert_eq!(rg1[1].predicted_ms, 75.785);
-    assert_eq!(vg[1].predicted_ms, 30.054);
-    assert!(gf25_read_guards(1 << 26, 1 << 25, 0).is_none());
-    assert!(gf25_read_guards(1 << 26, 1 << 25, 9).is_none());
-    assert!(gf25_value_guards(1 << 26, 1 << 25, 0).is_none());
-    assert!(gf25_value_guards(1 << 26, 1 << 25, 6).is_none());
     Ok(())
 }

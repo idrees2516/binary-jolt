@@ -46,6 +46,11 @@ impl Shape {
         &self.memory
     }
 
+    #[cfg(all(test, not(feature = "cuda")))]
+    pub(crate) fn memory_layouts_mut(&mut self) -> &mut MemoryLayouts {
+        &mut self.memory
+    }
+
     pub(crate) fn memory_trace(&self) -> Option<TableId<F128>> {
         self.memory_trace
     }

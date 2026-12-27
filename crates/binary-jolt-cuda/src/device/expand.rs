@@ -26,12 +26,11 @@ use std::mem::size_of;
 use std::ops::Range;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use crate::device::replay::session::ResidentReplayInputs;
 use binary_jolt_arith::bytecode::{variant_code, BytecodeRow};
 use binary_jolt_arith::{BitsRow, FamilyKind, Layout};
 use binary_jolt_kernels::source::trace::exit_code;
 use binary_jolt_prover::plane::{
-    BinaryJoltWitness, BinaryWitnessView, CycleReader, DigitWord, TraceWords, WitnessReader,
+    BinaryJoltWitness, CycleReader, DigitWord, TraceWords, WitnessReader,
 };
 use binary_jolt_prover::state::ProofScope;
 use binary_jolt_verifier::statement::FamilyDescriptor;
@@ -59,7 +58,7 @@ use crate::device::schedule::ram::{RamTrace, MAX_POINT_BITS};
 use crate::device::schedule::router_slots::CrossingInput;
 use crate::device::table::DeviceTable;
 use crate::device::whir::{self, RowsClaim, WhirWorkspace};
-use crate::device::{OpError, Shape};
+use crate::device::Shape;
 
 /// Warps per block of `binary_jolt_expand`; each warp expands one segment.
 const EXPAND_WARPS: usize = 8;
@@ -640,8 +639,6 @@ pub struct ExpandedTrace {
     /// The committed rows and bytecode table the expansion read.
     rows: Option<TraceRows>,
     proof: Option<ProofScope>,
-    pub(crate) replay_classes: Option<DeviceTable<u8>>,
-    pub(crate) integer_records: Option<DeviceTable<F128>>,
     pub(crate) crossing_input: Mutex<Option<CrossingInput>>,
     constant_suffix: Option<ConstantSuffix>,
 }
@@ -702,44 +699,6 @@ pub(crate) fn bytecode_words(row: &BytecodeRow) -> [u64; 4] {
 }
 
 impl ExpandedTrace {
-    /// Retain the trace that produced the replay receipt under the same
-    /// workspace claim as the committed rows.
-    pub(crate) fn from_replay(
-        replay: ResidentReplayInputs,
-        replay_classes: Option<DeviceTable<u8>>,
-        witness: BinaryWitnessView<'_>,
-        stream: Option<&Arc<StreamInputs>>,
-        claim: RowsClaim,
-    ) -> Result<Self, GpuError> {
-        let layout = witness.layout();
-        let bytecode = witness.bytecode().rows();
-        let origin = match stream {
-            Some(cache) => cache.origin(layout, bytecode)?,
-            None => TraceOrigin::new(layout, bytecode),
-        };
-        let native = witness.bits().map_err(|_| OpError::ForeignTable)?.len();
-        Ok(Self {
-            words: replay
-                .words
-                .into_iter()
-                .map(DeviceTable::into_read_only)
-                .collect(),
-            index: replay.index.into_read_only(),
-            ram_trace: Some(replay.ram),
-            rows: Some(TraceRows {
-                stream: stream.cloned(),
-                native,
-                origin,
-                claim,
-            }),
-            proof: Some(replay.proof),
-            replay_classes,
-            integer_records: None,
-            crossing_input: Mutex::default(),
-            constant_suffix: None,
-        })
-    }
-
     /// Associates a session's expansion with the proof that produced it.
     pub(crate) fn bind_proof(mut self, proof: ProofScope) -> Self {
         self.proof = Some(proof);
@@ -812,8 +771,6 @@ impl ExpandedTrace {
             ram_trace: None,
             rows: None,
             proof: None,
-            replay_classes: None,
-            integer_records: None,
             crossing_input: Mutex::default(),
             constant_suffix: None,
         }
@@ -832,8 +789,6 @@ impl ExpandLayout {
             ram_trace: None,
             rows: None,
             proof: None,
-            replay_classes: None,
-            integer_records: None,
             crossing_input: Mutex::default(),
             constant_suffix: None,
         })
@@ -1045,8 +1000,6 @@ pub(crate) fn expand<T: CpuWords>(
             claim: source.claim,
         }),
         proof: None,
-        replay_classes: None,
-        integer_records: None,
         crossing_input: Mutex::default(),
         constant_suffix: launch.geometry.suffix,
     }))

@@ -517,7 +517,12 @@ struct Fixture {
     trace: Execution,
 }
 
-fn build_fixture(words: &[u32], configuration: Configuration, log_t: u32) -> Fixture {
+fn build_fixture(
+    words: &[u32],
+    configuration: Configuration,
+    log_t: u32,
+    min_log_k_ram: u8,
+) -> Fixture {
     let elf = build_elf64(words, &[], StrtabOrder::GnuLd);
     let mem = MemoryConfig {
         max_input_size: 8,
@@ -525,7 +530,11 @@ fn build_fixture(words: &[u32], configuration: Configuration, log_t: u32) -> Fix
         max_trusted_advice_size: 0,
         max_untrusted_advice_size: 0,
         stack_size: 65_536,
-        heap_size: 0x4000,
+        heap_size: if min_log_k_ram != 0 {
+            8_u64 << (min_log_k_ram - 1)
+        } else {
+            0x4000
+        },
         program_size: None,
     };
     let program =
@@ -572,7 +581,8 @@ fn build_fixture(words: &[u32], configuration: Configuration, log_t: u32) -> Fix
     let log_k_ram = output
         .trace
         .log_K_ram
-        .max((image_end - 1).bit_width() as u8);
+        .max((image_end - 1).bit_width() as u8)
+        .max(min_log_k_ram);
     let statement = Statement {
         continuation: None,
         device: output.device,
@@ -607,7 +617,46 @@ fn build_fixture(words: &[u32], configuration: Configuration, log_t: u32) -> Fix
     }
 }
 
+/// Aligned stores then loads across all 16 bins of bits 6..10 (Phase 0 round 6
+/// 4-bit scan and cached rounds 7..9) plus Phase 1/2 pages up to bit 23 (2-bit tail).
+fn append_b25_memory_ops(words: &mut Vec<u32>) {
+    words.push(asm::addi(10, 9, 0));
+    for step in 0..4 {
+        if step > 0 {
+            words.extend([asm::addi(10, 10, 1024), asm::addi(10, 10, 1024)]);
+        }
+        for off in [0, 512, 1024, 1536] {
+            words.extend([asm::addi(5, 5, 19), asm::sd(10, 5, off)]);
+        }
+    }
+    words.push(asm::addi(10, 9, 0));
+    for step in 0..4 {
+        if step > 0 {
+            words.extend([asm::addi(10, 10, 1024), asm::addi(10, 10, 1024)]);
+        }
+        for off in [0, 512, 1024, 1536] {
+            words.push(asm::ld(6, 10, off));
+        }
+    }
+    let pages = [128, 256, 512, 1024, 2048, 16_384];
+    for page in pages {
+        words.extend([
+            asm::lui(10, page),
+            asm::add(10, 9, 10),
+            asm::addi(5, 5, 23),
+            asm::sd(10, 5, 0),
+        ]);
+    }
+    for page in pages {
+        words.extend([asm::lui(10, page), asm::add(10, 9, 10), asm::ld(6, 10, 0)]);
+    }
+}
+
 fn run(use_session: bool, discard: bool, case: Case) {
+    run_with_ram_bits(use_session, discard, case, 0);
+}
+
+fn run_with_ram_bits(use_session: bool, discard: bool, case: Case, min_log_k_ram: u8) {
     let log_t: u32 = match case {
         Case::Stripes => 11,
         Case::Prefix => 9,
@@ -679,6 +728,9 @@ fn run(use_session: bool, discard: bool, case: Case) {
             KeccakCall::KeccakF.word(),
         ]);
     }
+    if min_log_k_ram != 0 {
+        append_b25_memory_ops(&mut words);
+    }
     words.push(asm::jolt_success());
     let Fixture {
         preprocessing,
@@ -686,7 +738,10 @@ fn run(use_session: bool, discard: bool, case: Case) {
         layout,
         witness,
         trace,
-    } = build_fixture(&words, configuration, log_t);
+    } = build_fixture(&words, configuration, log_t, min_log_k_ram);
+    if min_log_k_ram != 0 {
+        assert_eq!(layout.log_K_ram(), usize::from(min_log_k_ram));
+    }
     let meta = preprocessing.verifier().program().metadata();
     let witness = if matches!(case, Case::ReservedKeccak | Case::ReservedEmptyStore) {
         assert_eq!(witness.port_calls(), []);
@@ -928,6 +983,19 @@ fn straddle_targets_and_openings() {
     check(false, true);
     run(false, false, Case::MixedTail);
     run(false, false, Case::ReservedEmptyStore);
+    let mut b25_words = vec![
+        asm::auipc(9, 1),
+        asm::addi(5, 0, -17),
+        asm::sd(9, 5, 5),
+        asm::ld(6, 9, 5),
+        asm::sd(9, 5, 5),
+        asm::lw(0, 9, 7),
+    ];
+    append_b25_memory_ops(&mut b25_words);
+    b25_words.push(asm::jolt_success());
+    let b25 = build_fixture(&b25_words, Configuration::RV64I.with(Addon::Zicclsm), 8, 25);
+    assert_eq!(b25.layout.log_K_ram(), 25);
+    assert_eq!(b25.trace.straddles.len(), 4);
 }
 
 // keep: (b) an empty Keccak partition must retain its slots without blocking live crossings.
@@ -943,6 +1011,7 @@ fn reserved_keccak_admits_live_crossings() {
 #[ignore = "requires a CUDA device"]
 fn native_straddle_read_value_transcript() {
     check(true, true);
+    run_with_ram_bits(true, true, Case::Mixed, 25);
     run(true, false, Case::MixedTail);
     run(true, true, Case::ReservedKeccak);
     run(true, false, Case::ReservedEmptyStore);
@@ -1088,7 +1157,7 @@ fn read_precompute_two_core_completes_on_one_worker_global_pool() {
         statement,
         witness,
         ..
-    } = build_fixture(&words, configuration, 8);
+    } = build_fixture(&words, configuration, 8, 0);
     let (tx, rx) = sync_channel(1);
     let helper = thread::spawn(move || {
         let (result, ()) = rayon::join(

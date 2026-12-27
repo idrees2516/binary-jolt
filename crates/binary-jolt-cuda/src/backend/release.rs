@@ -157,16 +157,13 @@ impl CudaSession<'_> {
         families: FamilyDescriptor,
     ) -> Result<u64, BinaryJoltProverError> {
         self.clear_resident_bigint();
-        self.clear_resident_k2_headers();
         self.clear_all_compact_ports();
         let generation = self
             .resident_session_binding()
             .active_generation
             .saturating_add(1)
             .max(1);
-        let _ = self
-            .begin_resident_generation(generation, generation)
-            .map_err(device)?;
+        let _ = self.begin_resident_generation(generation).map_err(device)?;
         self.release_completions
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -233,7 +230,6 @@ impl CudaSession<'_> {
             }
         };
         self.clear_resident_bigint();
-        self.clear_resident_k2_headers();
         self.clear_all_compact_ports();
         if check.is_err() && generation != 0 {
             self.poison_resident_generation(generation);
@@ -297,7 +293,6 @@ impl CudaSession<'_> {
             }
         };
         self.clear_resident_bigint();
-        self.clear_resident_k2_headers();
         self.clear_all_compact_ports();
         if check.is_err() && generation != 0 {
             self.poison_resident_generation(generation);

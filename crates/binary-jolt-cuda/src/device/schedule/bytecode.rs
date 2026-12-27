@@ -13,12 +13,10 @@
 //! when `j` is odd and `b` when it is even, so no round writes a table of the
 //! full address domain.
 
-pub(crate) const NATIVE_COLUMNS: usize = 12;
 mod host;
 mod host_public;
 pub(crate) mod hosted;
 mod job;
-pub mod pair;
 pub mod projection;
 use host::{BytecodeInputs, Scalars};
 use host_public::{launch_public, PublicArgs};

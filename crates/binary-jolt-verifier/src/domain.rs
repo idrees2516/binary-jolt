@@ -32,6 +32,10 @@ pub trait StageDomain: ClaimDomain<F128, Value: 'static> {
     /// The values are the wire's field elements, with reads and arithmetic unchanged.
     const WIRE_VALUES: bool = false;
 
+    /// Reads a public value as its field element. Only a domain with it opens the combined
+    /// Bigint read, which weights each mirror by its digit. Any other opens S4's split reads.
+    const PUBLIC_DIGIT: Option<fn(&Self::Value) -> F128> = None;
+
     fn private(&mut self, wire: F128) -> Read<Self::Value>;
 
     /// Preserve the stage's mismatch error for clear comparisons.
@@ -94,6 +98,11 @@ pub trait StageDomain: ClaimDomain<F128, Value: 'static> {
     /// that undoes per-element transformations keys them by this identity.
     fn receive(&mut self, _event: &EventId<'_>) {}
 
+    /// Registers the trace claim `Σ_c eq(column_point, c)·columns[c]` as the
+    /// next deferred opening claim, produced by the last event on the tape.
+    /// The clear verifier opens the claim itself.
+    fn oblige_trace(&mut self, _columns: &[Self::Value], _column_point: &[F128]) {}
+
     /// Notes a planned skip or absorb in tape order; it takes no read.
     fn step(&mut self, _event: &EventId<'_>, _action: Action) {}
 
@@ -113,6 +122,7 @@ pub trait StageDomain: ClaimDomain<F128, Value: 'static> {
 
 impl StageDomain for ClearDomain {
     const WIRE_VALUES: bool = true;
+    const PUBLIC_DIGIT: Option<fn(&F128) -> F128> = Some(|&digit| digit);
 
     fn private(&mut self, wire: F128) -> Read<F128> {
         Ok(wire)
@@ -215,7 +225,7 @@ pub(crate) fn clear_all<V: Any>(values: Vec<V>, check: &'static str) -> Read<Vec
 /// The affine remainder and the ordered final pairs of one terminal equation.
 pub struct Sum<V> {
     pub affine: V,
-    pairs: Vec<(V, V)>,
+    pub(crate) pairs: Vec<(V, V)>,
 }
 
 impl<V: Clone> Sum<V> {

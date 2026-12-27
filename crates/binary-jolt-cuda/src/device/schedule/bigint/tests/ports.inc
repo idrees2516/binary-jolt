@@ -78,7 +78,7 @@
     };
     let port_plan = PortProjectionPlan::declare(&mut port_shape, mul_geom, &port_group, 0, 0)
         .expect("port plan");
-    // End-to-end production wiring: declare_bigint_ports -> attach_resident_bigint (bind_port_views
+    // End-to-end production wiring: descriptor planner -> attach_resident_bigint (bind_port_views
     // + bind_link_scratch) -> register -> stage_slots -> prepare_records (auto bind_record_reductions).
     #[cfg(not(feature = "cuda"))]
     {
@@ -93,12 +93,8 @@
         let id_pcomm = prod_shape
             .table::<F128>(committed_rows * 2, 0..=15)
             .expect("pcomm");
-        prod_shape
-            .memory_bytecode(checked.log_K_bytecode())
-            .expect("memory_bytecode");
-        prod_shape
-            .declare_bigint_ports(&checked, 256)
-            .expect("declare_bigint_ports");
+        let bridge = IntegerBridgeCapacity::for_families(checked.families()).expect("bridge");
+        declare_test_bigint_ports(&mut prod_shape, &checked, bridge.prefix_members, 256);
         let prod_layout = prod_shape
             .bigint_ports_for(checked.families())
             .expect("bigint_ports");

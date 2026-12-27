@@ -1,7 +1,7 @@
 //! Resident Xbigint registration, Z2 port views, bridge, and Bytecode projections.
 //!
-//! Operates exclusively on `ProofContext`, `DeviceTable<T>`, Z2's `FamilyHistory::Bigint`
-//! / `IndexedProjection`, and verifier-owned claim types with zero host-witness fallback
+//! Operates exclusively on `ProofContext`, `DeviceTable<T>`, `FamilyHistory::Bigint`,
+//! and verifier-owned claim types with zero host-witness fallback
 //! and zero legacy context dependency.
 
 pub mod bridge;

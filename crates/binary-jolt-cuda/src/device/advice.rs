@@ -24,9 +24,7 @@ use jolt_sumcheck::{round_pow_bits, verify_single, SingleSumcheckProof};
 use jolt_transcript::ClearDomain;
 use thiserror::Error;
 
-use crate::device::ffi::{
-    bjg_advice_factors, bjg_advice_first, bjg_advice_round, AdviceFactorArgs, AdviceRound, Handle,
-};
+use crate::device::ffi::{bjg_advice_first, bjg_advice_round, AdviceRound, Handle};
 use crate::device::image::ImageGeometry;
 use crate::device::plan::SCRATCH_PARTIALS;
 use crate::device::schedule::{Producer, ProducerStep, ScheduleError, SchedulePlan, TailMode};
@@ -112,15 +110,6 @@ fn oracle_shape(region: AdviceRegion) -> Result<CheckedCommitShape, FoldedWhirEr
         .map_err(|_| FoldedWhirError::Geometry)
 }
 
-/// Device-resident inputs for one genesis advice reduction on `AdviceLayout`.
-pub(crate) struct ResidentAdviceReduction<'a> {
-    pub region: AdviceRegion,
-    pub address: &'a [F128],
-    pub bit: &'a [F128],
-    pub address_device: &'a DeviceTable<F128>,
-    pub bit_device: &'a DeviceTable<F128>,
-}
-
 impl AdviceLayout {
     pub(crate) fn declare(shape: &mut Shape, region: AdviceRegion) -> Result<Self, Refusal> {
         let geometry =
@@ -149,104 +138,6 @@ impl AdviceLayout {
                 1,
             )?,
         })
-    }
-
-    /// Packs device-staged framed advice bytes directly into the reserved
-    /// genesis advice slot and commits once without host packing or row upload.
-    pub(crate) fn pack_and_commit_resident<T: PreparedTranscript>(
-        &self,
-        ctx: &ProofContext,
-        region: AdviceRegion,
-        framed_bytes: &DeviceTable<u64>,
-        failure_latch: &DeviceTable<u32>,
-        transcript: &mut T,
-    ) -> Result<(WhirCommitment, FoldedContinuationOracle, usize), AdviceDeviceError> {
-        if usize::from(region.log_words()) != self.geometry.log_words() {
-            return Err(AdviceDeviceError::Binding);
-        }
-        let shape = oracle_shape(region)?;
-        let identity_bytes = WhirCommitment::canonical_length(shape.plan().schedule());
-        let populated = self.slots.reserve(ctx, shape)?.pack_from_advice_bytes(
-            framed_bytes,
-            region.byte_length(),
-            failure_latch,
-        )?;
-        let (commitment, oracle) = populated.commit_advice(transcript)?;
-        Ok((commitment, oracle, identity_bytes))
-    }
-
-    /// Computes split address equality tables and the 8x256 byte-lift table
-    /// directly on device from resident `(address, bit)` challenge tables.
-    pub(crate) fn build_factors_resident(
-        &self,
-        ctx: &ProofContext,
-        region: AdviceRegion,
-        address: &DeviceTable<F128>,
-        bit: &DeviceTable<F128>,
-    ) -> Result<DeviceTable<F128>, AdviceDeviceError> {
-        let log_words = usize::from(region.log_words());
-        if log_words != self.geometry.log_words()
-            || bit.len() != 6
-            || !(log_words..=61).contains(&address.len())
-            || !ctx.same_context(&address.ctx)
-            || !ctx.same_context(&bit.ctx)
-        {
-            return Err(AdviceDeviceError::Binding);
-        }
-        let low_bits = aligned_variables(&region);
-        if address.len() < low_bits {
-            return Err(AdviceDeviceError::Binding);
-        }
-        let split = low_bits.div_ceil(2);
-        let full_words = region.byte_length() / 8;
-        let has_partial = u32::from(!region.byte_length().is_multiple_of(8));
-        let factors = ctx.reserve(self.factors, self.geometry.factor_fields())?;
-        let args = AdviceFactorArgs {
-            address: address.device(),
-            bit: bit.device(),
-            out: factors.device_mut(),
-            start_word: region.start_word(),
-            full_words,
-            address_bits: address.len() as u32,
-            low_bits: low_bits as u32,
-            split: split as u32,
-            has_partial,
-        };
-        ctx.launch(
-            "bjg_advice_factors",
-            [address, bit, &factors].into_iter(),
-            |stream| {
-                // SAFETY: address, bit, and factors are bound to `ctx` with checked dimensions.
-                unsafe { bjg_advice_factors(&raw const args, stream) }
-            },
-        )?;
-        Ok(factors.into_read_only())
-    }
-
-    /// Runs the resident advice reduction on device using device-built factors,
-    /// derives the column evaluation point from the actual squeezed transcript
-    /// challenges, and performs the verifier's masked terminal check and column
-    /// transcript transition via `finish`.
-    pub(crate) fn reduce_resident<T: PreparedTranscript>(
-        &self,
-        ctx: &ProofContext,
-        oracle: &FoldedContinuationOracle,
-        input: ResidentAdviceReduction<'_>,
-        transcript: &mut T,
-    ) -> Result<(AdviceReductionProof, ColumnsClaim), AdviceDeviceError> {
-        let ResidentAdviceReduction {
-            region,
-            address,
-            bit,
-            address_device,
-            bit_device,
-        } = input;
-        validate_points(&region, address, bit)?;
-        if address_device.len() != address.len() || bit_device.len() != bit.len() {
-            return Err(AdviceDeviceError::Binding);
-        }
-        let factors = self.build_factors_resident(ctx, region, address_device, bit_device)?;
-        self.reduce_with_factors(ctx, oracle, region, address, bit, factors, transcript, None)
     }
 
     #[cfg(all(test, not(feature = "cuda")))]

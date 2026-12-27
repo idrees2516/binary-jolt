@@ -499,10 +499,3 @@ impl<P> Prepared<P> {
 #[cfg(all(test, feature = "test-utils"))]
 #[path = "records_tests.rs"]
 mod tests;
-
-#[cfg(test)]
-pub(crate) fn payload_bytes(
-    counts: impl IntoIterator<Item = (MOpcode, u64)>,
-) -> Result<usize, CompactError> {
-    Ok(PayloadLayout::from_counts(counts.into_iter())?.bytes)
-}

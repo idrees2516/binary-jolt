@@ -834,6 +834,10 @@ For a cut import the equality list from
 [S6, Opening schedule and cut certificate](zk-continuations.md#opening-schedule-and-cut-certificate)
 instead. Preserve derived terms, constants, pad coefficients and
 structural zeros. Only the verifier appends the following checks.
+An imported affine row with terms `a` and constant `b` is the equation
+`⟨a, p⟩ + b = 0`, so its target is `b`. The stages register the trace's tensor
+read as one stage obligation, produced by the last tape event when the stages
+form the trace claim.
 
 **Physical padding.** At each use enumerate the initial private sources
 in source order. Use flat physical cell indices `t=l s+u` before folding.
@@ -953,7 +957,8 @@ The final weight on a packed region at point `z` is
 by summing the public tensor or tile contributions at their physical
 indices. Keep the native term on its own coefficients. Never commute
 `d_k` with a field-valued fold. Charge the actual evaluation algorithm,
-including any dense scan. P3 must justify the combined correlated forms
+including any dense scan. The verifier evaluates the main weight's extension
+by a dense scan over level 0's main coordinates. P3 must justify the combined correlated forms
 and the two-half and arbitrary-span implementation. The paper treats
 a hidden target explicitly. Its independent-pad hiding hypothesis alone
 does not establish this joint case. The proposed independent-challenge
@@ -986,7 +991,16 @@ field.
 2. **Packing.** Bind the `U_k` vector in increasing index order and
    check `Tr(U_k)=0` for every `k`. Use one site for the `δ_k` vector
    in that order. Bind `A`, then use one site for `η`. Form the
-   packing claim.
+   packing claim. The `η` site is the bridge grind.
+
+   Every site of steps 1 and 2 takes the difficulty that the generated
+   schedule gives it, and a positive site carries one nonce immediately
+   before its draw. At `t = 1` the generated level-0 difficulties are 0
+   for the samples, 5 for the cell padding, 3 for the bit padding, 0 for
+   the joint weights, 1 for `δ`, 1 for `η` and 7 for the entry. The
+   opening section of that row therefore holds the cell-padding nonce,
+   the bit-padding nonce, `U`, the `δ` nonce, `A`, then the private
+   opening, which starts with the `η` nonce.
 3. **Entry.** Bind all current private `μ` claims in source order.
    Use one entry site for the entire group. At the initial entrance
    draw `γ` then nonzero `ε` separately for each private source in
@@ -1330,10 +1344,10 @@ encoding, tag rule, fold form, lane values, sample counts, grinding bits and
 neighbours) are complete and checked before any route, the experimental one
 included. **Resource fields** (retry caps, source maps, byte ceilings, expected
 bytes, work, memory and the error ledger) are complete and checked before the
-entry accepts a proof body under any policy, and before any release route.
+release entry accepts a proof body, and before any release route.
 Until the resource fields exist, the release entry refuses before it reads
-the body. The experimental route serves tests: there the entry reads the body
-through the residual and stops before the openings
+the body. The experimental route serves tests: there the entry reads and
+verifies the whole body
 ([S7, Epoch rule and decoding order](zk-formats.md#epoch-rule-and-decoding-order)). An unassigned record, or one whose shape
 fields are incomplete, fails admission. Require the component
 map in [S7, Catalogue and generators](zk-formats.md#catalogue-and-generators)

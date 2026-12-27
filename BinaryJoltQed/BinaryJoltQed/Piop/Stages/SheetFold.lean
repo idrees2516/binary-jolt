@@ -17,7 +17,7 @@ sheet variable is bound first, so the first challenge `π_0` binds sheet bit `s 
 binds sheet bit `0`. The row point names the lowest variable first: it is `r₆ ‖ rev π`, the cycle
 point followed by the challenges in reverse order of drawing
 (`crates/binary-jolt-verifier/src/verifier/sheet_fold.rs:28-62`, called from
-`crates/binary-jolt-verifier/src/verifier/openings.rs:130-136`). The stage `sheetFoldStage` is
+`crates/binary-jolt-verifier/src/verifier/openings.rs:138-144`). The stage `sheetFoldStage` is
 
 ```
 protocol
@@ -81,7 +81,7 @@ all of `ℕ`, of which round `k` sets coordinate `k`, so that the state of every
 type for the point; only coordinates below `s` are read. The fold reads only the trace sheets.
 Rust folds `layout.log_sheets()` variables and opens the commitment at a row point of
 `log_rows` coordinates, so the opening needs the trace sheets to be all the committed sheets
-(`crates/binary-jolt-verifier/src/verifier/openings.rs:138`,
+(`crates/binary-jolt-verifier/src/verifier/openings.rs:146`,
 `crates/binary-jolt-verifier/src/commitment.rs::BitsClaim::validate_geometry`); this holds when
 no growth family is present, and `foldedTrueColumns_eq_committed` (`ColFoldCert.lean`) uses it.
 -/

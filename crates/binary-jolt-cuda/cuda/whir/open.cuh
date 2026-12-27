@@ -52,31 +52,23 @@ __device__ __forceinline__ bool sector_aligned(const F128* bank) {
 }
 
 __device__ __forceinline__ void affine_load_pair(const F128* src, bool aligned, F128 (&pair)[2]) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
   if (aligned) {
     asm("ld.global.v4.u64 {%0, %1, %2, %3}, [%4];"
         : "=l"(pair[0].lo), "=l"(pair[0].hi), "=l"(pair[1].lo), "=l"(pair[1].hi) : "l"(src));
     return;
   }
-#else
-  (void)aligned;
-#endif
   pair[0] = affine_load(src);
   pair[1] = affine_load(src + 1);
 }
 
 __device__ __forceinline__ void affine_store_pair(F128* dst, bool aligned,
                                                   const F128 (&pair)[2]) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
   if (aligned) {
     asm volatile("st.global.v4.u64 [%0], {%1, %2, %3, %4};"
                  :: "l"(dst), "l"(pair[0].lo), "l"(pair[0].hi), "l"(pair[1].lo), "l"(pair[1].hi)
                  : "memory");
     return;
   }
-#else
-  (void)aligned;
-#endif
   affine_store(dst, pair[0]);
   affine_store(dst + 1, pair[1]);
 }

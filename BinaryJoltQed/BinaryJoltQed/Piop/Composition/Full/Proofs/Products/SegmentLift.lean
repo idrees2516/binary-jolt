@@ -187,7 +187,7 @@ whole verifier certifies the claim, and it cannot be proved by running the segme
 the verifier does not run it as one block. Rust runs five cycle stages that the segment does not
 contain between the cycle join and the step after it
 (`crates/binary-jolt-verifier/src/verifier/lanes.rs::RouterSession::read_cycles`, `:735` to `:783`,
-before `memory::stream::verify` at `crates/binary-jolt-verifier/src/verifier.rs:141`). A proof
+before `memory::stream::verify` at `crates/binary-jolt-verifier/src/verifier.rs:142`). A proof
 composes the segment's parts with those stages instead.
 
 Nothing proves this yet: `Host.remaining` is a field, not a run of concrete stages. Five facts
@@ -221,7 +221,7 @@ The stages after the join (`Proofs/Products/StageOrder.lean`, stages 5 to 8):
   `prepare`).
 * 7, `memory.read`, and 8, `memory.value`: the step after the join (`CycleJoin.after`) is the
   memory stream, which runs the read batch, the image, the advice reduction and `memory.value`
-  as one call (`crates/binary-jolt-verifier/src/verifier.rs:141`), priced by the rows of all four
+  as one call (`crates/binary-jolt-verifier/src/verifier.rs:142`), priced by the rows of all four
   (`FullShape.memoryStreamRows`). `ReadsMemory` assumes that it checks the memory claim. Where
   the step after the join is a `Binary.BinaryHost.CycleJoin.StreamAfter`,
   `StreamAfter.readChecksMemory` proves this, with the claims `StreamAfter.Handed`. -/

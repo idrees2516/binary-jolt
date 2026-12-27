@@ -151,25 +151,28 @@ __device__ __forceinline__ void equality_pair(const Args& a, unsigned f, uint64_
     v0 = mul(lower[0], upper);
     v1 = mul(lower[1], upper);
   } else {
-    const F128 q4 = equality_high_at(a, 1, high), q5 = equality_high_at(a, 2, high);
-    const F128* const lower4 = f == 4 ? eq.bytecode4 : eq.ram4;
-    const F128* const lower5 = f == 4 ? eq.bytecode5 : eq.ram5;
-    const F128 q3 = f == 4 ? equality_high_at(a, 0, high) : zero();
-    F128Accumulator s0;
-    s0.add(lower4[0], q4, mul.zero);
-    s0.add(lower5[0], q5, mul.zero);
-    if (f == 4) s0.add(eq.bytecode3[0], q3, mul.zero);
-    v0 = s0.reduce();
-    F128Accumulator s1;
-    s1.add(lower4[1], q4, mul.zero);
-    s1.add(lower5[1], q5, mul.zero);
-    if (f == 4) s1.add(eq.bytecode3[1], q3, mul.zero);
-    v1 = s1.reduce();
-    if (f == 4 && low == 0) {
-      const auto* const carry = reinterpret_cast<const EqualityCarry*>(equality_scratch(a));
-      const F128 shifted =
-          high == 0 ? carry->entry : mul(carry->previous, equality_high_at(a, 0, high - 1));
-      v0 = f128_add(v0, shifted);
+    {
+      const F128 q4 = equality_high_at(a, 1, high);
+      const F128* const l4 = f == 4 ? eq.bytecode4 : eq.ram4;
+      v0 = mul(l4[0], q4);
+      v1 = mul(l4[1], q4);
+    }
+    {
+      const F128 q5 = equality_high_at(a, 2, high);
+      const F128* const l5 = f == 4 ? eq.bytecode5 : eq.ram5;
+      v0 = f128_add(v0, mul(l5[0], q5));
+      v1 = f128_add(v1, mul(l5[1], q5));
+    }
+    if (f == 4) {
+      const F128 q3 = equality_high_at(a, 0, high);
+      v0 = f128_add(v0, mul(eq.bytecode3[0], q3));
+      v1 = f128_add(v1, mul(eq.bytecode3[1], q3));
+      if (low == 0) {
+        const auto* const carry = reinterpret_cast<const EqualityCarry*>(equality_scratch(a));
+        const F128 shifted =
+            high == 0 ? carry->entry : mul(carry->previous, equality_high_at(a, 0, high - 1));
+        v0 = f128_add(v0, shifted);
+      }
     }
   }
 }

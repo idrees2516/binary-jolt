@@ -1,7 +1,7 @@
 use super::terminal::{TerminalOutput, TerminalPlan};
 use super::{failure, TensorClaim, FAMILY_DEGREE};
 use super::{FamilyClaims, FamilyTerminalPlan};
-use crate::error::BinaryJoltVerifierError;
+use crate::{domain::StageDomain, error::BinaryJoltVerifierError};
 use crate::stages::engine::Endpoint;
 use crate::stages::reduce::ports::DeferredPortFamily;
 use binary_jolt_arith::family::segments::has_growth;
@@ -72,7 +72,7 @@ impl<V> FamilyMember<V> {
         )
     }
 
-    pub(crate) fn draw_admitted<T: FieldTranscript<F128>>(
+    pub(crate) fn draw_admitted<D: StageDomain<Value = V>, T: FieldTranscript<F128>>(
         claims: FamilyClaims<V>,
         plan: Option<&FamilyTerminalPlan>,
         dimensions: (usize, usize, usize),
@@ -96,7 +96,7 @@ impl<V> FamilyMember<V> {
                 transcript,
             );
         };
-        let (claims, terminal, deferred_ports, draw_schedule) = plan.bind(claims)?;
+        let (claims, terminal, deferred_ports, draw_schedule) = plan.bind::<D>(claims)?;
         Self::bind(
             claims,
             terminal,

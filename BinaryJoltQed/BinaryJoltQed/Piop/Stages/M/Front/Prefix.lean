@@ -16,7 +16,7 @@ bits (`crates/binary-jolt-verifier/src/bitz/front.rs:379-387`):
 * the PIOP over $\mathbb{F}_q$, `integer_query_stream` (`front.rs:437`): the joint draw of the
   zero-check point and the equation weights, the record rounds of degree two, the claimed
   residues, the claim weights, the bit rounds of degree two and the final bit value
-  (`crates/binary-jolt-verifier/src/bitz/piop/verify.rs:138`, `verify_stream`).
+  (`crates/binary-jolt-verifier/src/bitz/piop/verify.rs:148`, `verify_stream`).
 
 `bitzPrefixOStage` is this script (`Integer.IntegerStage.modularPrefix`) as an oracle stage on
 the committed data of the front. It keeps the data, and an honest run fails only when the prime

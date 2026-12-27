@@ -150,9 +150,9 @@ These caveats bound what this certificate says.
   both carry over for the halt check.
 * **The commitment opening stays outside the model.** `open.columns` runs every draw that Rust
   makes up to the trace claim (the sheet challenges `π` and `ρ_col`,
-  `crates/binary-jolt-verifier/src/verifier/openings.rs:129-142`) and checks the claim against
+  `crates/binary-jolt-verifier/src/verifier/openings.rs:137-150`) and checks the claim against
   an ideal oracle of the packed trace rows (`BitsClaimOracle`). The soundness of the WHIR opening
-  that replaces the oracle (`openings.rs:188-195`) is not in `rv64iStage_errBound`. On plain
+  that replaces the oracle (`openings.rs:197-204`) is not in `rv64iStage_errBound`. On plain
   RV64I no family is present, so Rust expects a row point of `log_rows = log T + log P_T`
   coordinates (`crates/binary-jolt-verifier/src/verifier/commitments.rs:28-32`), the length of
   the fold's row point. The oracle answers the partials of the packed trace rows, while WHIR
@@ -169,11 +169,11 @@ These caveats bound what this certificate says.
 * **Grinding and the wire format sit below the model.** Rust reads and checks a proof-of-work
   nonce before `τ` and with each round message of a sum-check
   (`crates/binary-jolt-verifier/src/sumcheck/stream.rs::Channel::reduce_window`), and
-  `phases.finish()` (`crates/binary-jolt-verifier/src/verifier/openings.rs:118`;
+  `phases.finish()` (`crates/binary-jolt-verifier/src/verifier/openings.rs:126`;
   `crates/binary-jolt-verifier/src/grinding/vector/stream.rs::StreamPhases::finish`, lines 24-26,
   through `crates/binary-jolt-verifier/src/grinding/vector.rs::PhaseCursor::finish`, lines
   142-148) rejects a proof unless every planned grinding phase has run.
-  `channel.stream.finish()` (`openings.rs:252`) rejects trailing proof bytes. These checks harden
+  `channel.stream.finish()` (`openings.rs:263`) rejects trailing proof bytes. These checks harden
   the Fiat-Shamir transform and the proof encoding; the PIOP has no counterpart, and leaving them
   out does not weaken its soundness (`Spartan/Outer.lean` states the omission of the nonces).
 * **The configuration is plain RV64I.** The model is the `Configuration::RV64I` instance
@@ -223,12 +223,12 @@ These caveats bound what this certificate says.
   (`lem:piop-replay`), whose conditions (R), (E) and (O) are `ChunksOneHot` with
   `OuterResidualVanishes` (through `lem:piop-lane`), `EntryPc` and `OutputsAgree`.
 * `crates/binary-jolt-verifier/src/verifier.rs::verify_body` (lines 87-100) and
-  `verify_stages` (lines 122-145): `spartan.outer` and `router.slots` in
+  `verify_stages` (lines 123-146): `spartan.outer` and `router.slots` in
   `crates/binary-jolt-verifier/src/verifier/commitments/stream.rs::read_body` (lines 186, 251),
   then `router.cycles` and the memory stages, then `reduce.cycles` and the openings in
-  `crates/binary-jolt-verifier/src/verifier/openings.rs::finish_stages` (lines 92-152:
-  `reduce.cycles` at lines 92-107; on plain RV64I no family defers, so the sheet fold and the
-  draw of the column point at lines 129-143 follow).
+  `crates/binary-jolt-verifier/src/verifier/openings.rs::finish_stages` (lines 100-161:
+  `reduce.cycles` at lines 100-115; on plain RV64I no family defers, so the sheet fold and the
+  draw of the column point at lines 137-151 follow).
 * `crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs::check_public_halt`
   (lines 325-349): the public halt check, which `draw_host_challenges` (lines 354-363) runs right
   before the draw of `γ`.

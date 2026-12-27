@@ -297,7 +297,7 @@ fn draw_family<S: BitsCommitmentScheme, T: FieldTranscript<F128>, D: StageDomain
     if let Some(claims) = &family_claims {
         record_family_claim_count(claims.len());
     }
-    let member = FamilyMember::draw_admitted(
+    let member = FamilyMember::draw_admitted::<D, _>(
         family_claims.ok_or(BinaryJoltVerifierError::ProofShape(
             ProofDecodeError::ProofShape,
         ))?,

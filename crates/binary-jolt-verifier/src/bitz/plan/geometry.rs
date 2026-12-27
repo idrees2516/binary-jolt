@@ -11,6 +11,8 @@ use super::{BitzVersion, PlanError};
 use crate::bitz::exponent::batch::Batch;
 #[cfg(test)]
 use crate::bitz::exponent::batch::BatchGeometry;
+#[cfg(any(test, feature = "fixture-generation"))]
+use crate::bitz::piop::IntegerPads;
 
 /// Row exponent of a nonterminal level's partial table: a partial is a 128-bit integer, so its
 /// bit table has seven bit-position coordinates below its column coordinates.
@@ -28,10 +30,6 @@ const NONTERMINAL_R_MIN: u8 = PARTIAL_ROW_LOG + 1;
 pub(super) const fn max_levels(n: u8) -> usize {
     n.saturating_sub(NONTERMINAL_R_MIN) as usize + 1
 }
-/// Pad bits above the prime-field width `b = 128 - r_max` (`specs/zk-bitz.md`, "Integer pads").
-#[cfg(any(test, feature = "fixture-generation"))]
-const PAD_EXTRA_BITS: u64 = 136;
-
 /// The pad block of `specs/zk-bitz.md` ("Reduction to one column"): `L` pads of `b + 136` bits,
 /// the pad index on the low axis, both axes rounded up to powers of two. The first split keeps
 /// the whole pad index in its rows.
@@ -44,14 +42,10 @@ pub(super) struct PadBlock {
 
 #[cfg(any(test, feature = "fixture-generation"))]
 impl PadBlock {
-    pub(super) fn new(pads: u64, r_max: u8) -> Result<Self, PlanError> {
-        let width = 128u64
-            .checked_sub(u64::from(r_max))
-            .and_then(|b| b.checked_add(PAD_EXTRA_BITS))
-            .ok_or(PlanError::Overflow)?;
-        let least_split = ceil_log2(u128::from(pads))?;
+    pub(super) fn new(pads: &IntegerPads) -> Result<Self, PlanError> {
+        let least_split = ceil_log2(pads.residues() as u128)?;
         let start = least_split
-            .checked_add(ceil_log2(u128::from(width))?)
+            .checked_add(ceil_log2(pads.width().get().into())?)
             .ok_or(PlanError::Overflow)?;
         Ok(Self { start, least_split })
     }

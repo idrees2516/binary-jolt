@@ -16,9 +16,6 @@ use binary_jolt_verifier::whir::wire::{WhirCommitment, WhirOpeningProof};
 use jolt_field::F128;
 use jolt_transcript::FieldTranscript;
 
-use self::resident::{
-    AdvicePackArgs, PackSnapshotArgs, C2_ADVICE_PACK_FAILURE_BIT, C2_PACK_FAILURE_BIT,
-};
 use super::levels::OpeningPlan;
 use super::stream::WorkerWhirStream;
 use super::{
@@ -105,6 +102,7 @@ impl ContinuationSlots {
     }
 
     /// Total aligned device bytes for one snapshot or advice slot of `shape`.
+    #[cfg(test)]
     pub(crate) fn slot_bytes(shape: &CheckedCommitShape) -> Result<u64, FoldedWhirError> {
         let layout = Self::placement(shape)?;
         let rows = align_up(layout.regions.rows.bytes).ok_or(FoldedWhirError::Geometry)?;
@@ -258,99 +256,6 @@ impl ContinuationRows {
             .upload(self.arena.rows.offset, words)
             .map_err(|error| Failure::Backend(FoldedWhirError::from(error)))?;
         PopulatedContinuationRows(self).commit_advice_on(model, transcript)
-    }
-
-    /// Packs the RAM replay's final-ready RAM image directly into this outgoing snapshot
-    /// slot on device, reducing the full nonzero extent and checking the
-    /// reserved exponent and zero tail without host padding or upload.
-    pub(crate) fn pack_from_final_ram(
-        self,
-        final_ram: &DeviceTable<F128>,
-        out_used_words: &DeviceTable<u64>,
-        failure_latch: &DeviceTable<u32>,
-        expected_exponent: u8,
-    ) -> Result<PopulatedContinuationRows, FoldedWhirError> {
-        let ctx = &self.rows.ctx;
-        if !ctx.same_context(&final_ram.ctx)
-            || !ctx.same_context(&out_used_words.ctx)
-            || !ctx.same_context(&failure_latch.ctx)
-            || out_used_words.is_read_only()
-            || failure_latch.is_read_only()
-            || out_used_words.is_empty()
-            || failure_latch.is_empty()
-        {
-            return Err(FoldedWhirError::Binding);
-        }
-        let snapshot_words = (self.rows.len() as u64)
-            .checked_mul(4)
-            .ok_or(FoldedWhirError::Geometry)?;
-        let ram_words = (final_ram.len() as u64)
-            .checked_mul(2)
-            .ok_or(FoldedWhirError::Geometry)?;
-        let args = PackSnapshotArgs {
-            final_ram: final_ram.device().cast::<u64>(),
-            packed_rows: self.rows.device_mut().cast::<u64>(),
-            out_used_words: out_used_words.device_mut().cast::<u64>(),
-            failure_latch: failure_latch.device_mut().cast::<u32>(),
-            ram_words,
-            snapshot_words,
-            expected_exponent: u32::from(expected_exponent),
-            failure_bit: C2_PACK_FAILURE_BIT,
-        };
-        let ordered_rows = self.rows.ordered_fields();
-        let ordered_used = out_used_words.ordered_fields();
-        let ordered_latch = failure_latch.ordered_fields();
-        resident::submit_pack_snapshot(
-            ctx,
-            &args,
-            [final_ram, &ordered_rows, &ordered_used, &ordered_latch].into_iter(),
-        )
-        .map_err(|_| FoldedWhirError::Geometry)?;
-        Ok(PopulatedContinuationRows(self))
-    }
-
-    /// Packs device-staged framed genesis advice bytes directly into this
-    /// advice slot, masking any partial final word and clearing the unused tail.
-    pub(crate) fn pack_from_advice_bytes(
-        self,
-        framed_bytes: &DeviceTable<u64>,
-        byte_length: u64,
-        failure_latch: &DeviceTable<u32>,
-    ) -> Result<PopulatedContinuationRows, FoldedWhirError> {
-        let ctx = &self.rows.ctx;
-        if !ctx.same_context(&framed_bytes.ctx)
-            || !ctx.same_context(&failure_latch.ctx)
-            || failure_latch.is_read_only()
-            || failure_latch.is_empty()
-            || byte_length == 0
-            || (framed_bytes.len() as u64)
-                .checked_mul(8)
-                .is_none_or(|cap| cap < byte_length)
-        {
-            return Err(FoldedWhirError::Binding);
-        }
-        let padded_words = (self.rows.len() as u64)
-            .checked_mul(4)
-            .ok_or(FoldedWhirError::Geometry)?;
-        let args = AdvicePackArgs {
-            framed_bytes: framed_bytes.device().cast::<u8>(),
-            packed_rows: self.rows.device_mut().cast::<u64>(),
-            failure_latch: failure_latch.device_mut().cast::<u32>(),
-            byte_length,
-            padded_words,
-            failure_bit: C2_ADVICE_PACK_FAILURE_BIT,
-            pad: 0,
-        };
-        let ordered_framed = framed_bytes.ordered_fields();
-        let ordered_rows = self.rows.ordered_fields();
-        let ordered_latch = failure_latch.ordered_fields();
-        resident::submit_pack_advice(
-            ctx,
-            &args,
-            [&ordered_framed, &ordered_rows, &ordered_latch].into_iter(),
-        )
-        .map_err(|_| FoldedWhirError::Geometry)?;
-        Ok(PopulatedContinuationRows(self))
     }
 }
 
@@ -534,17 +439,6 @@ impl FoldedSnapshot {
         self.rows.evaluate_columns(point)
     }
 
-    /// Evaluates the 256 snapshot columns directly from a device-resident row
-    /// point into a device-resident output table without host equality upload
-    /// or host result bounce.
-    pub(crate) fn evaluate_columns_resident(
-        &self,
-        point: &DeviceTable<F128>,
-        out: &DeviceTable<F128>,
-    ) -> Result<(), FoldedWhirError> {
-        self.rows.evaluate_columns_resident(point, out)
-    }
-
     pub(crate) fn prove_certificate(
         self,
         context: &SnapshotContext,
@@ -661,15 +555,6 @@ impl ResidentPackedRows {
     ) -> Result<Box<[F128; SHEET_COLUMNS]>, FoldedWhirError> {
         let _guard = crate::device::context::lock(&self.columns);
         columns::evaluate(&self.rows, self.scratch, row)
-    }
-
-    fn evaluate_columns_resident(
-        &self,
-        point: &DeviceTable<F128>,
-        out: &DeviceTable<F128>,
-    ) -> Result<(), FoldedWhirError> {
-        let _guard = crate::device::context::lock(&self.columns);
-        columns::evaluate_resident(&self.rows, self.scratch, point, out)
     }
 }
 

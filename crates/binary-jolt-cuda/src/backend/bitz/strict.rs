@@ -47,14 +47,12 @@ use super::native::MissingPlacement;
 use super::shared::Shared;
 use super::tree::{Front, JointPlan};
 use super::{device_error, BitzError};
-use crate::backend::{CudaSession, ResidentReplayBigint};
+use crate::backend::CudaSession;
 #[cfg(any(feature = "cuda", all(test, feature = "test-utils")))]
 use crate::bitz::aux_reduce::records_projection::ScatterRows;
 use crate::bitz::compact::{CompactSource, PayloadWriter};
-use crate::device::replay::m_records::{
-    MClassTable, MScatterPlan, RawReaderMask, M_CLASSES, M_STATUS_WORDS,
-};
-use crate::device::replay::x_ingress::{DeviceBigintStream, XIngressPlan};
+use crate::bitz::pack::m_records::{MClassTable, MScatterPlan, M_CLASSES, M_STATUS_WORDS};
+use crate::bitz::pack::x_ingress::{DeviceBigintStream, XIngressPlan};
 use crate::device::schedule::bigint::{
     expected_draw_ranges, BigintRegistrationReceipt, ClassDrawRange, CursorToken,
     KeccakCursorAdvance, KeccakSplitReceipt, PortScheduleHandlesInput, RegistrationGate,
@@ -539,10 +537,9 @@ impl CudaSession<'_> {
     }
 
     /// Production `ProvingBackend::promote_bigint_resident` hook: reuses already
-    /// device-resident Z2 Xbigint port views attached for `proof` (or captured
-    /// from Stage A replay) with zero host upload, fails closed on resident GPU
-    /// release proofs when those views are absent, and stages host-prepared views
-    /// only on explicit CPU-source runs.
+    /// device-resident Xbigint port views attached for `proof` with zero host
+    /// upload, fails closed on resident GPU release proofs when those views are
+    /// absent, and stages host-prepared views only on explicit CPU-source runs.
     pub(in crate::backend) fn promote_strict_bigint_resident<S: BitsCommitmentScheme>(
         &self,
         checked: &CheckedInputs<'_, S>,
@@ -554,22 +551,14 @@ impl CudaSession<'_> {
             let source = existing.source().ok_or_else(|| device(BitzError::Shape))?;
             return Ok(Some(source));
         }
-        if let Some(replay) = self.take_resident_replay_bigint(proof) {
-            return self.attach_resident_replay_bigint(checked, proof, replay);
-        }
         if !checked.families().has_bigint_records() {
             return Ok(None);
         }
-        if self.is_resident_proof() {
-            telemetry::decline("bitz.missing_resident_bigint", true);
-            return Err(device(MissingPlacement));
-        }
         if !self.binding.as_ref().is_some_and(|binding| {
-            binding.resident_generation.is_none()
-                && binding
-                    .rows
-                    .as_ref()
-                    .is_some_and(|rows| rows.strong_count() != 0)
+            binding
+                .rows
+                .as_ref()
+                .is_some_and(|rows| rows.strong_count() != 0)
         }) {
             return Err(device(MissingPlacement));
         }
@@ -580,53 +569,14 @@ impl CudaSession<'_> {
         self.stage_host_bigint_views(checked, proof, family)
     }
 
-    fn attach_resident_replay_bigint<S: BitsCommitmentScheme>(
-        &self,
-        checked: &CheckedInputs<'_, S>,
-        proof: ProofScope,
-        replay: ResidentReplayBigint,
-    ) -> Result<Option<ResidentBigintSource>, BinaryJoltProverError> {
-        let Some(placement) = checked.families().bigint_placement() else {
-            return Ok(None);
-        };
-        let ported: Vec<_> = placement.ported().collect();
-        if replay.classes.len() != ported.len() {
-            telemetry::decline("bitz.missing_resident_bigint", true);
-            return Err(device(MissingPlacement));
-        }
-        let mut views = Vec::with_capacity(ported.len());
-        for (class, (history, fault)) in ported.into_iter().zip(replay.classes) {
-            let view = ResidentBigintPortView::from_history(
-                replay.identity,
-                replay.invocation,
-                class,
-                history,
-                fault,
-            )
-            .map_err(device)?
-            .with_handles(PortScheduleHandlesInput::default())
-            .map_err(device)?;
-            views.push(view);
-        }
-        let source = self
-            .attach_resident_bigint(
-                proof,
-                checked,
-                views,
-                replay.identity,
-                replay.invocation,
-                None,
-            )
-            .map_err(device)?;
-        Ok(Some(source))
-    }
-
-    fn stage_host_bigint_replay_tables<S: BitsCommitmentScheme>(
+    /// Stages Xbigint port views from a host [`FamilyWitness`] into the arena's
+    /// `staged_views` slots and attaches them to this session for `proof`.
+    pub(in crate::backend) fn stage_host_bigint_views<S: BitsCommitmentScheme>(
         &self,
         checked: &CheckedInputs<'_, S>,
         proof: ProofScope,
         family: &FamilyWitness,
-    ) -> Result<Option<ResidentReplayBigint>, BinaryJoltProverError> {
+    ) -> Result<Option<ResidentBigintSource>, BinaryJoltProverError> {
         let Some(port_layout) = self.shape.bigint_ports_for(checked.families()) else {
             return Ok(None);
         };
@@ -863,39 +813,24 @@ impl CudaSession<'_> {
                 fault_dev,
             ));
         }
-        Ok(Some(ResidentReplayBigint {
-            identity,
-            invocation,
-            classes,
-        }))
-    }
-
-    #[cfg(all(test, not(feature = "cuda"), feature = "test-utils"))]
-    pub(in crate::backend) fn stage_resident_replay_bigint_for_test<S: BitsCommitmentScheme>(
-        &self,
-        checked: &CheckedInputs<'_, S>,
-        proof: ProofScope,
-        family: &FamilyWitness,
-    ) -> Result<bool, BinaryJoltProverError> {
-        let Some(replay) = self.stage_host_bigint_replay_tables(checked, proof, family)? else {
-            return Ok(false);
-        };
-        self.seed_resident_replay_bigint_for_test(replay);
-        Ok(true)
-    }
-
-    /// Stages Xbigint port views from a host [`FamilyWitness`] into the arena's
-    /// `staged_views` slots (for `SourcePreparation::Cpu` parity runs).
-    fn stage_host_bigint_views<S: BitsCommitmentScheme>(
-        &self,
-        checked: &CheckedInputs<'_, S>,
-        proof: ProofScope,
-        family: &FamilyWitness,
-    ) -> Result<Option<ResidentBigintSource>, BinaryJoltProverError> {
-        let Some(replay) = self.stage_host_bigint_replay_tables(checked, proof, family)? else {
-            return Ok(None);
-        };
-        self.attach_resident_replay_bigint(checked, proof, replay)
+        let ported: Vec<_> = placement.ported().collect();
+        if classes.len() != ported.len() {
+            telemetry::decline("bitz.missing_resident_bigint", true);
+            return Err(device(MissingPlacement));
+        }
+        let mut views = Vec::with_capacity(ported.len());
+        for (class, (history, fault)) in ported.into_iter().zip(classes) {
+            let view =
+                ResidentBigintPortView::from_history(identity, invocation, class, history, fault)
+                    .map_err(device)?
+                    .with_handles(PortScheduleHandlesInput::default())
+                    .map_err(device)?;
+            views.push(view);
+        }
+        let source = self
+            .attach_resident_bigint(proof, checked, views, identity, invocation, None)
+            .map_err(device)?;
+        Ok(Some(source))
     }
 
     /// Production `ProvingBackend::prepare_bigint_resident` hook: validates an
@@ -1062,29 +997,20 @@ impl CudaSession<'_> {
                         .as_ref()
                         .filter(|e| e.belongs_to_proof(proof))
                         .ok_or_else(|| device(MissingPlacement))?;
-                    let class_table_dev = if let Some(table) = &expanded.replay_classes {
-                        table.clone()
-                    } else {
-                        let class_table = MClassTable::from_rows(bytecode_rows).map_err(device)?;
-                        DeviceTable::from_host(
-                            &self.context,
-                            m_scratch.class_table,
-                            class_table.as_slice(),
-                        )
-                        .map_err(device)?
-                    };
+                    let class_table = MClassTable::from_rows(bytecode_rows).map_err(device)?;
+                    let class_table_dev = DeviceTable::from_host(
+                        &self.context,
+                        m_scratch.class_table,
+                        class_table.as_slice(),
+                    )
+                    .map_err(device)?;
                     let mut m_counts = [0u64; M_CLASSES];
                     for (op, block) in geometry.layout.m_blocks() {
                         m_counts[op as usize] = block.records;
                     }
-                    let m_plan = MScatterPlan::new(
-                        trace_rows_usize,
-                        active_rows,
-                        m_counts,
-                        RawReaderMask::default(),
-                    )
-                    .and_then(|plan| plan.with_advice_offset(advice_bytes))
-                    .map_err(device)?;
+                    let m_plan = MScatterPlan::new(trace_rows_usize, active_rows, m_counts)
+                        .and_then(|plan| plan.with_advice_offset(advice_bytes))
+                        .map_err(device)?;
                     let tiles_dev = self
                         .context
                         .reserve(m_scratch.tiles, m_scratch.tile_words.max(1))

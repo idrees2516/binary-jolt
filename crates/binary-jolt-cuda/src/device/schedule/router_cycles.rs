@@ -42,7 +42,7 @@ use self::hosted::HostedCycles;
 pub use self::image::{
     digit_words, ImageError, ImageShape, RouterCyclesImage, FACTORS, MAX_DIGITS, MAX_WORDS, SHAPES,
 };
-pub(crate) use self::image::{ImageArgs, ResidentProgram};
+pub(crate) use self::image::{ImageArgs, ProgramBytecode, ResidentProgram};
 use self::state::FIELDS;
 use super::compile::{Step, FIELDS as SCHEDULE_FIELDS};
 use super::outer::{equality, Region, Slots, Table};
@@ -86,7 +86,7 @@ pub enum RouterCyclesOpening {
 
 /// Fields of the run state, as `cuda/device/router_cycles.cu` lays it out.
 pub mod state {
-    use super::{FACTORS, FACTOR_CACHE_LEN, MAX_BLOCKS, REPLY};
+    use super::{FACTORS, FACTOR_CACHE_LEN, LOG_T_MAX, MAX_BLOCKS, REPLY};
     /// Per-factor coefficient scale, then its inverse.
     pub const SCALE: usize = 0;
     pub const INVERSE: usize = 8;
@@ -103,8 +103,10 @@ pub mod state {
     pub const PARTIALS: usize = MESSAGE + 6;
     /// Scaled factor tables that fit the per-factor cache.
     pub const FACTOR_CACHE: usize = PARTIALS + REPLY * MAX_BLOCKS;
+    /// Precomputed inverses of `r_cycle[0..log_t]` (zero when `r_cycle[k] == 0`).
+    pub const R_CYCLE_INV: usize = FACTOR_CACHE + FACTORS * FACTOR_CACHE_LEN;
     /// Every field a run writes.
-    pub const FIELDS: usize = FACTOR_CACHE + FACTORS * FACTOR_CACHE_LEN;
+    pub const FIELDS: usize = R_CYCLE_INV + LOG_T_MAX as usize;
 }
 
 /// What the folded producer does at one scheduled op.
@@ -520,12 +522,15 @@ pub(crate) struct ConfigureArgs {
     pub state: u64,
     pub claims: u64,
     pub image: u64,
+    pub r_cycle: u64,
     pub coefficients: [u64; SHAPES],
     pub factor_tables: [u64; FACTORS],
     pub factor_lens: [u32; FACTORS],
     pub kind: [u32; FACTORS],
     pub sources: [u32; SHAPES],
     pub additive_role: u32,
+    pub log_t: u32,
+    pub pad: u32,
 }
 
 /// `RcFinishArgs` in `cuda/device/router_cycles.cu`.
@@ -589,7 +594,7 @@ pub(crate) struct TerminalArgs {
 }
 
 const _: () =
-    assert!(size_of::<ConfigureArgs>() == (3 + SHAPES + FACTORS) * 8 + (14 + FACTORS) * 4);
+    assert!(size_of::<ConfigureArgs>() == (4 + SHAPES + FACTORS) * 8 + (16 + FACTORS) * 4);
 const _: () = assert!(size_of::<FinishArgs>() == 6 * 8 + 2 * 4 + 6 * 8);
 const _: () = assert!(
     size_of::<TerminalArgs>() == 7 * 8 + (2 + OPENINGS_PER_OP) * 4 + size_of::<ImageArgs>()
@@ -879,11 +884,14 @@ impl<'a, T: Table> RouterCyclesCore<'a, T> {
                 state,
                 claims: public + (plan.log_t * size_of::<F128>()) as u64,
                 image: Self::address(step, tables.image)?,
+                r_cycle: public,
                 factor_tables: image.factor_tables,
                 factor_lens: image.factor_lens,
                 kind: self.image.kinds(),
                 sources: image.sources,
                 additive_role: u32::from(plan.additive) * 4 + u32::from(!plan.additive) * 255,
+                log_t: plan.log_t as u32,
+                pad: 0,
                 ..ConfigureArgs::default()
             };
             for (slot, &member) in args.coefficients.iter_mut().zip(&plan.members) {
@@ -1513,7 +1521,7 @@ impl RouterCyclesLayout {
                 RouterCyclesResident::new(
                     ctx,
                     trace,
-                    &program.selectors,
+                    &program.bytecode.selectors,
                     plan.log_t,
                     crossings.as_ref(),
                 )

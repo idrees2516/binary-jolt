@@ -9,7 +9,10 @@ use thiserror::Error;
 
 use super::{contains, RegistrationDescriptor, Route, ZkProfile, ZK_BACKEND, ZK_SETS};
 use crate::whir::error::WhirError;
-use crate::whir::lanes::{private_trace_carry, private_trace_mu, LaneDimensions, LaneRows};
+use crate::whir::lanes::{
+    padding_runs, private_trace_carry, private_trace_mu, single_shape_bits, FinalizerSites,
+    LaneDimensions, LaneRows, PRICED_BYTECODE_EXPONENT,
+};
 use crate::whir::params::{
     schedule_grind_bits, Level, LevelKind, LevelParameters, Queries, Schedule,
 };
@@ -151,9 +154,9 @@ pub(super) fn covers(set: u8, suite: u16, trace_bits: u64) -> Result<bool, Compo
 impl RegistrationDescriptor {
     /// The private trace schedule that this admitted zero-knowledge row opens at trace
     /// exponent `log_T`, in the form the opening consumes: each level's geometry and query,
-    /// fold and batch difficulties, the closing difficulties, level 0's carry, its `η` (bridge)
-    /// and entry difficulties, and the base difficulty ([`Schedule::base_grind_bits`]). It
-    /// leaves level 0's padding, equation and `δ` difficulties, the fold witnesses and the
+    /// fold and batch difficulties, the closing difficulties, level 0's carry, its finalizer
+    /// ([`Schedule::finalizer_sites`]), `η` (bridge) and entry difficulties, and the base
+    /// difficulty ([`Schedule::base_grind_bits`]). It leaves the fold witnesses and the
     /// resource fields unread.
     pub fn private_trace_schedule(&self, log_T: u32) -> Result<Schedule, WhirError> {
         let fields = &self.fields;
@@ -200,19 +203,44 @@ impl RegistrationDescriptor {
             };
             levels.push((this.kind, level));
         }
-        // Level 0's entry sites end with `δ`, `η` and the entry; `η` is the opening's bridge.
-        let sites = record(0).and_then(|first| first.ge.last_chunk::<2>().copied());
+        // Level 0's entry sites are its samples, a site for each padding run that draws, in
+        // the order of the priced runs, then the joint weights, `δ`, `η` (the opening's
+        // bridge) and the entry.
         let last = row.levels.checked_sub(1).and_then(record);
         let base = last.and_then(|last| last.lanes?.base);
-        let (Some([bridge, entry]), Some((base, _))) = (sites, base) else {
+        let ge = record(0).map(|first| first.ge).unwrap_or_default();
+        let (&[0, ref padding @ .., joint, delta, bridge, entry], Some((base, _))) = (ge, base)
+        else {
             return Err(invalid(0));
         };
+        let mu = levels.first().map(|(_, level)| level.k + level.c);
+        let stream = single_shape_bits(log_T, PRICED_BYTECODE_EXPONENT);
+        let runs = mu
+            .and_then(|mu| padding_runs(log_T, u32::try_from(mu).ok()?, stream?))
+            .ok_or(invalid(0))?;
+        let mut finalizer = FinalizerSites {
+            joint: schedule_grind_bits(joint)?,
+            delta: schedule_grind_bits(delta)?,
+            ..FinalizerSites::default()
+        };
+        let drawing = runs.iter().filter(|run| run.draws() > 0);
+        if drawing.clone().count() != padding.len() {
+            return Err(invalid(0));
+        }
+        for (run, &bits) in drawing.zip(padding) {
+            let site = if run.bits {
+                &mut finalizer.bits
+            } else {
+                &mut finalizer.cells
+            };
+            *site = schedule_grind_bits(bits)?;
+        }
         Schedule::private_trace(
             size(row.mu.into(), 0)?,
             levels.iter().map(|(kind, level)| (*kind, level)),
             row.closing_g,
             size(row.carry, 0)?,
-            [bridge, entry, base],
+            ([bridge, entry, base], finalizer),
         )
     }
 }

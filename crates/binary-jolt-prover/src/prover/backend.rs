@@ -45,7 +45,6 @@ use crate::stages::{
 };
 use crate::state::{BinaryProofState, ProofScope};
 use binary_jolt_arith::family::segments::Rect;
-use binary_jolt_arith::integer::MOpcode;
 use binary_jolt_arith::linear::{LinearEquations, Unsupported};
 use binary_jolt_arith::{BitsRow, Bytecode, Configuration, ROW_WORDS};
 #[cfg(not(target_os = "zkvm"))]
@@ -57,21 +56,18 @@ use binary_jolt_verifier::bitz::auxiliary::AuxSource;
 #[cfg(not(target_os = "zkvm"))]
 use binary_jolt_verifier::bitz::bridge::ports::OwnedPortPrefix;
 use binary_jolt_verifier::bitz::leaves::NormalizedLeaves;
-use binary_jolt_verifier::bitz::piop::{BigintCounts, BIGINT_CLASSES};
+use binary_jolt_verifier::bitz::piop::BIGINT_CLASSES;
 use binary_jolt_verifier::commitment::{
     BitsCommitmentScheme, BitsGeometry, BitsOpening, StaticOpening,
 };
-use binary_jolt_verifier::continuation::{Continuation, Role};
 use binary_jolt_verifier::error::BinaryJoltVerifierError;
 use binary_jolt_verifier::grinding::VectorChallenges;
 use binary_jolt_verifier::grinding::VectorProver;
 use binary_jolt_verifier::hash_suite::HashSuite;
-use binary_jolt_verifier::program::Program;
 pub use binary_jolt_verifier::proof::{
     BatchProof, BitsColumns, BytecodeAddressValues, ImageBatchProof, ReadCheckingValues,
     RouterCycleValues, RouterFoldValues, ValEvaluationValues,
 };
-use binary_jolt_verifier::snapshot::SnapshotIdentity;
 pub use binary_jolt_verifier::stages::hosted::{HostSchedule, PrefixExit};
 #[cfg(not(target_os = "zkvm"))]
 pub use binary_jolt_verifier::stages::link::{
@@ -101,7 +97,7 @@ pub use binary_jolt_verifier::stages::{
     spartan::lane::{verify::LaneValues, Output as SpartanOuterBatchOutput},
 };
 use binary_jolt_verifier::statement::CheckedInputs;
-use binary_jolt_verifier::transcript::{statement_digest, PreparedTranscript};
+use binary_jolt_verifier::transcript::PreparedTranscript;
 use binary_jolt_verifier::whir::params::TraceOpening;
 use binary_jolt_verifier::whir::wire::{WhirCommitment, WhirOpeningProof};
 use jolt_field::F128;
@@ -277,21 +273,8 @@ pub trait ProvingBackend {
         self.open_advice(state, opening, transcript)
     }
 
-    /// Prepares a cut directly on device from an opaque [`SourceTicket`] without
-    /// constructing host witness rows. The default refuses with a typed error
-    /// and never falls back to CPU witness construction.
-    fn prepare_resident_source(
-        &self,
-        _ticket: SourceTicket,
-    ) -> Result<ResidentRowHandle, BinaryJoltProverError> {
-        Err(BinaryJoltProverError::Device(Box::new(IoError::new(
-            ErrorKind::Unsupported,
-            "the proving backend does not support resident source preparation",
-        ))))
-    }
-
     /// Returns `true` when this backend provides device-resident K2 headers for
-    /// `proof` (via Stage A replay or pre-attached device headers) so host
+    /// `proof` (via pre-attached device headers) so host
     /// `KeccakChain::bound_headers` reconstruction is skipped.
     fn has_resident_k2_headers<S: BitsCommitmentScheme>(
         &self,

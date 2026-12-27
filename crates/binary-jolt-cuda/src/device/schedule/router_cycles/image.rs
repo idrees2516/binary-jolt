@@ -7,7 +7,7 @@ use std::mem::size_of;
 use std::sync::{Arc, OnceLock};
 
 use binary_jolt_arith::straddle::Family;
-use binary_jolt_arith::{BytecodeRow, Variant};
+use binary_jolt_arith::{BytecodeRow, Layout, Variant};
 use binary_jolt_kernels::router::cycle::RouterRoundPlan;
 use binary_jolt_kernels::router::lift::LiftPlan;
 use binary_jolt_kernels::source::layout::TraceLayout;
@@ -22,7 +22,7 @@ use super::{RouterCyclesOpening, ENDPOINT_WORDS, ROUTER_CYCLES, SCANNED_FIELDS};
 use crate::device::expand::{bytecode_words, TraceOrigin};
 use crate::device::schedule::router_slots::SelectorProgram;
 use crate::device::schedule::ScheduleError;
-use crate::device::{Shape, StaticInput, TableId};
+use crate::device::{Shape, StaticInput, StreamArtifacts, TableId};
 
 /// Native shapes of the weighted pass.
 pub const SHAPES: usize = 5;
@@ -119,25 +119,24 @@ pub struct ImageShape {
     pub has_additive: bool,
 }
 
-/// What resident images read from the program and no challenge changes, so one
-/// declaration serves every proof.
-pub(crate) struct ResidentProgram {
+/// Immutable bytecode rows, selector program, and lazy packed rows shared
+/// across router cycle declarations for one program and layout.
+pub(crate) struct ProgramBytecode {
     rows: Arc<[BytecodeRow]>,
     pub(super) selectors: SelectorProgram,
-    pub(super) input: Option<TableId<F128>>,
     packed: OnceLock<Vec<F128>>,
     digit_columns: Vec<usize>,
 }
 
-impl Debug for ResidentProgram {
+impl Debug for ProgramBytecode {
     fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
-        f.debug_struct("ResidentProgram")
+        f.debug_struct("ProgramBytecode")
             .field("rows", &self.rows.len())
             .finish_non_exhaustive()
     }
 }
 
-impl ResidentProgram {
+impl ProgramBytecode {
     /// `lift` and `plan` name the digit columns the images will read.
     pub(crate) fn new(
         lift: &LiftPlan,
@@ -150,40 +149,19 @@ impl ResidentProgram {
             .map_err(|error| ImageError::Selector(error.0))?;
         Ok(Self {
             rows: rows.into(),
-            input: None,
             packed: OnceLock::new(),
             selectors,
             digit_columns,
         })
     }
 
-    pub(crate) fn declare(
-        shape: &mut Shape,
-        lift: &LiftPlan,
-        plan: &RouterRoundPlan,
-        layout: &TraceLayout,
-        rows: &[BytecodeRow],
-    ) -> Result<Arc<Self>, ScheduleError> {
-        let refuse = || ScheduleError::at(0, Failure::TableShape);
-        let columns = digit_columns(lift, plan).map_err(|_| refuse())?;
-        if let Some(prior) = shape.router_programs().find(|prior| {
-            &prior.origin().layout == layout.layout()
-                && prior.digit_columns == columns
-                && prior.rows() == rows
-        }) {
-            return Ok(Arc::clone(prior));
-        }
-        let mut program = Self::new(lift, plan, layout, rows).map_err(|_| refuse())?;
-        let slot = shape.router_programs().count();
-        program.input = Some(shape.static_input(
-            StaticInput::RouterWords(slot),
-            rows.len().checked_mul(3).ok_or_else(refuse)?,
-            ROUTER_CYCLES..=ROUTER_CYCLES,
-        )?);
-        Ok(Arc::new(program))
+    pub(crate) fn matches(&self, layout: &Layout, columns: &[usize], row_count: usize) -> bool {
+        &self.selectors.origin.layout == layout
+            && self.digit_columns == columns
+            && self.rows.len() == row_count
     }
 
-    pub(super) fn packed(&self) -> &[F128] {
+    fn packed(&self) -> &[F128] {
         self.packed.get_or_init(|| {
             let _span = tracing::info_span!("cuda.router_cycles.pack_rows").entered();
             self.rows
@@ -201,17 +179,96 @@ impl ResidentProgram {
                 .into_flattened()
         })
     }
+}
+
+/// What resident images read from the program and no challenge changes, so one
+/// declaration serves every proof.
+pub(crate) struct ResidentProgram {
+    pub(super) bytecode: Arc<ProgramBytecode>,
+    pub(super) input: Option<TableId<F128>>,
+}
+
+impl Debug for ResidentProgram {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+        f.debug_struct("ResidentProgram")
+            .field("rows", &self.bytecode.rows.len())
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+impl ResidentProgram {
+    /// `lift` and `plan` name the digit columns the images will read.
+    pub(crate) fn new(
+        lift: &LiftPlan,
+        plan: &RouterRoundPlan,
+        layout: &TraceLayout,
+        rows: &[BytecodeRow],
+    ) -> Result<Self, ImageError> {
+        Ok(Self {
+            bytecode: Arc::new(ProgramBytecode::new(lift, plan, layout, rows)?),
+            input: None,
+        })
+    }
+
+    pub(crate) fn declare(
+        shape: &mut Shape,
+        lift: &LiftPlan,
+        plan: &RouterRoundPlan,
+        layout: &TraceLayout,
+        rows: &[BytecodeRow],
+    ) -> Result<Arc<Self>, ScheduleError> {
+        Self::declare_with_artifacts(shape, lift, plan, layout, rows, None)
+    }
+}
+
+impl ResidentProgram {
+    pub(crate) fn declare_with_artifacts(
+        shape: &mut Shape,
+        lift: &LiftPlan,
+        plan: &RouterRoundPlan,
+        layout: &TraceLayout,
+        rows: &[BytecodeRow],
+        artifacts: Option<&mut StreamArtifacts>,
+    ) -> Result<Arc<Self>, ScheduleError> {
+        let refuse = || ScheduleError::at(0, Failure::TableShape);
+        let columns = digit_columns(lift, plan).map_err(|_| refuse())?;
+        if let Some(prior) = shape.router_programs().find(|prior| {
+            &prior.origin().layout == layout.layout()
+                && prior.bytecode.digit_columns == columns
+                && prior.rows() == rows
+        }) {
+            return Ok(Arc::clone(prior));
+        }
+        let bytecode = match artifacts {
+            Some(cache) => cache
+                .router_program(lift, plan, layout, &columns, rows)
+                .map_err(|_| refuse())?,
+            None => Arc::new(ProgramBytecode::new(lift, plan, layout, rows).map_err(|_| refuse())?),
+        };
+        let slot = shape.router_programs().count();
+        let input = Some(shape.static_input(
+            StaticInput::RouterWords(slot),
+            rows.len().checked_mul(3).ok_or_else(refuse)?,
+            ROUTER_CYCLES..=ROUTER_CYCLES,
+        )?);
+        Ok(Arc::new(Self { bytecode, input }))
+    }
+
+    pub(super) fn packed(&self) -> &[F128] {
+        self.bytecode.packed()
+    }
 
     pub(crate) fn shared_rows(&self) -> Arc<[BytecodeRow]> {
-        Arc::clone(&self.rows)
+        Arc::clone(&self.bytecode.rows)
     }
 
     pub(crate) fn rows(&self) -> &[BytecodeRow] {
-        &self.rows
+        &self.bytecode.rows
     }
 
     pub(crate) fn origin(&self) -> &TraceOrigin {
-        &self.selectors.origin
+        &self.bytecode.selectors.origin
     }
 }
 
@@ -275,11 +332,12 @@ impl RouterCyclesImage {
         {
             return Err(ImageError::BytecodeWord { word });
         }
-        let ResidentProgram {
+        let ProgramBytecode {
             rows: bytecode,
             selectors,
+            digit_columns,
             ..
-        } = program.as_ref();
+        } = program.bytecode.as_ref();
         let mut image = Self::build(
             lift,
             plan,
@@ -291,7 +349,7 @@ impl RouterCyclesImage {
                 .is_none()
                 .then_some(|word: usize, row: usize| bytecode_words(&bytecode[row])[word]),
         )?;
-        if image.digit_columns != program.digit_columns {
+        if image.digit_columns != *digit_columns {
             return Err(ImageError::Selector(
                 "a digit column the program did not declare",
             ));

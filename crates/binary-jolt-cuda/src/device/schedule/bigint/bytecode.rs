@@ -32,6 +32,7 @@ use binary_jolt_verifier::stages::reduce::cycles::bits_reduction::BitsColumnClai
 use binary_jolt_verifier::stages::reduce::cycles::family::TensorClaim;
 use binary_jolt_verifier::stages::reduce::ports::{PortClaims, PortEndpoint, PortGeometry};
 use jolt_field::{One, Zero, F128};
+use jolt_transcript::ClearDomain;
 
 use super::view::ResidentBigintPortView;
 use super::{
@@ -457,7 +458,7 @@ impl BigintRecordProjectionPlan {
     ) -> Result<CompiledRecordExpression, BigintScheduleError> {
         if reduction.pointer() != &self.pointer
             || reduction.degrees() != self.degrees.as_slice()
-            || reduction.read_count() != self.fields
+            || reduction.read_count::<ClearDomain>() != self.fields
             || reduction.shape().log_records() != self.log_records
             || reduction.shape().live() != self.live
         {

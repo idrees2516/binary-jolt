@@ -1,5 +1,4 @@
 use binary_jolt_transcript::event::domain;
-use jolt_field::F128;
 use jolt_transcript::{Encoding, Transcript};
 
 use super::{absorb, PaddedBytes, PayloadBuffer};
@@ -22,19 +21,20 @@ pub fn absorb_tag<T: Transcript>(transcript: &mut T, suffix: &str) {
     framed(suffix, |label| absorb(transcript, label));
 }
 
-/// Absorbs `New(stage-send, V)`. An empty vector absorbs nothing.
-pub fn absorb_send<T: Transcript>(transcript: &mut T, values: &[F128]) {
+/// Absorbs `New(stage-send, V)`: each lane a raw `F`, or a canonical residue
+/// as a little-endian `u128`. An empty vector absorbs nothing.
+pub fn absorb_send<T: Transcript, V: Encoding + Copy>(transcript: &mut T, values: &[V]) {
     if !values.is_empty() {
         absorb_new(transcript, "stage-send", values.iter().copied());
     }
 }
 
 /// Absorbs `New(x, V)` (`specs/zk-formats.md`, "Stage frames"): `W(1)` and
-/// `Tag(x)`, then `W(2)` and each value.
-pub(crate) fn absorb_new<T: Transcript>(
+/// `Tag(x)`, then `W(2)` and each 16-byte value.
+pub fn absorb_new<T: Transcript, V: Encoding>(
     transcript: &mut T,
     suffix: &str,
-    values: impl IntoIterator<Item = F128>,
+    values: impl IntoIterator<Item = V>,
 ) {
     transcript.append(&1u64);
     absorb_tag(transcript, suffix);

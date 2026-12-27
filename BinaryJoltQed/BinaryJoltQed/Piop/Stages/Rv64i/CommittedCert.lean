@@ -113,7 +113,7 @@ These caveats bound what this certificate says.
   (the trace view and the bit table read the same committed data) is a hypothesis, and
   `open.columns` and the static openings check their claims against ideal oracles (`TraceOracle`,
   `StaticFaceOracle`). Rust opens the trace claim and the two face claims in one WHIR call
-  (`crates/binary-jolt-verifier/src/verifier/openings.rs:190-197`), whose soundness error
+  (`crates/binary-jolt-verifier/src/verifier/openings.rs:199-206`), whose soundness error
   is not in `rv64iCommittedStage_errBound`.
 * **The segment is single.** `memory.image` runs only for a committed program whose role has no
   input (`crates/binary-jolt-verifier/src/verifier/memory/stream.rs:55`), and the committed halt

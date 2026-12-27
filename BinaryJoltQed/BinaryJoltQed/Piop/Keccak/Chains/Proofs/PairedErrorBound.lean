@@ -32,7 +32,7 @@ This file sums these charges in three steps.
 
 The shared tick is `Tick::verify` in
 `crates/binary-jolt-verifier/src/bitz/exponent/gkr.rs:342`. It draws `alpha_b` and `alpha_k` at
-lines 371 and 372, then runs the rounds of `Tick::shared_degrees`
+lines 364 and 365, then runs the rounds of `Tick::shared_degrees`
 (`crates/binary-jolt-verifier/src/chains.rs:134`). The two chains end together, as
 `Chains::ticks` at `crates/binary-jolt-verifier/src/chains.rs:64` aligns them. The Keccak
 degrees are `challenge_policy` in `crates/binary-jolt-keccak/src/schedule.rs:67`.

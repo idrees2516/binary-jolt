@@ -12,7 +12,6 @@ mod cuts;
 mod events;
 #[path = "prove_block/options.rs"]
 mod options;
-#[cfg(any(feature = "cuda", test))]
 #[path = "prove_block/pool.rs"]
 mod pool;
 #[path = "shared/run_scope.rs"]
@@ -663,10 +662,8 @@ fn try_run_flat(argv: &[OsString], started: Instant) -> PipelineResult<bool> {
             })
         },
         || {
-            #[cfg(feature = "cuda")]
-            if args.cuda {
-                info_span!("continuation.block.pre.pool").in_scope(pool::configure_cuda_pool)?;
-            }
+            info_span!("continuation.block.pre.pool")
+                .in_scope(|| pool::configure_pool(args.cuda))?;
             info_span!("continuation.block.pre.admission")
                 .in_scope(|| admit_flat(configuration, args.suite, args.release))
         },

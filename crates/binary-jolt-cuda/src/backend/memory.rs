@@ -15,7 +15,7 @@ pub(crate) use image::ImageLayout;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use binary_jolt_arith::{Layout, MemoryFamily};
+use binary_jolt_arith::Layout;
 use binary_jolt_isa::PortCall;
 use binary_jolt_prover::commitment::BitsCommitmentProver;
 use binary_jolt_prover::error::BinaryJoltProverError;
@@ -45,13 +45,10 @@ use self::read::ReadLayout;
 pub(super) use self::read::ReadPorts;
 use self::value::ValueLayout;
 use super::CudaSession;
-use crate::continuation_plan::bridge::IntegerBridgeCapacity;
 use crate::device::schedule::bigint::{
-    BigintBytecodePlans, BigintCyclesLayout, BigintPortLayout, BigintRecordProjectionPlan,
-    ClassLinkScratchLayout, StagedBigintViewSlots, PREFIX_BIT_SUMS_LEN,
+    BigintBytecodePlans, BigintCyclesLayout, BigintPortLayout, ClassLinkScratchLayout,
+    StagedBigintViewSlots, PREFIX_BIT_SUMS_LEN,
 };
-use crate::device::schedule::bytecode::projection::{Family, ProjectionPlan};
-use crate::device::schedule::hosted_records::ports::PortProjectionPlan;
 use crate::device::schedule::router_slots::ResidentPrefixTables;
 use crate::device::schedule::{bytecode::BytecodeLayout, ScheduleError};
 use crate::device::{
@@ -188,87 +185,6 @@ impl Shape {
         )
     }
 
-    /// Declares concrete resident Xbigint record and port projection plans into
-    /// `memory.bytecode` for every Xbigint family in `checked`, returning proof-time
-    /// binding handles (`BigintBytecodePlans`).
-    pub fn declare_bigint_bytecode<S: BitsCommitmentScheme>(
-        &mut self,
-        checked: &CheckedInputs<'_, S>,
-    ) -> Result<BigintBytecodePlans, ScheduleError> {
-        let placement = checked
-            .families()
-            .bigint_placement()
-            .ok_or_else(composite::shape_error)?;
-        let port_families = checked.port_families();
-        let mut record_plans = Vec::new();
-        let mut port_plans = Vec::new();
-        self.hosted_bytecode(checked, |shape, group, stage| match group.family {
-            Family::BigintRecord { class } => {
-                let class_placement = placement
-                    .classes()
-                    .iter()
-                    .find(|c| c.ordinal() == class)
-                    .ok_or_else(composite::shape_error)?;
-                let plan = Arc::new(BigintRecordProjectionPlan::declare(
-                    shape,
-                    group,
-                    stage,
-                    class_placement,
-                )?);
-                record_plans.push(Arc::clone(&plan));
-                Ok(Box::new(plan) as Box<dyn ProjectionPlan>)
-            }
-            Family::Port { id } => {
-                let (prefix_slot, geometry) = port_families
-                    .families()
-                    .iter()
-                    .enumerate()
-                    .find(|(_, g)| g.id == id)
-                    .ok_or_else(composite::shape_error)?;
-                if geometry.kind() != Ok(MemoryFamily::Bigint) {
-                    return Err(ScheduleError::Unsupported {
-                        op_index: 0,
-                        op: "declare_bigint_bytecode only declares Xbigint port projections",
-                    });
-                }
-                let plan = Arc::new(PortProjectionPlan::declare(
-                    shape,
-                    geometry,
-                    group,
-                    stage,
-                    prefix_slot,
-                )?);
-                port_plans.push(Arc::clone(&plan));
-                Ok(Box::new(plan) as Box<dyn ProjectionPlan>)
-            }
-            _ => Err(ScheduleError::Unsupported {
-                op_index: 0,
-                op: "declare_bigint_bytecode encountered a non-Xbigint hosted family",
-            }),
-        })?;
-        Ok(BigintBytecodePlans::new(record_plans, port_plans))
-    }
-
-    /// Declares all device tables and concrete `memory.bytecode` projection plans for
-    /// resident Xbigint ports, prefix staging, and cycle links on this [`Shape`].
-    pub fn declare_bigint_ports<S: BitsCommitmentScheme>(
-        &mut self,
-        checked: &CheckedInputs<'_, S>,
-        prefix_pairs_cap: usize,
-    ) -> Result<(), ScheduleError> {
-        let bytecode_plans = self.declare_bigint_bytecode(checked)?;
-        let bridge = IntegerBridgeCapacity::for_families(checked.families())
-            .map_err(|_| composite::shape_error())?;
-        self.declare_bigint_port_tables(
-            checked.families(),
-            checked.port_links(),
-            bytecode_plans,
-            bridge.prefix_members,
-            prefix_pairs_cap,
-            false,
-        )
-    }
-
     /// Declares device-resident Xbigint port scratch, prefix/cycle staging tables,
     /// and host-promotion staging slots from a cut's [`FamilyDescriptor`] and
     /// already-declared `bytecode_plans`.
@@ -279,25 +195,6 @@ impl Shape {
         bytecode_plans: BigintBytecodePlans,
         prefix_members_cap: usize,
         prefix_pairs_cap: usize,
-    ) -> Result<(), ScheduleError> {
-        self.declare_bigint_port_tables(
-            families,
-            port_links,
-            bytecode_plans,
-            prefix_members_cap,
-            prefix_pairs_cap,
-            true,
-        )
-    }
-
-    fn declare_bigint_port_tables(
-        &mut self,
-        families: &FamilyDescriptor,
-        port_links: &PortLinks,
-        bytecode_plans: BigintBytecodePlans,
-        prefix_members_cap: usize,
-        prefix_pairs_cap: usize,
-        stage_views: bool,
     ) -> Result<(), ScheduleError> {
         let placement = families
             .bigint_placement()
@@ -363,9 +260,8 @@ impl Shape {
                 let cycles = (!class_specs.is_empty())
                     .then(|| BigintCyclesLayout::declare(shape, log_t, &class_specs, ROUTER_CYCLES))
                     .transpose()?;
-                let staged_count = if stage_views { ported_count } else { 0 };
-                let mut staged_views = Vec::with_capacity(staged_count);
-                for class in placement.ported().take(staged_count) {
+                let mut staged_views = Vec::with_capacity(ported_count);
+                for class in placement.ported() {
                     let tiles = class.ports().ok_or_else(composite::shape_error)?;
                     let live = usize::try_from(class.live())
                         .map_err(|_| composite::shape_error())?

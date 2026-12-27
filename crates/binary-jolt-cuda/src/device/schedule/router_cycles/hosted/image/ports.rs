@@ -8,13 +8,13 @@ use binary_jolt_arith::{
 use binary_jolt_kernels::router::cycle::CycleSupport;
 use binary_jolt_kernels::source::layout::TraceLayout;
 use binary_jolt_prover::bitz::bridge::sources::{Fetched, NativeKind};
-use binary_jolt_prover::stages::hosted::device::LinkGroup;
+use binary_jolt_prover::stages::hosted::device::{CycleWeightOpening, LinkGroup};
 use binary_jolt_verifier::claims::router_cycle::ports::{
     ClassLink, ClassLinkDraw, FlagLink, FlagLinkDraw, LinkOutput, LinkSource, LinkTerm,
     PortRegister,
 };
 use binary_jolt_verifier::stages::router::cycles::straddle::LinkDraws;
-use jolt_field::{One, Zero, F128};
+use jolt_field::{Field, One, Zero, F128};
 use rayon::prelude::*;
 use std::borrow::Cow;
 
@@ -602,6 +602,7 @@ impl<'a> HostedCyclesProgram<'a> {
         let mut projections = Vec::with_capacity(2 * distinct_sources.len());
         let mut source_slots: Vec<(Option<LinkSource>, u32)> =
             Vec::with_capacity(distinct_sources.len());
+        let mut single_weight_slots: Vec<(usize, usize, F128)> = Vec::new();
         for source in distinct_sources {
             let mut active_terms: Vec<(usize, F128)> = Vec::new();
             for term in group.terms.iter().filter(|t| t.source == source) {
@@ -621,12 +622,18 @@ impl<'a> HostedCyclesProgram<'a> {
                 }
             }
             active_terms.retain(|&(_, coeff)| coeff != F128::zero());
+            let column = projections.len() / 2;
             let slot = narrow(projections.len())?;
             source_slots.push((source, slot));
             projections.push(link_source_descriptor(&mut image, source, straddle_cells)?);
             let weight_desc = match active_terms.as_slice() {
                 [] => push_merged(&mut image, &[], Vec::new())?,
-                [(support_idx, coeff)] => push_support(&mut image, *support_idx, *coeff)?,
+                [(support_idx, coeff)] => {
+                    if let Some(inverse) = coeff.inverse() {
+                        single_weight_slots.push((*support_idx, column, inverse));
+                    }
+                    push_support(&mut image, *support_idx, *coeff)?
+                }
                 terms => {
                     let mut cycles = Vec::new();
                     let mut vals = Vec::new();
@@ -644,7 +651,18 @@ impl<'a> HostedCyclesProgram<'a> {
         let mut endpoints = Vec::with_capacity(group.outputs.len());
         for &output in &group.outputs {
             let desc = match output {
-                LinkOutput::Weight(slot) => push_support(&mut image, slot, F128::one())?,
+                LinkOutput::Weight(slot) => {
+                    let support = group.weights.get(slot).ok_or_else(shape_error)?;
+                    let nonempty = support.segments().any(|(_, vals)| !vals.is_empty());
+                    if let Some(&(_, column, inverse)) = nonempty
+                        .then(|| single_weight_slots.iter().find(|(idx, _, _)| *idx == slot))
+                        .flatten()
+                    {
+                        image.weight_endpoint(CycleWeightOpening { column, inverse }, columns)?
+                    } else {
+                        push_support(&mut image, slot, F128::one())?
+                    }
+                }
                 LinkOutput::Source(source) => {
                     if let Some(&(_, slot)) = source_slots.iter().find(|(s, _)| *s == Some(source))
                     {

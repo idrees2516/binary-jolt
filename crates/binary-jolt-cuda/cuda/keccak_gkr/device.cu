@@ -558,7 +558,3 @@ extern "C" int binary_jolt_preload_keccak_gkr() {
                                  k2::split::split_kernel, k2::split::register_kernel,
                                  early::shares, early::prepare, early::rounds, early::endpoints));
 }
-
-#ifdef BJK_TEST_UTILS
-#include "keccak_gkr/records/scatter_fixture.cuh"
-#endif

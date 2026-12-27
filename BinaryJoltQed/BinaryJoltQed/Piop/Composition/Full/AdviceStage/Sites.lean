@@ -43,7 +43,7 @@ The advice commitment is bound before the trace commitment's draws
 opened last, after the auxiliary opening
 (`crates/binary-jolt-verifier/src/verifier/openings.rs::open`). That opening
 checks the batch's column claim with its own WHIR schedule
-(`crates/binary-jolt-verifier/src/verifier/openings.rs:236`). The WHIR analysis prices its draws,
+(`crates/binary-jolt-verifier/src/verifier/openings.rs:245`). The WHIR analysis prices its draws,
 not the phase ledger.
 
 ## Main definitions

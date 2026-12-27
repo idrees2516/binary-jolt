@@ -56,6 +56,32 @@ __device__ inline void contract_port_bit_3(const Field* m, Field r, Mul mul, Fie
   out9[8] = bind(12);
 }
 
+// First bit of a 4-bit packed port scan from 81 quadrilinear moments `m[t0 + 3*t1 + 9*t2 + 27*t3]`.
+template <class Field>
+__device__ inline void first_port_bit_4(const Field* m, Field* out) {
+  using bjc::f128_add;
+  const Field e0 = f128_add(f128_add(m[0], m[3]), f128_add(m[9], m[12]));
+  const Field e1 = f128_add(f128_add(m[27], m[30]), f128_add(m[36], m[39]));
+  const Field o0 = f128_add(f128_add(m[1], m[4]), f128_add(m[10], m[13]));
+  const Field o1 = f128_add(f128_add(m[28], m[31]), f128_add(m[37], m[40]));
+  const Field c0 = f128_add(f128_add(m[2], m[5]), f128_add(m[11], m[14]));
+  const Field c1 = f128_add(f128_add(m[29], m[32]), f128_add(m[38], m[41]));
+  const Field even = f128_add(e0, e1);
+  const Field odd = f128_add(o0, o1);
+  out[0] = even;
+  out[1] = f128_add(c0, c1);
+  out[2] = f128_add(even, odd);
+}
+
+// Contracts axis 0 of 81 quadrilinear moments by challenge `r` into 27 trilinear moments.
+template <class Field, class Mul>
+__device__ inline Field contract_trit(const Field* m, unsigned base, Field r, Field sq, Mul mul) {
+  using bjc::f128_add;
+  const Field lo = m[base], hi = m[base + 1], cross = m[base + 2];
+  const Field top = f128_add(f128_add(lo, hi), cross);
+  return f128_add(lo, f128_add(mul(r, cross), mul(sq, top)));
+}
+
 // Compressed monomials followed by the omitted linear coefficient.
 __device__ inline unsigned slot(unsigned power, unsigned degree) {
   return power < 2 ? power * degree : power - 1;

@@ -3,11 +3,7 @@
     reason = "fixed verifier shapes and fixture allocations"
 )]
 
-use super::{Batch, Context, Endpoint, Error, Plan, LINK_MEMBER_COUNT, WORKSPACE_BYTES};
-#[cfg(not(feature = "cuda"))]
-use super::{Input, Z2HeaderBatch, Z2HeaderPart};
-#[cfg(not(feature = "cuda"))]
-use crate::device::{Device, DeviceTable, Shape};
+use super::{Batch, Context, Endpoint, Error, Plan, WORKSPACE_BYTES};
 use crate::keccak_gkr::records::{
     tests::{read, upload},
     Header,
@@ -20,16 +16,10 @@ use binary_jolt_verifier::stages::engine::Endpoint as EngineEndpoint;
 use binary_jolt_verifier::stages::link::keccak_port::link::{
     LinkCheck, LinkColumn, LinkGeometry, LinkOutput,
 };
-#[cfg(not(feature = "cuda"))]
-use binary_jolt_verifier::stages::link::keccak_port::KeccakPortRecord;
-use binary_jolt_verifier::stages::link::keccak_port::KeccakPortShape;
+use binary_jolt_verifier::stages::link::keccak_port::{KeccakPortRecord, KeccakPortShape};
 use binary_jolt_verifier::stages::reduce::ports::FamilyLowering;
 use binary_jolt_verifier::stages::router::cycles::ports::FlagLinkDraw;
-#[cfg(not(feature = "cuda"))]
-use jolt_field::One;
 use jolt_field::{Zero, F128};
-#[cfg(not(feature = "cuda"))]
-use jolt_poly::UnivariatePoly;
 use jolt_transcript::ClearDomain;
 
 // SAFETY: populates the 40-byte callback table in storage owned by the caller.
@@ -396,27 +386,6 @@ fn parity(
     let fields = bytes_field(&read(driver, part.result, size_of::<Endpoint>()));
     if live == 1 {
         assert_eq!(n, 0);
-        let bytes = plan.outputs() * size_of::<F128>();
-        let out = upload(driver, &vec![0; bytes]);
-        // SAFETY: Operation::Outputs has no weight or previous challenge for a singleton.
-        // The driver retains the batch and the full output allocation through download.
-        let code = unsafe {
-            super::bjk_early_member(
-                stream.unwrap_or_default(),
-                &raw const batch,
-                (LINK_MEMBER_COUNT - 1) as u32,
-                0,
-                std::ptr::null(),
-                std::ptr::null(),
-                out as *mut _,
-            )
-        };
-        assert_eq!(code, 0);
-        assert_eq!(
-            bytes_field(&read(driver, out, bytes)),
-            &fields[45..45 + plan.outputs()]
-        );
-        assert_eq!(read(driver, status, 4), [0; 4]);
     }
     assert_eq!(fields[0], address);
     assert_eq!(
@@ -491,12 +460,9 @@ fn parity(
     }
 }
 
-// keep: (b) Verifier header_cycle_flags, history-to-GKR header projection, preloaded prepare, and primary joint GKR member round/output parity match CPU.
-#[cfg(not(feature = "cuda"))]
+// keep: (b) Verifier header_cycle_flags encodes valid flag/cycle pairs and rejects invalid ones.
 #[test]
-fn k2_header_flags_and_preloaded_prepare_preserve_draws() {
-    use super::bjk_early_project_z2_headers_host;
-
+fn k2_header_cycle_flags() {
     let mut rec0 = KeccakPortRecord {
         s12: [0; 32],
         flags: [true, false],
@@ -514,213 +480,6 @@ fn k2_header_flags_and_preloaded_prepare_preserve_draws() {
     rec0.flags = [true, false];
     rec0.cycle = 1 << 30;
     assert_eq!(rec0.header_cycle_flags(), None);
-
-    // An invalid history flavour discriminant must fail closed in `status`.
-    let kind = KeccakPartition::Short;
-    let [call0, call1] = kind.flavours().map(|c| c as u32);
-    let bad = [0x3fu32 << 26, 0, 0, 0];
-    let mut dst_hdr = Header::default();
-    let mut status_word = 0u32;
-    let invalid = Z2HeaderBatch {
-        parts: [
-            Z2HeaderPart {
-                src: bad.as_ptr() as u64,
-                live: 1,
-                dst_offset: 0,
-                call0,
-                call1,
-            },
-            Z2HeaderPart::default(),
-        ],
-        dst: (&raw mut dst_hdr) as u64,
-        status: (&raw mut status_word) as u64,
-        count: 1,
-        trace_bits: 12,
-    };
-    // SAFETY: host buffers remain live for the synchronous projection call.
-    unsafe { bjk_early_project_z2_headers_host(&raw const invalid) };
-    assert_eq!(status_word, 0x4b02_0001);
-
-    let log_t = 12;
-    let rounds = 11;
-    let layout = Layout::new(8, log_t, 0x8000_0000).unwrap();
-    let shape = KeccakPortShape::new(kind, 4, log_t, &layout)
-        .unwrap()
-        .unwrap();
-    let geometry = geometry_of(&shape, &layout);
-    let n = shape.record_bits();
-    let offset = rounds - n;
-    let plan = Plan::new(&shape, &geometry, 4, offset as u32).unwrap();
-    let points: Vec<_> = (0..68).map(scalar).collect();
-    let draws: Vec<_> = (100..100 + shape.link_draws().unwrap())
-        .map(scalar)
-        .collect();
-    let parsed = shape.parse_link_draws(draws.clone()).unwrap();
-
-    // Project Z2 KeccakHistory headers (`cycle | (KeccakCall << 26)`) on-device into K2 `Header`.
-    let mut z2 = Vec::new();
-    let mut headers = Vec::new();
-    for i in 0..4 {
-        let rec = KeccakPortRecord {
-            s12: [0; 32],
-            flags: [i & 1 == 0, i & 1 == 1],
-            cycle: i * 3 + 1,
-            bases: [i + 4, i + 8, i + 12],
-            increment: [0; 25],
-        };
-        let bases = rec.bases.map(|b| b as u32);
-        z2.push(rec.cycle as u32 | ([call0, call1][i & 1] << 26));
-        z2.extend(bases);
-        headers.push(Header {
-            cycle_flags: rec.header_cycle_flags().unwrap(),
-            bases,
-        });
-    }
-    let (mut raw, [a, b, count, table, address]) =
-        Fixture::columns(&points, &headers, kind, log_t, n, layout.lowest_address());
-    raw.resize(raw.len().next_multiple_of(16), 0);
-    let zero = F128::zero();
-    let initial = [
-        parsed.rho[0] * a + parsed.rho[1] * b,
-        count,
-        table,
-        zero,
-        zero,
-    ];
-    assert!(initial[..3].iter().all(|&x| x != zero));
-
-    let mut arena = Shape::new(log_t as u32, 1, Vec::new());
-    let src_slot = arena.table::<u32>(z2.len(), 0..=0).unwrap();
-    let [bank_a, bank_b] = plan.bank_bytes().unwrap().map(|n| n.div_ceil(16));
-    let sizes = [
-        plan.capacity(),
-        size_of::<Input>().div_ceil(16),
-        size_of::<Endpoint>() / 16,
-        bank_a,
-        bank_b,
-        WORKSPACE_BYTES.div_ceil(16),
-        1,
-        3,
-        6,
-        plan.cycle_bits(),
-    ];
-    let slots = sizes.map(|len| arena.table::<F128>(len, 0..=0).unwrap());
-    let device = Device::backed(&arena).unwrap();
-    let ctx = device.begin().unwrap();
-    let tables = std::array::from_fn::<_, 10, _>(|i| ctx.reserve(slots[i], sizes[i]).unwrap());
-    let [dst, input, result, bank0, bank1, work, status, driver, bit, cycle] = &tables;
-    ctx.write_host(input, &bytes_field(&raw)).unwrap();
-    ctx.write_host(result, &Endpoint::with_draws_fields(&draws).unwrap())
-        .unwrap();
-    ctx.write_host(bit, &points[54..60]).unwrap();
-    ctx.write_host(cycle, &points[..log_t]).unwrap();
-    ctx.write_host(status, &[zero]).unwrap();
-    let src = DeviceTable::from_host(&ctx, src_slot, &z2).unwrap();
-    let addr = |t: &DeviceTable<F128>| t.device().addr() as u64;
-    let projection = Z2HeaderBatch {
-        parts: [
-            Z2HeaderPart {
-                src: src.device().addr() as u64,
-                live: 4,
-                dst_offset: 0,
-                call0,
-                call1,
-            },
-            Z2HeaderPart::default(),
-        ],
-        dst: addr(dst),
-        status: addr(status),
-        count: 1,
-        trace_bits: log_t as u32,
-    };
-    projection
-        .project_on_context(&ctx, &[dst, status, &src.ordered_fields()])
-        .unwrap();
-    for (&actual, h) in dst.to_host().unwrap().iter().zip(&headers) {
-        let [a, b, c] = h.bases;
-        assert_eq!(
-            actual.to_raw().to_le_bytes().as_slice(),
-            [h.cycle_flags, a, b, c]
-                .map(u32::to_le_bytes)
-                .as_flattened()
-        );
-    }
-    let part = plan.bind(
-        addr(dst),
-        addr(input),
-        addr(result),
-        [addr(bank0), addr(bank1)],
-        addr(work),
-    );
-    let batch = Batch::new(
-        &[part],
-        plan.records + plan.offset,
-        addr(status),
-        Context {
-            driver: addr(driver),
-            r_bit: addr(bit),
-            r_3: addr(cycle),
-            receipt: 0,
-            invocation: 0,
-        },
-    )
-    .unwrap();
-    let table_refs: Vec<&DeviceTable<F128>> = tables.iter().collect();
-    Batch::prepare_on_context(&batch, &ctx, &table_refs).unwrap();
-    assert_eq!(status.to_host().unwrap(), [zero]);
-
-    let point: Vec<F128> = (0..n).map(|i| scalar(300 + i)).collect();
-    let project = |k: usize, m: usize, weight: Option<&F128>, width: usize| {
-        let prev = &point[..k];
-        let mut out_wire = vec![zero; width];
-        // SAFETY: each checked round has degree + 1 fields. The final step writes the wire.
-        let code = unsafe {
-            super::bjk_early_member(
-                0,
-                &raw const batch,
-                m as u32,
-                k as u32,
-                prev.last()
-                    .map_or(std::ptr::null(), std::ptr::from_ref)
-                    .cast(),
-                weight.map_or(std::ptr::null(), std::ptr::from_ref).cast(),
-                out_wire.as_mut_ptr().cast(),
-            )
-        };
-        assert_eq!(code, 0);
-        out_wire
-    };
-    let degrees = plan.degrees();
-    let mut round_wires = Vec::with_capacity(n * LINK_MEMBER_COUNT);
-    for k in 0..n {
-        for (m, &deg) in degrees.iter().enumerate() {
-            round_wires.push(project(k, m, Some(&F128::one()), deg + 1));
-        }
-    }
-    let final_wire = project(n, LINK_MEMBER_COUNT - 1, None, plan.outputs());
-    assert_eq!(status.to_host().unwrap(), [zero]);
-
-    let out = result.to_host().unwrap();
-    assert_eq!(out[0], address);
-    assert_eq!(&out[1..=draws.len()], draws);
-    assert_eq!(&out[16..21], &initial);
-    assert_eq!(final_wire, &out[45..45 + plan.outputs()]);
-
-    let _checks = check_dense(
-        &shape,
-        &geometry,
-        &headers,
-        &points,
-        &out,
-        &point,
-        |k, m, samples| {
-            let poly = UnivariatePoly::interpolate(samples);
-            let mut wire = poly.coefficients().to_vec();
-            wire.resize(samples.len(), zero);
-            wire[1..].rotate_left(1);
-            assert_eq!(round_wires[k * LINK_MEMBER_COUNT + m], wire);
-        },
-    );
 }
 
 // keep: (b) A singleton projects its endpoint without publishing a previous challenge.

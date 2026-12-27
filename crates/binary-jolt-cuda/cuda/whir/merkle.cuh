@@ -50,31 +50,23 @@ __device__ __forceinline__ bool aligned_32(const void* ptr) {
 
 __device__ __forceinline__ void load_global_digest(const uint64_t* src, uint64_t* digest,
                                                    bool aligned32) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
   if (aligned32) {
     asm("ld.global.v4.u64 {%0, %1, %2, %3}, [%4];"
         : "=l"(digest[0]), "=l"(digest[1]), "=l"(digest[2]), "=l"(digest[3]) : "l"(src));
     return;
   }
-#else
-  (void)aligned32;
-#endif
 #pragma unroll
   for (unsigned i = 0; i < DIGEST_LANES; ++i) digest[i] = src[i];
 }
 
 __device__ __forceinline__ void store_global_digest(uint64_t* out, const uint64_t* digest,
                                                     bool aligned32) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
   if (aligned32) {
     asm volatile("st.global.v4.u64 [%0], {%1, %2, %3, %4};"
                  :: "l"(out), "l"(digest[0]), "l"(digest[1]), "l"(digest[2]), "l"(digest[3])
                  : "memory");
     return;
   }
-#else
-  (void)aligned32;
-#endif
   store_digest(out, digest);
 }
 
@@ -97,7 +89,6 @@ __device__ __forceinline__ void hash_leaf(const uint64_t* words, uint64_t digest
   static_assert(PAD == SHA3_PAD || PAD == KECCAK_PAD, "unsupported digest pad");
   if constexpr (WORDS == 64) {
     uint64_t state[25] = {};
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
     if (aligned32) {
       unsigned lane = 0;
 #pragma unroll
@@ -121,9 +112,6 @@ __device__ __forceinline__ void hash_leaf(const uint64_t* words, uint64_t digest
         digest[lane_out] = state[lane_out];
       return;
     }
-#else
-    (void)aligned32;
-#endif
     constexpr unsigned full_blocks = WORDS / SHA3_RATE;
     constexpr unsigned tail = WORDS % SHA3_RATE;
     // Keep the lane indices constant while reusing the round code across blocks.

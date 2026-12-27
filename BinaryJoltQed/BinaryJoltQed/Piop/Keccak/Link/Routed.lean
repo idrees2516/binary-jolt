@@ -15,7 +15,7 @@ routes its two output flags at the output opening's record point (`:490`). The c
 record endpoint claims (`KeccakChain::finish`,
 `crates/binary-jolt-verifier/src/stages/link/keccak/framework.rs::KeccakChain::finish`), and
 `extend_keccak` passes the whole list to the cycle reduction
-(`crates/binary-jolt-verifier/src/stages/reduce/cycles/family/claims.rs:106`).
+(`crates/binary-jolt-verifier/src/stages/reduce/cycles/family/claims.rs:181-191`).
 
 This module writes the routed claims at the level of what they claim, and shows that true
 checkpoint claims certify both checkpoint sides of the boundary split.

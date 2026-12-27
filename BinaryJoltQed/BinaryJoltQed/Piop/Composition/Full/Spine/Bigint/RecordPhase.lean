@@ -14,7 +14,7 @@ After `router.cycles` the verifier prepares the Xbigint record reductions
 2. It draws the `BigintRecord` phase: the pushed-weight coefficients, then per class its
    coverage coefficient $\beta$ and its pointer certificate's draws
    (`crates/binary-jolt-verifier/src/bitz/bridge/bigint.rs:460-505`,
-   `crates/binary-jolt-verifier/src/bitz/bridge/bigint_record.rs:147-149`).
+   `crates/binary-jolt-verifier/src/bitz/bridge/bigint_record.rs:153-155`).
 3. When the cycle stage sends the increment, it draws one coefficient for its column read
    (`crates/binary-jolt-verifier/src/verifier/lanes.rs::RouterSession::read_cycles`, `:746`,
    `increment_claim`).

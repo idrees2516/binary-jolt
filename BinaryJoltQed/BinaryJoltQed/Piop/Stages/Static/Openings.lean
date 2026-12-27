@@ -13,8 +13,8 @@ accepted, each draws a column point `ρ_col` of eight coordinates (`static_colum
 `crates/binary-jolt-verifier/src/transcript.rs:169-174`, `challenge_vector(LOG_SHEET_COLUMNS)`,
 called at `image/verify.rs:266` and `bytecode/verify.rs:1116-1118`) and records the face claim.
 The opening checks the claim against the static commitment
-(`crates/binary-jolt-verifier/src/verifier/openings.rs:180-199`, with the face claims gathered
-by `request`, `openings.rs:271-284`): it receives the 128 partials
+(`crates/binary-jolt-verifier/src/verifier/openings.rs:189-208`, with the face claims gathered
+by `request`, `openings.rs:282-295`): it receives the 128 partials
 `s_i = c_i + ρ_7 (c_i + c_{128+i})` of the claimed columns (`StaticGeometry::face_slices`,
 `crates/binary-jolt-verifier/src/commitment.rs:189-203`, through `slice_claims`,
 `crates/binary-jolt-verifier/src/whir/bridge.rs:12-53`). Only `ρ_7` enters the partials.
@@ -173,7 +173,7 @@ theorem eval_staticFaceDraw (staticOf : O.Data → StaticTable shape) {face : St
 commitment stands for. A query at a face, a row point `u` of the face and a coordinate `h`
 answers the 128 partials `t_i + h (t_i + t_{128+i})` of the face's 256 columns
 `t_ℓ = ∑_k eq(u, k) T_face(k, ℓ)` (`staticFaceColumns`). The bundle may hold other oracles, so
-the query selects the static table. `crates/binary-jolt-verifier/src/verifier/openings.rs:180-199`
+the query selects the static table. `crates/binary-jolt-verifier/src/verifier/openings.rs:189-208`
 `crates/binary-jolt-verifier/src/commitment.rs:189-203` (`face_slices`) -/
 structure StaticFaceOracle (staticOf : O.Data → StaticTable shape) where
   /-- The query at a face, a row point and a column coordinate. -/
@@ -197,7 +197,7 @@ def StaticFaceOracle.partialsAt {staticOf : O.Data → StaticTable shape}
 point `u` and `ρ_7`, and checks that the 128 answers are the claimed partials `s_i`. It draws
 nothing, and the claims after it say nothing (`True`): a false face claim fails the check.
 Input claims: `StaticFaceClaim.Holds`. Output claims: none.
-`crates/binary-jolt-verifier/src/verifier/openings.rs:180-199` -/
+`crates/binary-jolt-verifier/src/verifier/openings.rs:189-208` -/
 def staticFaceCheckStage {staticOf : O.Data → StaticTable shape}
     (oracle : StaticFaceOracle staticOf) (face : StaticFace) :
     Stage O (StaticFaceClaim shape face) Unit where

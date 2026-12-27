@@ -68,6 +68,24 @@ __device__ void port_product(const F128Mul& mul, F128 (&sums)[3], bool upper,
 
 __device__ void port_terms(const PortRound& a, const F128Mul& mul, F128 (&sums)[3]) {
   const bool terminal = a.round == a.log_t;
+  const F128 prev_ch = a.round ? *a.challenge : F128{0, 0};
+  const F128 prev_ch_lo = add(prev_ch, F128{1, 0});
+  const auto* state = a.scratch + kState;
+  const F128 tau = terminal ? F128{0, 0} : a.point[a.round];
+  const F128 one_tau = add(F128{1, 0}, tau);
+  const F128 alpha = (a.value && !terminal) ? state[kAlpha] : F128{0, 0};
+  const F128 alpha_tau = (a.value && !terminal) ? mul(alpha, tau) : F128{0, 0};
+  const F128 alpha_one_tau =
+      (a.value && !terminal) ? add(tau, mul(alpha, one_tau)) : F128{0, 0};
+  const F128 param0 = (a.value && !terminal) ? a.params[0] : F128{0, 0};
+  const F128 param1 = (a.value && !terminal) ? a.params[1] : F128{0, 0};
+  const F128 protect_scalar =
+      (!a.value && !terminal) ? mul(a.history.groups[5 * a.history.count], state[kScalar])
+                              : F128{0, 0};
+  const bool has_protect = (protect_scalar.lo | protect_scalar.hi) != 0;
+  const uint64_t low_mask = (1ull << a.low_bits) - 1;
+  const uint64_t high_lt_off = 1ull << a.high_bits;
+  const uint64_t low_lt_off = 1ull << a.low_bits;
   for (uint64_t i = global_thread(); i < a.history.count; i += grid_stride()) {
     const auto* d = a.history.directory + 4 * i;
     if (a.value && d[2] == d[6]) continue;
@@ -76,40 +94,49 @@ __device__ void port_terms(const PortRound& a, const F128Mul& mul, F128 (&sums)[
     F128 prefix{1, 0};
     if (a.round) {
       const auto previous = (cycle >> (a.round - 1)) & 1;
-      prefix = mul(g[2], add(*a.challenge, F128{1 ^ previous, 0}));
+      prefix = mul(g[2], previous ? prev_ch : prev_ch_lo);
     }
     g[2] = prefix;
-    const F128 w = mul(g[1], prefix);
+    const F128 g1 = g[1];
+    const F128 w = (g1.lo | g1.hi) ? mul(g1, prefix) : F128{0, 0};
     if (terminal) {
       const unsigned slot = a.rules[8ull * d[3] + 1];
       if (slot >= a.families) __trap();
-      if (!a.value) port_add(a.shares + slot, mul(g[0], prefix));
-      port_add(a.shares + a.families + slot, w);
+      if (!a.value) {
+        const F128 g0 = g[0];
+        if (g0.lo | g0.hi) port_add(a.shares + slot, mul(g0, prefix));
+      }
+      if (w.lo | w.hi) port_add(a.shares + a.families + slot, w);
       continue;
     }
     const bool upper = (cycle >> a.round) & 1;
-    const auto* state = a.scratch + kState;
-    const F128 tau = a.point[a.round];
-    const uint64_t key = cycle >> (a.round + 1);
-    const uint64_t lo = a.low_offset + (key & ((1ull << a.low_bits) - 1));
-    const uint64_t hi = a.high_offset + (key >> a.low_bits);
-    const F128 e_hi = a.suffix[hi];
-    const F128 eq = mul(e_hi, a.suffix[lo]);
     if (a.value) {
-      const F128 lt = add(a.suffix[hi + (1ull << a.high_bits)],
-                          mul(e_hi, a.suffix[lo + (1ull << a.low_bits)]));
-      const F128 scale = mul(a.params[0], eq);
-      const F128 constant = add(a.params[1], mul(a.params[0], lt));
-      const F128 alpha = state[kAlpha];
-      const F128 low = add(constant, mul(scale, add(tau, mul(alpha, add(F128{1, 0}, tau)))));
-      const F128 high = add(constant, mul(scale, mul(alpha, tau)));
+      if (!(w.lo | w.hi)) continue;
+      const uint64_t key = cycle >> (a.round + 1);
+      const uint64_t lo = a.low_offset + (key & low_mask);
+      const uint64_t hi = a.high_offset + (key >> a.low_bits);
+      const F128 e_hi = a.suffix[hi];
+      const F128 eq = mul(e_hi, a.suffix[lo]);
+      const F128 lt = add(a.suffix[hi + high_lt_off], mul(e_hi, a.suffix[lo + low_lt_off]));
+      const F128 scale = mul(param0, eq);
+      const F128 constant = add(param1, mul(param0, lt));
+      const F128 low = add(constant, mul(scale, alpha_one_tau));
+      const F128 high = add(constant, mul(scale, alpha_tau));
       port_product(mul, sums, upper, w, low, high);
     } else {
-      const auto* z = a.round ? a.values + 2 * (cycle >> (a.round + 1)) : g + 3;
-      port_product(mul, sums, upper, mul(g[0], prefix), z[0], z[1]);
-      const F128 protect = a.history.groups[5 * a.history.count];
-      const F128 scale = mul(mul(w, protect), mul(state[kScalar], eq));
-      port_product(mul, sums, upper, scale, add(F128{1, 0}, tau), tau);
+      const F128 g0 = g[0];
+      if (g0.lo | g0.hi) {
+        const auto* z = a.round ? a.values + 2 * (cycle >> (a.round + 1)) : g + 3;
+        port_product(mul, sums, upper, mul(g0, prefix), z[0], z[1]);
+      }
+      if (has_protect && (w.lo | w.hi)) {
+        const uint64_t key = cycle >> (a.round + 1);
+        const uint64_t lo = a.low_offset + (key & low_mask);
+        const uint64_t hi = a.high_offset + (key >> a.low_bits);
+        const F128 eq = mul(a.suffix[hi], a.suffix[lo]);
+        const F128 scale = mul(mul(w, protect_scalar), eq);
+        port_product(mul, sums, upper, scale, one_tau, tau);
+      }
     }
   }
 }

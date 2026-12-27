@@ -76,7 +76,8 @@ def jointDrawProtocolSpecOf : ℕ → OracleProtocolSpec
 /-- The joint draw of the record point $\tau \in \mathbb{F}_q^m$ and the equation weights
 $\eta_1, \dots, \eta_{E-1}$, as one vector of $m + E - 1$ wide draws, omitted when
 $m + E - 1 = 0$.
-`crates/binary-jolt-verifier/src/bitz/piop/verify.rs::run` (`challenge_vector`) -/
+`crates/binary-jolt-verifier/src/bitz/piop/verify.rs::run` (`draws`; the clear
+`challenge_vector` at `crates/binary-jolt-verifier/src/bitz/piop/sampler.rs:102`) -/
 abbrev jointDrawProtocolSpec (system : IntegerSystem) : OracleProtocolSpec :=
   jointDrawProtocolSpecOf system.jointDrawCount
 
@@ -88,7 +89,8 @@ abbrev claimValuesProtocolSpec (system : IntegerSystem) : OracleProtocolSpec :=
     OracleProtocolSpec.done
 
 /-- The draw of the $3E$ claim weights $\lambda$, in claim order $3e + \text{side}$.
-`crates/binary-jolt-verifier/src/bitz/piop/verify.rs::run` (`challenge_vector`) -/
+`crates/binary-jolt-verifier/src/bitz/piop/verify.rs::run` (`draws`; the clear
+`challenge_vector` at `crates/binary-jolt-verifier/src/bitz/piop/sampler.rs:102`) -/
 abbrev claimWeightsProtocolSpec (system : IntegerSystem) : OracleProtocolSpec :=
   OracleProtocolSpec.challenge (Fin (3 * system.equationCount) → WideDraw) OracleProtocolSpec.done
 

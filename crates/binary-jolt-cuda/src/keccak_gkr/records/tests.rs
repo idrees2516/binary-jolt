@@ -13,9 +13,7 @@ use super::{
     AllocationSet, Chain, Header, History, HistoryIdentity, Identity, KeccakGkrBackend, Layout,
     Plan, Records, ShardPlan, Source, Writer,
 };
-use crate::device::schedule::ram::ports::{
-    history::KeccakPartitionExt, indexed::source::REPLAY_COMPLETE,
-};
+use crate::device::schedule::ram::ports::history::{KeccakPartitionExt, REPLAY_COMPLETE};
 use crate::device::{fits, Shape as Arena};
 use crate::keccak_gkr::{
     early::{Context, Fixture as EarlyFixture},

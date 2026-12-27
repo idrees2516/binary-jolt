@@ -477,13 +477,7 @@ __device__ __forceinline__ unsigned placement(const uint32_t* map, uint64_t cycl
 }
 
 __device__ __forceinline__ unsigned warp_sum_u32(unsigned v) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
   return __reduce_add_sync(0xffffffffu, v);
-#else
-#pragma unroll
-  for (int offset = 16; offset > 0; offset >>= 1) v += __shfl_xor_sync(0xffffffffu, v, offset);
-  return v;
-#endif
 }
 
 template <bool PATCHES>

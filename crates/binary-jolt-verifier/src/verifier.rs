@@ -110,7 +110,8 @@ fn verify_stages_in<'wire, S: BitsCommitmentScheme, T: SessionTranscript, D: Sta
     let router = commitments::stream::read_execution(checked, body, None, &geometry, domain)?;
     let (router, cycles, memory, integer) = verify_stages(checked, advice, router, domain)?;
     let stages = openings::finish_stages(checked, router, cycles, memory, integer, domain)?;
-    Ok(stages.into_parts())
+    let replayed = stages.into_parts();
+    Ok((replayed.transcript, replayed.stream))
 }
 
 /// The cycle and memory stages after `router`, of an execution advised by
@@ -144,16 +145,27 @@ fn verify_stages<'a, 'wire, S: BitsCommitmentScheme, T: SessionTranscript, D: St
     Ok((router, cycles, memory, integer))
 }
 
+/// What the stages leave a private opening: the transcript through the last
+/// draw before the openings, the stream at the first byte after the stages,
+/// the trace commitment's state and the trace claim's points.
+pub struct Replayed<'w, T, St> {
+    pub transcript: T,
+    pub stream: Stream<'w>,
+    pub trace: St,
+    pub row_point: Vec<F128>,
+    pub column_point: Vec<F128>,
+}
+
 /// The stages after a bound trace commitment, from the first byte of `stream`
-/// after it, over `domain`, through the last draw before the openings, with
-/// the stream at the first byte after them. It accepts nothing by itself.
+/// after it, over `domain`, through the last draw before the openings. It
+/// accepts nothing by itself.
 #[cfg(any(test, feature = "shape-replay"))]
 pub fn replay_bound_stages_in<'w, S: BitsCommitmentScheme, T: SessionTranscript, D: StageDomain>(
     checked: &CheckedInputs<'_, S>,
     trace: TraceCommitment<T, S::VerifierState>,
     stream: Stream<'w>,
     domain: &mut D,
-) -> Result<(T, Stream<'w>), BinaryJoltVerifierError> {
+) -> Result<Replayed<'w, T, S::VerifierState>, BinaryJoltVerifierError> {
     let geometry = checked.keccak_link_geometry()?;
     let log_rows = commitments::commitment_geometry(checked)?;
     let read = commitments::stream::read_body;

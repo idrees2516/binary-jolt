@@ -76,7 +76,8 @@ def squeezeRawDraw : Replay (Fin (2 ^ 128)) := do
   pure (Fin.ofNat (2 ^ 128) (littleEndian bytes))
 
 /-- Squeeze one wide draw modulo $q$: 40 bytes, little-endian.
-`crates/binary-jolt-verifier/src/bitz/piop/verify.rs::run` (`challenge_vector`) -/
+`crates/binary-jolt-verifier/src/bitz/piop/verify.rs::run` (`draws`; the clear
+`challenge_vector` at `crates/binary-jolt-verifier/src/bitz/piop/sampler.rs:102`) -/
 def squeezeWideDraw : Replay WideDraw := do
   let bytes ← squeezeBytes 40
   pure (Fin.ofNat (2 ^ 320) (littleEndian bytes))

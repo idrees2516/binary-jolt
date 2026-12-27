@@ -189,7 +189,7 @@ impl WhirError {
         }
     }
 
-    pub(crate) fn into_verifier(self) -> BinaryJoltVerifierError {
+    pub fn into_verifier(self) -> BinaryJoltVerifierError {
         if let Self::Wire { at, error } = self {
             BinaryJoltVerifierError::Wire { at, error: *error }
         } else {

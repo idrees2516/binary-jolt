@@ -23,7 +23,6 @@ test-utils = [
 
 [dependencies]
 binary-jolt-isa = { workspace = true, features = ["image"] }
-binary-jolt-tracer = { workspace = true, features = ["transpile-experimental"] }
 jolt-transcript = { workspace = true, features = ["prover-grinding"] }
 jolt-program = { workspace = true, features = ["image"] }
 binary-jolt-arith.workspace = true

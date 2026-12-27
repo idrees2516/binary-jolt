@@ -10,8 +10,11 @@
 mod claims;
 mod codec;
 mod layout;
+mod pads;
 mod query;
+mod residual;
 mod rounds;
+mod sampler;
 mod verify;
 mod weight;
 #[cfg(feature = "fixture-generation")]
@@ -33,7 +36,13 @@ pub use layout::{
     BigintCounts, Block, ClassKind, IntegerLayout, LayoutError, RecordCounts, Rectangle,
     MAX_LOG_BITS,
 };
+pub(crate) use pads::prime_sends;
+pub use pads::IntegerPads;
 pub use query::{batched_claim, block_weight, block_weights};
+pub use residual::{BATCH_LOSS, FREE_CELLS, RESIDUAL_LOSS, RESIDUAL_ROUNDS, RESIDUAL_SLOTS};
+pub use sampler::{sample, Support, Window, WindowDraw};
+#[cfg(feature = "test-utils")]
+pub(crate) use verify::verify_clear_stream;
 pub(crate) use verify::verify_stream;
 pub use verify::{
     draw_bits, require_lease, verify, OuterChallenges, PiopSend, INNER_DEGREE, OUTER_DEGREE,
@@ -76,6 +85,18 @@ pub enum PiopError {
     InnerSumcheck,
     #[error("the bit query's final round does not equal W(r) u")]
     InnerCheck,
+    #[error("the layout has more product slots than the spec's limit for the residual")]
+    ResidualSlots,
+    #[error("the residual rounds were rejected")]
+    ResidualSumcheck,
+    #[error("the batch draw's proof of work was rejected")]
+    BatchGrind,
+    #[error("a ZK challenge rejected both of its windows")]
+    ChallengeExhausted,
+    #[error("the modulus is not below 2^b of the integer pads")]
+    PadModulus,
+    #[error("the integer pads' logs, product slots or r_max are outside their limits")]
+    PadShape,
     #[error("the proof bytes do not have the layout's shape")]
     Wire,
     #[error("the thread does not lease the modulus of this proof's prime")]

@@ -1,12 +1,6 @@
 //! One chronological directory for every occupied RAM family. The address scan
 //! consumes lane weights. Only their two sums per event cross into cycle rounds.
 pub mod history;
-pub mod indexed;
-use history::HistoryIdentity;
-use indexed::overlay::PortFields;
-use indexed::IncomingImage;
-pub(crate) use indexed::RawHistory;
-pub use indexed::{FamilyHistory, HistoryLayout, IndexedHistory, IndexedPorts, IndexedProjection};
 mod prefix;
 pub use prefix::Prefix;
 mod rounds;
@@ -35,7 +29,6 @@ use binary_jolt_verifier::stages::reduce::ports::{FamilyLowering, PortFamilies, 
 use jolt_field::F128;
 
 pub use super::allocation::RamPortCounts;
-use super::joint::Program;
 use super::RamTrace;
 use crate::device::ffi::{Handle, Status};
 use crate::device::schedule::ScheduleError;
@@ -43,7 +36,137 @@ use crate::device::{
     DeviceTable, ExpandedTrace, ProofContext, Shape, TableId, MEMORY_BYTECODE, MEMORY_READ,
     MEMORY_VALUE,
 };
-use indexed::replay::next_invocation;
+
+const FAMILIES: usize = 16;
+const TILE: usize = 256;
+
+static NEXT_INVOCATION: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn next_invocation() -> Result<u64, ScheduleError> {
+    NEXT_INVOCATION
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+        .map_err(|_| invalid())
+}
+
+/// X headers contain `cycle | flavour << 26` and three remapped bases.
+#[derive(Clone, Debug)]
+pub enum FamilyHistory {
+    Bigint {
+        headers: DeviceTable<u32>,
+        old: DeviceTable<u64>,
+        deltas: DeviceTable<u64>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+struct Stream {
+    headers: u64,
+    old: u64,
+    deltas: u64,
+    start: u32,
+    live: u32,
+    kind: u32,
+    stride: u16,
+    delta_width: u16,
+    first_rule: u32,
+    rule_count: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+#[repr(C)]
+struct Streams {
+    fault: u64,
+    families: [Stream; FAMILIES],
+    count: u32,
+    groups: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+#[repr(C)]
+pub(crate) struct RawHistory {
+    pub(crate) native_old: u64,
+    pub(crate) native_inc: u64,
+    pub(crate) status: u64,
+    pub(crate) records: u64,
+    directory: u64,
+    occurrences: u64,
+    writers: u64,
+    streams: Streams,
+}
+
+#[cfg(all(test, feature = "test-utils"))]
+impl RawHistory {
+    pub(crate) fn crossing_test(
+        records: u64,
+        directory: u64,
+        occurrences: u64,
+        writers: u64,
+        [headers, payload]: [u64; 2],
+        groups: u32,
+        fault: u64,
+    ) -> Self {
+        let mut streams = Streams {
+            fault,
+            count: 1,
+            groups,
+            ..Streams::default()
+        };
+        streams.families[0] = Stream {
+            headers,
+            old: payload,
+            live: groups,
+            kind: 2,
+            stride: 4,
+            delta_width: 2,
+            ..Stream::default()
+        };
+        Self {
+            records,
+            directory,
+            occurrences,
+            writers,
+            streams,
+            ..Self::default()
+        }
+    }
+}
+
+/// Element counts for the resident port shape. Only `records` stores `u64`;
+/// the remaining tables store `F128` fields.
+struct PortFields {
+    occurrences: usize,
+    writers: usize,
+    reads: usize,
+    deltas: usize,
+    blocks: usize,
+    q: usize,
+    records: usize,
+    prefix: usize,
+    rule_table: usize,
+    directory: usize,
+    projected: usize,
+    shares: usize,
+}
+
+impl PortFields {
+    fn new(counts: RamPortCounts, bits: usize, rule_count: usize, prefix_capacity: usize) -> Self {
+        Self {
+            occurrences: counts.occurrences.div_ceil(2).max(1),
+            writers: counts.writers.div_ceil(4).max(1),
+            reads: counts.occurrences.max(1),
+            deltas: counts.writers.max(1),
+            blocks: counts.groups.div_ceil(TILE).max(1),
+            q: bits,
+            records: counts.groups,
+            prefix: prefix_capacity.max(1),
+            rule_table: 2 * rule_count,
+            directory: counts.cycles + 1,
+            projected: 5 * counts.groups + 1,
+            shares: 2 * counts.families,
+        }
+    }
+}
 
 fn invalid() -> ScheduleError {
     ScheduleError::at(0, Failure::TableShape)
@@ -539,7 +662,6 @@ pub(crate) struct Layout {
     rule_table: TableId<F128>,
     directory: TableId<F128>,
     records: Option<TableId<u64>>,
-    progress: TableId<u64>,
     occurrences: TableId<F128>,
     writers: TableId<F128>,
     reads: TableId<F128>,
@@ -559,13 +681,8 @@ pub(crate) struct Layout {
 #[derive(Debug)]
 enum Binding {
     Source(LiveSource),
-    Indexed {
-        ports: IndexedPorts,
-        programs: Box<[Program; 2]>,
-    },
-    Resident(Option<Pending>),
     Ready {
-        projection: PortProjection,
+        projection: Box<PortProjection>,
         writes: Option<Projected>,
     },
 }
@@ -585,79 +702,12 @@ pub struct PortProjection {
     pub bit: Vec<F128>,
 }
 
-const PROGRESS_WORDS: usize = 10;
-
-#[derive(Debug, Clone)]
-struct Pending {
-    projection: IndexedProjection,
-    progress: DeviceTable<u64>,
-    terminal: [u64; 2],
-}
-
-fn check_completion(
-    words: &[u64],
-    generation: u64,
-    invocation: u64,
-    bits: u32,
-    terminal: [u64; 2],
-) -> Result<(), ScheduleError> {
-    if words.len() != PROGRESS_WORDS
-        || invocation == 0
-        || words[..3] != [generation, invocation, u64::from(bits)]
-        || words[6..] != [invocation, terminal[0], invocation, terminal[1]]
-    {
-        return Err(ScheduleError::Unsupported {
-            op_index: 0,
-            op: "incomplete resident RAM program",
-        });
-    }
-    Ok(())
-}
-
 impl PortBinding<'_> {
-    /// Drain once both programs have been enqueued. No consumer gets a
-    /// projection until both terminal absorptions and the history check pass.
-    pub fn indexed_projection(
-        &self,
-        expected: HistoryIdentity,
-        invocation: u64,
-    ) -> Result<IndexedProjection, ScheduleError> {
-        let pending = self.pending(expected, invocation)?;
-        check_completion(
-            &pending.progress.to_host()?,
-            expected.generation,
-            invocation,
-            expected.address_bits,
-            pending.terminal,
-        )?;
-        let (_, fault) = pending.projection.pending_image(expected, invocation)?;
-        if fault.to_host()?.first() != Some(&0) {
-            return Err(invalid());
-        }
-        Ok(pending.projection)
-    }
-
-    fn pending(
-        &self,
-        expected: HistoryIdentity,
-        invocation: u64,
-    ) -> Result<Pending, ScheduleError> {
-        let slot = self.0.state.lock().map_err(|_| invalid())?;
-        match slot.as_ref() {
-            Some((scope, Binding::Resident(Some(pending))))
-                if *scope == expected.proof && pending.projection.matches(expected, invocation) =>
-            {
-                Ok(pending.clone())
-            }
-            _ => Err(invalid()),
-        }
-    }
-
     pub fn projection(&self, proof: ProofScope) -> Result<PortProjection, ScheduleError> {
         let slot = self.0.state.lock().map_err(|_| invalid())?;
         match slot.as_ref() {
             Some((scope, Binding::Ready { projection, .. })) if *scope == proof => {
-                Ok(projection.clone())
+                Ok(projection.as_ref().clone())
             }
             _ => Err(invalid()),
         }
@@ -943,7 +993,6 @@ impl Layout {
             deltas: table(fields.deltas)?,
             blocks: table(fields.blocks)?,
             q: table(fields.q)?,
-            progress: shape.table(PROGRESS_WORDS, retained.clone())?,
             records: (fields.records != 0)
                 .then(|| shape.table(fields.records, retained.clone()))
                 .transpose()?,
@@ -1052,49 +1101,9 @@ impl Layout {
         }
     }
 
-    pub(crate) fn bind_indexed(
-        &self,
-        expected: HistoryIdentity,
-        invocation: u64,
-        incoming: &IncomingImage,
-        source: IndexedPorts,
-        programs: [&Program; 2],
-    ) -> Result<PortBinding<'_>, ScheduleError> {
-        let mut slot = self.state.lock().map_err(|_| invalid())?;
-        if slot.is_some()
-            || !source
-                .history
-                .matches_incoming(expected, invocation, incoming)
-            || !source.accepts(self)
-            || !source.claim()
-        {
-            return Err(invalid());
-        }
-        // Z2 replay explicitly suppresses host-source compact scatter.
-        self.clear_compact_ingress();
-        *slot = Some((
-            source.identity().proof,
-            Binding::Indexed {
-                ports: source,
-                programs: Box::new(programs.map(Clone::clone)),
-            },
-        ));
-        Ok(PortBinding(self))
-    }
-
-    pub(crate) fn is_indexed(&self, proof: ProofScope) -> Result<bool, ScheduleError> {
-        let slot = self.state.lock().map_err(|_| invalid())?;
-        match slot.as_ref() {
-            Some((scope, Binding::Indexed { .. })) if *scope == proof => Ok(true),
-            Some((_, Binding::Indexed { .. } | Binding::Resident(_))) => Err(invalid()),
-            _ => Ok(false),
-        }
-    }
-
     pub(crate) fn ready(&self, proof: ProofScope) -> Result<bool, ScheduleError> {
         let slot = self.state.lock().map_err(|_| invalid())?;
         match slot.as_ref() {
-            Some((_, Binding::Indexed { .. } | Binding::Resident(_))) => Err(invalid()),
             Some((scope, Binding::Ready { .. })) => Ok(*scope == proof),
             _ => Ok(false),
         }
@@ -1142,14 +1151,14 @@ impl Layout {
         let writes = (self.counts.writer_families != 0).then(|| built.projected());
         let source = &built.source;
         *binding = Binding::Ready {
-            projection: PortProjection {
+            projection: Box::new(PortProjection {
                 indices: built.records.clone().into_read_only(),
                 events: source.events.clone().into_read_only(),
                 call_deltas: source.call_deltas.clone().map(DeviceTable::into_read_only),
                 prefix: built.prefix.clone(),
                 address: address.to_vec(),
                 bit: built.bit.clone(),
-            },
+            }),
             writes,
         };
         Ok(())

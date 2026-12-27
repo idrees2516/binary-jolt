@@ -226,6 +226,7 @@ impl ClaimDomain<F128> for Unpad {
 }
 
 impl StageDomain for Unpad {
+    const PUBLIC_DIGIT: Option<fn(&F128) -> F128> = Some(|&digit| digit);
     #[expect(clippy::unwrap_used, reason = "every read follows its event")]
     fn private(&mut self, wire: F128) -> Result<F128, BinaryJoltVerifierError> {
         if !self.active {

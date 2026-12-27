@@ -82,18 +82,6 @@ inline bool valid_port_counts(const FlatBuild& a) {
          (1ull << a.log_t) + a.words + a.writes <= UINT32_MAX;
 }
 
-// Even when all family streams are empty the directory has one sentinel,
-// and the lift and failure word are inputs to the native RAM scan.
-inline bool valid_indexed_build(const PortBuild& a) {
-  return valid_port_counts(a) && a.log_t <= 26 && a.address_bits <= 25 &&
-         a.indexed.families.valid(a.rules_count, 1u << a.log_t) &&
-         a.indexed.families.groups == a.count && !a.events && !a.raw_count && a.indexed.bit &&
-         a.indexed.bases && a.cycles && a.lift && a.trace && a.inc && a.rd_pre && a.rules &&
-         bool(a.indexed.local) == bool(a.count) && bool(a.records) == bool(a.count) &&
-         (!a.count || (a.occurrences && a.blocks && a.seen)) &&
-         (!a.writes || (a.writers && a.deltas));
-}
-
 struct PortPrefix {
   uint32_t words, writes, loads, stores, writer_groups;
 
@@ -171,6 +159,16 @@ __device__ void port_check_straddle(const PortBuild& a, const uint64_t* event, c
     const auto delta = ranked::store_delta(rule,event[2],event[3],a.rd_pre[cycle]);
     if (!delta.matches(event[4],event[5])) __trap();
   } else if (event[4] || event[5]) __trap();
+}
+
+template<class Slot>
+__device__ unsigned stream_rule(const Slot& s, unsigned r, const uint32_t* rules) {
+  const unsigned code = s.code(r);
+  for (unsigned j = s.first_rule; j < s.first_rule + s.rule_count; ++j) {
+    const auto* rule = rules + 8ull*j;
+    if (rule[2] == s.category() && code == (s.crossing() ? rule[7] : rule[6]>>16)) return j;
+  }
+  return UINT32_MAX;
 }
 
 __device__ unsigned packed_rule(const PortBuild& a, unsigned i) {

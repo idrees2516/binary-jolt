@@ -497,9 +497,9 @@ fn nvcc_reports_preserve_literal_filename_characters_and_select_the_effective_ho
     );
     let trace = format!(
         "#$ _HERE_={root}\n#$ CICC_PATH={root}/nvvm/bin\n#$ PATH={path}\n\
-         #$ gcc -E -x c++ identity.cu -o host.ii\n#$ \"$CICC_PATH/cicc\" -arch compute_89\n\
-         #$ \"${{_HERE_}}/profile  bin\"/gcc -D__CUDA_ARCH__=890 -E -x c++ identity.cu\n\
-         #$ ptxas -arch=sm_89 -o x.cubin\n#$ rm /tmp/x.fatbin\n",
+         #$ gcc -E -x c++ identity.cu -o host.ii\n#$ \"$CICC_PATH/cicc\" -arch compute_120\n\
+         #$ \"${{_HERE_}}/profile  bin\"/gcc -D__CUDA_ARCH__=1200 -E -x c++ identity.cu\n\
+         #$ ptxas -arch=sm_120 -o x.cubin\n#$ rm /tmp/x.fatbin\n",
         root = fixture.0.display()
     );
     let run = nvcc_cache::dry_run(trace.as_bytes(), &cwd, OsStr::new("/wrong/path")).unwrap();
@@ -527,7 +527,7 @@ fn nvcc_reports_preserve_literal_filename_characters_and_select_the_effective_ho
     assert_ne!(ToolIdentity::file(ptxas).unwrap().digest, digest);
     for invalid in [
         "#$ PATH=$UNEXPANDED\n",
-        "#$ \"$MISSING/cicc\" -arch compute_89\n",
+        "#$ \"$MISSING/cicc\" -arch compute_120\n",
         "#$ nosuchtool -c x.cu\n",
     ] {
         assert!(nvcc_cache::dry_run(invalid.as_bytes(), &cwd, OsStr::new("/wrong/path")).is_err());

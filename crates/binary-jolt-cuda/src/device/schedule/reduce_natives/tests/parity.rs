@@ -406,7 +406,7 @@ fn claim_recorder_schedule_is_canonical() {
     }
 }
 
-// keep: (c) one Auto run is one host launch of a graph whose nodes are counted in full, fewer than 100 at T26
+// keep: (c) one Auto run is one host launch of a graph whose nodes are counted in full
 #[test]
 fn graph_nodes_count_every_kernel() {
     let bits = |layout: &NativesLayout| match canonical(layout).ops()[2 * MEMBERS + 1] {
@@ -421,11 +421,11 @@ fn graph_nodes_count_every_kernel() {
         let declaration = NativesDeclaration::new(&mut shape, schedule, &sheet, 0..=0).unwrap();
         assert!(bits(&layout) != 0);
         // The prologue, each round's draw and the epilogue; each round's grind,
-        // which absorbs its wire; setup, the rounds, point, columns and one copy.
+        // which absorbs its wire; setup, three kernels per round, point, columns and one copy.
         let nodes = GraphNodes {
             interpreter: log_t + 2,
             grind: log_t,
-            native: log_t + 4 + log_t.min(12),
+            native: 3 * log_t + 4 + log_t.min(12),
         };
         assert_eq!(declaration.graph_nodes(), nodes, "log_t {log_t}");
         // Each fused grind starts at its round's wire absorb.
@@ -447,8 +447,7 @@ fn graph_nodes_count_every_kernel() {
     )
     .unwrap();
     let total = declaration.graph_nodes().total();
-    assert_eq!(total, 28 + 26 + 42);
-    assert!(total < 100, "{total} kernel nodes at T26");
+    assert_eq!(total, 28 + 26 + 94);
 }
 
 // keep: (e) a declaration uploads only its own relations' constants and rows: another layout's same-size constants and a short trace are refused

@@ -35,6 +35,19 @@ impl From<&EventId<'_>> for Event {
     }
 }
 
+impl Event {
+    pub fn id(&self) -> EventId<'_> {
+        EventId {
+            stage: &self.stage,
+            message: self.message,
+            member: self.member,
+            occurrence: self.occurrence,
+            encoding: self.encoding,
+            width: self.width,
+        }
+    }
+}
+
 /// A deferred opening claim: the event on the tape that produced it and its
 /// ordinal among that producer's obligations in registration order. Only the
 /// builder derives one.

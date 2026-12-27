@@ -1,4 +1,5 @@
 use std::error::Error;
+#[cfg(any(feature = "cuda", test))]
 use std::ffi::OsStr;
 #[cfg(feature = "cuda")]
 use std::{env, num::NonZeroUsize, thread};
@@ -8,21 +9,44 @@ use rayon::ThreadPoolBuilder;
 
 #[cfg(feature = "cuda")]
 const RAYON_NUM_THREADS_ENV: &str = "RAYON_NUM_THREADS";
+// Deep log_T = 26 prover frames overflow Rayon's 2 MiB default stack.
+const WORKER_STACK_BYTES: usize = 64 << 20;
+
+#[cfg(feature = "cuda")]
+pub fn configure_pool(cuda: bool) -> PipelineResult<()> {
+    if cuda {
+        configure_cuda_pool()
+    } else {
+        init_global(None)
+    }
+}
+
+#[cfg(not(feature = "cuda"))]
+pub fn configure_pool(_cuda: bool) -> PipelineResult<()> {
+    init_global(None)
+}
 
 #[cfg(feature = "cuda")]
 pub fn configure_cuda_pool() -> PipelineResult<()> {
     let available = thread::available_parallelism().map_or(1, NonZeroUsize::get);
     let override_env = env::var_os(RAYON_NUM_THREADS_ENV);
     let threads = select_pool_threads(override_env.as_deref(), detect_physical_cores(), available);
-    if let Some(threads) = threads {
-        init_global(threads)?;
-    }
-    Ok(())
+    init_global(threads)
 }
 
-fn init_global(threads: usize) -> PipelineResult<()> {
+fn pool_builder(threads: Option<usize>) -> ThreadPoolBuilder {
+    let mut builder = ThreadPoolBuilder::new()
+        .stack_size(WORKER_STACK_BYTES)
+        .thread_name(|index| format!("rayon-{index}"));
+    if let Some(threads) = threads {
+        builder = builder.num_threads(threads);
+    }
+    builder
+}
+
+fn init_global(threads: Option<usize>) -> PipelineResult<()> {
     // This builder never uses the caller as a worker. Only reinitialization lacks a source.
-    match ThreadPoolBuilder::new().num_threads(threads).build_global() {
+    match pool_builder(threads).build_global() {
         Err(error) if error.source().is_some() => Err(error.into()),
         Ok(()) | Err(_) => Ok(()),
     }
@@ -30,6 +54,7 @@ fn init_global(threads: usize) -> PipelineResult<()> {
 
 /// Returns the default global Rayon thread count for CUDA runs, or `None` when
 /// `RAYON_NUM_THREADS` is set so Rayon keeps the environment variable authoritative.
+#[cfg(any(feature = "cuda", test))]
 fn select_pool_threads(
     rayon_env: Option<&OsStr>,
     physical_cores: Option<usize>,
@@ -148,21 +173,44 @@ mod sysfs {
 
 #[cfg(test)]
 mod tests {
-    use std::{ffi::OsStr, fs};
+    use std::{ffi::OsStr, fs, hint::black_box, thread};
 
     use binary_jolt_recursion::PipelineResult;
 
     use super::{
-        select_pool_threads,
+        pool_builder, select_pool_threads,
         sysfs::{count_physical_cores_in, parse_cpus_allowed_list, parse_sibling_leader},
     };
 
-    // keep: (b) an existing global pool takes precedence over the CUDA default
+    // keep: (b) an existing global pool takes precedence over prove_block defaults
     #[test]
     fn respects_existing_global_pool() -> PipelineResult<()> {
         let threads = rayon::current_num_threads();
-        super::init_global(threads + 1)?;
+        super::init_global(Some(threads + 1))?;
+        super::init_global(None)?;
         assert_eq!(rayon::current_num_threads(), threads);
+        Ok(())
+    }
+
+    // keep: (b) worker threads are named and exceed Rayon's 2 MiB default stack
+    #[test]
+    fn pool_workers_are_named_with_large_stack() -> PipelineResult<()> {
+        fn touch_stack(depth: usize) -> u8 {
+            let frame = black_box([depth as u8; 64 << 10]);
+            let tail = if depth == 0 {
+                0
+            } else {
+                touch_stack(depth - 1)
+            };
+            black_box(&frame)[0].wrapping_add(tail)
+        }
+        let pool = pool_builder(Some(1)).build()?;
+        let (name, sum) = pool.install(|| {
+            let name = thread::current().name().map(str::to_owned);
+            (name, touch_stack(48))
+        });
+        assert_eq!(name.as_deref(), Some("rayon-0"));
+        assert_eq!(sum, (0..=48u8).fold(0, u8::wrapping_add));
         Ok(())
     }
 

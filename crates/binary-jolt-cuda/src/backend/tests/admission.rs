@@ -13,11 +13,20 @@ fn session_admits_only_the_allocated_plan() -> Result<(), Box<dyn Error>> {
     let (mut allocated_shape, foreign) = (declare()?, declare()?);
     let allocated = fits(&allocated_shape)?;
     assert_eq!(allocated.bytes(), fits(&foreign)?.bytes());
-    assert_eq!(admit(&allocated, &allocated_shape), Ok(()));
+    assert_eq!(admit(&allocated, &allocated_shape, None), Ok(()));
+    assert_eq!(
+        admit(&allocated, &allocated_shape, Some(&allocated)),
+        Ok(())
+    );
     let refused = Err(GpuError::Op(OpError::ForeignPlan));
-    assert_eq!(admit(&allocated, &foreign), refused);
+    assert_eq!(admit(&allocated, &foreign, None), refused);
+    assert_eq!(admit(&allocated, &foreign, Some(&allocated)), refused);
     let _ = allocated_shape.table::<u64>(64, 3..=3)?;
-    assert_eq!(admit(&allocated, &allocated_shape), refused);
+    assert_eq!(admit(&allocated, &allocated_shape, None), refused);
+    assert_eq!(
+        admit(&allocated, &allocated_shape, Some(&allocated)),
+        refused
+    );
     Ok(())
 }
 
@@ -50,7 +59,7 @@ fn previous_request_plan_remains_foreign_in_next_request() -> Result<(), Box<dyn
     };
     let request_0_shape = declare()?;
     let request_0_plan = fits(&request_0_shape)?;
-    assert_eq!(admit(&request_0_plan, &request_0_shape), Ok(()));
+    assert_eq!(admit(&request_0_plan, &request_0_shape, None), Ok(()));
 
     for _ in 0..8 {
         let _ = fits(&declare()?)?;
@@ -61,8 +70,8 @@ fn previous_request_plan_remains_foreign_in_next_request() -> Result<(), Box<dyn
     assert_ne!(request_0_plan.id, request_1_plan.id);
     assert_eq!(request_0_plan.bytes(), request_1_plan.bytes());
     let foreign = Err(GpuError::Op(OpError::ForeignPlan));
-    assert_eq!(admit(&request_1_plan, &request_0_shape), foreign);
-    assert_eq!(admit(&request_0_plan, &request_1_shape), foreign);
-    assert_eq!(admit(&request_1_plan, &request_1_shape), Ok(()));
+    assert_eq!(admit(&request_1_plan, &request_0_shape, None), foreign);
+    assert_eq!(admit(&request_0_plan, &request_1_shape, None), foreign);
+    assert_eq!(admit(&request_1_plan, &request_1_shape, None), Ok(()));
     Ok(())
 }

@@ -83,18 +83,18 @@ def columnRows : List Ledger.Full.Event :=
 
 /-- **The sheet fold's rows**: the row point over the trace sheets and the column point $\rho$,
 both draws of the opening.
-`crates/binary-jolt-verifier/src/verifier/openings.rs:130` (`SheetFold::fold`) -/
+`crates/binary-jolt-verifier/src/verifier/openings.rs:138` (`SheetFold::fold`) -/
 def sheetFoldRows : List Ledger.Full.Event :=
   lift (Ledger.Epoch1.draw .sheetFold .opening [group (.point full.base.logSheets) 0] ++
     Ledger.Epoch1.draw .rho .opening [group (.point 8) 0])
 
 /-- **The auxiliary opening's rows**: the WHIR draws of the front's auxiliary commitment.
-`crates/binary-jolt-verifier/src/verifier/openings.rs:213` (`auxiliary::open_stream`) -/
+`crates/binary-jolt-verifier/src/verifier/openings.rs:222` (`auxiliary::open_stream`) -/
 def auxiliaryRows : List Ledger.Full.Event :=
   lift ((full.front.map FrontShape.openingEvents).getD [])
 
 /-- **The advice opening's rows**: the WHIR draws of the advice commitment.
-`crates/binary-jolt-verifier/src/verifier/openings.rs:236` (`verify_opening_stream`) -/
+`crates/binary-jolt-verifier/src/verifier/openings.rs:245` (`verify_opening_stream`) -/
 def adviceRows : List Ledger.Full.Event :=
   (full.advice.map AdviceShape.openingEvents).getD []
 

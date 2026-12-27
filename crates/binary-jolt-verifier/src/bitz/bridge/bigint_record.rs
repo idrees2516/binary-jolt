@@ -1,11 +1,12 @@
-//! The Bigint call pointer opens its direct digits and a combined certificate read.
+//! The Bigint call pointer opens its direct digits and a combined certificate read, or S4's
+//! split reads under a domain without public digits.
 
 use super::certificate::PointerCertificate;
 use super::failure;
 use super::records::RecordShape;
 use super::weights::{Omega, WORD_BITS};
 use crate::bitz::bigint::{pointer::BigintPointer, BigintClassPlacement};
-use crate::domain::{clear_ref, StageDomain, Sum};
+use crate::domain::{StageDomain, Sum};
 use crate::error::{BinaryJoltVerifierError, ProofDecodeError};
 use crate::grinding::{GroupKind, PhaseDraws, PhaseGroups};
 use crate::stages::link::pointer::MirrorCoefficients;
@@ -13,7 +14,7 @@ use crate::stages::reduce::cycles::family::TensorClaim;
 use binary_jolt_arith::family::capacity::check_capacity;
 use binary_jolt_arith::family::pointer::Pointer;
 use jolt_field::F128;
-use jolt_transcript::{ClaimDomain, FieldTranscript};
+use jolt_transcript::FieldTranscript;
 use jolt_verifier::VerifierError;
 
 /// An affine read of the raw indicator columns in their committed order.
@@ -49,11 +50,16 @@ impl BigintRecordReduction {
     pub fn planned_claim_count(placement: &BigintClassPlacement) -> usize {
         placement
             .pointer()
-            .map_or(0, |placed| Self::claim_count_for(placed.pointer()))
+            .map_or(0, |placed| Self::claim_count_for(placed.pointer(), false))
     }
 
-    pub fn claim_count_for(pointer: &Pointer) -> usize {
-        pointer.widths().len() + 1
+    /// The direct digits and the combined read, or with `split` every certificate read.
+    pub fn claim_count_for(pointer: &Pointer, split: bool) -> usize {
+        if split {
+            PointerCertificate::reads_for_pointer(pointer)
+        } else {
+            pointer.widths().len() + 1
+        }
     }
 
     pub(super) fn record_log(capacity: u32, live: u32) -> Result<usize, VerifierError> {
@@ -218,8 +224,10 @@ impl<V: Clone> BigintRecordReduction<V> {
         self.class
     }
 
-    pub fn read_count(&self) -> usize {
-        BigintRecordReduction::claim_count_for(self.pointer.pointer())
+    /// The fields a domain `D` sends: split unless `D` has public digits.
+    pub fn read_count<D: StageDomain<Value = V>>(&self) -> usize {
+        let split = D::PUBLIC_DIGIT.is_none();
+        BigintRecordReduction::claim_count_for(self.pointer.pointer(), split)
     }
 
     /// Direct, mirrored and padding reads for the certificate's internal products.
@@ -277,14 +285,14 @@ impl<V: Clone> BigintRecordReduction<V> {
         self.terminal_outputs(point, &folded)
     }
 
-    /// `weight·Π_u D_u + eq(τ, point)·(c + J)` over the sent digits `D_u` and combined read `J`.
+    /// `weight·Π_u D_u + eq(τ, point)·OneHot_P` over the sent reads.
     pub fn terminal<D: StageDomain<Value = V>>(
         &self,
         values: &[V],
         domain: &mut D,
         point: &[F128],
     ) -> Result<Sum<V>, BinaryJoltVerifierError> {
-        if values.len() != self.read_count() {
+        if values.len() != self.read_count::<D>() {
             return Err(failure("bigint record output count").into());
         }
         let weight = (&self.membership, self.r_bit.as_slice(), self.beta_coverage);
@@ -292,20 +300,15 @@ impl<V: Clone> BigintRecordReduction<V> {
             .bigint_terminal(point, values, weight, domain)
     }
 
-    /// The combined read's opening weights carry each mirrored digit, so those digits cross in
-    /// the clear until the split reads of S4 replace that read.
-    pub(crate) fn verifier_claims<D: ClaimDomain<F128, Value = V>>(
+    pub(crate) fn verifier_claims<D: StageDomain<Value = V>>(
         &self,
         domain: &D,
         point: &[F128],
         values: &[V],
-    ) -> Result<Vec<TensorClaim<V>>, BinaryJoltVerifierError>
-    where
-        V: 'static,
-    {
-        let mirrored = |digit: &V| clear_ref(digit, "Xbigint mirror weights").copied();
-        self.certificate
-            .bigint_claims_with(domain, point, values, mirrored, true)
+    ) -> Result<Vec<TensorClaim<V>>, BinaryJoltVerifierError> {
+        Ok(self
+            .certificate
+            .bigint_claims_with(domain, point, values, true)?)
     }
 }
 

@@ -2,7 +2,9 @@
 use super::census;
 #[cfg(all(feature = "observe-openings", not(target_os = "zkvm")))]
 use super::entry::{record_geometry, record_opening};
-use super::{memory::Memory, reduce, CycleSession, RouterSession, SheetFold, VerifiedChunk};
+use super::{
+    memory::Memory, reduce, CycleSession, Replayed, RouterSession, SheetFold, VerifiedChunk,
+};
 use crate::advice::AdviceError;
 use crate::bitz::auxiliary::{self, AuxError, AuxPending};
 use crate::bitz::front::FrontError;
@@ -14,7 +16,7 @@ use crate::domain::StageDomain;
 use crate::error::{BinaryJoltVerifierError, ProofDecodeError};
 #[cfg(all(target_os = "zkvm", feature = "node-row-profile"))]
 use crate::node_row_profile::{RowPhase, Span};
-use crate::proof::stream::{ProofChannel, Stream};
+use crate::proof::stream::ProofChannel;
 #[cfg(all(feature = "test-utils", not(target_os = "zkvm")))]
 use crate::proof::stream::{ProofReads, ReadSection};
 use crate::stages::{
@@ -43,8 +45,14 @@ pub(super) struct Stages<'wire, T, St, V> {
 }
 
 impl<'wire, T, St, V> Stages<'wire, T, St, V> {
-    pub(super) fn into_parts(self) -> (T, Stream<'wire>) {
-        (self.channel.transcript, self.channel.stream)
+    pub(super) fn into_parts(self) -> Replayed<'wire, T, St> {
+        Replayed {
+            transcript: self.channel.transcript,
+            stream: self.channel.stream,
+            trace: self.state,
+            row_point: self.trace.row_point,
+            column_point: self.trace.column_point,
+        }
     }
 }
 
@@ -141,6 +149,7 @@ pub(super) fn finish_stages<
             columns: folded.columns.into_owned(),
         }
     };
+    domain.oblige_trace(&trace.columns, &trace.column_point);
     memory_bytecode::lookup::verify_stream(checked, memory.endpoint.take(), &mut channel, domain)?;
     // No joint opening binds the advice host's exit yet.
     memory_prefix::verify_stream(memory.prefix.take(), &mut channel, domain)?;

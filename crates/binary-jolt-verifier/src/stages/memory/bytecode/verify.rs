@@ -748,7 +748,7 @@ impl<D: StageDomain> Sender<D> for IntegerReduction<D::Value> {
 
 impl<D: StageDomain> Sender<D> for BigintRecordReduction<D::Value> {
     fn width(&self) -> usize {
-        self.read_count()
+        self.read_count::<D>()
     }
     fn degrees(&self) -> Vec<&[usize]> {
         vec![BigintRecordReduction::degrees(self)]

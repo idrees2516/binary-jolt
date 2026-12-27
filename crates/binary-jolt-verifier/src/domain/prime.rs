@@ -21,6 +21,12 @@ pub trait PrimeDomain<'q>: ClaimDomain<Residue<'q>> {
     /// Names the sent vector that the next private reads decode.
     fn receive(&mut self, _send: PiopSend) {}
 
+    /// The free cells `P_a` and `P_b` of a padded domain, whose PIOP checks
+    /// its outer terminal by the prime-field residual after `u`.
+    fn free_cells(&self) -> Option<[Self::Value; 2]> {
+        None
+    }
+
     fn sub(&self, x: &Self::Value, y: &Self::Value) -> Self::Value {
         self.add(x, &self.scale(y, -Residue::from_u64(1)))
     }

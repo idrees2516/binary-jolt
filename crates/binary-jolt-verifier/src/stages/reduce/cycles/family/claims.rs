@@ -5,7 +5,7 @@
 use super::{terminal::TerminalPlan, TensorClaim};
 use crate::bitz::bridge::bigint_record::BigintRecordReduction;
 use crate::bitz::bridge::certificate::PointerCertificate;
-use crate::error::BinaryJoltVerifierError;
+use crate::{domain::StageDomain, error::BinaryJoltVerifierError};
 use crate::stages::link::binary;
 use crate::stages::link::keccak::{RoutedClaims, Routing};
 use crate::stages::reduce::ports::{DeferredPortFamily, PortFamilies};
@@ -216,6 +216,9 @@ pub(crate) struct FamilyTerminalPlan {
     dimensions: (usize, usize),
     prefix: BTreeMap<u16, PlannedClaims>,
     suffix: BTreeMap<u16, PlannedClaims>,
+    /// The Xbigint suffix with S4's split reads, which a domain without public digits sends,
+    /// followed by the port claims as in `suffix`.
+    split: Option<PlannedClaims>,
 }
 
 struct PlannedClaims {
@@ -249,15 +252,18 @@ impl FamilyTerminalPlan {
                 }),
             );
         }
-        let mut tail = ports.terminal_counts()?;
+        let (mut tail, mut split) = (ports.terminal_counts()?, None);
         if let Some(placement) = families.bigint_placement() {
+            let mut reads = tail.get(&FamilyKind::Bigint.code()).copied().unwrap_or_default();
             for class in placement.classes() {
-                let count = BigintRecordReduction::planned_claim_count(class);
-                if count == 0 {
-                    return Err(failure("missing bigint pointer placement"));
-                }
-                *tail.entry(FamilyKind::Bigint.code()).or_default() += count;
+                let pointer = (class.pointer())
+                    .ok_or_else(|| failure("missing bigint pointer placement"))?
+                    .pointer();
+                *tail.entry(FamilyKind::Bigint.code()).or_default() +=
+                    BigintRecordReduction::claim_count_for(pointer, false);
+                reads += BigintRecordReduction::claim_count_for(pointer, true);
             }
+            split = Some(PlannedClaims::new(reads));
         }
         for keccak in families.keccak_ports() {
             *tail.entry(FamilyKind::Keccak.code()).or_default() +=
@@ -271,6 +277,7 @@ impl FamilyTerminalPlan {
             dimensions,
             prefix,
             suffix,
+            split,
         })
     }
 
@@ -278,14 +285,14 @@ impl FamilyTerminalPlan {
         clippy::type_complexity,
         reason = "internal tuple unpacks claims, terminal plan, deferred ports, and draw schedule"
     )]
-    pub(super) fn bind<V>(
+    pub(super) fn bind<D: StageDomain>(
         &self,
-        mut claims: FamilyClaims<V>,
+        mut claims: FamilyClaims<D::Value>,
     ) -> Result<
         (
-            Vec<TensorClaim<V>>,
+            Vec<TensorClaim<D::Value>>,
             TerminalPlan,
-            Vec<DeferredPortFamily<V>>,
+            Vec<DeferredPortFamily<D::Value>>,
             Vec<(usize, usize)>,
         ),
         BinaryJoltVerifierError,
@@ -312,7 +319,12 @@ impl FamilyTerminalPlan {
             let tensor_end = first + tensor_len;
             let logical_end = tensor_end + deferred_count;
             let prefix = self.prefix.get(&kind);
-            let suffix = self.suffix.get(&kind);
+            let suffix = match &self.split {
+                Some(split) if kind == FamilyKind::Bigint.code() && D::PUBLIC_DIGIT.is_none() => {
+                    Some(split)
+                }
+                _ => self.suffix.get(&kind),
+            };
             let after_prefix = prefix.map_or(first, |plan| first + plan.count);
             let Some(before_suffix) = logical_end
                 .checked_sub(suffix.map_or(0, |plan| plan.count))
@@ -416,7 +428,7 @@ fn bigint_terminal_suffix_excludes_variable_claims() {
     use crate::transcript::recorded_fixture;
     use binary_jolt_arith::family::segments::Rect;
     use jolt_field::F128;
-    use jolt_transcript::{FieldTranscript, Transcript};
+    use jolt_transcript::{ClearDomain, FieldTranscript, Transcript};
 
     let digits = 8;
     let mut plan = FamilyTerminalPlan {
@@ -454,8 +466,13 @@ fn bigint_terminal_suffix_excludes_variable_claims() {
         }
         let mut groups = FamilyClaims::default();
         groups.extend_bigint(claims).unwrap();
-        let member =
-            FamilyMember::draw_admitted(groups, Some(&plan), (4, 0, 0), &mut transcript).unwrap();
+        let member = FamilyMember::draw_admitted::<ClearDomain, _>(
+            groups,
+            Some(&plan),
+            (4, 0, 0),
+            &mut transcript,
+        )
+        .unwrap();
         assert_eq!(member.gammas().len(), extra + digits + 1);
         for &gamma in member.gammas() {
             assert_eq!(gamma, expected.challenge().unwrap());

@@ -1,18 +1,15 @@
 //! With the `cuda` feature: finds the CUDA toolkit, requires release 13.3 or newer,
-//! compiles a `clmad` probe and CUDA sources for `sm_120` (plus `compute_120` PTX) by default,
-//! or the targets named in `BINARY_JOLT_CUDA_ARCHS`, into a static library,
-//! and links it and the static CUDA runtime.
+//! compiles a `clmad` probe and CUDA sources for `sm_120` (plus `compute_120` PTX)
+//! into a static library, and links it and the static CUDA runtime.
 //! Default builds generate round and record headers without a CUDA toolkit.
 //! `test-utils` also compiles host C++ implementations of the numerical kernels.
 
 #[path = "../binary-jolt-integer/src/field/recipe.rs"]
 mod affine_recipe;
-#[path = "build/archs.rs"]
-mod archs;
 #[path = "build/nvcc_cache.rs"]
 mod nvcc_cache;
-#[path = "src/device/replay/codegen.rs"]
-mod replay_codegen;
+#[path = "build/record_codegen.rs"]
+mod record_codegen;
 #[path = "build/round_codegen.rs"]
 mod round_codegen;
 #[path = "../binary-jolt-kernels/src/round/recipe.rs"]
@@ -23,19 +20,18 @@ mod sources;
 use std::collections::BTreeSet;
 use std::env;
 use std::env::consts::{ARCH, OS};
-use std::env::VarError;
 use std::error::Error;
 use std::ffi::OsString;
 use std::fmt::{Display, Write};
 use std::fs;
 use std::io::{Error as IoError, ErrorKind};
+use std::iter;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
-use archs::DEFAULT_TARGETS;
 use nvcc_cache::{DryRun, KeyInputs, ObjectCache, SharedInputs, Snapshot, Stamp, ToolIdentity};
 use sources::{DEVICE_SOURCES, HOST_KERNEL_FILES, SOURCES};
 
@@ -56,8 +52,9 @@ const CACHE_OVERRIDES: [&str; 9] = [
     "NVLINK_FLAGS",
 ];
 
-/// Default nvcc targets when `BINARY_JOLT_CUDA_ARCHS` is unset or empty.
-const TARGETS: [&str; 1] = DEFAULT_TARGETS;
+/// Target architecture for device compilation and the `clmad` probe.
+const CUDA_ARCH: &str = "sm_120";
+const TARGETS: [&str; 1] = ["-gencode=arch=compute_120,code=[sm_120,compute_120]"];
 
 const PROBE: &str = r#"#include <cstdint>
 extern "C" __global__ void clmad_probe(uint64_t* out, uint64_t a, uint64_t b) {
@@ -625,10 +622,8 @@ fn port_limits(out: &Path) -> Result<(), Box<dyn Error>> {
 
 fn main() -> Result<(), Box<dyn Error>> {
     println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-changed=build/archs.rs");
     println!("cargo:rerun-if-changed=build/nvcc_cache.rs");
-    println!("cargo:rerun-if-changed=src/device/replay/codegen.rs");
-    println!("cargo:rerun-if-changed=src/device/replay/record_codegen.rs");
+    println!("cargo:rerun-if-changed=build/record_codegen.rs");
     println!("cargo:rerun-if-changed=build/round_codegen.rs");
     println!("cargo:rerun-if-changed=build/sources.rs");
     println!(
@@ -643,7 +638,6 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("cargo:rerun-if-changed=../binary-jolt-verifier/src/bitz/sparse.rs");
     println!("cargo:rerun-if-changed=../binary-jolt-verifier/src/bitz/sparse/decoder.rs");
     println!("cargo:rerun-if-changed=cuda");
-    println!("cargo:rerun-if-env-changed=BINARY_JOLT_CUDA_ARCHS");
     println!("cargo:rerun-if-env-changed=CUDA_HOME");
     println!("cargo:rerun-if-env-changed=CUDA_PATH");
     let out = PathBuf::from(env::var("OUT_DIR")?);
@@ -667,17 +661,13 @@ fn main() -> Result<(), Box<dyn Error>> {
     fs::write(out.join("prime_meter.rs"), reservation)?;
     port_limits(&out)?;
     round_codegen::generate(&out)?;
-    replay_codegen::generate(&out)?;
+    record_codegen::generate(&out)?;
     if env::var_os("CARGO_FEATURE_TEST_UTILS").is_some() {
         println!("cargo:rustc-link-search=native={}", out.display());
         let mut bitz_objects = Vec::new();
         for &(source, path) in HOST_KERNEL_FILES {
             let object = out.join(format!("{source}_host.o"));
-            let mut compiler = Command::new("c++");
-            if source == "device_trace_expand" {
-                let _ = compiler.args(["-x", "c++", "-DDEVICE_TRACE_HOST_ONLY"]);
-            }
-            let result = compiler
+            let result = Command::new("c++")
                 .args(["-c", "-O2", "-std=c++17"])
                 .arg("-I")
                 .arg(&out)
@@ -709,14 +699,6 @@ fn main() -> Result<(), Box<dyn Error>> {
             "the `cuda` feature supports Linux targets only, not {os}"
         )));
     }
-    let archs_env = match env::var("BINARY_JOLT_CUDA_ARCHS") {
-        Ok(value) => Some(value),
-        Err(VarError::NotPresent) => None,
-        Err(VarError::NotUnicode(_)) => {
-            return Err(fail("BINARY_JOLT_CUDA_ARCHS must be valid UTF-8".into()));
-        }
-    };
-    let archs = archs::select(archs_env.as_deref()).map_err(fail)?;
     let root = PathBuf::from(
         env::var_os("CUDA_HOME")
             .or_else(|| env::var_os("CUDA_PATH"))
@@ -771,9 +753,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         println!("cargo:rerun-if-env-changed=PATH");
         println!("cargo:rerun-if-env-changed=NVCC_CCBIN");
         let original_probe = Compilation::probe(
-            archs.dry_run_arch,
+            CUDA_ARCH,
             probe.clone(),
-            out.join(format!("clmad_probe_{}.cubin", archs.dry_run_arch)),
+            out.join(format!("clmad_probe_{CUDA_ARCH}.cubin")),
             &CompilationPaths::Original,
         )?;
         let discovered = original_probe
@@ -801,23 +783,14 @@ fn main() -> Result<(), Box<dyn Error>> {
     } else {
         CompilationPaths::Original
     };
-    let mut probes = archs
-        .probe_arches
-        .iter()
-        .copied()
-        .map(|arch| {
-            Compilation::probe(
-                arch,
-                probe.clone(),
-                out.join(format!("clmad_probe_{arch}.cubin")),
-                &paths,
-            )
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut probe_plan = Compilation::probe(
+        CUDA_ARCH,
+        probe,
+        out.join(format!("clmad_probe_{CUDA_ARCH}.cubin")),
+        &paths,
+    )?;
     if let Some(compiler) = &host_compiler {
-        for plan in &mut probes {
-            plan.pin_host_compiler(&compiler.executable);
-        }
+        probe_plan.pin_host_compiler(&compiler.executable);
     }
     let lib = root.join("lib64");
     let mut objects = Vec::new();
@@ -829,18 +802,17 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     let num_jobs = env::var("NUM_JOBS").ok();
     let fallback = thread::available_parallelism().map_or(1, usize::from);
-    let targets = archs.targets(&TARGETS);
     let mut compilations = compilations
         .into_iter()
-        .map(|(key, source, object)| Compilation::object(key, source, object, targets, &paths))
+        .map(|(key, source, object)| Compilation::object(key, source, object, &TARGETS, &paths))
         .collect::<Result<Vec<_>, _>>()?;
     if let Some(compiler) = &host_compiler {
         for plan in &mut compilations {
             plan.pin_host_compiler(&compiler.executable);
         }
     }
-    // One cache entry per translation unit: the probe cubins first, then each object.
-    let plans: Vec<_> = probes.iter().chain(&compilations).collect();
+    // One cache entry per translation unit: the probe cubin first, then each object.
+    let plans: Vec<_> = iter::once(&probe_plan).chain(&compilations).collect();
     let toolchain = match (&cache_root, host_compiler) {
         (Some(_), Some(host_compiler)) => {
             match Toolchain::identify(&plans, &nvcc, host_compiler, num_jobs.as_deref(), fallback) {
@@ -895,19 +867,18 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     let mut withheld = Vec::new();
     // A restored cubin is the verdict of an identical earlier probe.
-    for (((&arch, plan), entry), &hit) in archs
-        .probe_arches
-        .iter()
-        .zip(&probes)
-        .zip(&caches)
-        .zip(&restored)
-    {
+    if let (Some(entry), Some(&hit)) = (caches.first(), restored.first()) {
         if !hit
-            && compile_miss(plan, &nvcc, &out, entry.as_ref(), shared.as_ref(), || {
-                plan.check_probe(&nvcc, full, arch)
-            })?
+            && compile_miss(
+                &probe_plan,
+                &nvcc,
+                &out,
+                entry.as_ref(),
+                shared.as_ref(),
+                || probe_plan.check_probe(&nvcc, full, CUDA_ARCH),
+            )?
         {
-            withheld.push(plan);
+            withheld.push(&probe_plan);
         }
     }
     require_runtime(&lib)?;
@@ -916,7 +887,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         lib.join("libcudart_static.a").display()
     );
     let mut misses = Vec::new();
-    for ((plan, entry), &hit) in plans.iter().zip(&caches).zip(&restored).skip(probes.len()) {
+    for ((plan, entry), &hit) in plans.iter().zip(&caches).zip(&restored).skip(1) {
         if !hit {
             misses.push((*plan, entry.as_ref()));
         }

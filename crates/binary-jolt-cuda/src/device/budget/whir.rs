@@ -7,7 +7,7 @@ use binary_jolt_verifier::statement::FamilyDescriptor;
 use binary_jolt_verifier::whir::merkle::Digest;
 use jolt_field::F128;
 
-use super::{Refusal, Shape, EXPAND};
+use super::{Refusal, Shape, StreamArtifacts, EXPAND};
 use crate::device::whir::{self, AuxiliaryWhir, OpeningPlan};
 
 /// The device and pinned host extents of one checked WHIR commit.
@@ -53,6 +53,14 @@ impl WhirExtents {
         commit: &CheckedCommitShape,
         openings: &mut Vec<Arc<OpeningPlan>>,
     ) -> Result<Self, Refusal> {
+        Self::record_with_cache(commit, openings, None)
+    }
+
+    pub(super) fn record_with_cache(
+        commit: &CheckedCommitShape,
+        openings: &mut Vec<Arc<OpeningPlan>>,
+        mut cache: Option<&mut StreamArtifacts>,
+    ) -> Result<Self, Refusal> {
         let bytes = |count: usize, width: usize| {
             count
                 .checked_mul(width)
@@ -64,7 +72,10 @@ impl WhirExtents {
         {
             Arc::clone(opening)
         } else {
-            let opening = Arc::new(OpeningPlan::new(commit).map_err(|_| Refusal::Overflow)?);
+            let opening = match cache.as_deref_mut() {
+                Some(artifacts) => artifacts.opening(commit)?,
+                None => StreamArtifacts::build_opening(commit)?,
+            };
             openings.push(Arc::clone(&opening));
             opening
         };
@@ -72,7 +83,7 @@ impl WhirExtents {
             .static_shape(commit)
             .map_err(|_| Refusal::Overflow)?
             .map(|shape| {
-                let static_extents = Self::record(&shape, openings)?;
+                let static_extents = Self::record_with_cache(&shape, openings, cache)?;
                 Ok::<_, Refusal>(StaticExtents {
                     rows: 32_u64
                         .checked_shl(
@@ -137,11 +148,27 @@ impl Shape {
     /// Reserves shared WHIR regions for sequential trace commits in one stream.
     /// The shape's sheet count must match the largest committed row count.
     pub fn commit_shapes(&mut self, commits: &[CheckedCommitShape]) -> Result<(), Refusal> {
+        self.commit_shapes_with_artifacts(commits, None)
+    }
+
+    pub(crate) fn commit_shapes_with_artifacts(
+        &mut self,
+        commits: &[CheckedCommitShape],
+        mut artifacts: Option<&mut StreamArtifacts>,
+    ) -> Result<(), Refusal> {
         let (first, rest) = commits.split_first().ok_or(Refusal::CommitRows)?;
-        let mut extents = WhirExtents::record(first, &mut self.whir_openings)?;
+        let mut extents = WhirExtents::record_with_cache(
+            first,
+            &mut self.whir_openings,
+            artifacts.as_deref_mut(),
+        )?;
         let mut log_rows = vec![extents.log_rows];
         for commit in rest {
-            let other = WhirExtents::record(commit, &mut self.whir_openings)?;
+            let other = WhirExtents::record_with_cache(
+                commit,
+                &mut self.whir_openings,
+                artifacts.as_deref_mut(),
+            )?;
             if !log_rows.contains(&other.log_rows) {
                 log_rows.push(other.log_rows);
             }

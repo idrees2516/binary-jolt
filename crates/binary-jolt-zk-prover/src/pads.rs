@@ -3,6 +3,8 @@
 //! stage send before the transcript binds it.
 
 use crate::seed::{EventOrdinal, Session, StreamError};
+use binary_jolt_integer::{ProofPrime, Residue};
+use binary_jolt_verifier::bitz::piop::{IntegerPads, PiopError};
 use binary_jolt_zk_common::rows::{Event, RowError};
 use binary_jolt_zk_common::{Action, EventId, Sends, F128};
 use binary_jolt_zk_verifier::rows::{Plan, Steps};
@@ -23,6 +25,10 @@ pub enum PadError {
     Row(#[from] RowError),
     #[error(transparent)]
     Stream(#[from] StreamError),
+    #[error(transparent)]
+    Piop(#[from] PiopError),
+    #[error("the integer pads take one ordinal per padded event")]
+    Events,
 }
 
 /// The pads `[0, G + I)` of `plan`: each send's `binary-send` pads at its
@@ -41,6 +47,29 @@ pub fn pads(plan: &Plan, session: &mut Session<'_>) -> Result<Vec<F128>, PadErro
     }
     let event = session.event(EventOrdinal::new(block as u64))?;
     pads.extend(event.intermediate(layout.auxiliary.len() as u64)?);
+    Ok(pads)
+}
+
+/// The pads `P_i = p_i mod q` of `shape` in send order, each `p_i` uniform
+/// below `2^(b+136)` from the session's integer pad stream at the ordinal of
+/// its event, with its lane as the slot. Fails before any draw unless
+/// `q < 2^b`.
+pub fn integer_pads<'q>(
+    fq: &ProofPrime<'q>,
+    shape: &IntegerPads,
+    session: &mut Session<'_>,
+    ordinals: &[EventOrdinal],
+) -> Result<Vec<Residue<'q>>, PadError> {
+    shape.check_modulus(fq)?;
+    if ordinals.len() != shape.events().count() {
+        return Err(PadError::Events);
+    }
+    let mut pads = Vec::with_capacity(shape.residues());
+    for (&ordinal, (_, lanes)) in ordinals.iter().zip(shape.events()) {
+        let event = session.event(ordinal)?;
+        let bits = event.integer_pads(shape.width(), lanes as u64)?;
+        pads.extend(bits.iter().map(|bits| fq.reduce_le_bytes(bits)));
+    }
     Ok(pads)
 }
 

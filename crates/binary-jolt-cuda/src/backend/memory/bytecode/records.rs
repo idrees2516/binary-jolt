@@ -1,6 +1,5 @@
+use std::mem::size_of;
 use std::ops::Range;
-#[cfg(any(feature = "cuda", feature = "test-utils"))]
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use binary_jolt_arith::{BitsRow, MemoryFamily};
@@ -22,6 +21,7 @@ use binary_jolt_verifier::stages::memory::bytecode::verify::{
     self, Inputs, Sender, Shape as Members,
 };
 use binary_jolt_verifier::stages::memory::bytecode::MemoryBytecodeBatchChallenges;
+use binary_jolt_verifier::stages::memory::read::RamPortPlan;
 use binary_jolt_verifier::stages::reduce::ports::{Held, PortFamilies};
 use binary_jolt_verifier::statement::{CheckedInputs, FamilyDescriptor};
 use binary_jolt_verifier::transcript::BinaryJoltTranscript;
@@ -45,11 +45,12 @@ use crate::device::schedule::ram::batch::Batch;
 use crate::device::schedule::record_check::{RecordLayout, RecordTables};
 use crate::device::schedule::ScheduleError;
 use crate::device::{DeviceTable, ExpandedTrace, Shape, TableId, MEMORY_BYTECODE};
+use crate::keccak_gkr::early::{
+    Endpoint as K2Endpoint, Input as K2Input, Plan as K2EarlyPlan,
+    WORKSPACE_BYTES as K2_WORKSPACE_BYTES,
+};
+use crate::keccak_gkr::records::{Invocation as K2Invocation, Progress as K2Progress};
 use crate::CapabilityMiss;
-
-mod peers;
-#[cfg(any(feature = "cuda", feature = "test-utils"))]
-use peers::K2PeerPlan;
 
 #[derive(Debug)]
 pub(in crate::backend::memory) struct RecordBytecodeLayout {
@@ -60,10 +61,6 @@ pub(in crate::backend::memory) struct RecordBytecodeLayout {
     scratch: Option<(TableId<F128>, usize)>,
     port_interpolation: Option<(TableId<F128>, Vec<F128>)>,
     port_fault: Option<TableId<u32>>,
-    #[cfg(any(feature = "cuda", feature = "test-utils"))]
-    k2: Option<K2PeerPlan>,
-    #[cfg(any(feature = "cuda", feature = "test-utils"))]
-    k2_generation: AtomicU64,
 }
 
 #[derive(Debug)]
@@ -109,7 +106,6 @@ impl RecordBytecodeLayout {
         hosting: &Hosting,
         descriptor: Box<FamilyDescriptor>,
         plans: Vec<(Group, Producer)>,
-        #[cfg(any(feature = "cuda", feature = "test-utils"))] k2: Option<K2PeerPlan>,
     ) -> Result<Self, ScheduleError> {
         let mut widths = Vec::new();
         let mut scratch = 0;
@@ -168,16 +164,7 @@ impl RecordBytecodeLayout {
             scratch,
             port_interpolation,
             port_fault,
-            #[cfg(any(feature = "cuda", feature = "test-utils"))]
-            k2,
-            #[cfg(any(feature = "cuda", feature = "test-utils"))]
-            k2_generation: AtomicU64::new(1),
         })
-    }
-
-    #[cfg(any(feature = "cuda", feature = "test-utils"))]
-    fn k2(&self) -> Option<&K2PeerPlan> {
-        self.k2.as_ref()
     }
 
     pub(in crate::backend) fn has_hosted_ports(&self) -> bool {
@@ -228,8 +215,6 @@ impl RecordBytecodeLayout {
                     (Family::IntegerM, Some(HostedDeviceSpec::RecordCheck(spec))) => {
                         member.input_claim() == spec.reduction.input_claim()
                     }
-                    #[cfg(any(feature = "cuda", feature = "test-utils"))]
-                    (Family::Keccak(_), None) => self.k2().is_some(),
                     (Family::Keccak(partition), Some(HostedDeviceSpec::KeccakLink(spec))) => {
                         spec.partition == Some(partition)
                             && spec.outputs.len() == if sends { group.fields } else { 0 }
@@ -380,36 +365,11 @@ impl RecordBytecodeLayout {
             port_fault: port_fault.as_ref(),
             port_prefix: port_prefix.as_ref(),
         };
-        #[cfg(any(feature = "cuda", feature = "test-utils"))]
-        let primary = if !checked.families().keccak_ports().is_empty()
-            && (session.is_resident_proof() || session.has_resident_k2_source(proof))
-        {
-            let generation = self.k2_generation.fetch_add(1, Ordering::Relaxed);
-            Some(self.k2().ok_or_else(malformed)?.prepare_for_fold(
-                session,
-                proof,
-                upstream,
-                port_replay,
-                generation,
-            )?)
-        } else {
-            None
-        };
         let (native_tables, prepared) = {
             let _span = tracing::info_span!("cuda.memory.bytecode.record_check.upload").entered();
             let mut prepared = Vec::with_capacity(self.groups.len());
             for plan in &self.groups {
                 let group = queued.get(plan.range.clone()).ok_or_else(malformed)?;
-                #[cfg(any(feature = "cuda", feature = "test-utils"))]
-                if let (Some(ready), Family::Keccak(partition)) = (&primary, plan.group.family) {
-                    prepared.push(Prepared::Projection(ready.projection(
-                        checked.families(),
-                        partition,
-                        sources,
-                        group,
-                    )?));
-                    continue;
-                }
                 prepared.push(match &plan.producer {
                     Producer::Integer(layout) => {
                         let Some(HostedDeviceSpec::RecordCheck(spec)) =
@@ -469,10 +429,6 @@ impl RecordBytecodeLayout {
             if words.first().copied() != Some(0) {
                 return Err(malformed());
             }
-        }
-        #[cfg(any(feature = "cuda", feature = "test-utils"))]
-        if let Some(ready) = &primary {
-            ready.check_status()?;
         }
 
         let native = self
@@ -550,154 +506,6 @@ impl RecordBytecodeLayout {
 }
 
 impl Shape {
-    /// After `memory_bytecode`, declares a projection per occupied family in the
-    /// checked statement. `IntegerM` uses its committed pointer certificate.
-    pub fn hosted_bytecode<S: BitsCommitmentScheme>(
-        &mut self,
-        checked: &CheckedInputs<'_, S>,
-        mut plan: impl FnMut(&mut Shape, &Group, u32) -> Result<Box<dyn ProjectionPlan>, ScheduleError>,
-    ) -> Result<(), ScheduleError> {
-        let log_k = checked.log_K_bytecode();
-        if self.log_t() as usize != checked.log_T()
-            || self
-                .memory_layouts()
-                .bytecode
-                .as_ref()
-                .map(BytecodeLayout::log_k)
-                != Some(log_k)
-        {
-            return Err(shape_error());
-        }
-        let groups = hosted_groups(checked)?;
-        if groups.is_empty() {
-            return Ok(());
-        }
-        self.declare_memory(
-            "memory.bytecode:hosted",
-            |slots| &mut slots.record_bytecode,
-            |shape| {
-                let descriptor = checked.families();
-                let hosting = checked.hosting().map_err(|_| shape_error())?;
-                let plans = groups
-                    .into_iter()
-                    .map(|group| {
-                        let producer = if group.family == Family::IntegerM {
-                            Producer::Integer(RecordLayout::declare(
-                                shape,
-                                descriptor.integer_placement().ok_or_else(shape_error)?,
-                                MEMORY_BYTECODE..=MEMORY_BYTECODE,
-                            )?)
-                        } else {
-                            Producer::Projection(plan(shape, &group, MEMORY_BYTECODE)?)
-                        };
-                        Ok((group, producer))
-                    })
-                    .collect::<Result<Vec<_>, ScheduleError>>()?;
-                RecordBytecodeLayout::build(
-                    shape,
-                    log_k,
-                    &hosting,
-                    Box::new(descriptor.clone()),
-                    plans,
-                    #[cfg(any(feature = "cuda", feature = "test-utils"))]
-                    None,
-                )
-            },
-        )
-    }
-
-    /// Declares hosted Bytecode execution for statements whose non-integer hosted
-    /// families are late ports (`Family::Port`), using [`PortProjectionPlan`].
-    /// Compact `memory.read` and `memory.value` covering `checked` must be declared first.
-    pub fn hosted_bytecode_ports<S: BitsCommitmentScheme>(
-        &mut self,
-        checked: &CheckedInputs<'_, S>,
-    ) -> Result<(), ScheduleError> {
-        let log_k = checked.log_K_bytecode();
-        if self.log_t() as usize != checked.log_T()
-            || self
-                .memory_layouts()
-                .bytecode
-                .as_ref()
-                .map(BytecodeLayout::log_k)
-                != Some(log_k)
-        {
-            return Err(shape_error());
-        }
-        let groups = hosted_groups(checked)?;
-        if groups.is_empty() {
-            return Ok(());
-        }
-        if groups
-            .iter()
-            .any(|group| matches!(group.family, Family::Port { .. }))
-            && !self.memory_layouts().covers_compact_port_read(checked)
-        {
-            return Err(CapabilityMiss::HostedPortReadLayout.into());
-        }
-        self.declare_port_groups(checked, &groups)
-    }
-
-    pub(in crate::backend::memory) fn declare_port_groups<S: BitsCommitmentScheme>(
-        &mut self,
-        checked: &CheckedInputs<'_, S>,
-        groups: &[Group],
-    ) -> Result<(), ScheduleError> {
-        let log_k = checked.log_K_bytecode();
-        let ports = checked.port_families();
-        self.declare_memory(
-            "memory.bytecode:hosted",
-            |slots| &mut slots.record_bytecode,
-            |shape| {
-                let descriptor = checked.families();
-                let hosting = checked.hosting().map_err(|_| shape_error())?;
-                let mut plans = Vec::with_capacity(groups.len());
-                let mut saw_port = false;
-                for group in groups {
-                    if group.family == Family::IntegerM {
-                        if saw_port {
-                            return Err(shape_error());
-                        }
-                        let layout = RecordLayout::declare(
-                            shape,
-                            descriptor.integer_placement().ok_or_else(shape_error)?,
-                            MEMORY_BYTECODE..=MEMORY_BYTECODE,
-                        )?;
-                        plans.push((group.clone(), Producer::Integer(layout)));
-                        continue;
-                    }
-                    let Family::Port { id } = group.family else {
-                        return Err(shape_error());
-                    };
-                    saw_port = true;
-                    let (prefix_slot, geometry) = ports
-                        .families()
-                        .iter()
-                        .enumerate()
-                        .find(|(_, g)| g.id == id)
-                        .ok_or_else(shape_error)?;
-                    let projection = Arc::new(PortProjectionPlan::declare(
-                        shape,
-                        geometry,
-                        group,
-                        MEMORY_BYTECODE,
-                        prefix_slot,
-                    )?);
-                    plans.push((group.clone(), Producer::Port(projection)));
-                }
-                RecordBytecodeLayout::build(
-                    shape,
-                    log_k,
-                    &hosting,
-                    Box::new(descriptor.clone()),
-                    plans,
-                    #[cfg(any(feature = "cuda", feature = "test-utils"))]
-                    None,
-                )
-            },
-        )
-    }
-
     /// Declares hosted Bytecode projections across all five family classes
     /// (`Keccak`, `IntegerM`, `Binary`, `BigintRecord`, `Port`). Uses resident
     /// `BigintRecordProjectionPlan` for Xbigint record checks and unified
@@ -810,24 +618,19 @@ impl Shape {
                         }
                     }
                 }
-                #[cfg(any(feature = "cuda", feature = "test-utils"))]
-                let k2 = {
-                    let batch_rounds = groups
-                        .iter()
-                        .flat_map(|g| g.degrees.iter().map(Vec::len))
-                        .max()
-                        .unwrap_or(0)
-                        .max(log_k);
-                    K2PeerPlan::declare(shape, descriptor, ports, &groups, batch_rounds)?
-                };
+                let batch_rounds = groups
+                    .iter()
+                    .flat_map(|g| g.degrees.iter().map(Vec::len))
+                    .max()
+                    .unwrap_or(0)
+                    .max(log_k);
+                declare_keccak_link_tables(shape, descriptor, ports, &groups, batch_rounds)?;
                 RecordBytecodeLayout::build(
                     shape,
                     log_k,
                     hosting,
                     Box::new(descriptor.clone()),
                     plans,
-                    #[cfg(any(feature = "cuda", feature = "test-utils"))]
-                    k2,
                 )
             },
         )?;
@@ -842,14 +645,76 @@ impl Shape {
             },
         )
     }
+}
 
-    /// Declares hosted Bytecode projections across all occupied families in `checked`.
-    pub fn hosted_bytecode_mixed<S: BitsCommitmentScheme>(
-        &mut self,
-        checked: &CheckedInputs<'_, S>,
-    ) -> Result<(), ScheduleError> {
-        let hosting = checked.hosting().map_err(|_| shape_error())?;
-        self.hosted_bytecode_for_descriptor(checked.families(), &hosting, checked.port_families())
-            .map(|_| ())
+fn declare_keccak_link_tables(
+    shape: &mut Shape,
+    descriptor: &FamilyDescriptor,
+    ports: &PortFamilies,
+    groups: &[Group],
+    batch_rounds: usize,
+) -> Result<(), ScheduleError> {
+    let k2_partitions: Vec<_> = groups
+        .iter()
+        .filter_map(|group| match group.family {
+            Family::Keccak(partition) => Some(partition),
+            _ => None,
+        })
+        .collect();
+    if k2_partitions.is_empty() {
+        return Ok(());
     }
+    let mut total_header_rows = 0usize;
+    for partition in k2_partitions {
+        let placed = descriptor
+            .keccak_ports()
+            .iter()
+            .find(|p| p.shape.partition() == partition)
+            .ok_or_else(shape_error)?;
+        let id = RamPortPlan::keccak_family(partition);
+        let geometry = ports
+            .families()
+            .iter()
+            .find(|g| g.id == id)
+            .ok_or_else(shape_error)?;
+        let link_geo = placed
+            .shape
+            .link_geometry(geometry)
+            .map_err(|_| shape_error())?;
+        let record_bits = placed.shape.record_bits();
+        let capacity = usize::try_from(placed.shape.capacity()).map_err(|_| shape_error())?;
+        let offset = u32::try_from(
+            batch_rounds
+                .checked_sub(record_bits)
+                .ok_or_else(shape_error)?,
+        )
+        .map_err(|_| shape_error())?;
+        let plan = K2EarlyPlan::new(&placed.shape, &link_geo, capacity, offset)
+            .map_err(|_| shape_error())?;
+        let bank_bytes = plan.bank_bytes().map_err(|_| shape_error())?;
+        let bank_fields = bank_bytes.map(|b| b.div_ceil(size_of::<F128>()).max(1));
+        let input_fields = size_of::<K2Input>().div_ceil(size_of::<F128>());
+        let result_fields = size_of::<K2Endpoint>().div_ceil(size_of::<F128>());
+        let workspace_fields = K2_WORKSPACE_BYTES.div_ceil(size_of::<F128>());
+        let live = MEMORY_BYTECODE..=MEMORY_BYTECODE;
+        let _ = shape.table::<F128>(input_fields, live.clone())?;
+        let _ = shape.table::<F128>(result_fields, live.clone())?;
+        let _ = shape.table::<F128>(bank_fields[0], live.clone())?;
+        let _ = shape.table::<F128>(bank_fields[1], live.clone())?;
+        let _ = shape.table::<F128>(workspace_fields, live)?;
+        total_header_rows = total_header_rows.saturating_add(capacity);
+    }
+    let live = MEMORY_BYTECODE..=MEMORY_BYTECODE;
+    let cycle_fields = descriptor.log_T().max(1);
+    let _ = shape.table::<F128>(total_header_rows.max(1), live.clone())?;
+    let _ = shape.table::<F128>(1, live.clone())?;
+    let _ = shape.table::<F128>(3, live.clone())?;
+    let _ = shape.table::<F128>(6, live.clone())?;
+    let _ = shape.table::<F128>(cycle_fields, live.clone())?;
+    let _ = shape.table::<F128>(
+        size_of::<K2Progress>().div_ceil(size_of::<F128>()),
+        live.clone(),
+    )?;
+    let _ = shape.table::<F128>(size_of::<K2Invocation>().div_ceil(size_of::<F128>()), live)?;
+    Ok(())
 }

@@ -103,7 +103,7 @@ BJK_LOCAL F128 equality(const Part& p, unsigned k, unsigned row) {
                   w[1][row >> (low-k)]);
 }
 
-BJK_LOCAL void setup(const Part& p, unsigned i, unsigned stride, bool keep_draws = false) {
+BJK_LOCAL void setup(const Part& p, unsigned i, unsigned stride) {
   auto& s = scratch(p);
   for (unsigned j=i; j<64; j+=stride) s.lift[j] = eq_entry(p.input->bit,0,6,j);
   const unsigned low = p.plan.records / 2;
@@ -115,20 +115,9 @@ BJK_LOCAL void setup(const Part& p, unsigned i, unsigned stride, bool keep_draws
   }
 #ifdef __CUDACC__
   auto* out = reinterpret_cast<F128*>(p.result);
-  for (unsigned j=i; j<sizeof(Endpoint)/sizeof(F128); j+=stride) {
-    if (!keep_draws || j == 0 || j >= 16) out[j] = zero();
-  }
+  for (unsigned j=i; j<sizeof(Endpoint)/sizeof(F128); j+=stride) out[j] = zero();
 #else
-  if (!i) {
-    F128 saved[15];
-    if (keep_draws) {
-      for (unsigned k=0; k<15; ++k) saved[k] = p.result->draws[k];
-    }
-    *p.result = Endpoint{};
-    if (keep_draws) {
-      for (unsigned k=0; k<15; ++k) p.result->draws[k] = saved[k];
-    }
-  }
+  if (!i) *p.result = Endpoint{};
 #endif
 }
 
@@ -255,18 +244,6 @@ BJK_LOCAL void bind_row(const Part& p, unsigned k, unsigned i, Row& r) {
 // Raw nodes are polynomial-basis integers, not powers or repeated additions.
 BJK_LOCAL F128 small(F128 a, unsigned x) {
   return f128_mul(a, F128{x, 0});
-}
-
-// Newton interpolation at the polynomial-basis nodes 0 through d.
-BJK_LOCAL void coefficients(const Batch& b, const Part& p, unsigned m, F128* c) {
-  const unsigned d = p.plan.degrees[m];
-  for (unsigned j=0; j<=d; ++j) c[j] = scratch(p).samples[m][j];
-  for (unsigned k=1; k<=d; ++k)
-    for (unsigned j=d; j>=k; --j)
-      c[j] = f128_mul(f128_add(c[j],c[j-1]),b.inverse[j^(j-k)]);
-  for (unsigned k=d; k>1; --k)
-    for (unsigned j=k-1; j<d; ++j)
-      c[j] = f128_add(c[j],small(c[j+1],k-1));
 }
 
 BJK_LOCAL void evaluate(const Part& p, const Row& v, F128 e, unsigned node, F128* sum) {

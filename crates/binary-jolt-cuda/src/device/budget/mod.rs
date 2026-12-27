@@ -4,7 +4,6 @@ mod admission;
 mod bitz;
 mod continuation;
 mod memory;
-pub(crate) mod mixed;
 mod outer;
 mod reduce;
 #[cfg(test)]
@@ -26,34 +25,12 @@ use jolt_field::F128;
 use thiserror::Error;
 
 pub(crate) use self::admission::fits_regenerating;
-pub use self::admission::{
-    check_rule49_fit, fits, fits_rule49, Rule49Bounds, Rule49Fit, ARENA_RESERVE_BYTES,
-    DEVICE_BYTES, FORECAST_PROXY_BYTES,
-};
-pub(crate) use self::continuation::admit_mixed_stream_cut;
+pub use self::admission::{fits, ARENA_RESERVE_BYTES, DEVICE_BYTES};
 use self::continuation::ContinuationLayouts;
 pub use self::continuation::{
-    advice_identity_bytes, advice_slot_bytes, role_external_ingress_bound,
-    scheduled_identity_bytes, snapshot_identity_bytes, snapshot_slot_bytes, ContinuationPlanError,
-    StreamFitReceipt, ADVICE_SLOT_BYTES, MAX_CHECKPOINTS_PER_CUT, MAX_SOURCE_COPY_NODES,
-    RAM25_SNAPSHOT_SLOT_BYTES, SOURCE_EXTENSION_BYTES, WARM_CONTROL_CAP_BYTES, WORKER_AUTH_BYTES,
-    X_WARM_CONTROL_SHARE_BYTES,
+    ContinuationPlanError, MAX_CHECKPOINTS_PER_CUT, RAM25_SNAPSHOT_SLOT_BYTES, WORKER_AUTH_BYTES,
 };
-pub use self::mixed::declaration::Cut as MixedCut;
-#[cfg(all(test, feature = "test-utils", not(feature = "cuda")))]
-pub(crate) use self::mixed::declaration::MixedPlan;
-#[cfg(any(test, feature = "test-utils"))]
-pub(crate) use self::mixed::graph::joint::{
-    gf_read_slots, gf_value_slots, GF_READ_HISTORICAL_SLOTS, GF_VALUE_HISTORICAL_SLOTS,
-};
-pub(crate) use self::mixed::graph::{
-    joint::Joint, Budget as GraphBudget, CaptureKey, Manifest, Submission,
-};
-#[cfg(all(test, feature = "test-utils", not(feature = "cuda")))]
-pub(crate) use self::mixed::graph::{
-    joint::Keccak as GraphKeccak, Id as GraphId, Kind as GraphKind, Launch as GraphLaunch,
-    Node as GraphNode,
-};
+pub(crate) use self::release::StreamArtifacts;
 use self::release::StrictReleaseBinding;
 pub use self::release::{Rv64iPlanError, StrictReleaseCapacities};
 pub use self::trace::ExpandRefusal;
@@ -62,7 +39,7 @@ use crate::backend::bitz::BitzLayouts;
 use crate::backend::{JointBatch, MemoryLayouts, OuterLayout, ReduceLayouts, RouterLayouts};
 use crate::device::advice::AdviceLayout;
 use crate::device::expand::ExpandLayout;
-use crate::device::plan::{PlanBuilder, PlanError, StaticInput, TableId};
+use crate::device::plan::{ArenaPlan, PlanBuilder, PlanError, StaticInput, TableId};
 use crate::device::table::DeviceCopy;
 use crate::device::whir::snapshot::ContinuationSlots;
 use crate::device::whir::{AuxiliaryWhir, OpeningPlan};
@@ -169,6 +146,10 @@ impl Shape {
         self.log_t
     }
 
+    pub(crate) fn matches_plan(&self, plan: &ArenaPlan) -> bool {
+        self.tables.matches_plan(plan)
+    }
+
     /// Runs `declare` on the shape and, when it fails, withdraws every table it
     /// declared, so the shape plans as if it never ran.
     pub(crate) fn declare_or_withdraw<R, E>(
@@ -230,6 +211,4 @@ pub enum Refusal {
     ContinuationSnapshotShape,
     #[error("the shape peaks at {peak} bytes; the device has {capacity}")]
     Exceeds { peak: u64, capacity: u64 },
-    #[error("measured VRAM reached the hard limit at {measured} bytes (limit {limit})")]
-    MeasuredPeak { measured: u64, limit: u64 },
 }

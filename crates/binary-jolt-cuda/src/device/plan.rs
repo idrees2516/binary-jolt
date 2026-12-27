@@ -159,7 +159,7 @@ pub(super) enum WhirReadbackOracle {
 /// The layout that [fits](crate::fits) admits and the device allocates. Two
 /// plans are equal when they come from the same [`Shape`](crate::Shape) with
 /// the same declarations, so equal plans accept the same [`TableId`]s.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ArenaPlan {
     pub(crate) id: u64,
     pub(crate) tables: Vec<Placement>,
@@ -230,6 +230,11 @@ impl PlanBuilder {
     /// The tables declared so far.
     pub(crate) fn len(&self) -> usize {
         self.requests.len()
+    }
+
+    pub(crate) fn matches_plan(&self, plan: &ArenaPlan) -> bool {
+        plan.id == self.plan
+            && plan.tables.len() == self.requests.len() + usize::from(plan.committed_rows.is_some())
     }
 
     /// Withdraws every table declared after the first `len`.
@@ -315,12 +320,28 @@ impl PlanBuilder {
                         )
                     }))
         };
+        let static_pin = |i: usize, preserve: bool| {
+            let request = &requests[i];
+            if preserve || request.first != 0 || request.last != u32::MAX {
+                return 3_u8;
+            }
+            match i
+                .checked_sub(self.requests.len())
+                .map(|index| reservations[index].name)
+            {
+                Some(STATIC_CODEWORD) => 0,
+                Some(STATIC_ROWS) => 1,
+                Some(STATIC_TREE) => 2,
+                _ => 3,
+            }
+        };
         let pack = |preserve: bool| {
             let mut order: Vec<usize> = (0..requests.len()).collect();
             let group = |i: usize| {
                 let request = &requests[i];
                 (
                     request.variant,
+                    static_pin(i, preserve),
                     preserve && late(i),
                     request.input == Some(StaticInput::ReduceFamily),
                 )

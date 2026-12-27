@@ -56,7 +56,7 @@ use sink::test_closing;
 
 #[cfg(feature = "test-utils")]
 pub use crate::rounds::{affine_level, AffineFolds, AffineResponse};
-pub use private::{open_private, FreshLevel};
+pub use private::{open_private, packed_rows, FreshLevel};
 
 /// Builds the common host and retained-oracle opening schedule.
 pub fn open_schedule(schedule: &Schedule) -> Result<TranscriptSchedule, WhirError> {

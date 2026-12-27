@@ -499,7 +499,7 @@ impl<'a> Builder<'a> {
         Ok(descriptor(UNIT_WEIGHTS, narrow(len)?, u64::from(at)))
     }
 
-    fn weight_endpoint(
+    pub(super) fn weight_endpoint(
         &mut self,
         opening: CycleWeightOpening,
         columns: usize,

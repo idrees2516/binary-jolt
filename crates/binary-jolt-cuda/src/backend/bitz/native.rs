@@ -43,9 +43,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use jolt_field::F128;
 
 use crate::bitz::aux_reduce::FoldedReduction;
+use crate::bitz::pack::m_records::{MScatterPlan, M_STATUS_WORDS};
+use crate::bitz::pack::x_ingress::{XIngressPlan, X_EVENT_WORDS, X_PORT_SIDE_WORDS};
 use crate::bitz::tree::folded::{PlacedBanks, PlacedForestLayout};
-use crate::device::replay::m_records::{MScatterPlan, M_STATUS_WORDS};
-use crate::device::replay::x_ingress::{XIngressPlan, X_EVENT_WORDS, X_PORT_SIDE_WORDS};
 use crate::device::whir::{AuxiliaryRows, AuxiliaryWhir, GRIND_FIELDS};
 use crate::device::{ProofContext, Shape, TableId, BITZ_FRONT, OUTER};
 

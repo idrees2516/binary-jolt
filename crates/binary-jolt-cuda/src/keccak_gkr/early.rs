@@ -1,15 +1,10 @@
 //! Early Keccak members hosted by the common bytecode batch.
 //! A capture fixes the capacity. Each proof binds its live count in the receipt.
 
-use std::ffi::c_void;
 use std::mem::offset_of;
-use std::ptr;
 
 use super::records::{Invocation, Progress};
-use crate::device::schedule::bytecode::projection::{Operation, Step};
-use crate::device::{DeviceTable, ProofContext};
 use binary_jolt_prover::stages::link::keccak::framework::ShardPlan;
-use binary_jolt_transcript::schedule::Failure;
 use binary_jolt_verifier::stages::link::keccak_port::link::{
     LinkColumn, LinkGeometry, LinkOutput, LINK_MEMBER_COUNT,
 };
@@ -49,52 +44,6 @@ pub struct Input {
     pub link: Element,
     pub live: u32,
     pub reserved: u32,
-}
-
-impl Input {
-    /// Encodes this input record into 16-byte `F128` fields for device upload.
-    pub(crate) fn to_fields(self) -> Vec<F128> {
-        let mut out = Vec::with_capacity(size_of::<Self>().div_ceil(16));
-        let push = |out: &mut Vec<F128>, e: Element| {
-            out.push(F128::from_raw(u128::from(e[0]) | (u128::from(e[1]) << 64)));
-        };
-        for e in self.cycle {
-            push(&mut out, e);
-        }
-        for e in self.record {
-            push(&mut out, e);
-        }
-        for e in self.bit {
-            push(&mut out, e);
-        }
-        for e in self.ports {
-            push(&mut out, e);
-        }
-        push(&mut out, self.lane);
-        for e in self.weights {
-            push(&mut out, e);
-        }
-        push(&mut out, self.count);
-        push(&mut out, self.link);
-        push(
-            &mut out,
-            [u64::from(self.live) | (u64::from(self.reserved) << 32), 0],
-        );
-        out
-    }
-}
-
-impl Endpoint {
-    /// Encodes an endpoint seeded with pre-drawn early link scalars (`draws[..15]`)
-    /// for cooperative `prepare_tables` + `run_joint_with_peers`.
-    pub(crate) fn with_draws_fields(draws: &[F128]) -> Result<Vec<F128>, Error> {
-        if draws.len() > 15 {
-            return Err(Error::Shape);
-        }
-        let mut out = vec![F128::default(); size_of::<Self>() / 16];
-        out[1..=draws.len()].copy_from_slice(draws);
-        Ok(out)
-    }
 }
 
 /// One address is retained for the late link. GroupFlags emits the wire prefix.
@@ -327,19 +276,6 @@ impl Plan {
     pub fn bank_bytes(&self) -> Result<[usize; 2], Error> {
         bank_sizes(self.capacity as usize, self.outputs()).ok_or(Error::Storage)
     }
-
-    pub(crate) fn record_bits(&self) -> usize {
-        self.records as usize
-    }
-
-    pub(crate) fn capacity(&self) -> usize {
-        self.capacity as usize
-    }
-
-    pub(crate) fn cycle_bits(&self) -> usize {
-        let last = self.digits as usize - 1;
-        (u32::from(self.shift[last]) + self.radix[last].ilog2()) as usize
-    }
 }
 
 /// The shared bit and cycle points come from the enclosing proof driver.
@@ -393,10 +329,6 @@ const _: () = {
 };
 
 impl Batch {
-    pub(crate) fn active_parts(&self) -> &[Part] {
-        &self.parts[..self.count as usize]
-    }
-
     /// The caller reserves the descriptor sizes, 16 bytes per header, both
     /// bank lengths and WORKSPACE_BYTES per declared partition.
     pub fn new(parts: &[Part], rounds: u32, status: u64, context: Context) -> Result<Self, Error> {
@@ -488,130 +420,6 @@ impl Batch {
         unsafe { bjk_early_host(self) };
     }
 
-    /// Evaluate the public address share before the protected record draws.
-    pub(crate) fn addresses_on_context(
-        &self,
-        ctx: &ProofContext,
-        tables: &[&DeviceTable<F128>],
-    ) -> Result<(), Error> {
-        #[cfg(feature = "cuda")]
-        {
-            ctx.launch(
-                "cuda.k2.early.addresses",
-                tables.iter().copied(),
-                |stream| {
-                    // SAFETY: the caller keeps the bound tables on this context through submission.
-                    unsafe { bjk_early_addresses_cuda(stream.addr() as u64, self) }
-                },
-            )
-            .map_err(|_| Error::Storage)
-        }
-        #[cfg(not(feature = "cuda"))]
-        {
-            let _ = (ctx, tables);
-            // SAFETY: synchronous emulation borrows the same leased regions.
-            unsafe { bjk_early_addresses_host(self) };
-            Ok(())
-        }
-    }
-
-    pub(crate) fn project_member(
-        &self,
-        index: usize,
-        member: usize,
-        step: Step<'_>,
-    ) -> Result<i32, Failure> {
-        let part = *self.active_parts().get(index).ok_or(Failure::TableShape)?;
-        let plan = part.plan;
-        let (round, weight) = match step.operation {
-            Operation::Round { round, degree }
-                if round < plan.records as usize && plan.degrees.get(member) == Some(&degree) =>
-            {
-                (round as u32, step.coefficient()?)
-            }
-            Operation::Outputs { fields }
-                if member == LINK_MEMBER_COUNT - 1 && fields == plan.outputs() =>
-            {
-                (plan.records, ptr::null())
-            }
-            _ => return Err(Failure::TableShape),
-        };
-        let previous = if round == 0 {
-            ptr::null()
-        } else {
-            step.previous_challenge().ok_or(Failure::UnsetValue)?
-        };
-        // The part still needs the live-count receipt to locate its header slice.
-        // Only the joint replay advances the batch's progress counters.
-        let mut batch = *self;
-        batch.parts[0] = part;
-        batch.count = 1;
-        batch.context.receipt = 0;
-        // SAFETY: the scheduler holds every joint GKR lease, and the checked degree or
-        // output width matches the destination for this step.
-        Ok(unsafe {
-            bjk_early_member(
-                step.stream.addr() as u64,
-                &raw const batch,
-                member as u32,
-                round,
-                previous,
-                weight,
-                step.destination,
-            )
-        })
-    }
-
-    /// Safe wrapper launching `shares_preloaded` + `prepare_tables` on `ctx` with
-    /// all referenced device buffers ordered on the compute stream.
-    pub(crate) fn prepare_on_context(
-        batch: &Self,
-        ctx: &ProofContext,
-        tables: &[&DeviceTable<F128>],
-    ) -> Result<(), Error> {
-        #[cfg(feature = "cuda")]
-        {
-            ctx.launch("cuda.k2.early.prepare", tables.iter().copied(), |stream| {
-                // SAFETY: `tables` retains every device allocation referenced by `batch`
-                // on `ctx`'s compute stream.
-                match unsafe { batch.prepare_tables(stream.addr() as u64) } {
-                    Ok(()) => 0,
-                    Err(Error::Launch(code)) => code,
-                    Err(_) => -1,
-                }
-            })
-            .map_err(|_| Error::Storage)
-        }
-        #[cfg(all(not(feature = "cuda"), feature = "test-utils"))]
-        {
-            let _ = (ctx, tables);
-            // SAFETY: emulated arena tables back every pointer in `batch` for this call.
-            unsafe { bjk_early_prepare_host(batch) };
-            Ok(())
-        }
-        #[cfg(all(not(feature = "cuda"), not(feature = "test-utils")))]
-        {
-            let _ = (batch, ctx, tables);
-            Err(Error::Storage)
-        }
-    }
-
-    /// Enqueues `shares` and `prepare_tables` using already-uploaded `result.draws`,
-    /// initializing banks and `result.inputs` for cooperative joint GKR callbacks.
-    ///
-    /// # Safety
-    /// Same device storage and stream lifetime contract as [`Self::enqueue`].
-    #[cfg(feature = "cuda")]
-    pub(crate) unsafe fn prepare_tables(&self, stream: u64) -> Result<(), Error> {
-        // SAFETY: the caller owns the live stream and regions.
-        let code = unsafe { bjk_early_prepare_cuda(stream, self) };
-        if code == 0 {
-            Ok(())
-        } else {
-            Err(Error::Launch(code))
-        }
-    }
-
     /// Enqueues all four nodes. Z can instead embed round_samples and publish
     /// in its own cooperative grid.
     ///
@@ -632,94 +440,10 @@ impl Batch {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-#[repr(C)]
-pub(crate) struct Z2HeaderPart {
-    pub src: u64,
-    pub live: u32,
-    pub dst_offset: u32,
-    pub call0: u32,
-    pub call1: u32,
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-#[repr(C)]
-pub(crate) struct Z2HeaderBatch {
-    pub parts: [Z2HeaderPart; 2],
-    pub dst: u64,
-    pub status: u64,
-    pub count: u32,
-    pub trace_bits: u32,
-}
-
-impl Z2HeaderBatch {
-    /// Projects already device-resident `KeccakHistory::headers` directly into
-    /// packed joint GKR `Header` rows on `ctx` with zero host header reconstruction or upload.
-    pub(crate) fn project_on_context(
-        &self,
-        ctx: &ProofContext,
-        tables: &[&DeviceTable<F128>],
-    ) -> Result<(), Error> {
-        if self.count == 0 || self.count > 2 || self.dst == 0 || self.status == 0 {
-            return Err(Error::Storage);
-        }
-        #[cfg(feature = "cuda")]
-        {
-            ctx.launch(
-                "cuda.k2.early.project_z2_headers",
-                tables.iter().copied(),
-                |stream| {
-                    // SAFETY: `tables` keeps every source, destination, and status allocation live.
-                    unsafe { bjk_early_project_z2_headers_cuda(stream.addr() as u64, self) }
-                },
-            )
-            .map_err(|_| Error::Storage)
-        }
-        #[cfg(all(not(feature = "cuda"), feature = "test-utils"))]
-        {
-            let _ = (ctx, tables);
-            // SAFETY: emulated arena tables back every pointer in `self` for this synchronous call.
-            unsafe { bjk_early_project_z2_headers_host(self) };
-            Ok(())
-        }
-        #[cfg(all(not(feature = "cuda"), not(feature = "test-utils")))]
-        {
-            let _ = (ctx, tables);
-            Err(Error::Storage)
-        }
-    }
-}
-
-// SAFETY: both projection entry points use the same repr(C) batch and fields.
-unsafe extern "C" {
-    #[cfg_attr(feature = "cuda", link_name = "bjk_early_member_cuda")]
-    #[cfg_attr(not(feature = "cuda"), link_name = "bjk_early_member_host")]
-    fn bjk_early_member(
-        stream: u64,
-        batch: *const Batch,
-        member: u32,
-        round: u32,
-        previous: *const c_void,
-        weight: *const c_void,
-        out: *mut c_void,
-    ) -> i32;
-}
-
 #[cfg(feature = "cuda")]
 // SAFETY: early.cuh takes a pointer to this exact repr(C) descriptor for the duration of the launch.
 unsafe extern "C" {
-    fn bjk_early_addresses_cuda(stream: u64, batch: *const Batch) -> i32;
-    fn bjk_early_project_z2_headers_cuda(stream: u64, batch: *const Z2HeaderBatch) -> i32;
-    fn bjk_early_prepare_cuda(stream: u64, batch: *const Batch) -> i32;
     fn bjk_early_cuda(stream: u64, batch: *const Batch) -> i32;
-}
-
-#[cfg(all(not(feature = "cuda"), feature = "test-utils"))]
-// SAFETY: the synchronous host implementation borrows this exact repr(C) batch.
-unsafe extern "C" {
-    fn bjk_early_addresses_host(batch: *const Batch);
-    fn bjk_early_project_z2_headers_host(batch: *const Z2HeaderBatch);
-    fn bjk_early_prepare_host(batch: *const Batch);
 }
 
 #[cfg(all(test, feature = "test-utils"))]

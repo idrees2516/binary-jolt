@@ -46,6 +46,7 @@ constexpr int kClaim = 20;
 constexpr int kMessage = 21;
 constexpr int kPartials = kMessage + 6;
 constexpr int kFactorCache = kPartials + kReply * kMaxBlocks;
+constexpr int kRCycleInv = kFactorCache + kFactors * kFactorCacheLen;
 constexpr int kBivarFields = kReply * kReply;
 
 // `ImageArgs` in `router_cycles/image.rs`.
@@ -75,13 +76,13 @@ struct RcRoundArgs {
 
 // `ConfigureArgs` in `router_cycles.rs`.
 struct RcConfigureArgs {
-  uint64_t state, claims, image;
+  uint64_t state, claims, image, r_cycle;
   uint64_t coefficients[kShapes];
   uint64_t factor_tables[kFactors];
   uint32_t factor_lens[kFactors];
   uint32_t kind[kFactors];
   uint32_t sources[kShapes];
-  uint32_t additive_role;
+  uint32_t additive_role, log_t, pad;
 };
 
 // `FinishArgs` in `router_cycles.rs`.
@@ -113,7 +114,7 @@ static_assert(sizeof(RcImage) == (6 + kMaxDigits + kFactors) * 8 +
               (5 + kShapes + 3 * kFactors + kMaxWords + 3 * kMaxDigits) * 4,
               "RcImage layout");
 static_assert(sizeof(RcRoundArgs) == 32 * 8 + 4 * 4 + sizeof(RcImage), "RcRoundArgs layout");
-static_assert(sizeof(RcConfigureArgs) == (3 + kShapes + kFactors) * 8 + (14 + kFactors) * 4,
+static_assert(sizeof(RcConfigureArgs) == (4 + kShapes + kFactors) * 8 + (16 + kFactors) * 4,
               "RcConfigureArgs layout");
 static_assert(sizeof(RcFinishArgs) == 6 * 8 + 2 * 4 + 6 * 8, "RcFinishArgs layout");
 static_assert(sizeof(RcTerminalArgs) == 7 * 8 + (2 + kOpeningsPerOp) * 4 + sizeof(RcImage),
@@ -164,15 +165,44 @@ __device__ F128 rc_suffix_mass(uint32_t bits, uint32_t low_bits, Draw draw, F128
   return f128_add(one, prefix);
 }
 
-// x^(2^128 - 2): the inverse of a nonzero x, and zero for zero.
+__device__ __forceinline__ uint64_t rc_spread32(uint32_t v) {
+  uint64_t x = v;
+  x = (x | (x << 16)) & 0x0000ffff0000ffffull;
+  x = (x | (x << 8)) & 0x00ff00ff00ff00ffull;
+  x = (x | (x << 4)) & 0x0f0f0f0f0f0f0f0full;
+  x = (x | (x << 2)) & 0x3333333333333333ull;
+  return (x | (x << 1)) & 0x5555555555555555ull;
+}
+
+__device__ __forceinline__ F128 rc_square(F128 x) {
+  uint64_t c_lo = rc_spread32(uint32_t(x.lo));
+  uint64_t c_hi = rc_spread32(uint32_t(x.lo >> 32));
+  uint64_t d_lo = rc_spread32(uint32_t(x.hi));
+  const uint64_t d_hi = rc_spread32(uint32_t(x.hi >> 32));
+  d_lo ^= (d_hi >> 57) ^ (d_hi >> 62);
+  c_hi ^= d_hi ^ (d_hi << 1) ^ (d_hi << 2) ^ (d_hi << 7);
+  c_lo ^= d_lo ^ (d_lo << 1) ^ (d_lo << 2) ^ (d_lo << 7);
+  c_hi ^= (d_lo >> 57) ^ (d_lo >> 62);
+  return {c_lo, c_hi};
+}
+
+__device__ __forceinline__ F128 rc_sq_n(F128 x, int n) {
+  for (int i = 0; i < n; ++i) x = rc_square(x);
+  return x;
+}
+
+// x^(2^128 - 2) via Itoh-Tsujii chain (10 multiplies, 127 bitwise squarings).
 __device__ F128 rc_inverse(F128 x, F128Mul mul) {
-  F128 base = mul(x, x);
-  F128 result = {1, 0};
-  for (int i = 1; i < 128; ++i) {
-    result = mul(result, base);
-    base = mul(base, base);
-  }
-  return result;
+  const F128 a2 = mul(rc_square(x), x);
+  const F128 a3 = mul(rc_square(a2), x);
+  const F128 a6 = mul(rc_sq_n(a3, 3), a3);
+  const F128 a12 = mul(rc_sq_n(a6, 6), a6);
+  const F128 a15 = mul(rc_sq_n(a12, 3), a3);
+  const F128 a30 = mul(rc_sq_n(a15, 15), a15);
+  const F128 a60 = mul(rc_sq_n(a30, 30), a30);
+  const F128 a63 = mul(rc_sq_n(a60, 3), a3);
+  const F128 a126 = mul(rc_sq_n(a63, 63), a63);
+  return rc_square(mul(rc_square(a126), x));
 }
 
 // Sums each lane over a `kRcThreads`-thread block; thread 0 holds the totals afterwards.
@@ -314,22 +344,25 @@ __device__ __forceinline__ RcRow rc_row(const RcRoundArgs& a, uint64_t cycle) {
 }
 
 __device__ __forceinline__ void rc_stage_factors(const RcRoundArgs& a, F128* s_factors,
-                                                 uint32_t (&fac_off)[kFactors], bool by_role) {
-  uint32_t total = 0;
+                                                 uint32_t* s_fac_off, bool by_role) {
+  if (threadIdx.x == 0) {
+    uint32_t total = 0;
 #pragma unroll
-  for (int i = 0; i < kFactors; ++i) {
-    const uint32_t f = by_role ? a.layout.columns[i] : uint32_t(i);
-    const uint32_t len = a.layout.factor_lens[f];
-    if (len <= kFactorCacheLen && total + len <= kRcSmemFactors) {
-      fac_off[i] = total;
-      total += len;
-    } else {
-      fac_off[i] = 0xffffffffu;
+    for (int i = 0; i < kFactors; ++i) {
+      const uint32_t f = by_role ? a.layout.columns[i] : uint32_t(i);
+      const uint32_t len = a.layout.factor_lens[f];
+      if (len <= kFactorCacheLen && total + len <= kRcSmemFactors) {
+        s_fac_off[i] = total;
+        total += len;
+      } else {
+        s_fac_off[i] = 0xffffffffu;
+      }
     }
   }
+  __syncthreads();
 #pragma unroll
   for (int i = 0; i < kFactors; ++i) {
-    const uint32_t off = fac_off[i];
+    const uint32_t off = s_fac_off[i];
     if (off != 0xffffffffu) {
       const uint32_t f = by_role ? a.layout.columns[i] : uint32_t(i);
       const uint32_t len = a.layout.factor_lens[f];
@@ -1008,6 +1041,7 @@ __global__ void __launch_bounds__(kRcThreads, 5)
 rc_round_r01_fused_kernel(const __grid_constant__ RcRoundArgs a, F128Mul mul) {
   __shared__ F128 s_nibble[256];
   __shared__ F128 s_digit_base[kShapes];
+  __shared__ F128 s_additive_scale;
   __shared__ uint32_t s_fac_nz[kFactors][kFacNzWords];
   __shared__ uint32_t s_meta[4];
   __shared__ F128 s_r0_9[kRcWarps][9];
@@ -1026,18 +1060,18 @@ rc_round_r01_fused_kernel(const __grid_constant__ RcRoundArgs a, F128Mul mul) {
   rc_stage_nibble(s_nibble, a.image, a.layout.bytes);
   rc_init_meta_and_base(s_meta, s_digit_base, a);
   rc_stage_fac_nz96(s_fac_nz, a);
+  if (threadIdx.x == 0) {
+    s_additive_scale = a.layout.additive ? load(a.state, kAdditive) : F128{0, 0};
+  }
   const unsigned lane = threadIdx.x & 31u, warp = threadIdx.x >> 5;
   if (lane < 9u) s_r0_9[warp][lane] = {0, 0};
   if (lane < 25u) quartic[warp][lane] = {0, 0};
   __syncthreads();
 
-  const bool need_q1 = rc_need_q1<0>(a);
   const uint32_t active = uint32_t(load(a.state, kActive).lo);
-  const F128 additive_scale = a.layout.additive ? load(a.state, kAdditive) : F128{0, 0};
-  const uint64_t work_1 = a.prefix_pairs < a.pairs ? a.prefix_pairs + 1 : a.pairs;
-  const uint64_t lo_mask = (uint64_t(1) << a.lo_bits) - 1;
-  const uint64_t total_tiles = (work_1 + 7) >> 3;
-  const uint64_t grid_warps = uint64_t(gridDim.x) * kRcWarps;
+  const uint32_t work_1 = uint32_t(a.prefix_pairs < a.pairs ? a.prefix_pairs + 1 : a.pairs);
+  const uint32_t total_tiles = (work_1 + 7u) >> 3;
+  const uint32_t grid_warps = gridDim.x * kRcWarps;
 
   const unsigned q_off = lane & 3u, q_shift = lane & ~3u;
   const int half_warp = int(lane >> 4);
@@ -1045,16 +1079,13 @@ rc_round_r01_fused_kernel(const __grid_constant__ RcRoundArgs a, F128Mul mul) {
   const int t0_16 = ((pt16 & 3) == 3) ? 4 : (pt16 & 3);
   const int t1_16 = ((pt16 >> 2) == 3) ? 4 : (pt16 >> 2);
   const bool finite16 = (t0_16 != 4) && (t1_16 != 4);
-  const int t0_25 = int(lane % 5u);
-  const int t1_25 = int(lane / 5u);
 
   F128Accumulator acc16;
-  for (uint64_t tile = uint64_t(blockIdx.x) * kRcWarps + warp; tile < total_tiles;
-       tile += grid_warps) {
-    const uint64_t base_q = tile << 3;
-    const uint64_t q_lane = base_q + (lane >> 2);
+  for (uint32_t tile = blockIdx.x * kRcWarps + warp; tile < total_tiles; tile += grid_warps) {
+    const uint32_t base_q = tile << 3;
+    const uint32_t q_lane = base_q + (lane >> 2);
     const bool valid = q_lane < work_1;
-    const uint64_t cycle = (base_q << 2) + lane;
+    const uint32_t cycle = (base_q << 2) + lane;
     const RcRow row = valid ? rc_row_stream(a, cycle) : RcRow{0, 0, false};
     const bool sheet12 = (s_meta[3] & 1u) != 0u;
     const RcSheet12 sr = (valid && sheet12) ? rc_load_sheet12(a, cycle) : RcSheet12{0, 0};
@@ -1072,7 +1103,7 @@ rc_round_r01_fused_kernel(const __grid_constant__ RcRoundArgs a, F128Mul mul) {
       e_pack[pos >> 1] |= (e & 0xffffu) << (16 * (pos & 1));
       if (rc_fac_is_nz96(a, pos, e, s_fac_nz, mul)) nz |= 1u << pos;
     }
-    const bool is_exit = a.layout.additive && valid && row.exit && !is_zero(additive_scale);
+    const bool is_exit = a.layout.additive && valid && row.exit && !is_zero(s_additive_scale);
     if (is_exit) nz |= 1u << kFactors;
     uint32_t quad_nz = nz | __shfl_xor_sync(0xffffffffu, nz, 1);
     quad_nz |= __shfl_xor_sync(0xffffffffu, quad_nz, 2);
@@ -1103,8 +1134,8 @@ rc_round_r01_fused_kernel(const __grid_constant__ RcRoundArgs a, F128Mul mul) {
 
     F128 w_tmp = {0, 0};
     if (lane < 8u) {
-      const uint64_t q = base_q + lane;
-      if (q < work_1) w_tmp = rc_pair_weight_ldg(a, q, lo_mask, mul, 2);
+      const uint32_t q = base_q + lane;
+      if (q < work_1) w_tmp = rc_pair_weight_ldg(a, q, (uint64_t(1) << a.lo_bits) - 1, mul, 2);
     }
     const F128 w_q = rc_shfl_f128(w_tmp, int(lane >> 2));
 
@@ -1129,7 +1160,7 @@ rc_round_r01_fused_kernel(const __grid_constant__ RcRoundArgs a, F128Mul mul) {
       smem.col[warp][0][lane] = is_zero(s4) ? F128{0, 0} : mul(w_q, s4);
       smem.col[warp][1][lane] = (quad_active & 16u) ? fac_at(6) : F128{0, 0};
       smem.col[warp][2][lane] = (quad_active & 16u) ? fac_at(7) : F128{0, 0};
-      smem.col[warp][3][lane] = is_exit ? additive_scale : F128{0, 0};
+      smem.col[warp][3][lane] = is_exit ? s_additive_scale : F128{0, 0};
       __syncwarp();
       uint32_t r4_mask = __ballot_sync(0xffffffffu, q_off == 0u && (quad_active & 16u) != 0u);
       while (r4_mask != 0u) {
@@ -1263,7 +1294,8 @@ rc_round_r01_fused_kernel(const __grid_constant__ RcRoundArgs a, F128Mul mul) {
         // Full 25-point quartic quads.
         uint32_t deg4_m_mask = __ballot_sync(0xffffffffu, q_off == 0u && r12_q4);
         if (deg4_m_mask != 0u) {
-          F128Accumulator acc25;
+          const int t0_25 = int(lane % 5u), t1_25 = int(lane / 5u);
+          F128 sum25 = {0, 0};
           while (deg4_m_mask != 0u) {
             const int q = (__ffs(int(deg4_m_mask)) - 1) >> 2;
             deg4_m_mask &= deg4_m_mask - 1u;
@@ -1289,12 +1321,12 @@ rc_round_r01_fused_kernel(const __grid_constant__ RcRoundArgs a, F128Mul mul) {
                 const F128 wf1_e = rc_eval_bivar(smem.col[warp][0] + off, t0_25, t1_25);
                 const F128 f2_e = rc_eval_bivar(smem.col[warp][1] + off, t0_25, t1_25);
                 if (!is_zero(wf1_e) && !is_zero(f2_e)) {
-                  acc25.add(mul(wf1_e, f2_e), trio, mul.zero);
+                  sum25 = f128_add(sum25, mul(mul(wf1_e, f2_e), trio));
                 }
               }
             }
           }
-          if (lane < 25u) quartic[warp][lane] = f128_add(quartic[warp][lane], acc25.reduce());
+          if (lane < 25u) quartic[warp][lane] = f128_add(quartic[warp][lane], sum25);
         }
         __syncwarp();
       }
@@ -1360,7 +1392,7 @@ rc_round_r01_fused_kernel(const __grid_constant__ RcRoundArgs a, F128Mul mul) {
   __syncthreads();
   if (t < kReply) {
     const unsigned x = rc_grid_node(t);
-    const F128 val = t == 4 && !need_q1 ? F128{0, 0}
+    const F128 val = t == 4 && !rc_need_q1<0>(a) ? F128{0, 0}
         : rc_bind(smem.red.b25[x], smem.red.b25[kReply + x], load(a.r_cycle, 1), mul);
     store(a.state, kPartials + blockIdx.x * kReply + t, val);
   }
@@ -1551,45 +1583,47 @@ __global__ void __launch_bounds__(kRcThreads, 4)
 rc_round_r0_kernel(const __grid_constant__ RcRoundArgs a, F128Mul mul) {
   __shared__ F128 s_nibble[256];
   __shared__ F128 s_factors[kRcSmemFactors];
+  __shared__ F128 s_additive_scale;
+  __shared__ uint32_t s_fac_off[kFactors];
+  __shared__ uint32_t s_active;
   __shared__ F128 warp_sums[kReply][kRcWarps];
-  uint32_t fac_off[kFactors];
   rc_stage_nibble(s_nibble, a.image, a.layout.bytes);
-  rc_stage_factors(a, s_factors, fac_off, true);
+  rc_stage_factors(a, s_factors, s_fac_off, true);
+  if (threadIdx.x == 0) {
+    s_active = uint32_t(load(a.state, kActive).lo);
+    s_additive_scale = a.layout.additive ? load(a.state, kAdditive) : F128{0, 0};
+  }
   __syncthreads();
 
   const bool need_q1 = rc_need_q1<0>(a);
-  const uint32_t active = uint32_t(load(a.state, kActive).lo);
-  const F128 additive_scale = a.layout.additive ? load(a.state, kAdditive) : F128{0, 0};
-  const uint64_t lo_mask = (uint64_t(1) << a.lo_bits) - 1;
-  const uint64_t work = a.prefix_pairs < a.pairs ? a.prefix_pairs + 1 : a.pairs;
-  const uint64_t total_tiles = (work + 15) >> 4;
-  const uint64_t grid_warps = uint64_t(gridDim.x) * kRcWarps;
+  const uint32_t work = uint32_t(a.prefix_pairs < a.pairs ? a.prefix_pairs + 1 : a.pairs);
+  const uint32_t total_tiles = (work + 15u) >> 4;
+  const uint32_t grid_warps = gridDim.x * kRcWarps;
   const unsigned lane = threadIdx.x & 31u, warp = threadIdx.x >> 5;
   const bool is_odd = (lane & 1u) != 0;
 
-  F128Accumulator acc_end, acc_mid, acc_lead;
-  for (uint64_t tile = uint64_t(blockIdx.x) * kRcWarps + warp; tile < total_tiles;
-       tile += grid_warps) {
-    const uint64_t base_p = tile << 4;
-    const uint64_t p = base_p + (lane >> 1);
+  F128 r_end = {0, 0}, r_mid = {0, 0}, r_lead = {0, 0};
+  for (uint32_t tile = blockIdx.x * kRcWarps + warp; tile < total_tiles; tile += grid_warps) {
+    const uint32_t base_p = tile << 4;
+    const uint32_t p = base_p + (lane >> 1);
     const bool valid = p < work;
-    const uint64_t cycle = (base_p << 1) + lane;
+    const uint32_t cycle = (base_p << 1) + lane;
     const RcRow row = valid ? rc_row(a, cycle) : RcRow{0, 0, false};
 
-    uint32_t e_pos[kFactors];
+    uint32_t e_pack[kFactors / 2] = {};
     uint32_t nz = 0;
 #pragma unroll
     for (int pos = 0; pos < kFactors; ++pos) {
       const uint32_t f = a.layout.columns[pos];
       const uint32_t e = valid ? rc_digit(a, cycle, a.layout.factor_digit[f], row.digits) : 0u;
-      e_pos[pos] = e;
-      if (!is_zero(rc_factor_val(a, f, e, s_factors, fac_off[pos], mul))) nz |= 1u << pos;
+      e_pack[pos >> 1] |= (e & 0xffffu) << (16 * (pos & 1));
+      if (!is_zero(rc_factor_val(a, f, e, s_factors, s_fac_off[pos], mul))) nz |= 1u << pos;
     }
-    const F128 add_v = (a.layout.additive && valid && row.exit) ? additive_scale : F128{0, 0};
-    if (!is_zero(add_v)) nz |= 1u << kFactors;
+    const bool has_add = a.layout.additive && valid && row.exit && !is_zero(s_additive_scale);
+    if (has_add) nz |= 1u << kFactors;
     const uint32_t pair_nz = nz | __shfl_xor_sync(0xffffffffu, nz, 1);
 
-    uint32_t pair_active = valid ? active : 0u;
+    uint32_t pair_active = valid ? s_active : 0u;
     if (!(pair_nz & (1u << 0))) pair_active &= ~1u;
     if (!(pair_nz & (1u << 1))) pair_active &= ~14u;
     if (!(pair_nz & (1u << 2))) pair_active &= ~6u;
@@ -1614,34 +1648,36 @@ rc_round_r0_kernel(const __grid_constant__ RcRoundArgs a, F128Mul mul) {
     F128 v[kShapes] = {};
     if (valid && shapes_mask != 0) rc_sources_regs(a, cycle, row, shapes_mask, s_nibble, v, mul);
 
+    auto fac_at = [&](int pos) {
+      const uint32_t e = (e_pack[pos >> 1] >> (16 * (pos & 1))) & 0xffffu;
+      return rc_factor_val(a, a.layout.columns[pos], e, s_factors, s_fac_off[pos], mul);
+    };
     if (a.write != 0 && valid) {
       const uint64_t w_idx = rc_bank_index(cycle, a.write_stride);
 #pragma unroll
       for (int s = 0; s < kShapes; ++s) store(a.write, uint64_t(s) * a.write_stride + w_idx, v[s]);
 #pragma unroll
       for (int pos = 0; pos < kFactors; ++pos) {
-        const uint32_t f = a.layout.columns[pos];
-        store(a.write, uint64_t(kShapes + f) * a.write_stride + w_idx,
-              rc_factor_val(a, f, e_pos[pos], s_factors, fac_off[pos], mul));
+        store(a.write, uint64_t(kShapes + a.layout.columns[pos]) * a.write_stride + w_idx, fac_at(pos));
       }
-      if (a.layout.additive) store(a.write, uint64_t(kColumns - 1) * a.write_stride + w_idx, add_v);
+      if (a.layout.additive) {
+        store(a.write, uint64_t(kColumns - 1) * a.write_stride + w_idx,
+              has_add ? s_additive_scale : F128{0, 0});
+      }
     }
 
-    auto pair_eval = [](F128 mine, F128& mid, F128& slope) {
-      const F128 other = shuffle_xor(mine, 1);
-      slope = f128_add(mine, other);
-      mid = f128_add(mine, rc_mul_alpha(slope));
+    auto pair_mid = [](F128 mine) {
+      return f128_add(mine, rc_mul_alpha(f128_add(mine, shuffle_xor(mine, 1))));
     };
-    auto fac_at = [&](int pos) {
-      return rc_factor_val(a, a.layout.columns[pos], e_pos[pos], s_factors, fac_off[pos], mul);
+    auto pair_eval = [](F128 mine, F128& mid, F128& slope) {
+      slope = f128_add(mine, shuffle_xor(mine, 1));
+      mid = f128_add(mine, rc_mul_alpha(slope));
     };
 
     F128 end_val = {0, 0}, mid_val = {0, 0}, lead_val = {0, 0};
     {
       const F128 s0 = rc_role(v, a.layout.sources[0]), f0 = fac_at(0);
-      F128 s0_m, s0_d, f0_m, f0_d;
-      pair_eval(s0, s0_m, s0_d);
-      pair_eval(f0, f0_m, f0_d);
+      const F128 s0_m = pair_mid(s0), f0_m = pair_mid(f0);
       if (pair_active & 1) {
         if (!is_odd || need_q1) end_val = mul(s0, f0);
         mid_val = mul(s0_m, f0_m);
@@ -1649,23 +1685,15 @@ rc_round_r0_kernel(const __grid_constant__ RcRoundArgs a, F128Mul mul) {
     }
     {
       const F128 s4 = rc_role(v, a.layout.sources[4]), f6 = fac_at(6), f7 = fac_at(7);
-      F128 s4_m, s4_d, f6_m, f6_d, f7_m, f7_d, add_m, add_d;
-      pair_eval(s4, s4_m, s4_d);
-      pair_eval(f6, f6_m, f6_d);
-      pair_eval(f7, f7_m, f7_d);
-      pair_eval(add_v, add_m, add_d);
-      if (pair_active & 16) {
-        if (!is_odd || need_q1) {
-          end_val = f128_add(end_val, mul(s4, f128_add(mul(f6, f7), add_v)));
-        }
-        mid_val = f128_add(mid_val, mul(s4_m, f128_add(mul(f6_m, f7_m), add_m)));
+      const F128 add_v = has_add ? s_additive_scale : F128{0, 0};
+      if ((pair_active & 16) && (!is_odd || need_q1)) {
+        end_val = f128_add(end_val, mul(s4, f128_add(mul(f6, f7), add_v)));
       }
+      const F128 inner_m = f128_add(mul(pair_mid(f6), pair_mid(f7)), pair_mid(add_v));
+      const F128 s4_m = pair_mid(s4);
+      if (pair_active & 16) mid_val = f128_add(mid_val, mul(s4_m, inner_m));
     }
     {
-      const F128 f1 = fac_at(1), f2 = fac_at(2);
-      F128 f1_m, f1_d, f2_m, f2_d;
-      pair_eval(f1, f1_m, f1_d);
-      pair_eval(f2, f2_m, f2_d);
       F128 trio_end = {0, 0}, trio_mid = {0, 0}, trio_d = {0, 0};
       {
         const F128 s1 = rc_role(v, a.layout.sources[1]), f3 = fac_at(3);
@@ -1690,36 +1718,44 @@ rc_round_r0_kernel(const __grid_constant__ RcRoundArgs a, F128Mul mul) {
         }
       }
       F128 inner_end = {0, 0}, inner_mid = {0, 0};
-      if (pair_active & 6) {
-        if (!is_odd || need_q1) inner_end = mul(trio_end, f2);
-        inner_mid = mul(trio_mid, f2_m);
-        if (!is_odd) lead_val = mul(mul(f1_d, f2_d), trio_d);
+      {
+        const F128 f2 = fac_at(2);
+        F128 f2_m, f2_d;
+        pair_eval(f2, f2_m, f2_d);
+        if (pair_active & 6) {
+          if (!is_odd || need_q1) inner_end = mul(trio_end, f2);
+          inner_mid = mul(trio_mid, f2_m);
+          if (!is_odd) lead_val = mul(f2_d, trio_d);
+        }
       }
       {
         const F128 s3 = rc_role(v, a.layout.sources[3]), f5 = fac_at(5);
-        F128 s3_m, s3_d, f5_m, f5_d;
-        pair_eval(s3, s3_m, s3_d);
-        pair_eval(f5, f5_m, f5_d);
+        const F128 s3_m = pair_mid(s3), f5_m = pair_mid(f5);
         if (pair_active & 8) {
           if (!is_odd || need_q1) inner_end = f128_add(inner_end, mul(s3, f5));
           inner_mid = f128_add(inner_mid, mul(s3_m, f5_m));
         }
       }
-      if (pair_active & 14) {
-        if (!is_odd || need_q1) end_val = f128_add(end_val, mul(inner_end, f1));
-        mid_val = f128_add(mid_val, mul(inner_mid, f1_m));
+      {
+        const F128 f1 = fac_at(1);
+        F128 f1_m, f1_d;
+        pair_eval(f1, f1_m, f1_d);
+        if (pair_active & 14) {
+          if (!is_odd || need_q1) end_val = f128_add(end_val, mul(inner_end, f1));
+          mid_val = f128_add(mid_val, mul(inner_mid, f1_m));
+          if (!is_odd && (pair_active & 6)) lead_val = mul(f1_d, lead_val);
+        }
       }
     }
 
     if (pair_active != 0) {
-      const F128 weight = rc_pair_weight(a, p, lo_mask, mul);
-      if (!is_odd || need_q1) acc_end.add(weight, end_val, mul.zero);
-      acc_mid.add(weight, mid_val, mul.zero);
-      if (!is_odd && !is_zero(lead_val)) acc_lead.add(weight, lead_val, mul.zero);
+      const F128 weight = rc_pair_weight(a, p, (uint64_t(1) << a.lo_bits) - 1, mul);
+      if (!is_odd || need_q1) r_end = f128_add(r_end, mul(weight, end_val));
+      r_mid = f128_add(r_mid, mul(weight, mid_val));
+      if (!is_odd && !is_zero(lead_val)) r_lead = f128_add(r_lead, mul(weight, lead_val));
     }
   }
 
-  F128 r_end = acc_end.reduce(), r_mid = acc_mid.reduce(), r_lead = acc_lead.reduce();
 #pragma unroll
   for (int offset = 16; offset >= 2; offset >>= 1) {
     r_end = f128_add(r_end, shuffle_xor(r_end, offset));
@@ -1755,9 +1791,9 @@ rc_round_warp_kernel(const __grid_constant__ RcRoundArgs a, F128Mul mul) {
   __shared__ F128 weights[bound == kDecoded ? (1 << kDecoded) : 1];
   __shared__ F128 warp_buf[kRcWarps][kColumns][kHalves];
   __shared__ F128 warp_sums[kReply][kRcWarps];
-  uint32_t fac_off[kFactors];
+  __shared__ uint32_t s_fac_off[kFactors];
   rc_stage_nibble(s_nibble, a.image, a.layout.bytes);
-  rc_stage_factors(a, s_factors, fac_off, false);
+  rc_stage_factors(a, s_factors, s_fac_off, false);
   if constexpr (bound == kDecoded) {
     if (threadIdx.x < (1u << kDecoded)) {
       F128 w = {1, 0};
@@ -1813,7 +1849,7 @@ rc_round_warp_kernel(const __grid_constant__ RcRoundArgs a, F128Mul mul) {
 
 #pragma unroll 1
     for (int f = 0; f < kFactors; ++f) {
-      const F128 raw = valid ? rc_factor_cached(a, cycle, row, f, s_factors, fac_off[f], mul) : F128{0, 0};
+      const F128 raw = valid ? rc_factor_cached(a, cycle, row, f, s_factors, s_fac_off[f], mul) : F128{0, 0};
       const F128 bound_val = bind_half(raw, write_half);
       if (write_half) {
         warp_buf[warp][kShapes + f][half_idx] = bound_val;
@@ -1891,53 +1927,55 @@ rc_round_warp_kernel(const __grid_constant__ RcRoundArgs a, F128Mul mul) {
   rc_store_partials(a, warp_sums);
 }
 
-struct RcLine {
-  F128 l, h, a, b, d;
-};
+__device__ __forceinline__ F128 rc_eval_a(F128 l, F128 h) {
+  return f128_add(l, rc_mul_alpha(f128_add(l, h)));
+}
 
-__device__ __forceinline__ RcLine rc_line(F128 l, F128 h) {
-  const F128 d = f128_add(l, h);
-  const F128 a = f128_add(l, rc_mul_alpha(d));
-  return {l, h, a, f128_add(a, d), d};
+__device__ __forceinline__ F128 rc_eval_b(F128 l, F128 h) {
+  return f128_add(h, rc_mul_alpha(f128_add(l, h)));
 }
 
 __global__ void __launch_bounds__(kRcThreads, 4)
 rc_bank_round_kernel(const __grid_constant__ RcRoundArgs a, F128Mul mul) {
-  const F128 draw0 = load(a.draws[0], 0);
+  __shared__ F128 s_draw0;
+  __shared__ uint32_t s_active;
+  if (threadIdx.x == 0) {
+    s_draw0 = load(a.draws[0], 0);
+    s_active = uint32_t(load(a.state, kActive).lo);
+  }
+  __syncthreads();
   const bool need_q1 = rc_need_q1<-1>(a);
-  const uint32_t active = uint32_t(load(a.state, kActive).lo);
-  const uint64_t lo_mask = (uint64_t(1) << a.lo_bits) - 1;
-  const uint64_t work = a.prefix_pairs < a.pairs ? a.prefix_pairs + 1 : a.pairs;
+  const uint32_t work = uint32_t(a.prefix_pairs < a.pairs ? a.prefix_pairs + 1 : a.pairs);
   const RcImage& L = a.layout;
 
   F128 sums[kReply] = {};
-  for (uint64_t p = uint64_t(blockIdx.x) * kRcThreads + threadIdx.x; p < work;
-       p += uint64_t(gridDim.x) * kRcThreads) {
-    const uint64_t e0 = 2 * p, e1 = e0 + 1;
-    const bool repeat0 = 2 * e0 >= a.read_last, repeat1 = 2 * e1 >= a.read_last;
-    const uint64_t first0 = repeat0 ? a.read_last : 2 * e0;
-    const uint64_t first1 = repeat1 ? a.read_last : 2 * e1;
-    const uint64_t low0 = rc_bank_index(first0, a.read_stride);
-    const uint64_t high0 = rc_bank_index(first0 + 1, a.read_stride);
-    const uint64_t low1 = rc_bank_index(first1, a.read_stride);
-    const uint64_t high1 = rc_bank_index(first1 + 1, a.read_stride);
-    const uint64_t w0 = a.write != 0 ? rc_bank_index(e0, a.write_stride) : 0;
-    const uint64_t w1 = a.write != 0 ? rc_bank_index(e1, a.write_stride) : 0;
+  for (uint32_t p = blockIdx.x * kRcThreads + threadIdx.x; p < work; p += gridDim.x * kRcThreads) {
+    const uint32_t e0 = 2u * p, e1 = e0 + 1u;
+    const bool repeat0 = uint64_t(2u * e0) >= a.read_last;
+    const bool repeat1 = uint64_t(2u * e1) >= a.read_last;
+    const uint64_t first0 = repeat0 ? a.read_last : uint64_t(2u * e0);
+    const uint64_t first1 = repeat1 ? a.read_last : uint64_t(2u * e1);
+    const uint32_t low0 = uint32_t(rc_bank_index(first0, a.read_stride));
+    const uint32_t high0 = uint32_t(rc_bank_index(first0 + 1, a.read_stride));
+    const uint32_t low1 = uint32_t(rc_bank_index(first1, a.read_stride));
+    const uint32_t high1 = uint32_t(rc_bank_index(first1 + 1, a.read_stride));
 
     auto load_pair = [&](uint32_t col, F128& lo_out, F128& hi_out) {
       const uint64_t rcol = uint64_t(col) * a.read_stride;
+      const F128 draw0 = s_draw0;
       const F128 l0 = load(a.read, rcol + low0);
       lo_out = repeat0 ? l0 : rc_bind(l0, load(a.read, rcol + high0), draw0, mul);
       const F128 l1 = load(a.read, rcol + low1);
       hi_out = repeat1 ? l1 : rc_bind(l1, load(a.read, rcol + high1), draw0, mul);
       if (a.write != 0) {
         const uint64_t wcol = uint64_t(col) * a.write_stride;
-        store(a.write, wcol + w0, lo_out);
-        store(a.write, wcol + w1, hi_out);
+        store(a.write, wcol + rc_bank_index(e0, a.write_stride), lo_out);
+        store(a.write, wcol + rc_bank_index(e1, a.write_stride), hi_out);
       }
     };
 
-    F128 q0 = {0, 0}, qa = {0, 0}, qb = {0, 0}, q1 = {0, 0}, leading = {0, 0};
+    const F128 weight = rc_pair_weight(a, p, (uint64_t(1) << a.lo_bits) - 1, mul);
+    const uint32_t active = s_active;
 
     {
       F128 f1_lo, f1_hi, f2_lo, f2_hi;
@@ -1946,29 +1984,26 @@ rc_bank_round_kernel(const __grid_constant__ RcRoundArgs a, F128Mul mul) {
       const bool f1_on = (active & 14) && (!is_zero(f1_lo) || !is_zero(f1_hi));
       const bool f2_on = f1_on && (active & 6) && (!is_zero(f2_lo) || !is_zero(f2_hi));
 
-      // The shared quadratic needs only its endpoints and leading coefficient.
-      F128Accumulator at_zero, at_one, slope;
+      F128 t0 = {0, 0}, t1 = {0, 0}, t2 = {0, 0};
 #pragma unroll
       for (int role = 1; role <= 2; ++role) {
         F128 sl, sh, fl, fh;
         load_pair(L.sources[role], sl, sh);
         load_pair(kShapes + L.columns[role + 2], fl, fh);
         if (f2_on && (active & (1u << role)) && (!is_zero(fl) || !is_zero(fh))) {
-          at_zero.add(sl, fl, mul.zero);
-          at_one.add(sh, fh, mul.zero);
-          slope.add(f128_add(sl, sh), f128_add(fl, fh), mul.zero);
+          t0 = f128_add(t0, mul(sl, fl));
+          t1 = f128_add(t1, mul(sh, fh));
+          t2 = f128_add(t2, mul(f128_add(sl, sh), f128_add(fl, fh)));
         }
       }
       F128 u0 = {}, u1 = {}, ua = {}, cubic = {};
       if (f2_on) {
-        const F128 t0 = at_zero.reduce(), t1 = at_one.reduce(), t2 = slope.reduce();
         const F128 linear = f128_add(f128_add(t0, t1), t2);
         const F128 ta = f128_add(t0, rc_mul_alpha(f128_add(linear, rc_mul_alpha(t2))));
-        const RcLine f2 = rc_line(f2_lo, f2_hi);
-        u0 = mul(t0, f2.l);
-        u1 = mul(t1, f2.h);
-        ua = mul(ta, f2.a);
-        cubic = mul(t2, f2.d);
+        u0 = mul(t0, f2_lo);
+        u1 = mul(t1, f2_hi);
+        ua = mul(ta, rc_eval_a(f2_lo, f2_hi));
+        cubic = mul(t2, f128_add(f2_lo, f2_hi));
       }
       F128 sl, sh, fl, fh;
       load_pair(L.sources[3], sl, sh);
@@ -1976,15 +2011,15 @@ rc_bank_round_kernel(const __grid_constant__ RcRoundArgs a, F128Mul mul) {
       if (f1_on && (active & 8) && (!is_zero(fl) || !is_zero(fh))) {
         u0 = f128_add(u0, mul(sl, fl));
         u1 = f128_add(u1, mul(sh, fh));
-        ua = f128_add(ua, mul(rc_line(sl, sh).a, rc_line(fl, fh).a));
+        ua = f128_add(ua, mul(rc_eval_a(sl, sh), rc_eval_a(fl, fh)));
       }
       if (f1_on) {
-        const RcLine f1 = rc_line(f1_lo, f1_hi);
-        q0 = mul(u0, f1.l);
-        qa = mul(ua, f1.a);
-        qb = mul(rc_extend_cubic(u0, u1, ua, cubic), f1.b);
-        if (need_q1) q1 = mul(u1, f1.h);
-        if (f2_on) leading = mul(cubic, f1.d);
+        const F128 wf1_lo = mul(weight, f1_lo), wf1_hi = mul(weight, f1_hi);
+        sums[0] = f128_add(sums[0], mul(u0, wf1_lo));
+        sums[2] = f128_add(sums[2], mul(ua, rc_eval_a(wf1_lo, wf1_hi)));
+        sums[3] = f128_add(sums[3], mul(rc_extend_cubic(u0, u1, ua, cubic), rc_eval_b(wf1_lo, wf1_hi)));
+        if (need_q1) sums[4] = f128_add(sums[4], mul(u1, wf1_hi));
+        if (f2_on) sums[1] = f128_add(sums[1], mul(cubic, f128_add(wf1_lo, wf1_hi)));
       }
     }
 
@@ -1994,11 +2029,11 @@ rc_bank_round_kernel(const __grid_constant__ RcRoundArgs a, F128Mul mul) {
       load_pair(L.sources[0], s_lo, s_hi);
       load_pair(kShapes + L.columns[0], f_lo, f_hi);
       if ((active & 1) && (!is_zero(f_lo) || !is_zero(f_hi))) {
-        const RcLine s = rc_line(s_lo, s_hi), f = rc_line(f_lo, f_hi);
-        q0 = f128_add(q0, mul(s.l, f.l));
-        qa = f128_add(qa, mul(s.a, f.a));
-        qb = f128_add(qb, mul(s.b, f.b));
-        if (need_q1) q1 = f128_add(q1, mul(s.h, f.h));
+        const F128 ws_lo = mul(weight, s_lo), ws_hi = mul(weight, s_hi);
+        sums[0] = f128_add(sums[0], mul(ws_lo, f_lo));
+        sums[2] = f128_add(sums[2], mul(rc_eval_a(ws_lo, ws_hi), rc_eval_a(f_lo, f_hi)));
+        sums[3] = f128_add(sums[3], mul(rc_eval_b(ws_lo, ws_hi), rc_eval_b(f_lo, f_hi)));
+        if (need_q1) sums[4] = f128_add(sums[4], mul(ws_hi, f_hi));
       }
     }
 
@@ -2013,24 +2048,17 @@ rc_bank_round_kernel(const __grid_constant__ RcRoundArgs a, F128Mul mul) {
       const bool f7_nz = !is_zero(f7_lo) || !is_zero(f7_hi);
       const bool add_nz = L.additive && (!is_zero(add_lo) || !is_zero(add_hi));
       if ((active & 16) && ((f6_nz && f7_nz) || add_nz)) {
-        const RcLine s = rc_line(s_lo, s_hi), f6 = rc_line(f6_lo, f6_hi), f7 = rc_line(f7_lo, f7_hi);
-        const RcLine add = rc_line(add_lo, add_hi);
-        q0 = f128_add(q0, mul(s.l, f128_add(mul(f6.l, f7.l), add.l)));
-        qa = f128_add(qa, mul(s.a, f128_add(mul(f6.a, f7.a), add.a)));
-        qb = f128_add(qb, mul(s.b, f128_add(mul(f6.b, f7.b), add.b)));
-        if (need_q1) q1 = f128_add(q1, mul(s.h, f128_add(mul(f6.h, f7.h), add.h)));
+        const F128 ws_lo = mul(weight, s_lo), ws_hi = mul(weight, s_hi);
+        sums[0] = f128_add(sums[0], mul(ws_lo, f128_add(mul(f6_lo, f7_lo), add_lo)));
+        sums[2] = f128_add(sums[2], mul(rc_eval_a(ws_lo, ws_hi),
+                                        f128_add(mul(rc_eval_a(f6_lo, f6_hi), rc_eval_a(f7_lo, f7_hi)),
+                                                 rc_eval_a(add_lo, add_hi))));
+        sums[3] = f128_add(sums[3], mul(rc_eval_b(ws_lo, ws_hi),
+                                        f128_add(mul(rc_eval_b(f6_lo, f6_hi), rc_eval_b(f7_lo, f7_hi)),
+                                                 rc_eval_b(add_lo, add_hi))));
+        if (need_q1) sums[4] = f128_add(sums[4], mul(ws_hi, f128_add(mul(f6_hi, f7_hi), add_hi)));
       }
     }
-
-    if (is_zero(q0) && is_zero(leading) && is_zero(qa) && is_zero(qb) && (!need_q1 || is_zero(q1))) {
-      continue;
-    }
-    const F128 weight = rc_pair_weight(a, p, lo_mask, mul);
-    sums[0] = f128_add(sums[0], mul(weight, q0));
-    sums[1] = f128_add(sums[1], mul(weight, leading));
-    sums[2] = f128_add(sums[2], mul(weight, qa));
-    sums[3] = f128_add(sums[3], mul(weight, qb));
-    if (need_q1) sums[4] = f128_add(sums[4], mul(weight, q1));
   }
 
   rc_block_reduce<kReply>(sums);
@@ -2070,6 +2098,9 @@ __global__ void rc_configure_kernel(RcConfigureArgs a, F128Mul mul) {
     }
     return;
   }
+  if (threadIdx.x < a.log_t) {
+    store(a.state, kRCycleInv + threadIdx.x, rc_inverse(load(a.r_cycle, threadIdx.x), mul));
+  }
   if (threadIdx.x != 0) return;
   const F128 c = rc_role(coefficient, a.additive_role);
   const bool scaled = !is_zero(c);
@@ -2108,24 +2139,24 @@ __global__ void rc_finish_kernel(RcFinishArgs a, F128Mul mul) {
     claim = rc_evaluate(a.state, kMessage, 6, r, mul);
     scalar = mul(scalar, f128_add(f128_add(one, load(a.r_cycle, a.round - 1)), r));
   }
-  const F128 l1 = mul(scalar, load(a.r_cycle, a.round));
-  const F128 l0 = f128_add(scalar, l1);
-  const F128 q0 = reply[0], leading = reply[1], qa = reply[2], qb = reply[3];
+  // Scale q by scalar so m(t) = (t0 + t) * Q(t) avoids inverting scalar * r_cur each round.
+  const F128 r_cur = load(a.r_cycle, a.round);
+  const F128 t0 = f128_add(one, r_cur);
+  const F128 q0 = mul(scalar, reply[0]), leading = mul(scalar, reply[1]);
+  const F128 qa = mul(scalar, reply[2]), qb = mul(scalar, reply[3]);
   F128 q1;
-  if (!is_zero(l1)) {
-    q1 = mul(f128_add(claim, mul(l0, q0)), rc_inverse(l1, mul));
+  if (!is_zero(scalar) && !is_zero(r_cur)) {
+    q1 = mul(f128_add(claim, mul(t0, q0)), load(a.state, kRCycleInv + a.round));
   } else {
-    // The endpoints must still sum to the claim. Otherwise fail the batch at
-    // this round, unless an earlier op already failed it.
-    q1 = reply[4];
-    if (!is_zero(f128_add(mul(l0, q0), claim)) && load(a.status, 0).lo == 0) {
+    // Singular rounds still enforce endpoint sum consistency at this op.
+    q1 = mul(scalar, reply[4]);
+    if (!is_zero(f128_add(mul(t0, q0), claim)) && load(a.status, 0).lo == 0) {
       store(a.status, 0, F128{a.op + 1, kRoundSum});
     }
   }
   const F128 alpha = {2, 0}, alpha1 = {3, 0};
   const F128 inv_a = {a.inv_a[0], a.inv_a[1]}, inv_a1 = {a.inv_a1[0], a.inv_a1[1]};
   const F128 a4 = {a.a4[0], a.a4[1]};
-  // p(t) = q(t) - leading t^4 at 0, 1, α, α + 1; (α + 1)^4 = α^4 + 1.
   const F128 p0 = q0, p1 = f128_add(q1, leading);
   const F128 pa = f128_add(qa, mul(leading, a4));
   const F128 pb = f128_add(qb, mul(leading, f128_add(a4, one)));
@@ -2137,13 +2168,12 @@ __global__ void rc_finish_kernel(RcFinishArgs a, F128Mul mul) {
   const F128 f0123 = mul(f128_add(f123, f012), inv_a1);
   const F128 q[5] = {p0, f128_add(f128_add(f01, f012), mul(alpha, f0123)), f128_add(f012, mul(alpha1, f0123)),
                      f0123, leading};
-  const F128 slope = f128_add(l0, l1);
-  F128 m[6] = {};
-#pragma unroll
-  for (int k = 0; k < 5; ++k) {
-    m[k] = f128_add(m[k], mul(q[k], l0));
-    m[k + 1] = f128_add(m[k + 1], mul(q[k], slope));
-  }
+  const F128 m[6] = {mul(q[0], t0),
+                     f128_add(mul(q[1], t0), q[0]),
+                     f128_add(mul(q[2], t0), q[1]),
+                     f128_add(mul(q[3], t0), q[2]),
+                     f128_add(mul(q[4], t0), q[3]),
+                     q[4]};
 #pragma unroll
   for (int k = 0; k < 6; ++k) store(a.state, kMessage + k, m[k]);
   store(a.state, kClaim, claim);

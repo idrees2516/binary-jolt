@@ -230,8 +230,8 @@ clear stage kernels -> scheduled sends + pads -> wire and transcript
 | Crate | Responsibility |
 |---|---|
 | `binary-jolt-zk-common` | Define the layout over plain shape inputs, event indices, row types and the codes of the seed interface specified by S7. Depend on arithmetic, transcript and the upstream field and masking interfaces. The checked linear equations are in `binary-jolt-arith` and the send contract is in `binary-jolt-transcript` (S1, "Crates and dependencies"). |
-| `binary-jolt-zk-verifier` | Run the counting and recording domains through the existing verifier, cache layouts by public shape, verify the residual, construct opening weights and finalize with the ZK WHIR scheme. Own the tag framing of S7. Depend on common and the existing verifier. |
-| `binary-jolt-zk-prover` | Provide a local driver for that scheme, sample the private cells, pad scheduled sends, evaluate intermediates, prove the residual and call the commitment and opening code. Own the seed and its labelled streams. Depend on both ZK libraries, the existing prover, `binary-jolt-pcs`, the existing verifier and `jolt-field`. Enable upstream `masking-prover` only here. |
+| `binary-jolt-zk-verifier` | Run the counting and recording domains through the existing verifier, cache layouts by public shape, verify the residual, construct opening weights and finalize with the ZK WHIR scheme. Own the tag framing of S7. Depend on common, the existing verifier and `binary-jolt-integer` for the runtime prime field. |
+| `binary-jolt-zk-prover` | Provide a local driver for that scheme, sample the private cells, pad scheduled sends, evaluate intermediates, prove the residual and call the commitment and opening code. Own the seed and its labelled streams. Depend on both ZK libraries, the existing prover, `binary-jolt-pcs`, the existing verifier, `binary-jolt-integer` and `jolt-field`. Enable upstream `masking-prover` only here. |
 
 Apply the verifier lints to both verifier-side crates. Keep them free of
 dependencies on the prover, `binary-jolt-pcs` and CUDA.
@@ -751,9 +751,9 @@ Three cases fix the traversal and the endpoint encoding.
   the corrected gather with the sum over live ranks and match S4's split
   read indices, including a live pointer to cycle zero and an inactive slot.
   Process record prefixes before port members.
-  Until the split reads land, the verifier keeps the claim values in the
-  domain and clears only the digits that weight the mirrors, at one
-  crossing named for them.
+  The split reads have landed with the live prefix in place of the
+  capacity prefix, and without the activity correction. S4 records the
+  rulings.
 
 A hand trace of selected products computed the following example from source, assuming public capacity weights
 and no product reuse. The comparisons use the same host equalities.

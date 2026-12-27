@@ -392,7 +392,6 @@ fn each_field_and_bound_has_its_own_rejection() {
             snapshot_out: SnapshotIdentity::new(5, [0; 32], None).unwrap(),
         });
     };
-    let unscheduled = format!("{:?}", EntryError::Unscheduled);
     let wide = set(&[(45, 2), (50, 2)]);
     let horizon = invalid(DomainError::Resource("execution horizon"));
     let knobs: [Case<'_>; 10] = [
@@ -402,7 +401,12 @@ fn each_field_and_bound_has_its_own_rejection() {
             |k| k.n_max = 0,
             invalid(DomainError::Declarations),
         ),
-        (&base, &advised, |k| k.advice = None, unscheduled.clone()),
+        (
+            &base,
+            &advised,
+            |k| k.advice = None,
+            of(DomainError::Context("advice frame")),
+        ),
         (&base, &advised, |k| k.horizon_max = 0, horizon.clone()),
         (&set(&[(54, 5)]), &advised, |k| k.horizon_max = 6, horizon),
         (

@@ -24,8 +24,7 @@ use binary_jolt_verifier::transcript::PreparedTranscript;
 use jolt_field::F128;
 
 use super::proving::spawn_prebuild;
-use super::resident::ResidentTraceLease;
-use super::{device, CudaOracle, CudaResidentRows, CudaSession, DeviceOracle, ProofBinding};
+use super::{device, CudaOracle, CudaResidentRows, CudaSession, DeviceOracle};
 use crate::device::telemetry::Stage;
 #[cfg(feature = "cuda")]
 use crate::device::whir::PopulatedAuxiliaryRows;
@@ -420,84 +419,6 @@ impl CudaSession<'_> {
         .inspect_err(|_| self.release_staged(owner.as_ref()))
     }
 
-    /// Private resident trace commit entry of the resident front. Validates session owner,
-    /// arena/generation, enrolled ready event, exact row bounds, and WHIR
-    /// output non-overlap from `ResidentTraceLease` without borrowing or
-    /// comparing any host `Arc<[BitsRow]>`, synchronizes `ready_event` before
-    /// commit reads, and returns a strict-compatible [`DeviceOracle`] binding.
-    pub(super) fn commit_resident_handle<S: BitsCommitmentProver, T: PreparedTranscript>(
-        &self,
-        commit: TraceCommit<'_, S>,
-        lease: ResidentTraceLease,
-        binding: Arc<ProofBinding>,
-        transcript: &mut T,
-    ) -> Result<(S::Commitment, CudaOracle<S>), PcsDispatchError> {
-        let session = self.resident_session_binding();
-        let expected_rows = 1_usize
-            .checked_shl(commit.geometry.log_rows as u32)
-            .ok_or_else(|| scheme(FoldedWhirError::Geometry))?;
-        lease
-            .validate(&self.context, &session, expected_rows)
-            .map_err(scheme)?;
-        let types = S::whir().ok_or(PcsDispatchError::UnsupportedScheme)?;
-        let parameters = (types.parameters)(commit.parameters);
-        let shape = CheckedCommitShape::trace(commit.geometry, parameters, commit.trace_opening)
-            .map_err(|_| scheme(FoldedWhirError::Geometry))?
-            .with_hash_suite(commit.suite);
-        if !whir::admits(&self.context.device().plan, &shape) {
-            return Err(PcsDispatchError::MissingResidentLease);
-        }
-        lease
-            .synchronize_ready(&self.context, &session)
-            .map_err(scheme)?;
-        let staged = if lease.expanded.is_some() {
-            let host = binding
-                .rows
-                .as_ref()
-                .and_then(|rows| rows.upgrade())
-                .filter(|rows| rows.len() == expected_rows)
-                .ok_or_else(|| scheme(FoldedWhirError::Binding))?;
-            Some(StagedRows {
-                host,
-                claim: lease.claimed.share(),
-                owner: Arc::new(()),
-            })
-        } else {
-            None
-        };
-        let record_rows = staged
-            .as_ref()
-            .filter(|_| self.shape.holds_record_rows())
-            .map(|rows| RecordRowsLease::new(&lease.claimed, Arc::clone(&rows.host)));
-        let generation = lease.generation;
-        let (commitment, oracle) = {
-            let _span = tracing::info_span!("cuda.whir.commit").entered();
-            whir::commit_claimed(&self.context, lease.claimed, shape.clone(), transcript)
-                .inspect_err(|_| self.poison_resident_generation(generation))
-                .map_err(scheme)?
-        };
-        if let Some(expanded) = lease.expanded {
-            *self.expanded.lock().unwrap_or_else(PoisonError::into_inner) = Some(expanded);
-            *self.staged.lock().unwrap_or_else(PoisonError::into_inner) = staged;
-            *self
-                .record_rows
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner) =
-                record_rows.as_ref().map(RecordRowsLease::downgrade);
-            self.record(4);
-        }
-        self.record(1);
-        self.note_whir_commit_completion();
-        Ok((
-            (types.commitment)(commitment),
-            CudaOracle::Device(Box::new(DeviceOracle {
-                binding: Some(binding),
-                shape,
-                oracle: oracle.retain_record_rows(record_rows),
-            })),
-        ))
-    }
-
     /// Commits ingress's rows on the device, failing closed when the plan does
     /// not admit the commit shape.
     fn commit_resident<S: BitsCommitmentProver, T: PreparedTranscript>(
@@ -666,13 +587,12 @@ impl CudaSession<'_> {
         if expanded.is_some() {
             let existing = self.reserved_replay_invocation(scope);
             self.clear_proof_router_state();
-            // Preserve a Z2 ReplayTargets::invocation() reservation already
-            // saved before scatter; otherwise draw from Z2's single monotonic
-            // replay invocation counter before any outer/router stage runs.
+            // Preserve an invocation reservation already saved before scatter;
+            // otherwise draw from the monotonic port invocation counter before
+            // any outer/router stage runs.
             let invocation = match existing {
                 Some(invocation) => invocation,
-                None => crate::device::schedule::ram::ports::indexed::replay::next_invocation()
-                    .map_err(device)?,
+                None => crate::device::schedule::ram::ports::next_invocation().map_err(device)?,
             };
             self.reserve_replay_invocation(scope, invocation);
         }

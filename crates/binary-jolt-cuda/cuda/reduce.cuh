@@ -1,7 +1,5 @@
-// Warp-level and block-wide XOR reductions of F128 lanes. Under Blackwell
-// (`__CUDA_ARCH__ >= 1000`), warp reductions use `__reduce_xor_sync` (four
-// 32-bit ops) with exact participant masks; older architectures use a
-// butterfly of `__shfl_xor_sync`.
+// Warp-level and block-wide XOR reductions of F128 lanes. Warp reductions use
+// `__reduce_xor_sync` (four 32-bit ops) with exact participant masks.
 
 #pragma once
 #include <cstdint>
@@ -27,23 +25,11 @@ __device__ __forceinline__ Field warp_reduce_xor_subgroup(Field v, unsigned mask
     (void)mask;
     return v;
   } else {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
     unsigned a = __reduce_xor_sync(mask, unsigned(v.lo));
     unsigned b = __reduce_xor_sync(mask, unsigned(v.lo >> 32));
     unsigned c = __reduce_xor_sync(mask, unsigned(v.hi));
     unsigned d = __reduce_xor_sync(mask, unsigned(v.hi >> 32));
     return {uint64_t(a) | (uint64_t(b) << 32), uint64_t(c) | (uint64_t(d) << 32)};
-#else
-#pragma unroll
-    for (int offset = int(Width >> 1); offset; offset >>= 1) {
-      unsigned a = __shfl_xor_sync(mask, unsigned(v.lo), offset, int(Width));
-      unsigned b = __shfl_xor_sync(mask, unsigned(v.lo >> 32), offset, int(Width));
-      unsigned c = __shfl_xor_sync(mask, unsigned(v.hi), offset, int(Width));
-      unsigned d = __shfl_xor_sync(mask, unsigned(v.hi >> 32), offset, int(Width));
-      v = f128_add(v, Field{uint64_t(a) | (uint64_t(b) << 32), uint64_t(c) | (uint64_t(d) << 32)});
-    }
-    return v;
-#endif
   }
 }
 

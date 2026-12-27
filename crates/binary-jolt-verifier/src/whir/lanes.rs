@@ -20,13 +20,83 @@ pub enum Lanes {
     Shifted,
     /// A private code: level 0's lanes carry `carry` public fields after their
     /// main rows, and every level's `D` follows from the layout law. `entry`
-    /// is the difficulty of level 0's entry site, after its mask claim, and
-    /// `base` that of the last level's base site.
+    /// is the difficulty of level 0's entry site, after its mask claim, `base`
+    /// that of the last level's base site, and `finalizer` those of level 0's
+    /// finalizer sites.
     Private {
         carry: usize,
         entry: Option<GrindBits>,
         base: Option<GrindBits>,
+        finalizer: FinalizerSites,
     },
+}
+
+/// The difficulties of a private level 0's finalizer sites before the bridge
+/// (`specs/zk-whir.md`, "Opening event order", steps 1 and 2): the point of
+/// the padding run in whole cells and of the run in one cell's bits, the
+/// joint weights and `δ`. A zero-bit site carries no nonce.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FinalizerSites {
+    pub cells: Option<GrindBits>,
+    pub bits: Option<GrindBits>,
+    pub joint: Option<GrindBits>,
+    pub delta: Option<GrindBits>,
+}
+
+impl FinalizerSites {
+    /// The difficulty of the site of `run`'s point.
+    pub fn padding(&self, run: &PaddingRun) -> Option<GrindBits> {
+        if run.bits {
+            self.bits
+        } else {
+            self.cells
+        }
+    }
+}
+
+/// The bytecode exponent `n_bc` at which the private trace rows price the shape stream:
+/// every admitted `n_bc` fills the same shape cells with the same padding sites, and
+/// `n_bc = 1` leaves the longest padding-bit run.
+pub const PRICED_BYTECODE_EXPONENT: usize = 1;
+
+/// The fields of the private packing message: `U_0, …, U_127` and `A`.
+pub const PACKING_FIELDS: usize = 129;
+
+/// A nonempty padding run of a one-sheet private trace (`specs/zk-whir.md`, "Physical
+/// padding"): `len` whole cells from cell `start`, or, when `bits`, `len` bits of one
+/// cell from the absolute bit `start`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PaddingRun {
+    pub bits: bool,
+    pub start: u64,
+    pub len: u64,
+}
+
+impl PaddingRun {
+    /// `h = ceil(log2 len)`, the draws of the run's point. A run of one takes none.
+    pub fn draws(&self) -> u32 {
+        self.len.saturating_sub(1).bit_width()
+    }
+}
+
+/// The nonempty padding runs of a one-sheet private trace of `2^t` cycles at a level 0
+/// of `mu` variables whose shape stream of `stream_bits` bits starts at cell `2^mu`, in
+/// increasing bit address: the whole cells `[C, 2^mu)` after the clear prefix of
+/// `C = 2^(t + 1)` cells, then the unused high bits of the stream's last cell.
+pub fn padding_runs(t: u32, mu: u32, stream_bits: u64) -> Option<Vec<PaddingRun>> {
+    let (clear, main) = (1u64.checked_shl(t.checked_add(1)?)?, 1u64.checked_shl(mu)?);
+    let cells = PaddingRun {
+        bits: false,
+        start: clear,
+        len: main.checked_sub(clear)?,
+    };
+    let bits = PaddingRun {
+        bits: true,
+        start: main.checked_mul(128)?.checked_add(stream_bits)?,
+        len: (128 - stream_bits % 128) % 128,
+    };
+    let runs = [cells, bits].into_iter().filter(|run| run.len > 0);
+    Some(runs.collect())
 }
 
 impl Lanes {
@@ -141,9 +211,9 @@ pub fn private_carry(log_T: u32, shape_bits: u64) -> Option<u64> {
 }
 
 /// [`private_carry`] at the [`single_shape_bits`] of a public RV64I trace with bytecode
-/// exponent 1.
+/// exponent [`PRICED_BYTECODE_EXPONENT`].
 pub fn private_trace_carry(log_T: u32) -> Option<u64> {
-    private_carry(log_T, single_shape_bits(log_T, 1)?)
+    private_carry(log_T, single_shape_bits(log_T, PRICED_BYTECODE_EXPONENT)?)
 }
 
 /// `pow2ceil(D)`: the span a transform zero-extends a lane of `D`

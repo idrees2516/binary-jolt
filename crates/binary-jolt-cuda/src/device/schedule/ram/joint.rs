@@ -81,20 +81,6 @@ pub struct Program {
 }
 
 impl Program {
-    pub(super) fn drivers(&self) -> &[Driver] {
-        &self.drivers
-    }
-
-    #[cfg(all(test, feature = "test-utils"))]
-    pub(super) fn ops(&self) -> &[Op] {
-        self.schedule.ops()
-    }
-
-    #[cfg(all(test, feature = "test-utils"))]
-    pub(super) fn swap_phases(&mut self) {
-        self.drivers.swap(0, 1);
-    }
-
     pub(crate) fn compile(
         bits: usize,
         log_t: usize,

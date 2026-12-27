@@ -105,12 +105,12 @@ pub trait CommitCommands {
     }
 }
 
-/// The commit samples of a backend's packed rows: the unscaled split tables
-/// of the points over the `2 · rows` message values, bound to the commit's
-/// oracle. Not `Clone`.
+/// The commit samples of a backend's packed rows: the unscaled factored split
+/// tables of the points over the `2 · rows` message values, bound to the
+/// commit's oracle. Not `Clone`.
 pub struct CommitSampleRequest {
     oracle_binding: OracleBinding,
-    tables: SampleTables,
+    samples: BridgeSamples,
 }
 
 impl CommitSampleRequest {
@@ -122,17 +122,25 @@ impl CommitSampleRequest {
         let len = rows.checked_mul(2).ok_or(WhirError::LengthOverflow {
             part: WhirPart::CommitSamples,
         })?;
-        let tables = SampleTables::answers(points, len.trailing_zeros() as usize)?;
-        if !len.is_power_of_two() || tables.count() != points.len() || tables.len() != len {
+        if !len.is_power_of_two() {
+            return Err(WhirError::Shape {
+                part: WhirPart::CommitSamples,
+                expected: len.next_power_of_two(),
+                actual: len,
+            });
+        }
+        let samples = BridgeSamples::new(points, F128::from_raw(1), len)?;
+        let actual = samples.low_len().saturating_mul(samples.high_len());
+        if samples.count() != points.len() || actual != len {
             return Err(WhirError::Shape {
                 part: WhirPart::CommitSamples,
                 expected: len,
-                actual: tables.len(),
+                actual,
             });
         }
         Ok(Self {
             oracle_binding,
-            tables,
+            samples,
         })
     }
 
@@ -142,8 +150,8 @@ impl CommitSampleRequest {
 
     /// Entry `t` of sample `s` weighs message value `t`, which is word pair
     /// `2(t mod 2)` of packed row `t/2`.
-    pub fn tables(&self) -> &SampleTables {
-        &self.tables
+    pub fn samples(&self) -> &BridgeSamples {
+        &self.samples
     }
 }
 

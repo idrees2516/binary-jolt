@@ -1,4 +1,8 @@
 use super::*;
+use crate::bitz::bridge::bigint_record::BigintRecordReduction;
+use crate::stages::reduce::cycles::family::{FamilyClaims, FamilyMember, FamilyTerminalPlan};
+use crate::stages::{counted::Counted, reduce::ports::tests::deferred};
+use crate::transcript::recorded_fixture;
 
 fn fields(mut state: u128) -> impl Iterator<Item = F128> {
     std::iter::from_fn(move || {
@@ -61,7 +65,8 @@ fn assert_padding_fields(family: &PortFamily, live: usize, capacity: usize, port
     }
 }
 
-// keep: (b) each padded Xbigint class sends one field per base over its segments in order
+// keep: (b) each padded Xbigint class sends one field per base over its segments in order, and
+// the split suffix of a domain without public digits spans the records and the port claims
 #[test]
 fn xbigint_port_endpoint_sends_one_padding_field_per_base() {
     let key = Key::new(10);
@@ -74,6 +79,29 @@ fn xbigint_port_endpoint_sends_one_padding_field_per_base() {
         panic!("one live class");
     };
     assert_padding_fields(&mulmod.family, 5, 8, 3);
+
+    let plan =
+        FamilyTerminalPlan::compile(standalone.families(), standalone.port_families()).unwrap();
+    let class = &classes(&standalone)[0];
+    let records = BigintRecordReduction::claim_count_for(class.pointer().unwrap().pointer(), true);
+    let family = deferred(mulmod, 5);
+    let ports = family.materialize_claims().unwrap();
+    let sheets = standalone.families().placement().log_committed_sheets();
+    let dimensions = (standalone.families().log_T(), sheets, sheets);
+    let draw = |count: usize, sent: bool| {
+        let mut claims = FamilyClaims::default();
+        let built = ports.iter().filter(|_| sent).cloned();
+        let tensors = vec![ports[0].clone(); count].into_iter().chain(built);
+        claims.extend_bigint(tensors.collect()).unwrap();
+        claims.extend_deferred((!sent).then(|| (FamilyKind::Bigint, family.clone())));
+        let mut transcript = recorded_fixture(b"split");
+        FamilyMember::draw_admitted::<Counted, _>(claims, Some(&plan), dimensions, &mut transcript)
+    };
+    for sent in [true, false] {
+        let member = draw(records, sent).unwrap();
+        assert_eq!(member.input_terms().count(), records + ports.len());
+        assert!(draw(records - 1, sent).is_err());
+    }
 
     let placed = key.ported(&[(word(MULMOD), 4), (word(INVMOD), 3)]);
     let mixed = key

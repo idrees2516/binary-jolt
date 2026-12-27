@@ -34,7 +34,7 @@ use binary_jolt_verifier::public::routes::SHORT_VARIABLES;
 use jolt_field::F128;
 
 use super::outer::{disjoint, Region, Slots, Table};
-use super::ram::ports::{history::HistoryIdentity, IndexedHistory};
+use super::ram::ports::history::HistoryIdentity;
 use super::{Producer, ProducerStep, ScheduleError, SchedulePlan, TailMode};
 use crate::device::budget::{OUTER, ROUTER_CYCLES, ROUTER_SLOTS};
 use crate::device::context::lock;
@@ -710,8 +710,7 @@ impl<'a, T: Table> SlotsCore<'a, T> {
     }
 }
 
-/// Planned arena tables for staging Z3 crossing bitmaps from `RamPortEvents`
-/// when Z2's `IndexedHistory` has not already published them for the active proof.
+/// Planned arena tables for staging Z3 crossing bitmaps from `RamPortEvents`.
 #[derive(Clone, Debug)]
 pub(crate) struct CrossingUploadLayout {
     maps: [TableId<u64>; 2],
@@ -822,16 +821,15 @@ impl CrossingUploadLayout {
             [masks[0].as_ref(), masks[1].as_ref()],
             &fault,
             trace,
-            false,
         )?;
         maps.counted_ports = Some(input.source);
         Ok(maps)
     }
 }
 
-/// Validated placed crossing count maps from Z2 `IndexedHistory`, ordered for
-/// device router folds and cycle endpoints without host witness materialization.
-/// Retains validated trace identity and crossing dimensions for downstream re-checks.
+/// Validated placed crossing count maps ordered for device router folds and
+/// cycle endpoints without host witness materialization. Retains validated
+/// trace identity and crossing dimensions for downstream re-checks.
 #[derive(Clone, Debug)]
 pub struct CrossingMaps {
     pub(crate) maps: [Option<DeviceTable<F128>>; 2],
@@ -855,38 +853,6 @@ unsafe impl Send for CrossingMaps {}
 unsafe impl Sync for CrossingMaps {}
 
 impl CrossingMaps {
-    /// Validates `history` against the admitted identity, invocation, crossing
-    /// `(log_records, live)` dimensions and expanded trace, returning stream-ordered
-    /// read-only leases for the load/store bitmaps and generation fault latch.
-    pub fn from_history(
-        ctx: &ProofContext,
-        expected: HistoryIdentity,
-        invocation: u64,
-        records: [Option<(usize, usize)>; 2],
-        history: &IndexedHistory,
-        trace: &ExpandedTrace,
-    ) -> Result<Self, ScheduleError> {
-        let refuse = || ScheduleError::at(0, Failure::TableShape);
-        expected.check()?;
-        if history.identity() != expected
-            || !history.matches_expansion(invocation, trace)
-            || history.crossing_dimensions() != records
-        {
-            return Err(refuse());
-        }
-        Self::from_validated_bitmaps(
-            ctx,
-            expected,
-            invocation,
-            records,
-            history.masks(),
-            history.failure(),
-            trace,
-            true,
-        )
-    }
-
-    #[expect(clippy::too_many_arguments, reason = "validated bitmap binding inputs")]
     fn from_validated_bitmaps(
         ctx: &ProofContext,
         expected: HistoryIdentity,
@@ -895,7 +861,6 @@ impl CrossingMaps {
         masks: [Option<&DeviceTable<u64>>; 2],
         fault: &DeviceTable<u32>,
         trace: &ExpandedTrace,
-        require_ram_lease: bool,
     ) -> Result<Self, ScheduleError> {
         let refuse = || ScheduleError::at(0, Failure::TableShape);
         let cycles = 1usize.checked_shl(expected.log_t).ok_or_else(refuse)?;
@@ -926,11 +891,7 @@ impl CrossingMaps {
                 return Err(refuse());
             }
         }
-        let ram_lease = match trace.ram_trace() {
-            Some(ram) => Some(ram.table().lease.token()),
-            None if require_ram_lease => return Err(refuse()),
-            None => None,
-        };
+        let ram_lease = trace.ram_trace().map(|ram| ram.table().lease.token());
         let present = masks.map(|map| map.is_some());
         let addresses = masks.map(|map| map.map_or(ptr::null(), DeviceTable::device));
         let fault_address = fault.device();

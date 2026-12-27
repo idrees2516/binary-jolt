@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use super::arith::{ceil_shift, shl_exact, Ratio};
 use super::tables::{INTERVALS, INTERVAL_EIGHTHS, PROTH_PRIMES};
 use super::PlanError;
+use crate::bitz::piop::Support;
 use crate::grinding::policy::BITZ_PRIME_MAX_BITS;
 use num_bigint::BigUint;
 
@@ -75,13 +76,12 @@ pub struct FqGrind {
     pub inner: u8,
 }
 
-/// One post-q challenge site: its loss `c`, its multiplicity, and whether its challenge
-/// excludes zero and one, which leaves support `q - 2` instead of `q`.
+/// One post-q challenge site: its loss `c`, its multiplicity and its challenge's support.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Site {
     pub loss: u64,
     pub count: u64,
-    pub reduced: bool,
+    pub support: Support,
 }
 
 impl Site {
@@ -89,17 +89,13 @@ impl Site {
         Self {
             loss,
             count,
-            reduced: false,
+            support: Support::Field,
         }
     }
 
     /// P4 at modulus `q`: the least `g >= 0` with `2^g S >= 2^128 c` for support `S`.
     fn grind(self, q: u128) -> Result<u8, PlanError> {
-        let support = if self.reduced {
-            q.checked_sub(2).ok_or(PlanError::Overflow)?
-        } else {
-            q
-        };
+        let support = self.support.size(q).ok_or(PlanError::Overflow)?;
         exact_q_grind(self.loss, support)
     }
 }
@@ -206,7 +202,7 @@ impl FqSites {
 }
 
 /// P4: the least `g >= 0` with `2^g q >= 2^128 c`. It exists below 256 for every `q >= 1`.
-pub(super) fn exact_q_grind(c: u64, q: u128) -> Result<u8, PlanError> {
+pub(crate) fn exact_q_grind(c: u64, q: u128) -> Result<u8, PlanError> {
     if c == 0 {
         return Ok(0);
     }

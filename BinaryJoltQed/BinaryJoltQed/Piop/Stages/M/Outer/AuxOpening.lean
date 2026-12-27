@@ -4,11 +4,11 @@ import BinaryJoltQed.Piop.Stages.M.Outer.AuxHost
 # The auxiliary opening
 
 After the trace opening the verifier opens the auxiliary payload on its own WHIR schedule
-(`crates/binary-jolt-verifier/src/verifier/openings.rs:203-225`, which calls
+(`crates/binary-jolt-verifier/src/verifier/openings.rs:212-234`, which calls
 `crates/binary-jolt-verifier/src/bitz/auxiliary/mod.rs::open_stream`, lines 273-286). The opening
 proves the claim that the auxiliary member of `spartan.outer` left (`AuxOpeningClaim`): at the
 member's point `q`, the 128 partials `P_b` are `Ã(b, q_7, …, q_{n-1})`. With a one-level exponent
-schedule there is no pending claim and Rust opens nothing (`openings.rs:203`); the stage is then
+schedule there is no pending claim and Rust opens nothing (`openings.rs:212`); the stage is then
 empty.
 
 As for the trace commitment (`Openings.lean`), an ideal oracle stands for the opening: the
@@ -137,7 +137,7 @@ def auxSkipOpening (aux : AuxClaimOracle levels O) : Stage O (AuxOpeningClaim le
 
 /-- **The auxiliary opening**: the check of the partials against the payload oracle with two
 levels or more, and the empty stage with one.
-`crates/binary-jolt-verifier/src/verifier/openings.rs:203-225` -/
+`crates/binary-jolt-verifier/src/verifier/openings.rs:212-234` -/
 def auxOpeningStage (aux : AuxClaimOracle levels O) : Stage O (AuxOpeningClaim levels) Unit :=
   if h : levels.nonterminalCount = 0 then auxSkipOpening levels aux
   else auxOpeningCheck levels aux h

@@ -97,7 +97,7 @@ impl MemoryClass {
                     live,
                     height,
                     degrees: BigintRecordReduction::degrees_for(live, &pointer)?,
-                    fields: BigintRecordReduction::claim_count_for(&pointer),
+                    fields: BigintRecordReduction::claim_count_for(&pointer, false),
                     port,
                     exponents,
                 });

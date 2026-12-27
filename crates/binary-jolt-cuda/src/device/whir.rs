@@ -310,7 +310,7 @@ impl Drop for WhirClaim {
 }
 
 /// Rows that [`stage_rows`] wrote into the "committed rows" region under the
-/// workspace's claim, which they hold until [`commit_claimed`] moves it into the
+/// workspace's claim, which they hold until [`commit_claimed_with`] moves it into the
 /// oracle or they drop.
 pub(crate) struct ClaimedRows {
     rows: usize,
@@ -341,10 +341,6 @@ impl ClaimedRows {
 
     pub(crate) fn rows(&self) -> usize {
         self.rows
-    }
-
-    pub(crate) fn generation(&self) -> u64 {
-        self.claim.generation
     }
 
     pub(crate) fn belongs_to(&self, workspace: &Arc<WhirWorkspace>) -> bool {
@@ -548,19 +544,6 @@ pub fn commit<T: FieldTranscript<F128>>(
     let stream = Arc::new(ArenaStream(ctx.clone()));
     let plan = &ctx.device().plan;
     commit_on(stream, plan, ctx.whir_workspace(), rows, shape, transcript)
-}
-
-/// Commits rows that [`stage_rows`] staged on `ctx`, moving their claim into the
-/// oracle. Refuses rows that another context staged with
-/// [`FoldedWhirError::Binding`], and otherwise refuses exactly what [`commit`]
-/// refuses, before any device work.
-pub(crate) fn commit_claimed<T: FieldTranscript<F128>>(
-    ctx: &ProofContext,
-    rows: ClaimedRows,
-    shape: CheckedCommitShape,
-    transcript: &mut T,
-) -> Result<(WhirCommitment, FoldedWhirOracle), PcsExecutionError<FoldedWhirError>> {
-    commit_claimed_with(ctx, rows, shape, transcript, None)
 }
 
 /// Commits staged rows and runs `after_encode` on the host after level-0
@@ -837,28 +820,62 @@ impl CommitCommands for FoldedCommit<'_> {
         if !binding.is_some_and(|binding| request.is_for(&binding)) {
             return refuse(FoldedWhirError::Binding);
         }
-        let tables = request.tables();
-        let len = tables.len() as u64;
-        if tables.count() != OOD_SAMPLES || len != 2 * self.arena.row_count as u64 {
+        let samples = request.samples();
+        let low_len = samples.low_len() as u64;
+        let high_len = samples.high_len() as u64;
+        let len = low_len.saturating_mul(high_len);
+        if samples.count() != OOD_SAMPLES || len != 2 * self.arena.row_count as u64 {
             return refuse(FoldedWhirError::Geometry);
         }
-        let words: Vec<u64> = tables.values().iter().flat_map(|&v| limbs(v)).collect();
-        let (samples, bank) = if let Some(samples) = self.arena.commit_samples {
-            (samples, Bank::CommitSamples)
+        let (slot, bank) = if let Some(slot) = self.arena.commit_samples {
+            (slot, Bank::CommitSamples)
         } else if self.arena.retain_codeword {
             (self.arena.scratch, Bank::Scratch)
         } else {
             (self.arena.codeword, Bank::Codeword)
         };
-        let ([at, partials, answers], blocks) = sample_parts(samples, len).map_err(backend)?;
-        let launches = [
+        let ([at, partials, answers], blocks) = sample_parts(slot, len).map_err(backend)?;
+        let mut words: Vec<u64> = samples
+            .low_values()
+            .iter()
+            .flat_map(|&v| limbs(v))
+            .collect();
+        let high_factors = samples.high_factors();
+        let mut launches = Vec::with_capacity(3);
+        let factor_words = if samples.high_high_len() > 1 {
+            let low_bytes = bytes(words.len(), 8).map_err(backend)?;
+            let expand_blocks = crate::device::launch::blocks_for(OOD_SAMPLES as u64 * high_len)
+                .map_err(geometry)?;
+            launches.push(ArenaLaunch::ExpandSamples {
+                factors: partials,
+                high_tables: at + low_bytes,
+                lower: samples.high_low_len() as u64,
+                upper: samples.high_high_len() as u64,
+                samples: OOD_SAMPLES as u32,
+                blocks: expand_blocks,
+            });
+            Some(
+                high_factors
+                    .iter()
+                    .flat_map(|&v| limbs(v))
+                    .collect::<Vec<u64>>(),
+            )
+        } else {
+            let high_count = samples.count() * samples.high_len();
+            let Some(high_slice) = high_factors.get(..high_count) else {
+                return refuse(FoldedWhirError::Geometry);
+            };
+            words.extend(high_slice.iter().flat_map(|&v| limbs(v)));
+            None
+        };
+        launches.extend([
             ArenaLaunch::Samples {
                 message: self.arena.rows.offset,
                 tables: at,
                 partials,
                 len,
-                low_len: tables.low_len() as u64,
-                high_len: tables.high_len() as u64,
+                low_len,
+                high_len,
                 blocks,
             },
             ArenaLaunch::Reduce {
@@ -866,14 +883,19 @@ impl CommitCommands for FoldedCommit<'_> {
                 answers,
                 len: u64::from(blocks),
             },
-        ];
+        ]);
         self.arena
             .admit_in(&launches, |argument| match argument {
-                Bank::Codeword => bank,
+                Bank::Codeword | Bank::OpenFold | Bank::OpenTables => bank,
                 other => other,
             })
             .map_err(backend)?;
         self.stream.upload(at, &words).map_err(backend)?;
+        if let Some(factor_words) = factor_words {
+            self.stream
+                .upload(partials, &factor_words)
+                .map_err(backend)?;
+        }
         run(&*self.stream, &launches)?;
         let mut values = [0; 2 * OOD_SAMPLES];
         self.stream
@@ -960,7 +982,7 @@ mod levels;
 mod nonce_search;
 mod resident;
 pub(crate) mod snapshot;
-mod static_rows;
+pub(in crate::device) mod static_rows;
 mod stream;
 
 #[cfg(test)]

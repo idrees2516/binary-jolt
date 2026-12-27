@@ -40,7 +40,7 @@ fn mixed() -> Case {
 fn cases() -> impl Iterator<Item = (Case, FamilyProgram)> {
     [
         (mixed(), false),
-        (placement_case(10, 1, 1 << 10), true),
+        (placement_case(10, 63, 1 << 10), true),
         (case(13, 1, 11), false),
     ]
     .into_iter()
@@ -71,17 +71,9 @@ fn family_recipes_match_dense_rounds() {
 #[test]
 #[ignore = "device suite: requires CUDA device 0"]
 fn device_family_recipes_match_dense_rounds() {
-    session::parity().unwrap();
     for (case, program) in cases() {
         device::device_matches_program(&case, &program);
     }
-}
-
-// keep: (d) consecutive admitted M proofs verify with identical bytes and no CPU reduction
-#[cfg(not(feature = "cuda"))]
-#[test]
-fn repeated_family_session_matches_cpu() {
-    session::parity().unwrap();
 }
 
 // keep: (c) a second draw reuses only the immutable geometry and rechecks the row extent

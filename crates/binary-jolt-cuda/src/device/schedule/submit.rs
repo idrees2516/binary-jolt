@@ -12,18 +12,16 @@ use tracing::Level;
 
 use super::compile::{Span, Step, FIELDS};
 use super::{Dense, PreparedSchedule, ScheduleError, SchedulePlan, TailMode};
-use crate::device::budget::Manifest;
 use crate::device::context::lock;
 #[cfg(all(feature = "test-utils", feature = "cuda"))]
 use crate::device::ffi::vram;
 use crate::device::ffi::{
-    bjg_schedule, bjg_schedule_grind, bjg_schedule_grind_bounded, bjg_schedule_round,
-    cuda_graph_destroy, cuda_graph_exec_destroy, cuda_graph_instantiate, cuda_graph_launch,
-    cuda_graph_launch_timed, cuda_stream_begin_capture, cuda_stream_end_capture, Handle, Status,
-    SUCCESS,
+    bjg_schedule, bjg_schedule_grind, bjg_schedule_round, cuda_graph_destroy,
+    cuda_graph_exec_destroy, cuda_graph_instantiate, cuda_graph_launch, cuda_graph_launch_timed,
+    cuda_stream_begin_capture, cuda_stream_end_capture, Handle, Status, SUCCESS,
 };
 use crate::device::plan::{SCRATCH_PARTIALS, SPONGE_OFFSET};
-use crate::device::{telemetry, DeviceTable, GpuError, ProofContext, Scalar};
+use crate::device::{telemetry, DeviceTable, GpuError, Scalar};
 
 mod timing;
 #[cfg(any(test, feature = "test-utils"))]
@@ -77,19 +75,7 @@ impl DenseTail {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum GraphKey {
-    Tail(usize, Option<(u64, [usize; 7])>),
-    #[cfg_attr(
-        any(not(test), feature = "cuda", not(feature = "test-utils")),
-        expect(dead_code, reason = "consumed by T2 keyed graph capture")
-    )]
-    Manifest {
-        manifest: Box<Manifest>,
-        grind_bits: Vec<u32>,
-        commands_addr: usize,
-    },
-}
+type GraphKey = (usize, Option<(u64, [usize; 7])>);
 
 pub(super) struct Captured {
     key: GraphKey,
@@ -410,102 +396,6 @@ impl PreparedSchedule<'_> {
         Ok(route.cut + usize::from(!matches!(route.tail, TailMode::PerRound)))
     }
 
-    #[cfg_attr(
-        any(not(test), feature = "cuda", not(feature = "test-utils")),
-        expect(dead_code, reason = "consumed by T2/C2 grind hooks")
-    )]
-    pub(crate) fn context(&self) -> &ProofContext {
-        &self.commands.ctx
-    }
-
-    /// Enqueues a bounded cooperative least-nonce search on `stream` without
-    /// host synchronization, writing `{nonce, 1}` to `out_nonce` or setting
-    /// `failure_bit` in `failure_latch` on exhaustion. Zero difficulty (`bits == 0`)
-    /// is pruned without launching a kernel or advancing the sponge.
-    #[cfg_attr(
-        any(not(test), feature = "cuda", not(feature = "test-utils")),
-        expect(dead_code, reason = "consumed by T2/C2 grind hooks")
-    )]
-    pub(crate) fn submit_bounded_grind(
-        &self,
-        bits: u32,
-        out_nonce: Handle,
-        failure_latch: Handle,
-        failure_bit: u32,
-        stream: Handle,
-    ) -> Result<Status, ScheduleError> {
-        if bits == 0 {
-            return Ok(SUCCESS);
-        }
-        if out_nonce.is_null() || failure_latch.is_null() || failure_bit == 0 {
-            return Err(ScheduleError::at(0, Failure::Nonce));
-        }
-        let limit = SchedulePlan::grind_limit(bits).ok_or(ScheduleError::at(0, Failure::Nonce))?;
-        let ctx = &self.commands.ctx;
-        let ScheduleScratch { sponge, minima } = ScheduleScratch::new(ctx.scratch());
-        // SAFETY: `sponge` and `minima` belong to `ctx`'s arena scratch and `out_nonce` /
-        // `failure_latch` are caller-validated device handles ordered on `stream`.
-        let status = unsafe {
-            bjg_schedule_grind_bounded(
-                sponge,
-                bits,
-                limit,
-                minima,
-                out_nonce,
-                failure_latch,
-                failure_bit,
-                ctx.device().multiprocessors,
-                stream,
-            )
-        };
-        Ok(status)
-    }
-
-    #[cfg_attr(
-        any(not(test), feature = "cuda", not(feature = "test-utils")),
-        expect(dead_code, reason = "consumed by T2 keyed graph capture")
-    )]
-    pub(crate) fn manifest_graph_key(
-        &self,
-        manifest: &Manifest,
-        extra_grind_bits: &[u32],
-    ) -> (Manifest, Vec<u32>, usize) {
-        let mut grind_bits = self.plan.grind_bits();
-        grind_bits.extend(extra_grind_bits.iter().copied().filter(|&b| b != 0));
-        (manifest.clone(), grind_bits, self.commands.device().addr())
-    }
-
-    /// Submits a keyed graph capture on `stream`, reusing the cached executable
-    /// graph only when the complete [`Manifest`] (including schedule topology,
-    /// tick masks, degrees, operation order, and lease bindings, excluding proof
-    /// generation) and every active grind difficulty match identically.
-    #[cfg_attr(
-        any(not(test), feature = "cuda", not(feature = "test-utils")),
-        expect(dead_code, reason = "consumed by T2 keyed graph capture")
-    )]
-    pub(crate) fn submit_keyed_graph(
-        &self,
-        manifest: &Manifest,
-        extra_grind_bits: &[u32],
-        stream: Handle,
-        enqueue: impl FnOnce() -> Result<Status, ScheduleError>,
-    ) -> Result<Status, ScheduleError> {
-        let (manifest, grind_bits, commands_addr) =
-            self.manifest_graph_key(manifest, extra_grind_bits);
-        let graph_key = GraphKey::Manifest {
-            manifest: Box::new(manifest),
-            grind_bits,
-            commands_addr,
-        };
-        launch_graph(
-            &mut lock(&self.graph),
-            Some(graph_key),
-            stream,
-            None,
-            enqueue,
-        )
-    }
-
     /// Runs the commands on the compute stream. Only the batch boundary reads back.
     pub fn run(
         &self,
@@ -795,7 +685,7 @@ impl PreparedSchedule<'_> {
                         let key = (!timing
                             && finalize.is_none()
                             && !plan.external(dispatch.cut, job.is_some()))
-                        .then(|| GraphKey::Tail(dispatch.cut, dense.as_ref().map(DenseTail::key)));
+                        .then(|| (dispatch.cut, dense.as_ref().map(DenseTail::key)));
                         let _submit = timing.then(|| {
                             tracing::info_span!("cuda.router_cycles.graph_submit").entered()
                         });

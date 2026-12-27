@@ -1265,16 +1265,15 @@ fn real_keccak_straddle_and_node_t26_descriptors_fit_declared_capacities() {
 fn real_t26_ethereum_cuts_and_ten_class_bigint_fit_declared_capacities() {
     use binary_jolt_arith::keccak::KeccakPartition;
     use binary_jolt_arith::straddle::Family as StraddleFamily;
+    use binary_jolt_arith::FamilyKind;
     use binary_jolt_verifier::admission::descriptor::rows;
     use binary_jolt_verifier::admission::{Admission, DescriptorPolicy};
     use binary_jolt_verifier::bitz::bigint::BigintHeader;
     use binary_jolt_verifier::continuation::Role;
-    use binary_jolt_verifier::key::ProgramKey;
+    use binary_jolt_verifier::key::{FamilyEntry, ProgramKey};
     use binary_jolt_verifier::preprocessing::VerifierPreprocessing;
     use binary_jolt_verifier::whir::WhirBits;
     use binary_jolt_verifier::HashSuite;
-
-    use crate::device::mixed::declaration::{Cut, MixedPlan};
 
     let row = rows::scoped_eth_block_for(CONFIG, HashSuite::Sha3_256).unwrap();
     let admission = Admission::admit(DescriptorPolicy::release(), &row.encode()).unwrap();
@@ -1286,25 +1285,44 @@ fn real_t26_ethereum_cuts_and_ten_class_bigint_fit_declared_capacities() {
         ProgramKey::<WhirBits>::from_bytes_descriptor(&(), row.digest(), key_bytes, &admission)
             .unwrap();
     let pp = VerifierPreprocessing::committed(key, (), &admission);
-
-    // Block 26437503 cut 2 from `device/budget/mixed/fixtures/census.jsonl` (worst-case straddles + sponge + bigint).
-    let cut2 = Cut {
-        role: Role::Middle,
-        interval: 67_108_864..134_217_728,
-        records: BigintHeader {
-            counts: [405_945, 167, 1_328, 166, 0, 0, 0, 0, 0, 0],
-            integer_counts: [75_305, 0, 0, 13_216, 0, 36, 0, 2, 0, 0, 0, 0, 0],
-        },
-        loads: 1_158_746,
-        stores: 1_067_730,
-        short: 0,
-        carryless: 0,
-        gf: 0,
-        sponge: 69_020,
-        xor: 27_386,
+    let meta = pp.program().metadata();
+    let layout = Layout::new_with_configuration(
+        meta.geometry.log_K_bytecode(),
+        25,
+        meta.lowest_address,
+        meta.profile.configuration(),
+    )
+    .unwrap();
+    let exp = |n: u64| {
+        if n == 0 {
+            0
+        } else {
+            (n.next_power_of_two().ilog2() as u8) + 1
+        }
     };
-    let plan2 = MixedPlan::declare(&pp, &cut2).unwrap();
-    let (ids2, _) = assert_descriptor_port_capacities(&plan2.joint.families, 0x3200);
+    let native_for = |sponge: u64, loads: u64, stores: u64| {
+        let exponents: Vec<u8> = FamilyEntry::exponent_slots(&meta.families)
+            .map(|(entry, slot)| match FamilyKind::from_code(entry.kind) {
+                Some(FamilyKind::Keccak) if slot == 1 => exp(sponge),
+                Some(FamilyKind::StraddleLoad) => exp(loads),
+                Some(FamilyKind::StraddleStore) => exp(stores),
+                _ => 0,
+            })
+            .collect();
+        FamilyDescriptor::new(&layout, CYCLE_BITS, &meta.families, &exponents).unwrap()
+    };
+
+    // Block 26437503 cut 2 (worst-case straddles + sponge + bigint).
+    let cut2_records = BigintHeader {
+        counts: [405_945, 167, 1_328, 166, 0, 0, 0, 0, 0, 0],
+        integer_counts: [75_305, 0, 0, 13_216, 0, 36, 0, 2, 0, 0, 0, 0, 0],
+    };
+    let cut2_native = native_for(69_020, 1_158_746, 1_067_730);
+    let cut2_families = row
+        .check_joint_budget(&pp, &cut2_native, Role::Middle, &cut2_records)
+        .unwrap()
+        .families;
+    let (ids2, _) = assert_descriptor_port_capacities(&cut2_families, 0x3200);
     for id in [
         RamPortPlan::keccak_family(KeccakPartition::Sponge),
         StraddleFamily::StraddleLoad.ram_port_id(),
@@ -1321,23 +1339,16 @@ fn real_t26_ethereum_cuts_and_ten_class_bigint_fit_declared_capacities() {
     }
 
     // All 10 Bigint classes + Keccak Sponge + StraddleLoad + StraddleStore in one T26 cut.
-    let ten_class_cut = Cut {
-        role: Role::First,
-        interval: 0..(1 << CYCLE_BITS),
-        records: BigintHeader {
-            counts: [4_096, 512, 2_048, 256, 1_024, 128, 512, 64, 256, 32],
-            integer_counts: [1_024, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-        },
-        loads: 4_096,
-        stores: 2_048,
-        short: 0,
-        carryless: 0,
-        gf: 0,
-        sponge: 1_024,
-        xor: 256,
+    let ten_class_records = BigintHeader {
+        counts: [4_096, 512, 2_048, 256, 1_024, 128, 512, 64, 256, 32],
+        integer_counts: [1_024, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
     };
-    let plan10 = MixedPlan::declare(&pp, &ten_class_cut).unwrap();
-    let (ids10, _) = assert_descriptor_port_capacities(&plan10.joint.families, 0x3300);
+    let ten_class_native = native_for(1_024, 4_096, 2_048);
+    let ten_class_families = row
+        .check_joint_budget(&pp, &ten_class_native, Role::First, &ten_class_records)
+        .unwrap()
+        .families;
+    let (ids10, _) = assert_descriptor_port_capacities(&ten_class_families, 0x3300);
     assert_eq!(
         ids10.len(),
         13,

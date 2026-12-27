@@ -24,7 +24,7 @@ pub fn check_port_advice_coverage<D: StageDomain>(
     wrap: impl FnOnce(BinaryJoltVerifierError) -> BinaryJoltVerifierError,
 ) -> Result<(), BinaryJoltVerifierError> {
     let count = match bigint {
-        Some((placement, cycle)) => domain.add(&count_m, &cycle.class_counts(&*domain, placement)),
+        Some((placement, cycle)) => cycle.class_counts(&*domain, placement, count_m),
         None => count_m,
     };
     let residual = advice_residual(domain, values, count);

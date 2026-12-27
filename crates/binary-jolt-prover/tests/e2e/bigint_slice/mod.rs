@@ -87,14 +87,14 @@ fn reject_host_change(port: bool) {
     let ((prepared, proof), items) = wire::capture(bigint_gate_fixture);
     let cycle = cycles(&prepared, &proof);
     assert_eq!(cycle.bigint.len(), 1);
-    let record = &cycle.bigint[0];
+    let width = cycle.bigint[0].read_count::<ClearDomain>();
     let round = wire::ranges(&items, "memory.bytecode", "fields")
         .last()
         .unwrap()
         .start;
     // Public bytecode sends its address, the class indicators, then the port fields.
     let exit = wire::ranges(&items, "memory.bytecode", "output")
-        .nth(1 + if port { record.read_count() } else { 0 })
+        .nth(1 + if port { width } else { 0 })
         .unwrap()
         .start;
     check(&prepared, &proof).unwrap();

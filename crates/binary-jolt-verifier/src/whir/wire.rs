@@ -693,10 +693,10 @@ impl WhirOpeningProof {
         Ok(())
     }
 
-    /// [`Self::write_for_schedule`] in the transcript order of a stream,
-    /// without the leaf and digest counts that its reader derives from the
-    /// drawn positions.
-    #[cfg(feature = "test-utils")]
+    /// The checked encoding of this proof for `schedule` in the transcript
+    /// order of a stream, without the leaf and digest counts that its reader
+    /// derives from the drawn positions.
+    #[cfg(feature = "prover")]
     pub fn write_ordered(&self, out: &mut Vec<u8>, schedule: &Schedule) -> Result<(), WhirError> {
         self.check_shape(schedule)?;
         self.write_body(out, schedule, false);

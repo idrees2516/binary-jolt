@@ -37,6 +37,7 @@ use binary_jolt_verifier::bitz::bridge::weights::{Omega, OmegaTensor, TableBits}
 use binary_jolt_verifier::bitz::leaves::{BigintNativeEndpoint, NormalizedLeaves};
 use binary_jolt_verifier::bitz::piop::BIGINT_CLASSES;
 use binary_jolt_verifier::claims::router_cycle::ports::PortCells;
+use binary_jolt_verifier::commitment::BitsCommitmentScheme;
 use binary_jolt_verifier::grinding::{PhaseTable, VectorProver};
 use binary_jolt_verifier::points::{eq_index, WordLift};
 use binary_jolt_verifier::program::ProgramMode;
@@ -78,13 +79,13 @@ use super::{
     dispatch_kernel, launch_project_indicator, BigintPortLayout, BigintProjectIndicatorArgs,
     BigintScheduleError, MixedSlotMember, PREFIX_BIT_SUMS_LEN,
 };
+use crate::continuation_plan::bridge::IntegerBridgeCapacity;
 use crate::device::schedule::bytecode::projection::{Family, Group, ResidentProjection};
 use crate::device::schedule::hosted_records::ports::{
     CompactPortFamilyImage, PortProjectionPlan, PortSourceBinding,
 };
 use crate::device::schedule::ram::ports::history::HistoryIdentity;
-use crate::device::schedule::ram::ports::indexed::FamilyHistory;
-use crate::device::schedule::ram::ports::Prefix;
+use crate::device::schedule::ram::ports::{FamilyHistory, Prefix};
 #[cfg(feature = "cuda")]
 use crate::device::Device;
 use crate::device::{DeviceTable, DeviceTelemetry, GpuError, OpError, ProofContext, Shape};
@@ -641,6 +642,36 @@ impl HostedProver for SymbolicPortCarrier {
     }
 }
 
+fn declare_test_bigint_ports<S: BitsCommitmentScheme>(
+    shape: &mut Shape,
+    checked: &CheckedInputs<'_, S>,
+    prefix_members_cap: usize,
+    prefix_pairs_cap: usize,
+) {
+    let families = checked.families();
+    let hosting = checked.hosting().expect("hosting");
+    shape
+        .memory_read_for_families(families, checked.port_plan(), checked.port_families(), 0)
+        .expect("read");
+    shape.memory_value(checked.layout()).expect("value");
+    shape
+        .memory_bytecode(checked.log_K_bytecode())
+        .expect("bytecode");
+    let plans = shape
+        .hosted_bytecode_for_descriptor(families, &hosting, checked.port_families())
+        .expect("hosted")
+        .expect("bigint plans");
+    shape
+        .declare_bigint_ports_for_descriptor(
+            families,
+            checked.port_links(),
+            plans,
+            prefix_members_cap,
+            prefix_pairs_cap,
+        )
+        .expect("ports");
+}
+
 #[cfg(not(feature = "cuda"))]
 fn check_bigint_attach_retry(empty: bool) {
     let mul = BigintFlavour::from_index(0).expect("mul");
@@ -651,13 +682,7 @@ fn check_bigint_attach_retry(empty: bool) {
     let placement = families.bigint_placement().expect("placement");
     let id = identity(6, 8);
     let mut shape = Shape::new(id.log_t, 16, Vec::new());
-    shape
-        .memory_bytecode(checked.log_K_bytecode())
-        .expect("bytecode");
-    let plans = shape.declare_bigint_bytecode(&checked).expect("plans");
-    shape
-        .declare_bigint_ports_for_descriptor(families, checked.port_links(), plans, 16, 256)
-        .expect("ports");
+    declare_test_bigint_ports(&mut shape, &checked, 16, 256);
     let layout = shape.bigint_ports_for(families).expect("layout");
     let backend = CudaBackend::backed(&shape).expect("backend");
     let session = backend.session(&shape).expect("session");
@@ -956,8 +981,8 @@ fn stage_slots_mixed_multi_family_short_last_block_matches_unstaged_order() {
     let short = shape
         .table::<F128>(PREFIX_BIT_SUMS_LEN - 1, 0..=15)
         .expect("short output");
-    shape.memory_bytecode(checked.log_K_bytecode()).expect("bc");
-    shape.declare_bigint_ports(&checked, 256).expect("ports");
+    let bridge = IntegerBridgeCapacity::for_families(checked.families()).expect("bridge");
+    declare_test_bigint_ports(&mut shape, &checked, bridge.prefix_members, 256);
     let layout = shape.bigint_ports_for(checked.families()).expect("layout");
     #[cfg(not(feature = "cuda"))]
     let backend = CudaBackend::backed(&shape).expect("backed");

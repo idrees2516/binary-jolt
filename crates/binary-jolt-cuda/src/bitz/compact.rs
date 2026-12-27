@@ -3,8 +3,6 @@
 mod layout;
 mod records;
 pub(crate) use layout::CompactLayout;
-#[cfg(test)]
-pub(crate) use records::payload_bytes;
 #[cfg(all(test, feature = "test-utils"))]
 pub(crate) use records::CompactClassInput;
 pub(crate) use records::{

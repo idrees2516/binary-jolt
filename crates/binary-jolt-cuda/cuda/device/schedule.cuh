@@ -237,19 +237,6 @@ static __device__ __forceinline__ bool sponge_grind(
 constexpr unsigned kGrindThreads = 128;
 constexpr unsigned kGrindBlocksPerSm = 4;
 
-__global__ __launch_bounds__(kGrindThreads, kGrindBlocksPerSm)
-void grind_bounded_kernel(Sponge* sponge, uint32_t bits, uint64_t limit, void* scratch,
-                          F128* out_nonce, uint32_t* failure_latch, uint32_t failure_bit) {
-  // Zero difficulty draws no nonce and must never advance the sponge.
-  if (bits == 0 || (failure_latch != nullptr && *failure_latch != 0)) return;
-  uint64_t nonce = UINT64_MAX;
-  const bool found = sponge_grind(*sponge, bits, limit, scratch, nonce);
-  if (global_thread() == 0) {
-    if (found && out_nonce != nullptr) out_nonce[0] = {nonce, 1};
-    else if (!found && failure_latch != nullptr) atomicOr(failure_latch, failure_bit);
-  }
-}
-
 // Grinds at op `index` after block 0 runs ops `begin..index` as an interpreter
 // launch would; a failed op skips the rest and the search.
 __global__ __launch_bounds__(kGrindThreads, kGrindBlocksPerSm)
@@ -309,18 +296,5 @@ extern "C" int bjg_schedule_grind(const Command* ops, uint32_t begin, uint32_t i
   const uint64_t resident = uint64_t(sms) * kGrindBlocksPerSm;
   const unsigned blocks = work < resident ? work : unsigned(resident);
   return cudaLaunchCooperativeKernel(reinterpret_cast<const void*>(grind_schedule),
-      blocks, kGrindThreads, args, 0, cudaStream_t(stream));
-}
-
-extern "C" int bjg_schedule_grind_bounded(Sponge* sponge, uint32_t bits, uint64_t limit,
-                                          void* scratch, F128* out_nonce, uint32_t* failure_latch,
-                                          uint32_t failure_bit, uint32_t sms, void* stream) {
-  if (bits == 0) return int(cudaSuccess);
-  void* args[] = {&sponge, &bits, &limit, &scratch, &out_nonce, &failure_latch, &failure_bit};
-  const unsigned work = unsigned((grind_chunk(bits) + kGrindThreads - 1) / kGrindThreads);
-  const uint64_t resident = uint64_t(sms) * kGrindBlocksPerSm;
-  const unsigned blocks = work < resident ? work : unsigned(resident);
-  if (blocks == 0) return int(cudaErrorInvalidConfiguration);
-  return cudaLaunchCooperativeKernel(reinterpret_cast<const void*>(grind_bounded_kernel),
       blocks, kGrindThreads, args, 0, cudaStream_t(stream));
 }

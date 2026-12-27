@@ -8,8 +8,7 @@ chapter describes what runs on the device, the supported configurations, and the
 
 - Linux and a CUDA toolkit of release 13.3 or newer, the first release with the carry-less
   multiply-add instruction that the field kernels use.
-- One of the qualified devices: the B200 (`sm_100`), the RTX 5090 and RTX PRO 6000 (`sm_120`), or
-  the GB10 (`sm_121`).
+- One of the qualified `sm_120` devices: the RTX 5090 or RTX PRO 6000.
 
 Without the `cuda` feature, the crate builds without a CUDA toolkit and exposes the same types,
 and opening a device reports that no device exists.
@@ -20,11 +19,8 @@ and opening a device reports that no device exists.
 cargo build --locked --release -p binary-jolt-cuda --features cuda
 ```
 
-By default the build compiles kernel images for `sm_120` plus `compute_120` PTX, which covers
-RTX 5090, RTX PRO 6000, and `sm_121`. To run on another GPU architecture (such as `sm_100` on
-B200 or `sm_89`), select the matching architecture at build time by setting `BINARY_JOLT_CUDA_ARCHS`
-to a comma-separated subset of `sm_89`, `sm_100`, and `sm_120`, for example
-`BINARY_JOLT_CUDA_ARCHS=sm_100,sm_120`.
+The build compiles kernel images for `sm_120` plus `compute_120` PTX, which targets RTX 5090 and
+RTX PRO 6000.
 
 ## Supported configurations
 

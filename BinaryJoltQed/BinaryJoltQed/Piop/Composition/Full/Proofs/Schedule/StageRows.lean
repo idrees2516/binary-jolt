@@ -133,7 +133,7 @@ def memoryBytecodeRows : List Ledger.Epoch1.Event :=
       Ledger.Epoch1.draw (.staticColumns .bytecode) (.phase 1) [group (.columnPoint 8) 0] else [])
 
 /-- **The column opening**, when the records outgrow the trace sheets.
-`crates/binary-jolt-verifier/src/verifier/openings.rs:120` (`columns::verify_stream`) -/
+`crates/binary-jolt-verifier/src/verifier/openings.rs:128` (`columns::verify_stream`) -/
 def columnOpeningRows : List Ledger.Epoch1.Event :=
   if full.grows then
     Ledger.Epoch1.plainLinear (.challenges .columns) full.base.traceColumns ++
@@ -144,7 +144,7 @@ def columnOpeningRows : List Ledger.Epoch1.Event :=
   else []
 
 /-- **The sheet fold and its column point**, when the cycle reduction closes on its own.
-`crates/binary-jolt-verifier/src/verifier/openings.rs:130` (`SheetFold::fold`) -/
+`crates/binary-jolt-verifier/src/verifier/openings.rs:138` (`SheetFold::fold`) -/
 def sheetFoldOpeningRows : List Ledger.Epoch1.Event :=
   if full.grows then []
   else
@@ -384,8 +384,8 @@ stream (`FullShape.memoryStreamRows`, by `streamAtRead_stageRows_memoryRead`), t
 image, the advice reduction and `memory.value` list none (`streamAtRead_of_mem`), and every other
 stage's segments list its stage rows (`streamAtRead_of_ne`). It gives the `ledger_eq` premise of
 `FullProtocolParts.fullPathErrorLe_of_segments` for the host `Schedule.HostBatches.withJoinSteps`.
-`crates/binary-jolt-verifier/src/verifier.rs:140` (the stage mark `memory.read`),
-`crates/binary-jolt-verifier/src/verifier.rs:141` (the call of `memory::stream::verify`) -/
+`crates/binary-jolt-verifier/src/verifier.rs:141` (the stage mark `memory.read`),
+`crates/binary-jolt-verifier/src/verifier.rs:142` (the call of `memory::stream::verify`) -/
 theorem schedule_eq_streamSegments {α : Type*}
     (segs : Stage → List (List Ledger.Full.Event × α)) (k : ℕ)
     (rows : ∀ st ∈ Stage.body.take k,

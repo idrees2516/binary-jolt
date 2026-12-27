@@ -18,19 +18,14 @@ use binary_jolt_verifier::{
     commitment::BitsGeometry,
     continuation::Role,
     snapshot::{SnapshotCertificate, SnapshotContext, SnapshotIdentity, SnapshotRequest},
-    whir::wire::WhirCommitment,
 };
 use jolt_field::F128;
 
 use crate::backend::CudaSession;
 use crate::continuation_plan::SNAPSHOT_SLOTS;
-use crate::device::replay::session::ResidentRowLease;
 use crate::device::whir::{
     snapshot::{
-        resident::{
-            submit_validate_checkpoints, worker_authorization_digest, C2Error,
-            IdentityTransferResult, StageBBinding, ValidateCheckpointBuffers, ValidateCutSpec,
-        },
+        resident::{worker_authorization_digest, C2Error},
         ContinuationRows, FoldedSnapshot,
     },
     FoldedWhirError,
@@ -106,16 +101,25 @@ enum StreamSlots {
 }
 
 impl StreamSlots {
-    fn new(role: Role, words: u8) -> Result<Self, Refusal> {
+    fn new(
+        role: Role,
+        words: u8,
+        mut allocate: impl FnMut(&Shape) -> Result<Device, GpuError>,
+    ) -> Result<Self, GpuError> {
         if role == Role::Single {
             return Ok(Self::Single);
         }
         let shape = Box::new(Shape::release_snapshot_slot(words)?);
         let slot_bytes = fits(&shape)?.bytes();
+        let mut contexts = Vec::with_capacity(SNAPSHOT_SLOTS);
+        for slot in 0..SNAPSHOT_SLOTS {
+            let _span = tracing::info_span!("continuation.snapshot.allocate", slot).entered();
+            contexts.push(allocate(&shape)?.begin()?);
+        }
         Ok(Self::Rotating {
             shape,
             slot_bytes,
-            contexts: Vec::new(),
+            contexts,
         })
     }
 
@@ -131,11 +135,7 @@ impl StreamSlots {
         }
     }
 
-    fn reserve(
-        &mut self,
-        commit: CheckedCommitShape,
-        allocate: impl FnOnce(&Shape) -> Result<Device, GpuError>,
-    ) -> Result<ContinuationRows, FoldedWhirError> {
+    fn reserve(&self, commit: CheckedCommitShape) -> Result<ContinuationRows, FoldedWhirError> {
         let Self::Rotating {
             shape, contexts, ..
         } = self
@@ -152,15 +152,7 @@ impl StreamSlots {
                 Err(error) => return Err(error),
             }
         }
-        let index = contexts.len();
-        if index >= SNAPSHOT_SLOTS {
-            return Err(FoldedWhirError::Claimed);
-        }
-        let _span = tracing::info_span!("continuation.snapshot.allocate", slot = index).entered();
-        let context = allocate(shape)?.begin()?;
-        let rows = slots.reserve(&context, commit)?;
-        contexts.push(context);
-        Ok(rows.in_physical_slot(index))
+        Err(FoldedWhirError::Claimed)
     }
 }
 
@@ -205,31 +197,6 @@ impl SnapshotRegistry {
         state.next_advice_generation = generation.saturating_add(1);
         state.active_advice_generation = generation;
         generation
-    }
-
-    #[cfg_attr(
-        any(not(test), feature = "cuda"),
-        expect(dead_code, reason = "consumed by C2/I3 strict resident genesis path")
-    )]
-    pub(super) fn can_bind_advice_generation(&self, generation: u64) -> bool {
-        let state = lock(&self.state);
-        generation != 0 && generation > state.cancelled_advice_through
-    }
-
-    #[cfg_attr(
-        any(not(test), feature = "cuda"),
-        expect(dead_code, reason = "consumed by C2/I3 strict resident genesis path")
-    )]
-    pub(super) fn activate_advice_generation(&self, generation: u64) -> bool {
-        let mut state = lock(&self.state);
-        if generation == 0 || generation <= state.cancelled_advice_through {
-            return false;
-        }
-        state.next_advice_generation = state
-            .next_advice_generation
-            .max(generation.saturating_add(1));
-        state.active_advice_generation = generation;
-        true
     }
 
     pub(super) fn is_advice_generation_active(&self, generation: u64) -> bool {
@@ -386,21 +353,13 @@ impl SnapshotRegistry {
 enum SnapshotBinding {
     Unbound,
     Cut(u32),
-    Execution { execution_id: [u8; 32], cut: u32 },
 }
 
 impl SnapshotBinding {
     fn cut(self) -> Option<u32> {
         match self {
             Self::Unbound => None,
-            Self::Cut(cut) | Self::Execution { cut, .. } => Some(cut),
-        }
-    }
-
-    fn execution_id(self) -> Option<[u8; 32]> {
-        match self {
-            Self::Unbound | Self::Cut(_) => None,
-            Self::Execution { execution_id, .. } => Some(execution_id),
+            Self::Cut(cut) => Some(cut),
         }
     }
 }
@@ -538,11 +497,6 @@ impl ResidentSnapshot for CudaSnapshot {
                 return Err(device(C2Error::Authorization).into());
             }
         }
-        if let Some(execution_id) = self.lease.binding.execution_id() {
-            if context.identity.session_id(false) != execution_id {
-                return Err(device(C2Error::Authorization).into());
-            }
-        }
         // Take the oracle outside the registry lock so worker execution and
         // completion never block registry operations.
         let oracle = lock(&self.lease.oracle)
@@ -561,14 +515,13 @@ impl ResidentSnapshot for CudaSnapshot {
 }
 
 impl CudaSession<'_> {
-    // The producer can acquire another slot while the sealer holds its working arena.
-    // Admit the full rotation for a multi-cut run, but allocate only on contention.
-    pub(crate) fn stream_snapshot_budget(&self, role: Role, words: u8) -> Result<u64, Refusal> {
+    // Allocate the full rotation when the stream installs so no later cut allocates mid-block.
+    pub(crate) fn stream_snapshot_budget(&self, role: Role, words: u8) -> Result<u64, GpuError> {
         let mut registry = lock(&self.snapshots.state);
         if let Some(stream) = &registry.stream {
-            return stream.budget(role);
+            return stream.budget(role).map_err(Into::into);
         }
-        let stream = StreamSlots::new(role, words)?;
+        let stream = StreamSlots::new(role, words, |slot| Device::new(0, slot))?;
         let bytes = stream.budget(role)?;
         registry.stream = Some(stream);
         Ok(bytes)
@@ -582,8 +535,8 @@ impl CudaSession<'_> {
     ) -> Result<ContinuationRows, ChunkingError> {
         let mut registry = lock(&self.snapshots.state);
         loop {
-            let reserved = match registry.stream.as_mut() {
-                Some(stream) => stream.reserve(shape.clone(), |slot| Device::new(0, slot)),
+            let reserved = match registry.stream.as_ref() {
+                Some(stream) => stream.reserve(shape.clone()),
                 None => self
                     .shape
                     .continuation_snapshot_slots()
@@ -618,7 +571,7 @@ impl CudaSession<'_> {
         let generation = registry.next_generation;
         registry.next_generation = generation.saturating_add(1);
         let key = SnapshotSlotKey {
-            execution_id: binding.execution_id().unwrap_or([0; 32]),
+            execution_id: [0; 32],
             cut: binding.cut().unwrap_or(0),
             generation,
             physical_slot: slot_index,
@@ -646,48 +599,6 @@ impl CudaSession<'_> {
         (Box::new(CudaSnapshot { key, lease }), key)
     }
 
-    /// Consumes the RAM replay's final-ready RAM image directly on device, packs and checks
-    /// the nonzero extent and zero tail (`cuda.c.pack`), commits the outgoing
-    /// snapshot in one reserved physical slot, and returns the exclusive lease,
-    /// slot key, and exact scheduled identity length (`32 + 16 * commit_samples()`).
-    #[cfg_attr(
-        any(not(test), feature = "cuda", not(feature = "test-utils")),
-        expect(
-            dead_code,
-            reason = "consumed by C2/I3 strict resident continuation path"
-        )
-    )]
-    pub(crate) fn pack_and_commit_outgoing_snapshot(
-        &self,
-        execution_id: [u8; 32],
-        cut: u32,
-        expected_exponent: u8,
-        final_ram: &DeviceTable<F128>,
-        out_used_words: &DeviceTable<u64>,
-        failure_latch: &DeviceTable<u32>,
-    ) -> Result<(Box<dyn ResidentSnapshot>, SnapshotSlotKey, usize), ChunkingError> {
-        let geometry = SnapshotIdentity::new(expected_exponent, [0; 32], None)
-            .or_else(|_| {
-                SnapshotIdentity::new(expected_exponent, [0; 32], Some([F128::from_raw(0); 2]))
-            })
-            .map_err(|_| ChunkingError::Dimension)?
-            .geometry()
-            .map_err(|_| ChunkingError::Dimension)?;
-        let shape = CheckedCommitShape::snapshot(geometry).map_err(device)?;
-        let identity_bytes = WhirCommitment::canonical_length(shape.plan().schedule());
-        let rows = self.reserve_snapshot_slot(shape)?;
-        let populated = rows
-            .pack_from_final_ram(final_ram, out_used_words, failure_latch, expected_exponent)
-            .map_err(device)?;
-        let oracle = populated.commit_snapshot().map_err(device)?;
-        let (handle, key) = self.register_snapshot(
-            SnapshotBinding::Execution { execution_id, cut },
-            SnapshotSide::Outgoing,
-            oracle,
-        );
-        Ok((handle, key, identity_bytes))
-    }
-
     /// Evaluates columns for a specific exclusive generation-bound slot lease
     /// (never guessing by equal root).
     #[cfg_attr(
@@ -712,31 +623,6 @@ impl CudaSession<'_> {
             .map_err(device)
     }
 
-    /// Evaluates columns directly on device for a specific exclusive
-    /// generation-bound slot lease without host equality upload or host bounce.
-    #[cfg_attr(
-        any(not(test), feature = "cuda", not(feature = "test-utils")),
-        expect(
-            dead_code,
-            reason = "consumed by C2/I3 strict resident continuation path"
-        )
-    )]
-    pub(crate) fn snapshot_columns_resident_for_lease(
-        &self,
-        key: SnapshotSlotKey,
-        side: SnapshotSide,
-        point: &DeviceTable<F128>,
-        out: &DeviceTable<F128>,
-    ) -> Result<(), BinaryJoltProverError> {
-        let lease = self.snapshots.resolve_key(key, side).map_err(device)?;
-        let oracle = lock(&lease.oracle);
-        oracle
-            .as_ref()
-            .ok_or_else(|| device(MissingSnapshotLease))?
-            .evaluate_columns_resident(point, out)
-            .map_err(device)
-    }
-
     /// Promotes a committed outgoing snapshot lease to incoming for the successor cut.
     #[cfg_attr(
         any(not(test), feature = "cuda"),
@@ -750,54 +636,6 @@ impl CudaSession<'_> {
         key: SnapshotSlotKey,
     ) -> Result<(), BinaryJoltProverError> {
         self.snapshots.promote_to_incoming(key).map_err(device)
-    }
-
-    /// Validates 320-byte source checkpoints and writes 272-byte CUDA core
-    /// checkpoints on device (`cuda.c.validate`) against Stage A's scoped `lease`,
-    /// active writer failure latch, and checked `DeviceTable` buffers.
-    #[cfg_attr(
-        any(not(test), feature = "cuda", not(feature = "test-utils")),
-        expect(dead_code, reason = "consumed by C2/I3 strict resident replay path")
-    )]
-    pub(crate) fn validate_continuation_checkpoints(
-        &self,
-        lease: &ResidentRowLease,
-        spec: &ValidateCutSpec,
-        buffers: &ValidateCheckpointBuffers<'_>,
-    ) -> Result<(), BinaryJoltProverError> {
-        lease.verify_context(&self.context).map_err(device)?;
-        submit_validate_checkpoints(&self.context, lease.abi().writer(), spec, buffers)
-            .map_err(device)
-    }
-
-    /// Verifies Stage B completion against Stage A's scoped `lease`, `binding`, and
-    /// the identities already read back during the first-pass WHIR commit
-    /// (`device/whir.rs`), with zero duplicate root/sample downloads.
-    #[cfg_attr(
-        any(not(test), feature = "cuda", not(feature = "test-utils")),
-        expect(dead_code, reason = "consumed by C2/I3 strict Stage B completion")
-    )]
-    pub(crate) fn complete_stage_b_identities(
-        &self,
-        lease: &ResidentRowLease,
-        binding: &StageBBinding,
-        source_generation: u64,
-        identities: &IdentityTransferResult,
-    ) -> Result<(), BinaryJoltProverError> {
-        lease.verify_context(&self.context).map_err(device)?;
-        let observed_advice_region = lease
-            .abi()
-            .continuation()
-            .and_then(|cont| cont.advice.map(|(region, _)| region));
-        binding
-            .verify_completion(
-                lease.abi().plan(),
-                observed_advice_region,
-                lease.generation(),
-                source_generation,
-                identities,
-            )
-            .map_err(device)
     }
 
     /// Cancels all live and pending snapshot generations in this session.
@@ -964,27 +802,34 @@ mod tests {
     use binary_jolt_prover::prover::ProvingBackend;
     use jolt_field::{Zero, F128};
 
-    // keep: (b) Single needs no seam arena and concurrent boundaries grow the pool only on demand
+    // keep: (b) Single allocates no seam arena while rotating streams preallocate all three slots once and reuse them across exhaustion
     #[test]
     fn release_slots_follow_live_boundaries() -> Result<(), Box<dyn Error>> {
-        let single = StreamSlots::new(Role::Single, 25)?;
+        let mut single_allocs = 0;
+        let single = StreamSlots::new(Role::Single, 25, |shape| {
+            single_allocs += 1;
+            Device::backed(shape).map_err(GpuError::from)
+        })?;
+        assert_eq!(single_allocs, 0);
         assert_eq!(single.budget(Role::Single)?, 0);
         assert!(single.budget(Role::First).is_err());
-        let mut pool = StreamSlots::new(Role::First, 8)?;
-        let commit = CheckedCommitShape::snapshot(BitsGeometry { log_rows: 6 })?;
+
         let mut allocations = 0;
-        let mut reserve = || {
-            pool.reserve(commit.clone(), |shape| {
-                allocations += 1;
-                Device::backed(shape).map_err(GpuError::from)
-            })
-        };
-        let first = reserve()?;
-        let second = reserve()?;
-        let third = reserve()?;
-        assert!(matches!(reserve(), Err(FoldedWhirError::Claimed)));
+        let pool = StreamSlots::new(Role::First, 8, |shape| {
+            allocations += 1;
+            Device::backed(shape).map_err(GpuError::from)
+        })?;
+        assert_eq!(allocations, 3);
+        let commit = CheckedCommitShape::snapshot(BitsGeometry { log_rows: 6 })?;
+        let first = pool.reserve(commit.clone())?;
+        let second = pool.reserve(commit.clone())?;
+        let third = pool.reserve(commit.clone())?;
+        assert!(matches!(
+            pool.reserve(commit.clone()),
+            Err(FoldedWhirError::Claimed)
+        ));
         drop(first);
-        let reused = reserve()?;
+        let reused = pool.reserve(commit)?;
         drop((reused, second, third));
         assert_eq!(allocations, 3);
         Ok(())

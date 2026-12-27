@@ -32,17 +32,6 @@ impl Identity {
 }
 
 impl Invocation {
-    pub(crate) fn for_early(generation: u64, live: [u32; 2]) -> Self {
-        Self {
-            proof: generation,
-            cut: 0,
-            generation,
-            history_token: generation.max(1),
-            live,
-            revision: 1,
-        }
-    }
-
     pub fn bytes(&self) -> [u8; 48] {
         // SAFETY: all fields are initialized little-endian integers, without padding.
         unsafe { std::mem::transmute(*self) }
@@ -68,29 +57,6 @@ pub(crate) struct Progress {
     nonce: u32,
 }
 const _: () = assert!(size_of::<Progress>() == 248);
-
-impl Progress {
-    pub(crate) fn registered_for_early(id: Invocation, source: u64) -> [u8; size_of::<Self>()] {
-        let value = Self {
-            id,
-            source,
-            phase: 3, // bjk::k2::Phase::Registered
-            placed: 0,
-            native: 0,
-            split: 0,
-            gathers: [0; 2],
-            products: [0; 12],
-            binds: [0; 12],
-            triples: [0; 12],
-            rounds: [0; 2],
-            early: [0; 2],
-            vector: 0,
-            nonce: 0,
-        };
-        // SAFETY: all fields are initialized little-endian integers with no padding.
-        unsafe { std::mem::transmute(value) }
-    }
-}
 
 impl Plan {
     pub const fn completion_bytes() -> usize {

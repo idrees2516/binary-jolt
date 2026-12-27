@@ -262,7 +262,8 @@ theorem jointCharge_eq_jointDrawDegree (version : BitzVersion) (admits : layout.
   by_cases h : 1 < layout.equationCount <;> simp [h]
 
 /-- **The joint draw has the version's number of coordinates**, $m + E - 1$.
-`crates/binary-jolt-verifier/src/bitz/piop/verify.rs::run` (`challenge_vector`) -/
+`crates/binary-jolt-verifier/src/bitz/piop/verify.rs::run` (`draws`; the clear
+`challenge_vector` at `crates/binary-jolt-verifier/src/bitz/piop/sampler.rs:102`) -/
 theorem jointDrawCount_eq (version : BitzVersion) (admits : layout.Admits version)
     (hBound : layout.ResidualBounded) :
     (layout.toIntegerSystem hBound).jointDrawCount =

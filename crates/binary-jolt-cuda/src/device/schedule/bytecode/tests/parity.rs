@@ -3,11 +3,8 @@
 use std::sync::Arc;
 
 use super::hosted::{RecordSchedule, Source};
-use super::projection::{
-    hosted_groups, Family, Group, ProjectionPlan, ResidentProjection, Sources,
-};
+use super::projection::{hosted_groups, Family, Group};
 use super::*;
-use crate::device::fits;
 use crate::test_fixture::prepare_elf;
 use binary_jolt_arith::{Addon, Bytecode};
 use binary_jolt_kernels::source::CycleSource;
@@ -25,7 +22,6 @@ use binary_jolt_prover::prover::{
     ProvingBackend,
 };
 use binary_jolt_prover::stages::hosted::device::HostedDeviceSpec;
-use binary_jolt_prover::stages::hosted::HostedProver;
 use binary_jolt_prover::state::{BinaryProofState, Host, PublishHosted, TakeHosted, WithState};
 use binary_jolt_prover::test_programs::{asm, program_words_fixture_with_facts, Program};
 use binary_jolt_transcript::event::Checked;
@@ -77,40 +73,6 @@ struct Reference {
     rounds: CompressedSumcheckProof<F128>,
     outputs: Vec<F128>,
     ports: Vec<u64>,
-}
-
-#[derive(Debug)]
-struct Scratch(usize);
-
-impl ProjectionPlan for Scratch {
-    fn scratch_fields(&self) -> usize {
-        self.0
-    }
-
-    fn prepare<'a>(
-        &'a self,
-        _: Sources<'a>,
-        _: &'a [Box<dyn HostedProver>],
-    ) -> Result<Box<dyn ResidentProjection + 'a>, BinaryJoltProverError> {
-        Err(BinaryJoltProverError::Device("planning only".into()))
-    }
-}
-
-fn planned_bytes<S: BitsCommitmentScheme>(
-    checked: &CheckedInputs<'_, S>,
-    members: &[Box<dyn HostedProver>],
-    all: bool,
-) -> u64 {
-    let mut shape = Shape::new(checked.log_T() as u32, 1, vec![]);
-    shape.memory_bytecode(checked.log_K_bytecode()).unwrap();
-    shape
-        .hosted_bytecode(checked, |_, group, _| {
-            let scratch = all || matches!(group.family, Family::Binary { .. });
-            Ok(Box::new(Scratch(if scratch { 1 << 24 } else { 0 })))
-        })
-        .unwrap();
-    shape.validate_hosted_bytecode(checked, members).unwrap();
-    fits(&shape).unwrap().bytes()
 }
 
 type Columns<'a> = Box<dyn FnOnce(&[F128]) -> Vec<F128> + 'a>;
@@ -214,11 +176,6 @@ impl Probe {
         let mut cpu = tape();
         cpu.duplex_sponge_state = transcript.duplex_sponge_state.clone();
         let members = kernels.apply_state(TakeHosted(BATCH)).unwrap();
-        // Simultaneous requests by the three projections reserve one scratch table.
-        assert_eq!(
-            planned_bytes(checked, &members, true),
-            planned_bytes(checked, &members, false)
-        );
         let groups = hosted_groups(checked).unwrap();
         assert!(checked.families().has_integer_records());
         assert_eq!(checked.families().binary().len(), 1);

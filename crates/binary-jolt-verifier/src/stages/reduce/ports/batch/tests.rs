@@ -591,7 +591,7 @@ fn check_deferred_terminal(span_logs: &[u32], log_t: usize) {
 
     let materialized_member =
         FamilyMember::draw(claims, log_t, log_sheets, log_sheets, &mut transcript()).unwrap();
-    let deferred_member = FamilyMember::draw_admitted(
+    let deferred_member = FamilyMember::draw_admitted::<ClearDomain, _>(
         deferred_claims,
         None,
         (log_t, log_sheets, log_sheets),
@@ -800,7 +800,7 @@ fn deferred_suffix_correction_matches_materialized_with_shared_segment_blocks() 
         &mut transcript(),
     )
     .unwrap();
-    let deferred_member = FamilyMember::draw_admitted(
+    let deferred_member = FamilyMember::draw_admitted::<ClearDomain, _>(
         deferred_claims,
         None,
         (log_t, log_sheets, log_sheets),

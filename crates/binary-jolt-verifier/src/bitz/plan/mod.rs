@@ -35,6 +35,7 @@ pub use geometry::{
 };
 pub use late::{Placement, SparseDims};
 pub use layout::{Layout, Part, Rectangle};
+pub(crate) use prime::exact_q_grind;
 #[cfg(feature = "fixture-generation")]
 pub use prime::Charge;
 pub use prime::{FqGrind, FqSites, PrimeSource};

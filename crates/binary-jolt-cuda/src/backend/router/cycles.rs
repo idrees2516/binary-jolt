@@ -70,7 +70,7 @@ use crate::device::schedule::{
     router_slots::TraceOrigin,
     ProducerStep, ScheduleError, TailMode,
 };
-use crate::device::DeviceTable;
+use crate::device::{DeviceTable, StreamArtifacts};
 use crate::{CudaSession, Shape};
 
 use terminals::NativeTerminals;
@@ -457,6 +457,7 @@ impl CyclesLayout {
         bytecode: &Bytecode,
         families: &FamilyDescriptor,
         hosted_capacity: &[HostedCyclesCapacity],
+        artifacts: Option<&mut StreamArtifacts>,
     ) -> Result<Self, ScheduleError> {
         let log_t = shape.log_t() as usize;
         let cycles = 1usize.checked_shl(shape.log_t()).ok_or_else(shape_error)?;
@@ -480,7 +481,14 @@ impl CyclesLayout {
             families.straddle_records().map(|record| record.is_some()),
         );
         let (lift, round) = plans(&shapes, &columns, cycles, bytecode.rows().len(), &x)?;
-        let program = ResidentProgram::declare(shape, &lift, &round, &columns, bytecode.rows())?;
+        let program = ResidentProgram::declare_with_artifacts(
+            shape,
+            &lift,
+            &round,
+            &columns,
+            bytecode.rows(),
+            artifacts,
+        )?;
         let count_weights = terminals
             .has_straddle()
             .then(|| variant_count_weights(&x))

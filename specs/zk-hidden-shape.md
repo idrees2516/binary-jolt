@@ -433,8 +433,9 @@ recording. Resolve aliases by public column identity, never by equality of value
 and [S5, Committed quotient and binary opening](zk-bitz.md#committed-quotient-and-binary-opening)
 for the split reads and their products. The combined clear claim in
 `crates/binary-jolt-verifier/src/bitz/bridge/bigint_record/terminal.rs::PointerCertificate::bigint_claims_with`
-uses a hidden digit as a mirror coefficient. Require separate public linear weights for each direct
-digit `D_j`, required reflected digit `M_j` and padding read `G`, including vanishing multipliers.
+uses each digit as a mirror coefficient, so only a domain with public digits may build it. Require separate public
+linear weights for each direct digit `D_j`, required reflected digit `M_j` and padding read `G`,
+including vanishing multipliers.
 Move each public affine constant to the target as in
 `crates/binary-jolt-verifier/src/bitz/bridge/certificate.rs::PointerCertificate::claims_with`.
 
@@ -460,6 +461,25 @@ coverage coefficient. Replace its live prefix in the weights with the capacity p
 with an empty live prefix at identical draws. A hand trace computed from source shows that at `log_T = 25`
 the 8 digits and 8 mirrors give 17 reads in place of 9, **8 extra**, excluding activity and
 intermediates. Match every read to direct evaluation and check the same weights in both runs.
+
+Rulings for the split reads:
+
+- A stage domain declares public digits with `crates/binary-jolt-verifier/src/domain.rs::StageDomain::PUBLIC_DIGIT`,
+  which reads its value as a field element. Only such a domain, the clear domain among them, keeps the
+  combined read: the direct digits and one combined read, 9 sends at the fixture. Every other domain,
+  whatever its value type, sends and opens the split reads. That one capability fixes the sent width,
+  the terminal, the claims and the later reduction's plan, and no caller picks a form.
+- A hiding proof sends the split reads in the certificate's read order: the direct digits, the
+  reflected digits in digit order, then `G`. Their claims follow the same order.
+- Each split claim opens its read's own stored weights. The multipliers `β_j D_j` and `dead` enter
+  only the terminal. So a vanishing multiplier drops neither a send nor a claim.
+- The terminal takes `w·Π_j D_j` first and then the `OneHot_P` terms of
+  `crates/binary-jolt-verifier/src/stages/link/pointer.rs::mirror_terms`. Each pair `(D_j, β_j e M_j)`
+  for the equality factor `e` stays pending. The constant and the `G` terms join the affine target.
+- The later cycle reduction plans the split count, followed by the Xbigint port claims (sent or
+  deferred), as the Xbigint suffix of a domain without public digits.
+- Until the capacity prefix lands, `P_B` and `w` use the live prefix, and the activity correction
+  is absent.
 
 #### Private halt and advice
 

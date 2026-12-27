@@ -6,8 +6,7 @@ import BinaryJoltQed.Ext.Gf128.Defs
 `#guard` tests of the Xgf128 decoder, step and shift-and-reduce loop. Every expected value is a
 literal that was computed outside Lean. The sources are:
 
-- Accepted words: `0xc041030b` is commented as `fmul128 x6, x2, x4` in
-  `crates/binary-jolt-cuda/src/device/replay/fragment/panel.rs::Program::instructions`.
+- Accepted words: `0xc041030b` encodes `fmul128 x6, x2, x4`.
   `0xc062010b` is the word of `crates/binary-jolt-trace/tests/keccak.rs::prepare` for
   `fmul128 x2, x4, x6`.
 - Rejected words: `0xc000000b` has zero registers and comes from

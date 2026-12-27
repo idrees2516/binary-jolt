@@ -162,7 +162,7 @@ pub fn open_private<T: FieldTranscript<F128> + ProverTranscript>(
 }
 
 /// The packed message: two field elements per row, low words first.
-pub(crate) fn packed_rows(rows: &[[u64; 4]]) -> Vec<F128> {
+pub fn packed_rows(rows: &[[u64; 4]]) -> Vec<F128> {
     let rows = rows.iter();
     rows.flat_map(|row| [pack(row[0], row[1]), pack(row[2], row[3])])
         .collect()

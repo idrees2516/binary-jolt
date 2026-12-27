@@ -10,6 +10,7 @@ workspace = true
 
 [dependencies]
 binary-jolt-arith.workspace = true
+binary-jolt-integer.workspace = true
 binary-jolt-verifier = { workspace = true, features = ["shape-replay"] }
 binary-jolt-zk-common = { path = "../binary-jolt-zk-common" }
 bytemuck.workspace = true

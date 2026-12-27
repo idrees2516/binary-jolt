@@ -243,7 +243,7 @@ struct Tile {
   static constexpr unsigned HEAD_TWIDDLES = PHASE_ROWS - 1;
   static constexpr size_t SHARED = (ELEMENTS + ROWS - 1) * sizeof(F128);
   static_assert(SHARED <= 49152, "unfused tile stays within 48 KiB static shared memory");
-  // Blocks the 100 KiB SMEM per SM (sm_89, sm_120) holds with 1 KiB per-block
+  // Blocks the 100 KiB SMEM per SM (sm_120) holds with 1 KiB per-block
   // reservation, capped at 1024 threads/SM (64 regs/thread) to avoid spilling.
   static constexpr unsigned SMEM_BLOCKS = 101376 / (SHARED + 1024);
   static constexpr unsigned REG_BLOCKS = 1024 / THREADS;
@@ -254,24 +254,38 @@ constexpr size_t SM120_STATIC_SMEM = 49152;
 constexpr size_t SM120_MAX_DYNAMIC_SMEM = 101376;
 
 // Final-pass forward NTT fused with Merkle leaf + first-parent hashing. Each
-// tile covers `2^COUNT` contiguous leaves of `2^INNER_LOG` elements (all lanes),
-// hashing directly from shared memory before the codeword leaves the SM.
+// block processes `GROUPS` contiguous tiles (`GROUPS * ROWS == 256` leaves) in
+// 8-lane shared-memory chunks so all 256 threads hash leaves concurrently and
+// 128 threads hash first-level parents while keeping SMEM at 36 KiB (2 blocks/SM).
 template <unsigned COUNT, unsigned INNER_LOG_VAL>
 struct FusedTile {
+  static_assert(COUNT >= 5 && COUNT <= 8, "fused tile count out of range");
+  static_assert(INNER_LOG_VAL >= 3 && INNER_LOG_VAL <= 5, "fused tile lanes out of range");
   static constexpr unsigned ROWS = 1u << COUNT;
   static constexpr unsigned INNER_LOG = INNER_LOG_VAL;
   static constexpr unsigned INNER = 1u << INNER_LOG;
-  static constexpr unsigned ELEMENTS = ROWS * INNER;
-  static constexpr unsigned PHASE_LAYERS = ELEMENTS >= 2048 ? 3 : 2;
+  static constexpr unsigned CHUNK_LOG = 3;
+  static constexpr unsigned CHUNK_LANES = 1u << CHUNK_LOG;
+  static constexpr unsigned CHUNKS = 1u << (INNER_LOG - CHUNK_LOG);
+  static constexpr unsigned GROUPS_LOG = 8 - COUNT;
+  static constexpr unsigned GROUPS = 1u << GROUPS_LOG;
+  static constexpr unsigned THREADS = 256;
+  static constexpr unsigned PHASE_LAYERS = 3;
   static constexpr unsigned PHASE_ROWS = 1u << PHASE_LAYERS;
-  static constexpr unsigned THREADS = ELEMENTS / PHASE_ROWS;
   static constexpr unsigned PHASES = (COUNT + PHASE_LAYERS - 1) / PHASE_LAYERS;
+  static constexpr unsigned ELEMENTS = GROUPS * ROWS * CHUNK_LANES;
+  static constexpr unsigned TWIDDLE_STRIDE = ROWS;
   static constexpr unsigned HEAD_TWIDDLES = PHASE_ROWS - 1;
+  // Stash upper Keccak capacity lanes in SMEM during late 32-lane NTT chunks to avoid local spills.
+  static constexpr unsigned STASH_LANES = (INNER_LOG_VAL == 5 && COUNT >= 6) ? 6u : 0u;
+  static constexpr size_t STASH_BYTES = size_t(STASH_LANES) * THREADS * sizeof(uint64_t);
   static constexpr size_t SHARED =
-      (ELEMENTS + ROWS - 1) * sizeof(TileField) + ROWS * bjc::whir::DIGEST_LANES * sizeof(uint64_t);
+      (ELEMENTS + GROUPS * TWIDDLE_STRIDE) * sizeof(TileField) + STASH_BYTES;
   static_assert(SHARED <= SM120_MAX_DYNAMIC_SMEM,
                 "fused tile exceeds SM120 99 KiB dynamic shared memory limit");
-  // Cap resident threads at 512/SM (128 regs/thread) so Keccak-f[1600] never spills.
+  static_assert(ELEMENTS * sizeof(TileField) >= THREADS * bjc::whir::DIGEST_LANES * sizeof(uint64_t),
+                "tile buffer must cover leaf digests");
+  // Cap resident threads at 512/SM (128 regs/thread) so Keccak-f[1600] stays in registers.
   static constexpr unsigned SMEM_BLOCKS = SM120_MAX_DYNAMIC_SMEM / (SHARED + 1024);
   static constexpr unsigned REG_BLOCKS = 512 / THREADS;
   static constexpr unsigned BLOCKS = SMEM_BLOCKS < REG_BLOCKS ? SMEM_BLOCKS : REG_BLOCKS;
@@ -417,35 +431,33 @@ __global__ void __launch_bounds__(Tile<COUNT>::THREADS, Tile<COUNT>::BLOCKS)
   }
 }
 
-template <class Shape>
-__device__ __forceinline__ unsigned fused_tile_index(unsigned row, unsigned inner) {
-  return (row << Shape::INNER_LOG) | (inner ^ (row & (Shape::INNER - 1)));
+__device__ __forceinline__ F128 load_tile_field(const TileField* ptr, uint64_t index) {
+  const TileField value = ptr[index];
+  return {value.lo, value.hi};
 }
 
-template <unsigned INNER>
-__device__ __forceinline__ void hash_tile_leaf(const TileField* tile, unsigned row, uint32_t pad,
-                                               uint64_t digest[4]) {
-  uint64_t state[25] = {};
-  unsigned lane = 0;
+__device__ __forceinline__ unsigned fused_tile_index(unsigned leaf, unsigned lane) {
+  return (leaf << 3) | (lane ^ (leaf & 7));
+}
+
+template <unsigned START_LANE>
+__device__ __forceinline__ void absorb_tile_chunk(uint64_t (&state)[25], const TileField* tile,
+                                                  unsigned leaf) {
+  unsigned lane = START_LANE;
 #pragma unroll
-  for (unsigned f = 0; f < INNER; ++f) {
-    const TileField val = tile[(row * INNER) | (f ^ (row & (INNER - 1)))];
-    state[lane++] ^= val.lo;
-    if (lane == bjc::SHA3_RATE) {
+  for (unsigned f = 0; f < 8; ++f) {
+    const TileField val = tile[fused_tile_index(leaf, f)];
+    state[lane] ^= val.lo;
+    if (++lane == bjc::SHA3_RATE) {
       bjc::whir::keccak_permute_compact(state);
       lane = 0;
     }
-    state[lane++] ^= val.hi;
-    if (lane == bjc::SHA3_RATE) {
+    state[lane] ^= val.hi;
+    if (++lane == bjc::SHA3_RATE) {
       bjc::whir::keccak_permute_compact(state);
       lane = 0;
     }
   }
-  state[lane] ^= pad;
-  state[bjc::SHA3_RATE - 1] ^= 0x8000000000000000ull;
-  bjc::whir::keccak_permute_compact(state);
-#pragma unroll
-  for (unsigned i = 0; i < bjc::whir::DIGEST_LANES; ++i) digest[i] = state[i];
 }
 
 __device__ __forceinline__ void hash_pair_digest(const uint64_t pair[8], uint32_t pad,
@@ -460,68 +472,41 @@ __device__ __forceinline__ void hash_pair_digest(const uint64_t pair[8], uint32_
   for (unsigned i = 0; i < bjc::whir::DIGEST_LANES; ++i) digest[i] = state[i];
 }
 
-template <unsigned COUNT, unsigned INNER_LOG, bool FROM_MESSAGE = false>
-__global__ void __launch_bounds__(FusedTile<COUNT, INNER_LOG>::THREADS,
-                                  FusedTile<COUNT, INNER_LOG>::BLOCKS)
-    binary_jolt_whir_transform_merkle(WhirTransformMerkleArgs args) {
+template <unsigned COUNT, unsigned INNER_LOG, bool FROM_MESSAGE, unsigned CHUNK>
+__device__ __forceinline__ void run_fused_chunk(const WhirTransformMerkleArgs& args,
+                                                TileField* tile, unsigned local_group,
+                                                unsigned thread_rows, unsigned lane, uint64_t group,
+                                                bool group_valid, uint64_t (&state)[25]) {
   using Shape = FusedTile<COUNT, INNER_LOG>;
-  extern __shared__ TileField tile_memory[];
-  TileField* const tile = tile_memory;
-  TileField* const twiddles = tile + Shape::ELEMENTS;
-  uint64_t* const leaf_digests = reinterpret_cast<uint64_t*>(twiddles + (Shape::ROWS - 1));
-  auto* const output = reinterpret_cast<TileField*>(args.codeword);
-  const auto* const input = reinterpret_cast<const TileField*>(args.message);
-  const bool nodes_aligned32 = bjc::whir::aligned_32(args.nodes);
-  const uint64_t tiles = args.leaves >> COUNT;
-  const unsigned inner = threadIdx.x & (Shape::INNER - 1);
-  const unsigned thread_rows = threadIdx.x >> Shape::INNER_LOG;
-  for (uint64_t t = blockIdx.x; t < tiles; t += gridDim.x) {
-    const uint64_t group = t;
-    const uint64_t origin = (group << (COUNT + Shape::INNER_LOG)) | inner;
-    if (threadIdx.x < COUNT) {
-      const unsigned level = threadIdx.x;
-      const F128* basis = args.bases + basis_offset(args.code_log, COUNT - 1 - level);
-      const F128 outer = tile_twiddle(basis + level, group);
-      const unsigned first = (1u << level) - 1;
-      twiddles[first] = {outer.lo, outer.hi};
-      if (level < Shape::PHASE_LAYERS) {
-        for (unsigned m = 1; m <= first; ++m) {
-          const F128 value = tile_twiddle(basis, m, outer);
-          twiddles[first + m] = {value.lo, value.hi};
-        }
-      }
-    }
-    __syncthreads();
+  const TileField* const g_twiddles = tile + Shape::ELEMENTS + local_group * Shape::TWIDDLE_STRIDE;
+  uint64_t* const state_stash =
+      reinterpret_cast<uint64_t*>(tile + Shape::ELEMENTS + Shape::GROUPS * Shape::TWIDDLE_STRIDE);
+  if constexpr (CHUNK >= 2 && Shape::STASH_LANES > 0) {
 #pragma unroll
-    for (unsigned offset = 0; offset < Shape::ROWS - 1; offset += Shape::THREADS) {
-      const unsigned i = threadIdx.x + offset;
-      if (i < Shape::HEAD_TWIDDLES || i >= Shape::ROWS - 1) continue;
-      const unsigned level = 31 - __clz(i + 1);
-      const unsigned first = (1u << level) - 1;
-      const unsigned m = i - first;
-      if (m != 0) {
-        const F128* basis = args.bases + basis_offset(args.code_log, COUNT - 1 - level);
-        const auto outer = twiddles[first];
-        const F128 value = tile_twiddle(basis, m, {outer.lo, outer.hi});
-        twiddles[i] = {value.lo, value.hi};
-      }
+    for (unsigned i = 0; i < Shape::STASH_LANES; ++i) {
+      state_stash[i * Shape::THREADS + threadIdx.x] = state[25 - Shape::STASH_LANES + i];
     }
+  }
+  const uint64_t lane_offset = (uint64_t(CHUNK) << Shape::CHUNK_LOG) | lane;
+  const uint64_t origin = (group << (COUNT + Shape::INNER_LOG)) | lane_offset;
 #pragma unroll
-    for (unsigned phase = 0; phase < Shape::PHASES; ++phase) {
-      const unsigned end = COUNT - phase * Shape::PHASE_LAYERS;
-      const unsigned low = end > Shape::PHASE_LAYERS ? end - Shape::PHASE_LAYERS : 0;
-      const unsigned j0 = phase_row<Shape::PHASE_LAYERS>(thread_rows, low, 0);
+  for (unsigned phase = 0; phase < Shape::PHASES; ++phase) {
+    const unsigned end = COUNT - phase * Shape::PHASE_LAYERS;
+    const unsigned low = end > Shape::PHASE_LAYERS ? end - Shape::PHASE_LAYERS : 0;
+    const unsigned j0 = phase_row<Shape::PHASE_LAYERS>(thread_rows, low, 0);
+    if (group_valid) {
       F128 v[Shape::PHASE_ROWS];
 #pragma unroll
       for (unsigned k = 0; k < Shape::PHASE_ROWS; ++k) {
         const unsigned row = j0 | (k << low);
         if (phase == 0) {
-          const uint64_t address = origin | (uint64_t(row) << Shape::INNER_LOG);
-          const auto value = input[FROM_MESSAGE ? address & (args.message_len - 1) : address];
-          v[k] = {value.lo, value.hi};
+          const auto* const input = reinterpret_cast<const TileField*>(args.message);
+          uint64_t address = origin | (uint64_t(row) << Shape::INNER_LOG);
+          if constexpr (FROM_MESSAGE) address &= args.message_len - 1;
+          v[k] = load_tile_field(input, address);
         } else {
-          const auto value = tile[fused_tile_index<Shape>(row, inner)];
-          v[k] = {value.lo, value.hi};
+          const unsigned leaf = (local_group << COUNT) | row;
+          v[k] = load_tile_field(tile, fused_tile_index(leaf, lane));
         }
       }
 #pragma unroll
@@ -537,47 +522,141 @@ __global__ void __launch_bounds__(FusedTile<COUNT, INNER_LOG>::THREADS,
           if (phase == 0 && (k >> (local + 1)) == 0 && group == 0) {
             v[bottom] = f128_add(v[bottom], v[k]);
           } else {
-            const auto value = twiddles[first + m];
-            butterfly(v[k], v[bottom], {value.lo, value.hi}, h < 2);
+            butterfly(v[k], v[bottom], load_tile_field(g_twiddles, first + m), h < 2);
           }
         }
       }
 #pragma unroll
       for (unsigned k = 0; k < Shape::PHASE_ROWS; ++k) {
         const unsigned row = j0 | (k << low);
-        const TileField value{v[k].lo, v[k].hi};
-        tile[fused_tile_index<Shape>(row, inner)] = value;
+        const unsigned leaf = (local_group << COUNT) | row;
+        const TileField out_val{v[k].lo, v[k].hi};
+        tile[fused_tile_index(leaf, lane)] = out_val;
         if (phase + 1 == Shape::PHASES) {
-          output[origin | (uint64_t(row) << Shape::INNER_LOG)] = value;
+          auto* const output = reinterpret_cast<TileField*>(args.codeword);
+          output[origin | (uint64_t(row) << Shape::INNER_LOG)] = out_val;
         }
-      }
-      __syncthreads();
-    }
-    for (unsigned row = threadIdx.x; row < Shape::ROWS; row += Shape::THREADS) {
-      uint64_t digest[bjc::whir::DIGEST_LANES];
-      hash_tile_leaf<Shape::INNER>(tile, row, args.digest_pad, digest);
-      bjc::whir::store_global_digest(
-          args.nodes + (((group << COUNT) | row) * bjc::whir::DIGEST_LANES), digest,
-          nodes_aligned32);
-#pragma unroll
-      for (unsigned i = 0; i < bjc::whir::DIGEST_LANES; ++i) {
-        leaf_digests[i * Shape::ROWS + row] = digest[i];
       }
     }
     __syncthreads();
-    for (unsigned p = threadIdx.x; p < Shape::ROWS / 2; p += Shape::THREADS) {
-      uint64_t pair[2 * bjc::whir::DIGEST_LANES], digest[bjc::whir::DIGEST_LANES];
+  }
+  if constexpr (CHUNK >= 2 && Shape::STASH_LANES > 0) {
+#pragma unroll
+    for (unsigned i = 0; i < Shape::STASH_LANES; ++i) {
+      state[25 - Shape::STASH_LANES + i] = state_stash[i * Shape::THREADS + threadIdx.x];
+    }
+  }
+  if (group_valid) {
+    absorb_tile_chunk<(CHUNK * 16) % bjc::SHA3_RATE>(state, tile, threadIdx.x);
+  }
+  if constexpr (CHUNK + 1 < Shape::CHUNKS) {
+    __syncthreads();
+  }
+}
+
+template <unsigned COUNT, unsigned INNER_LOG, bool FROM_MESSAGE = false>
+__global__ void __launch_bounds__(FusedTile<COUNT, INNER_LOG>::THREADS,
+                                  FusedTile<COUNT, INNER_LOG>::BLOCKS)
+    binary_jolt_whir_transform_merkle(WhirTransformMerkleArgs args) {
+  using Shape = FusedTile<COUNT, INNER_LOG>;
+  extern __shared__ TileField tile_memory[];
+  TileField* const tile = tile_memory;
+  TileField* const twiddles = tile + Shape::ELEMENTS;
+  uint64_t* const leaf_digests = reinterpret_cast<uint64_t*>(tile);
+  const uint64_t tiles = args.leaves >> COUNT;
+  const unsigned lane = threadIdx.x & (Shape::CHUNK_LANES - 1);
+  const unsigned row_groups_mask = (Shape::ROWS >> Shape::PHASE_LAYERS) - 1;
+  const unsigned thread_rows = (threadIdx.x >> Shape::CHUNK_LOG) & row_groups_mask;
+  const unsigned local_group = threadIdx.x >> COUNT;
+  const uint64_t stride = uint64_t(gridDim.x) * Shape::GROUPS;
+  for (uint64_t base_t = uint64_t(blockIdx.x) * Shape::GROUPS; base_t < tiles; base_t += stride) {
+    const uint64_t group = base_t + local_group;
+    const bool group_valid = group < tiles;
+    {
+      const unsigned tid_in_group = threadIdx.x & (Shape::ROWS - 1);
+      TileField* const g_twiddles = twiddles + local_group * Shape::TWIDDLE_STRIDE;
+      if (group_valid && tid_in_group < COUNT) {
+        const unsigned level = tid_in_group;
+        const F128* basis = args.bases + basis_offset(args.code_log, COUNT - 1 - level);
+        const F128 outer = tile_twiddle(basis + level, group);
+        const unsigned first = (1u << level) - 1;
+        g_twiddles[first] = {outer.lo, outer.hi};
+        if (level < Shape::PHASE_LAYERS) {
+          for (unsigned m = 1; m <= first; ++m) {
+            const F128 value = tile_twiddle(basis, m, outer);
+            g_twiddles[first + m] = {value.lo, value.hi};
+          }
+        }
+      }
+      __syncthreads();
+      if (group_valid && tid_in_group >= Shape::HEAD_TWIDDLES && tid_in_group < Shape::ROWS - 1) {
+        const unsigned i = tid_in_group;
+        const unsigned level = 31 - __clz(i + 1);
+        const unsigned first = (1u << level) - 1;
+        const unsigned m = i - first;
+        if (m != 0) {
+          const F128* basis = args.bases + basis_offset(args.code_log, COUNT - 1 - level);
+          const auto outer = g_twiddles[first];
+          const F128 value = tile_twiddle(basis, m, {outer.lo, outer.hi});
+          g_twiddles[i] = {value.lo, value.hi};
+        }
+      }
+    }
+    uint64_t state[25] = {};
+    run_fused_chunk<COUNT, INNER_LOG, FROM_MESSAGE, 0>(
+        args, tile, local_group, thread_rows, lane, group, group_valid, state);
+    if constexpr (Shape::CHUNKS > 1) {
+      run_fused_chunk<COUNT, INNER_LOG, FROM_MESSAGE, 1>(
+          args, tile, local_group, thread_rows, lane, group, group_valid, state);
+    }
+    if constexpr (Shape::CHUNKS > 2) {
+      run_fused_chunk<COUNT, INNER_LOG, FROM_MESSAGE, 2>(
+          args, tile, local_group, thread_rows, lane, group, group_valid, state);
+      run_fused_chunk<COUNT, INNER_LOG, FROM_MESSAGE, 3>(
+          args, tile, local_group, thread_rows, lane, group, group_valid, state);
+    }
+    const bool nodes_aligned32 = bjc::whir::aligned_32(args.nodes);
+    uint64_t digest[bjc::whir::DIGEST_LANES];
+    if (group_valid) {
+      const unsigned tid_in_group = threadIdx.x & (Shape::ROWS - 1);
+      constexpr unsigned FINAL_LANE = (Shape::CHUNKS * 16) % bjc::SHA3_RATE;
+      state[FINAL_LANE] ^= args.digest_pad;
+      state[bjc::SHA3_RATE - 1] ^= 0x8000000000000000ull;
+      bjc::whir::keccak_permute_compact(state);
+#pragma unroll
+      for (unsigned i = 0; i < bjc::whir::DIGEST_LANES; ++i) digest[i] = state[i];
+      bjc::whir::store_global_digest(
+          args.nodes + (((group << COUNT) | tid_in_group) * bjc::whir::DIGEST_LANES), digest,
+          nodes_aligned32);
+    }
+    // Wait for every thread to finish reading `tile` before reusing it for leaf digests.
+    __syncthreads();
+    if (group_valid) {
 #pragma unroll
       for (unsigned i = 0; i < bjc::whir::DIGEST_LANES; ++i) {
-        pair[i] = leaf_digests[i * Shape::ROWS + 2 * p];
-        pair[bjc::whir::DIGEST_LANES + i] = leaf_digests[i * Shape::ROWS + 2 * p + 1];
+        leaf_digests[i * Shape::THREADS + threadIdx.x] = digest[i];
       }
-      hash_pair_digest(pair, args.digest_pad, digest);
-      bjc::whir::store_global_digest(
-          args.nodes + ((args.leaves + (group << (COUNT - 1)) + p) * bjc::whir::DIGEST_LANES),
-          digest, nodes_aligned32);
     }
-    if (t + gridDim.x < tiles) __syncthreads();
+    __syncthreads();
+    if (threadIdx.x < Shape::THREADS / 2) {
+      const unsigned p_group_local = threadIdx.x >> (COUNT - 1);
+      const uint64_t p_group = base_t + p_group_local;
+      if (p_group < tiles) {
+        const unsigned p = threadIdx.x & ((Shape::ROWS / 2) - 1);
+        uint64_t pair[2 * bjc::whir::DIGEST_LANES], parent[bjc::whir::DIGEST_LANES];
+#pragma unroll
+        for (unsigned i = 0; i < bjc::whir::DIGEST_LANES; ++i) {
+          pair[i] = leaf_digests[i * Shape::THREADS + 2 * threadIdx.x];
+          pair[bjc::whir::DIGEST_LANES + i] =
+              leaf_digests[i * Shape::THREADS + 2 * threadIdx.x + 1];
+        }
+        hash_pair_digest(pair, args.digest_pad, parent);
+        bjc::whir::store_global_digest(
+            args.nodes + ((args.leaves + (p_group << (COUNT - 1)) + p) * bjc::whir::DIGEST_LANES),
+            parent, nodes_aligned32);
+      }
+    }
+    if (base_t + stride < tiles) __syncthreads();
   }
 }
 
@@ -725,16 +804,12 @@ __global__ void __launch_bounds__(THREADS) binary_jolt_whir_interleave(WhirInter
       e = z < args.even_len ? args.even[z] : F128{};
       o = z < args.odd_len ? args.odd[z] : F128{};
     }
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
     if (target_aligned32) {
       asm volatile("st.global.v4.u64 [%0], {%1, %2, %3, %4};"
                    :: "l"(args.target + 2 * z), "l"(e.lo), "l"(e.hi), "l"(o.lo), "l"(o.hi)
                    : "memory");
       continue;
     }
-#else
-    (void)target_aligned32;
-#endif
     if (aligned16) {
       auto* const target = reinterpret_cast<TileField*>(args.target);
       target[2 * z] = {e.lo, e.hi};
@@ -863,8 +938,10 @@ static int launch_fused_tile(unsigned grid, cudaStream_t stream,
 
 template <unsigned COUNT, unsigned INNER_LOG>
 static int launch_fused(cudaStream_t stream, const WhirTransformMerkleArgs& args) {
+  using Shape = FusedTile<COUNT, INNER_LOG>;
   const uint64_t tiles = args.leaves >> COUNT;
-  const unsigned grid = unsigned(tiles < MAX_TILE_GRID ? tiles : MAX_TILE_GRID);
+  const uint64_t blocks = (tiles + Shape::GROUPS - 1) / Shape::GROUPS;
+  const unsigned grid = unsigned(blocks < MAX_TILE_GRID ? blocks : MAX_TILE_GRID);
   if (args.message != args.codeword) {
     return launch_fused_tile<COUNT, INNER_LOG, true>(grid, stream, args);
   }

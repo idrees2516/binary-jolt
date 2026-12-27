@@ -1,6 +1,6 @@
 use super::{
-    Refusal, Shape, Storage, COMMIT, EXPAND, MEMORY_BYTECODE, MEMORY_READ, MEMORY_VALUE, OPEN,
-    OUTER, REDUCE_CYCLES, ROUTER_CYCLES, ROUTER_SLOTS,
+    Refusal, Shape, Storage, BITZ_FRONT, COMMIT, EXPAND, MEMORY_BYTECODE, MEMORY_READ,
+    MEMORY_VALUE, OPEN, OUTER, REDUCE_CYCLES, ROUTER_CYCLES, ROUTER_SLOTS,
 };
 use crate::device::expand::ExpandLayout;
 use crate::device::plan::{align_up, ArenaPlan, Region, ALIGN};
@@ -15,67 +15,12 @@ pub const DEVICE_BYTES: u64 = 31 << 30;
 /// Headroom the device fit check reserves outside the packed arena and paired external overhead.
 pub const ARENA_RESERVE_BYTES: u64 = 256 << 20;
 
-/// 29.5 GiB forecast proxy for reporting only; never rejects, splits, or slows admission.
-pub const FORECAST_PROXY_BYTES: u64 = 30_208 << 20;
-
-/// Paired external VRAM bounds for the single device fit decision.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Rule49Bounds {
-    /// Concurrent external VRAM outside the packed arena.
-    pub overhead: u64,
-    /// Available device free bytes before allocating the arena.
-    pub free: u64,
-    /// Measured peak VRAM across the active device session.
-    pub measured: u64,
-}
-
-/// Outcome of the single device fit check.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Rule49Fit {
-    pub packed: u64,
-    pub allowance: u64,
-    pub headroom: u64,
-    pub exceeds_forecast_proxy: bool,
-}
-
-/// Single owner of the device fit rule: rejects `measured >= 31 GiB` or
-/// `packed > min(31,744 MiB - overhead - 256 MiB, free)`.
-pub fn check_rule49_fit(packed: u64, bounds: Rule49Bounds) -> Result<Rule49Fit, Refusal> {
-    if bounds.measured >= DEVICE_BYTES {
-        return Err(Refusal::MeasuredPeak {
-            measured: bounds.measured,
-            limit: DEVICE_BYTES,
-        });
-    }
-    let budget = arena_budget(bounds.overhead)?;
-    let allowance = budget.min(bounds.free);
-    if packed > allowance {
-        return Err(Refusal::Exceeds {
-            peak: packed,
-            capacity: allowance,
-        });
-    }
-    Ok(Rule49Fit {
-        packed,
-        allowance,
-        headroom: allowance - packed,
-        exceeds_forecast_proxy: packed > FORECAST_PROXY_BYTES,
-    })
-}
-
 fn arena_budget(overhead: u64) -> Result<u64, Refusal> {
     let ceiling = DEVICE_BYTES - ARENA_RESERVE_BYTES;
     ceiling.checked_sub(overhead).ok_or(Refusal::Exceeds {
         peak: overhead,
         capacity: ceiling,
     })
-}
-
-/// Places `shape` and checks the resulting packed arena against [`check_rule49_fit`].
-pub fn fits_rule49(shape: &Shape, bounds: Rule49Bounds) -> Result<(ArenaPlan, Rule49Fit), Refusal> {
-    let plan = fits(shape)?;
-    let fit = check_rule49_fit(plan.bytes(), bounds)?;
-    Ok((plan, fit))
 }
 
 /// Estimated compact checkpoint and tape bytes per eight cycles (168 MiB at
@@ -88,9 +33,6 @@ pub(super) const RECORD_BYTES: u64 = 128;
 /// Estimated expanded trace bytes per cycle when a shape has not declared
 /// expansion: eight words and the bytecode index.
 const EXPANDED_BYTES_PER_CYCLE: u64 = 8 * 8 + 4;
-
-/// Estimated static program region, rounded above the 0.1 GiB estimate.
-const PROGRAM_BYTES: u64 = 128 << 20;
 
 /// Places the shape's live regions and admits the exact size that the device
 /// will allocate. The census and batch lanes refine each estimated region.
@@ -173,6 +115,21 @@ fn place(shape: &Shape, codeword_last: u32) -> Result<ArenaPlan, Refusal> {
     let memory_bytecode = shape.memory.declared_bytecode() || continuation;
     let ram_image_estimate = estimate(memory_read, 4)?;
 
+    let trace_samples = if codeword_last == OPEN {
+        commit_samples
+    } else {
+        0
+    };
+    let aux_samples = shape
+        .auxiliary_extents()
+        .map_or(0, |aux| aux.commit_samples);
+    let samples_bytes = trace_samples.max(aux_samples);
+    let (samples_first, samples_last) = match (trace_samples != 0, aux_samples != 0) {
+        (true, true) => (COMMIT, BITZ_FRONT),
+        (false, true) => (BITZ_FRONT, BITZ_FRONT),
+        _ => (COMMIT, COMMIT),
+    };
+
     // The RAM estimates assume K_ram = T/2, the reference block's shape.
     // Batch rows exclude the cross-batch tables listed separately.
     let statics = shape.whir.and_then(|trace| trace.statics);
@@ -193,7 +150,6 @@ fn place(shape: &Shape, codeword_last: u32) -> Result<ArenaPlan, Refusal> {
             OPEN,
             true,
         ),
-        ("static program", PROGRAM_BYTES, EXPAND, OPEN, true),
         ("initial RAM image", ram_image_estimate, EXPAND, OPEN, true),
         ("final RAM image", ram_image_estimate, EXPAND, OPEN, true),
         (
@@ -220,13 +176,9 @@ fn place(shape: &Shape, codeword_last: u32) -> Result<ArenaPlan, Refusal> {
         ),
         (
             COMMIT_SAMPLES,
-            if codeword_last == OPEN {
-                commit_samples
-            } else {
-                0
-            },
-            COMMIT,
-            COMMIT,
+            samples_bytes,
+            samples_first,
+            samples_last,
             false,
         ),
         ("WHIR opening lane groups", open_leaves, OPEN, OPEN, false),
@@ -242,13 +194,6 @@ fn place(shape: &Shape, codeword_last: u32) -> Result<ArenaPlan, Refusal> {
             ram_addresses,
             MEMORY_READ,
             MEMORY_VALUE,
-            false,
-        ),
-        (
-            "scatter plan",
-            scaled(4)?,
-            ROUTER_SLOTS,
-            MEMORY_BYTECODE,
             false,
         ),
         (
@@ -322,10 +267,10 @@ fn place(shape: &Shape, codeword_last: u32) -> Result<ArenaPlan, Refusal> {
     }))
     .chain(shape.auxiliary_extents().into_iter().flat_map(|aux| {
         [
-            (AUX_CODEWORD, aux.codeword, EXPAND, u32::MAX, false),
-            (AUX_TREE, aux.tree, EXPAND, u32::MAX, false),
-            (AUX_GROUPS, aux.open, EXPAND, u32::MAX, false),
-            (AUX_OPEN, aux.open_region, EXPAND, u32::MAX, false),
+            (AUX_CODEWORD, aux.codeword, BITZ_FRONT, OPEN, false),
+            (AUX_TREE, aux.tree, BITZ_FRONT, OPEN, false),
+            (AUX_GROUPS, aux.open, OPEN, OPEN, false),
+            (AUX_OPEN, aux.open_region, OPEN, OPEN, false),
         ]
     }))
     .map(|(name, bytes, first, last, estimated)| Region {
@@ -369,4 +314,198 @@ fn check_size(plan: ArenaPlan, shape: &Shape) -> Result<ArenaPlan, Refusal> {
         return Err(Refusal::Exceeds { peak, capacity });
     }
     Ok(plan)
+}
+
+#[cfg(test)]
+mod tests {
+    #![expect(
+        clippy::unwrap_used,
+        reason = "fixtures use admitted T26 stream shapes and known reservations"
+    )]
+
+    use std::slice;
+
+    use super::*;
+    use crate::continuation_plan::SNAPSHOT_SLOTS;
+    use crate::device::whir::{admits, trace_retains_codeword, CODEWORD};
+    use crate::device::{ExpandCapacity, StreamArtifacts};
+    use binary_jolt_arith::{Addon, Bytecode, Configuration, FamilyKind, Layout};
+    use binary_jolt_pcs::backend::CheckedCommitShape;
+    use binary_jolt_verifier::admission::{descriptor::rows, Admission, DescriptorPolicy};
+    use binary_jolt_verifier::advice::AdviceRegion;
+    use binary_jolt_verifier::bitz::bigint::BigintHeader;
+    use binary_jolt_verifier::commitment::BitsGeometry;
+    use binary_jolt_verifier::continuation::Role;
+    use binary_jolt_verifier::key::{FamilyEntry, ProgramKey};
+    use binary_jolt_verifier::preprocessing::VerifierPreprocessing;
+    use binary_jolt_verifier::statement::FamilyDescriptor;
+    use binary_jolt_verifier::whir::params::{ParameterSet, TraceOpening};
+    use binary_jolt_verifier::whir::WhirBits;
+    use binary_jolt_verifier::HashSuite;
+    use common::jolt_device::{MemoryConfig, MemoryLayout};
+
+    // keep: (a) full mask-63 T26 stream cut retains trace and auxiliary codewords under the 30.75 GiB ceiling and pins static offsets across cuts
+    #[test]
+    fn t26_mask63_stream_cut_retains_codeword_under_budget() {
+        let config = Configuration::ALL_ON.with(Addon::Xbigint);
+        let row = rows::scoped_eth_block_for(config, HashSuite::Sha3_256).unwrap();
+        let admission = Admission::admit(DescriptorPolicy::release(), &row.encode()).unwrap();
+        let bytes = include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../binary-jolt-verifier/src/statement/bigint/shapes/block-key.bin"
+        ));
+        let key =
+            ProgramKey::<WhirBits>::from_bytes_descriptor(&(), row.digest(), bytes, &admission)
+                .unwrap();
+        let preprocessing = VerifierPreprocessing::committed(key, (), &admission);
+        let meta = preprocessing.program().metadata();
+        let layout = Layout::new_with_configuration(
+            meta.geometry.log_K_bytecode(),
+            25,
+            meta.lowest_address,
+            meta.profile.configuration(),
+        )
+        .unwrap();
+        let bytecode = Bytecode::with_rows_for_test(Vec::new(), &layout);
+        let exponents: Vec<u8> = FamilyEntry::exponent_slots(&meta.families)
+            .map(|(entry, slot)| match FamilyKind::from_code(entry.kind) {
+                Some(FamilyKind::StraddleLoad) => 16,
+                Some(FamilyKind::StraddleStore) => 17,
+                Some(FamilyKind::Keccak) if slot == 1 => 15,
+                _ => 0,
+            })
+            .collect();
+        let descriptor = |counts, integer_counts| {
+            FamilyDescriptor::new(&layout, 26, &meta.families, &exponents)
+                .unwrap()
+                .with_bigint_counts(
+                    &preprocessing,
+                    &BigintHeader {
+                        counts,
+                        integer_counts,
+                    },
+                    Some(Role::Middle),
+                )
+                .unwrap()
+        };
+        let active_cut = descriptor(
+            [74_776, 13_601, 504, 63, 0, 0, 0, 0, 108_652, 545],
+            [220_450, 0, 0, 122_523, 0, 9648, 0, 3, 0, 0, 0, 0, 0],
+        );
+        let empty_cut = descriptor([0; 10], [0; 13]);
+
+        // Match `ReleaseOracles::new` + `StreamSlots::new(Role::Middle, 25)` oracle charge.
+        let memory = MemoryLayout::new(&MemoryConfig {
+            max_input_size: 0,
+            max_trusted_advice_size: 0,
+            max_untrusted_advice_size: 32 << 20,
+            max_output_size: 80,
+            stack_size: 32 << 20,
+            heap_size: 1536 << 20,
+            program_size: Some(0),
+        });
+        let advice = AdviceRegion::new(&memory, 32 << 20).unwrap();
+        let mut advice_shape = Shape::new(0, 1, Vec::new());
+        advice_shape.storage = Storage::Oracles;
+        advice_shape.continuation_advice(advice).unwrap();
+        let oracle_bytes = fits(&advice_shape).unwrap().bytes()
+            + fits(&Shape::release_snapshot_slot(25).unwrap())
+                .unwrap()
+                .bytes()
+                * SNAPSHOT_SLOTS as u64;
+
+        let mut artifacts = StreamArtifacts::default();
+        let mut build_stream_cut = |families: &FamilyDescriptor| {
+            let log_rows = families.placement().log_rows();
+            let commit = CheckedCommitShape::trace(
+                BitsGeometry { log_rows },
+                ParameterSet::default(),
+                TraceOpening::Committed {
+                    statics: meta.geometry,
+                },
+            )
+            .unwrap()
+            .with_hash_suite(HashSuite::Sha3_256);
+            let sheets = 1_u32 << (log_rows - 26);
+            let mut shape = Shape::new(26, sheets, Vec::new());
+            shape
+                .commit_shapes_with_artifacts(slice::from_ref(&commit), Some(&mut artifacts))
+                .unwrap();
+            shape.external_oracles(oracle_bytes);
+            let cut_families = [families];
+            let capacity = ExpandCapacity::for_stream_descriptors(
+                26,
+                config.zicclsm(),
+                bytecode.rows().len(),
+                &cut_families,
+            );
+            shape.outer(1 << (26 - 12)).unwrap();
+            shape
+                .declare_strict_release_stream(
+                    &cut_families,
+                    &bytecode,
+                    *preprocessing.program().binding_digest(),
+                    Some(preprocessing.key().unwrap().descriptor_digest()),
+                    HashSuite::Sha3_256,
+                    config,
+                    &mut artifacts,
+                )
+                .unwrap();
+            shape.expand(capacity).unwrap();
+            shape.memory_image(meta.geometry.log_image_words()).unwrap();
+            (fits(&shape).unwrap(), commit)
+        };
+
+        let (plan, commit) = build_stream_cut(&active_cut);
+        assert!(!plan
+            .regions()
+            .iter()
+            .any(|(r, _)| r.name == "static program" || r.name == "scatter plan"));
+        assert!(trace_retains_codeword(&plan));
+        assert!(admits(&plan, &commit));
+        assert!(plan.bytes() + oracle_bytes <= DEVICE_BYTES - ARENA_RESERVE_BYTES);
+
+        let find = |name: &str| {
+            plan.regions()
+                .iter()
+                .find(|(r, _)| r.name == name)
+                .unwrap()
+                .0
+        };
+        assert_eq!((find(CODEWORD).first, find(CODEWORD).last), (COMMIT, OPEN));
+        assert_eq!(
+            (find(AUX_CODEWORD).first, find(AUX_CODEWORD).last),
+            (BITZ_FRONT, OPEN)
+        );
+        assert_eq!(
+            (find(AUX_TREE).first, find(AUX_TREE).last),
+            (BITZ_FRONT, OPEN)
+        );
+        assert_eq!(
+            (find(AUX_GROUPS).first, find(AUX_GROUPS).last),
+            (OPEN, OPEN)
+        );
+        assert_eq!((find(AUX_OPEN).first, find(AUX_OPEN).last), (OPEN, OPEN));
+        assert_eq!(
+            (find(COMMIT_SAMPLES).first, find(COMMIT_SAMPLES).last),
+            (COMMIT, BITZ_FRONT)
+        );
+
+        let (empty_plan, empty_commit) = build_stream_cut(&empty_cut);
+        assert!(trace_retains_codeword(&empty_plan));
+        assert!(admits(&empty_plan, &empty_commit));
+        assert!(empty_plan.bytes() + oracle_bytes <= DEVICE_BYTES - ARENA_RESERVE_BYTES);
+        let static_offsets = |placed: &ArenaPlan| {
+            let at = |name: &str| {
+                placed
+                    .regions()
+                    .iter()
+                    .find(|(r, _)| r.name == name)
+                    .unwrap()
+                    .1
+            };
+            [at(STATIC_CODEWORD), at(STATIC_ROWS), at(STATIC_TREE)]
+        };
+        assert_eq!(static_offsets(&plan), static_offsets(&empty_plan));
+    }
 }

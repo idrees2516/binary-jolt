@@ -147,61 +147,6 @@ void launch_advice(AdviceRound a, F128* out, Scratch scratch, uint64_t partials,
   }
 }
 
-struct AdviceFactorArgs {
-  const F128* address;
-  const F128* bit;
-  F128* out;
-  uint64_t start_word;
-  uint64_t full_words;
-  uint32_t address_bits;
-  uint32_t low_bits;
-  uint32_t split;
-  uint32_t has_partial;
-};
-static_assert(sizeof(AdviceFactorArgs) == 56);
-
-__device__ F128 eq_at_index(const F128* point, uint32_t vars, uint64_t index, F128Mul mul) {
-  F128 acc = {1, 0};
-  for (uint32_t i = 0; i < vars; ++i) {
-    const F128 c = point[i];
-    const F128 factor = ((index >> i) & 1ull) ? c : f128_add(F128{1, 0}, c);
-    acc = mul(acc, factor);
-  }
-  return acc;
-}
-
-__global__ void advice_factors(AdviceFactorArgs a, F128Mul mul) {
-  const uint64_t left_len = 1ull << a.split;
-  const uint64_t right_len = 1ull << (a.low_bits - a.split);
-  const uint64_t total = left_len + right_len + 1 + 8 * 256;
-  const uint32_t high_vars = a.address_bits - a.low_bits;
-  const F128 high = eq_at_index(a.address + a.low_bits, high_vars, a.start_word >> a.low_bits, mul);
-  for (uint64_t idx = global_thread(); idx < total; idx += grid_stride()) {
-    if (idx < left_len) {
-      a.out[idx] = eq_at_index(a.address, a.split, idx, mul);
-    } else if (idx < left_len + right_len) {
-      const uint64_t r = idx - left_len;
-      a.out[idx] = mul(eq_at_index(a.address + a.split, a.low_bits - a.split, r, mul), high);
-    } else if (idx == left_len + right_len) {
-      a.out[idx] = a.has_partial
-                       ? eq_at_index(a.address, a.address_bits, a.start_word + a.full_words, mul)
-                       : F128{0, 0};
-    } else {
-      const uint64_t lift_idx = idx - (left_len + right_len + 1);
-      const unsigned byte = unsigned(lift_idx >> 8);
-      const unsigned value = unsigned(lift_idx & 255u);
-      F128 sum = {0, 0};
-#pragma unroll
-      for (unsigned b = 0; b < 8; ++b) {
-        if ((value >> b) & 1u) {
-          sum = f128_add(sum, eq_at_index(a.bit, 6, 8 * byte + b, mul));
-        }
-      }
-      a.out[idx] = sum;
-    }
-  }
-}
-
 __global__ void advice_first(const F128* first, F128* out) {
   out[0] = first[0];
   out[1] = first[1];
@@ -211,19 +156,6 @@ __global__ void advice_first(const F128* first, F128* out) {
 }  // namespace bjg
 
 using namespace bjg;
-
-extern "C" int bjg_advice_factors(const AdviceFactorArgs* args, void* stream) {
-  if (args == nullptr) return cudaErrorInvalidValue;
-  const AdviceFactorArgs a = *args;
-  if (a.address == nullptr || a.bit == nullptr || a.out == nullptr ||
-      a.address_bits > 64 || a.low_bits > a.address_bits || a.split > a.low_bits ||
-      a.low_bits > 22) {
-    return cudaErrorInvalidValue;
-  }
-  const uint64_t total = (1ull << a.split) + (1ull << (a.low_bits - a.split)) + 1 + 8 * 256;
-  advice_factors<<<grid_for(total), kBlockThreads, 0, cudaStream_t(stream)>>>(a, multiplier());
-  return cudaGetLastError();
-}
 
 extern "C" int bjg_advice_round(const AdviceRound* args, void* out, void* base, uint64_t partials,
                                 void* stream) {

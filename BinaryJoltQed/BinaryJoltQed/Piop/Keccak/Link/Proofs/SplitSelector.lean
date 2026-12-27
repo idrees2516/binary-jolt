@@ -82,7 +82,7 @@ private theorem append3_mid {α : Type} {a b c : ℕ} (u : Fin a → α) (v : Fi
 
 /-- **The middle opening of a successful tail, with its slot point.** With more than one
 segment, it is the word claim at the instance point and the middle slot challenge.
-`crates/binary-jolt-keccak-gkr/src/verify.rs:472`, `verify_tail_inner` -/
+`crates/binary-jolt-keccak-gkr/src/verify.rs:473`, `verify_tail_inner` -/
 theorem verifyTail_middle_slot {F : Type} [Field F] [DecidableEq F] (params : Params F)
     {shape : Piop.Keccak.Shape} (segments : 1 < shape.segments) (output : OutputClaim shape F)
     (head : HeadChallenges shape F) (committed : F) (claim : Claim shape F)

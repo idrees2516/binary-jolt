@@ -6,13 +6,11 @@
 use super::{allocate, StreamError, Streams, Words};
 use binary_jolt_verifier::whir::merkle::TreeTag;
 use binary_jolt_zk_common::{CutObject, Object, Role, Side, Stream};
+pub use binary_jolt_zk_verifier::opening::BRIDGE_CELLS;
 use binary_jolt_zk_verifier::tree_tag;
 use jolt_field::{Ring, F128};
 use std::num::NonZeroU32;
 use std::ops::Range;
-
-/// The random packing cells `t_1..t_127, r_b` and the derived `b_b = r_b²`.
-pub const BRIDGE_CELLS: usize = 129;
 
 /// The expanded event number of a send: its position on the session's merged
 /// stage tape, counting skips and local boundary events.

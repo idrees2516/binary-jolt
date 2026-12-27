@@ -119,11 +119,10 @@ fn check_native(
     Ok(())
 }
 
-// keep: (e) failed resident advice re-commit leaves the prior active generation intact, and mismatched wrapper generations are rejected on reduce and open.
+// keep: (e) mismatched advice wrapper generations are rejected on reduce and open while the matching generation opens cleanly.
 #[cfg(not(feature = "cuda"))]
 #[test]
-fn advice_generation_survives_failed_recommit_and_enforces_wrapper_generation(
-) -> Result<(), Box<dyn Error>> {
+fn advice_generation_enforces_wrapper_generation() -> Result<(), Box<dyn Error>> {
     use binary_jolt_kernels::column_pass::column_pass;
     use binary_jolt_prover::prover::backend::{AdviceCommitmentState, AdviceReductionRequest};
     use binary_jolt_prover::prover::ProvingBackend;
@@ -146,8 +145,6 @@ fn advice_generation_survives_failed_recommit_and_enforces_wrapper_generation(
     });
     let region = AdviceRegion::new(&layout, capacity)?;
     let mut shape = Shape::new(10, 1, Vec::new());
-    let framed_id = shape.table::<u64>(1, 0..=u32::MAX)?;
-    let latch_id = shape.table::<u32>(1, 0..=u32::MAX)?;
     shape.continuation_advice(region)?;
     let backend = CudaBackend::emulated(&shape)?;
     let session = backend.session(&shape)?;
@@ -168,15 +165,6 @@ fn advice_generation_survives_failed_recommit_and_enforces_wrapper_generation(
         generation,
         oracle,
     }));
-    assert!(session.snapshots.is_advice_generation_active(1));
-
-    // Second resident commit fails (slot claimed / short framed buffer) and must not invalidate generation 1.
-    let framed = session.context().reserve(framed_id, 1)?;
-    let latch = session.context().reserve(latch_id, 1)?;
-    let mut fail_tx: BinaryJoltTranscript = region.commit_session()?;
-    assert!(session
-        .commit_resident_advice(region, 2, &framed, &latch, &mut fail_tx)
-        .is_err());
     assert!(session.snapshots.is_advice_generation_active(1));
     assert!(!session.snapshots.is_advice_generation_active(2));
 

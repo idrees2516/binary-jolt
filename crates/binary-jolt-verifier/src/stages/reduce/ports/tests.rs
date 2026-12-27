@@ -9,7 +9,9 @@ use binary_jolt_arith::{
 use binary_jolt_isa::{BigintFlavour, BigintOperation, KeccakCall, PortCall};
 use common::constants::RAM_START_ADDRESS;
 use jolt_field::F128;
+use jolt_transcript::ClearDomain;
 use std::cell::OnceCell;
+use std::sync::Arc;
 
 mod endpoint;
 
@@ -197,6 +199,19 @@ pub(crate) fn mirrors(family: &PortFamily, seed: u128) -> Vec<Vec<MirrorCoeffici
             MirrorCoefficients::split(base, &draws).unwrap()
         })
         .collect()
+}
+
+/// The family a fused verifier defers when `geometry` sends one endpoint field.
+pub(crate) fn deferred(geometry: &PortGeometry, seed: u128) -> DeferredPortFamily {
+    let family = &geometry.family;
+    let lane: Vec<_> = random_fields(seed).take(family.lane_bits()).collect();
+    let points = random_points(family, seed);
+    let reads = PortReads::compile(family, &points, &lane, Some(&mirrors(family, seed))).unwrap();
+    let plan = Arc::new(family.grouped(&reads.plan).unwrap());
+    let sent = random_fields(seed).take(plan.len()).collect();
+    let (end, _, _) = family.endpoint_values_for_verifier(reads, &plan).unwrap();
+    let record = random_fields(seed).take(family.records).collect();
+    DeferredPortFamily::from_deferred(geometry, end, sent, record, &ClearDomain).unwrap()
 }
 
 // keep: (c) the shared lowering reproduces the Keccak and Xbigint port direction tables

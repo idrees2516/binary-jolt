@@ -4,5 +4,6 @@ pub(crate) mod aux_reduce;
 pub(crate) mod certificate;
 pub(crate) mod compact;
 pub(crate) mod launch;
+pub(crate) mod pack;
 pub(crate) mod query;
 pub(crate) mod tree;

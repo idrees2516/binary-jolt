@@ -11,6 +11,7 @@ pub use bigint_input::prove_bigint;
 mod kernels;
 mod ops;
 mod query;
+mod residual;
 #[cfg(test)]
 mod tests;
 pub(crate) mod witness;
@@ -26,9 +27,9 @@ use binary_jolt_kernels::fold::DenseFoldError;
 use binary_jolt_kernels::packed::PackedError;
 use binary_jolt_transcript::schedule::Output;
 use binary_jolt_verifier::bitz::piop::{
-    batched_claim, block_weights, draw_bits, require_lease, IntegerLayout, LayoutError,
-    LogicalBitQuery, OuterChallenges, PiopError, PiopProof, SumcheckWire, INNER_DEGREE,
-    OUTER_DEGREE,
+    batched_claim, block_weights, draw_bits, require_lease, sample, IntegerLayout, LayoutError,
+    LogicalBitQuery, OuterChallenges, PiopError, PiopProof, SumcheckWire, Support, Window,
+    WindowDraw, INNER_DEGREE, OUTER_DEGREE,
 };
 use binary_jolt_verifier::transcript::{absorb, Integers128};
 use jolt_poly::{Point, UnivariatePoly};
@@ -37,6 +38,7 @@ use jolt_sumcheck::{
     SingleReduction, SumcheckError,
 };
 use jolt_transcript::{ClearDomain, FieldTranscript, PrivateChannel, ProverTranscript};
+use std::borrow::Cow;
 use thiserror::Error;
 
 use crate::bitz::witness::PackedLogical;
@@ -67,6 +69,8 @@ pub enum ProverError {
     Fold(#[from] DenseFoldError),
     #[error(transparent)]
     Packed(#[from] PackedError),
+    #[error("the integer pads do not match the proof's padded sends")]
+    Pads,
 }
 
 impl<'q> From<SumcheckError<Residue<'q>>> for ProverError {
@@ -101,6 +105,35 @@ where
     prove_packed(fq, pool, &logical, transcript, None)
 }
 
+/// [`prove`] for a ZK proof: adds to each sent residue the next of `pads`,
+/// the `P_i` of [`IntegerPads`](binary_jolt_verifier::bitz::piop::IntegerPads)
+/// in send order, draws by [`sample`], checks the outer terminal by the
+/// prime-field residual, and writes the proof body to `output`.
+pub fn prove_masked<'q, T>(
+    fq: &ProofPrime<'q>,
+    pool: &LeasePool<'q>,
+    (layout, witness): (&IntegerLayout, &Witness),
+    transcript: &mut T,
+    pads: &[Residue<'q>],
+    output: &mut Output,
+) -> Result<LogicalBitQuery<'q>, ProverError>
+where
+    T: FieldTranscript<Residue<'q>> + FieldTranscript<Window> + ProverTranscript + Send,
+{
+    let logical = PackedLogical::new(layout, witness).map_err(|_| ProverError::Shape)?;
+    let masks = Masks {
+        pads: pads.iter().map(|&pad| fq.to_canonical(pad)).collect(),
+        used: 0,
+        window: <T as FieldTranscript<Window>>::challenge,
+    };
+    let tape = PiopTranscript {
+        masks: Some(masks),
+        ..PiopTranscript::new(transcript).with_output(output)
+    };
+    pool.install(|| prove_leased(fq, layout, &logical, tape))
+        .map(|proved| proved.query)
+}
+
 pub(crate) fn prove_packed<'q, T>(
     fq: &ProofPrime<'q>,
     pool: &LeasePool<'q>,
@@ -114,7 +147,11 @@ where
     let worker = tracing::info_span!("bitz.piop.worker");
     pool.install(|| {
         let _entered = worker.enter();
-        prove_leased(fq, logical.layout(), logical, transcript, output)
+        let tape = PiopTranscript {
+            output,
+            ..PiopTranscript::new(transcript)
+        };
+        prove_leased(fq, logical.layout(), logical, tape)
     })
 }
 
@@ -122,8 +159,7 @@ fn prove_leased<'q, T>(
     fq: &ProofPrime<'q>,
     layout: &IntegerLayout,
     logical: &PackedLogical,
-    transcript: &mut T,
-    output: Option<&mut Output>,
+    tape: PiopTranscript<'_, T, ProverError>,
 ) -> Result<Proved<'q>, ProverError>
 where
     T: FieldTranscript<Residue<'q>> + ProverTranscript,
@@ -132,12 +168,7 @@ where
         fq,
         layout,
         false,
-        PiopTranscript {
-            inner: transcript,
-            outer_search: None,
-            inner_search: None,
-            output,
-        },
+        tape,
         |challenges, transcript| {
             let blocks = BlockWitness::all(fq, layout, logical)?;
             let mut kernel = if layout.is_bigint() {
@@ -184,6 +215,25 @@ pub struct PiopTranscript<'a, T, E> {
     output: Option<&'a mut Output>,
     outer_search: Option<NonceSearch<'a, T, E>>,
     inner_search: Option<NonceSearch<'a, T, E>>,
+    masks: Option<Masks<T>>,
+}
+
+/// A ZK proof's integer pads in send order, canonical, how many the sends
+/// have taken, and the transcript's raw window draw.
+struct Masks<T> {
+    pads: Vec<u128>,
+    used: usize,
+    window: WindowDraw<T>,
+}
+
+impl<T> Masks<T> {
+    /// `P_a` and `P_b`, the last two pads.
+    fn free_cells<'q>(&self, fq: &ProofPrime<'q>) -> Result<[Residue<'q>; 2], ProverError> {
+        let &[.., pa, pb] = self.pads.as_slice() else {
+            return Err(ProverError::Pads);
+        };
+        Ok([pa, pb].map(|pad| fq.reduce_u128(pad)))
+    }
 }
 
 impl<'a, T: ProverTranscript, E: From<ProverError>> PiopTranscript<'a, T, E> {
@@ -193,12 +243,68 @@ impl<'a, T: ProverTranscript, E: From<ProverError>> PiopTranscript<'a, T, E> {
             outer_search: None,
             inner_search: None,
             output: None,
+            masks: None,
         }
     }
 
     pub fn with_output(mut self, output: &'a mut Output) -> Self {
         self.output = Some(output);
         self
+    }
+
+    /// Adds the next pads to `values`; a clear proof has none.
+    fn mask<'q>(
+        &mut self,
+        fq: &ProofPrime<'q>,
+        values: &mut [Residue<'q>],
+    ) -> Result<(), ProverError> {
+        let Some(masks) = &mut self.masks else {
+            return Ok(());
+        };
+        let end = masks.used + values.len();
+        let pads = masks.pads.get(masks.used..end).ok_or(ProverError::Pads)?;
+        for (value, &pad) in values.iter_mut().zip(pads) {
+            *value = fq.add(*value, fq.reduce_u128(pad));
+        }
+        masks.used = end;
+        Ok(())
+    }
+
+    /// A challenge on `support`: by [`sample`] in a ZK proof, else by the
+    /// clear codec.
+    fn challenge<'q>(
+        &mut self,
+        fq: &ProofPrime<'q>,
+        support: Support,
+    ) -> Result<Residue<'q>, ProverError>
+    where
+        T: FieldTranscript<Residue<'q>>,
+    {
+        let Some(masks) = &self.masks else {
+            return self.inner.challenge().map_err(|_| ProverError::Transcript);
+        };
+        let window = masks.window;
+        sample(fq, support, || window(self.inner)).map_err(ProverError::from)
+    }
+
+    /// `len` challenges on all of `Fq`, as [`Self::challenge`] draws them.
+    fn challenges<'q>(
+        &mut self,
+        fq: &ProofPrime<'q>,
+        len: usize,
+    ) -> Result<Vec<Residue<'q>>, ProverError>
+    where
+        T: FieldTranscript<Residue<'q>>,
+    {
+        if self.masks.is_none() {
+            return self
+                .inner
+                .challenge_vector(len)
+                .map_err(|_| ProverError::Transcript);
+        }
+        (0..len)
+            .map(|_| self.challenge(fq, Support::Field))
+            .collect()
     }
 
     fn values(&mut self, label: &'static str, values: &[u128]) {
@@ -305,17 +411,18 @@ where
     let outer_bits = draw_bits::<T>(layout.outer_draw_loss()).map_err(ProverError::from)?;
     let outer_nonce = tracing::info_span!("bitz.grind_outer", bits = outer_bits)
         .in_scope(|| transcript.grind_outer(outer_bits))?;
-    let draw = transcript
-        .inner
-        .challenge_vector(layout.log_slots() + layout.equation_slots() - 1)
-        .map_err(|_| ProverError::Transcript)?;
+    let draw = transcript.challenges(fq, layout.log_slots() + layout.equation_slots() - 1)?;
     let challenges = OuterChallenges::new(fq, draw, layout.log_slots());
     let OuterResult {
         wire: outer,
         point: rho,
         claims,
     } = outer(&challenges, &mut transcript)?;
-    let claims_wire: Vec<u128> = claims.iter().map(|&claim| fq.to_canonical(claim)).collect();
+    let mut sent = Cow::Borrowed(claims.as_slice());
+    if transcript.masks.is_some() {
+        transcript.mask(fq, sent.to_mut())?;
+    }
+    let claims_wire: Vec<u128> = sent.iter().map(|&claim| fq.to_canonical(claim)).collect();
     let claims_payload = Integers128::new(&claims_wire, claim_count)
         .map_err(|_| ProverError::from(PiopError::ClaimCount))?;
     if !backend_absorbs_terminals {
@@ -329,10 +436,7 @@ where
     let inner_bits = draw_bits::<T>(1).map_err(ProverError::from)?;
     let inner_nonce = tracing::info_span!("bitz.grind_inner", bits = inner_bits)
         .in_scope(|| transcript.grind_inner(inner_bits))?;
-    let lambdas = transcript
-        .inner
-        .challenge_vector(claim_count)
-        .map_err(|_| ProverError::Transcript)?;
+    let lambdas = transcript.challenges(fq, claim_count)?;
     let input_claim = batched_claim(
         (fq, &ClearDomain),
         layout,
@@ -342,7 +446,10 @@ where
     )
     .map_err(ProverError::from)?;
     let InnerResult { wire: inner, query } = inner(&rho, &lambdas, input_claim, &mut transcript)?;
-    let value_wire = fq.to_canonical(query.value);
+    let mut value = [query.value];
+    transcript.mask(fq, &mut value)?;
+    let [value] = value;
+    let value_wire = fq.to_canonical(value);
     if !backend_absorbs_terminals {
         transcript.values("integer.piop.value", &[value_wire]);
         absorb(
@@ -350,6 +457,9 @@ where
             &Integers128::new(&[value_wire], 1)
                 .map_err(|_| ProverError::from(PiopError::ClaimCount))?,
         );
+    }
+    if transcript.masks.is_some() {
+        residual::prove(fq, (&challenges.eta, &claims), &mut transcript)?;
     }
 
     Ok(Proved {
@@ -533,9 +643,11 @@ where
         let &[a, b] = wire else {
             return Err(ProverError::Shape.into());
         };
-        let pair = [self.fq.to_canonical(a), self.fq.to_canonical(b)];
+        let mut sent = [a, b];
+        self.transcript.mask(self.fq, &mut sent)?;
+        let pair = sent.map(|lane| self.fq.to_canonical(lane));
         self.transcript.values("integer.piop.round", &pair);
-        self.transcript.inner.append_private(wire);
+        self.transcript.inner.append_private(&sent);
         self.wire.rounds.push(pair);
         Ok(())
     }
@@ -545,11 +657,7 @@ where
         if let Some(nonce) = self.transcript.grind(bits)? {
             self.wire.pow_nonces.push(nonce);
         }
-        Ok(self
-            .transcript
-            .inner
-            .challenge()
-            .map_err(|_| ProverError::Transcript)?)
+        Ok(self.transcript.challenge(self.fq, Support::Field)?)
     }
 }
 
@@ -629,7 +737,8 @@ fn inner_search_matches_cpu_proof_bytes() -> Result<(), ProverError> {
         .with_lease(|fq| -> Result<(), ProverError> {
             let mut cpu_t = fresh();
             let mut cpu_out = Output::default();
-            let cpu = prove_leased(&fq, &layout, &logical, &mut cpu_t, Some(&mut cpu_out))?;
+            let tape = PiopTranscript::new(&mut cpu_t).with_output(&mut cpu_out);
+            let cpu = prove_leased(&fq, &layout, &logical, tape)?;
 
             let outer_hits = AtomicUsize::new(0);
             let inner_hits = AtomicUsize::new(0);

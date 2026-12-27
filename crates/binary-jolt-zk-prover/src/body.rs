@@ -1,17 +1,18 @@
 //! The front of a kind-8 bare Single: its header and session, the private
 //! trace commitment in its standalone frame, and the stages through the
-//! hiding sink up to the residual. No opening follows yet.
+//! hiding sink up to the residual, then the opening of the private trace.
 
 #![expect(
     non_snake_case,
     reason = "protocol dimensions retain their mathematical names"
 )]
 
-use crate::hiding::{Hiding, HidingError, RecordError};
+use crate::hiding::{take, Claims, Hiding, HidingError, RecordError};
 use crate::pads::{pads, PadError};
 use crate::residual::cells;
 use crate::seed::{Seed, Session, StreamError, Streams, TreeLevel};
 use binary_jolt_pcs::commit::{commit_private_lanes, PrivateTree, ProverState};
+use binary_jolt_pcs::open::{open_private, packed_rows, FreshLevel};
 use binary_jolt_prover::backend::BinaryJoltBackend;
 use binary_jolt_prover::commitment::driver::{BitsCommitmentDriver, Commitment, StaticKey};
 use binary_jolt_prover::commitment::PcsDispatchError;
@@ -25,17 +26,20 @@ use binary_jolt_verifier::admission::descriptor::{DomainError, RegistrationDescr
 use binary_jolt_verifier::advice::AdvicePolicy;
 use binary_jolt_verifier::commitment::{StaticGeometry, StaticWire};
 use binary_jolt_verifier::error::BinaryJoltVerifierError;
+use binary_jolt_verifier::grinding::GrindBits;
 use binary_jolt_verifier::hash_suite::HashSuite;
 use binary_jolt_verifier::statement::Statement;
 use binary_jolt_verifier::transcript::{
     BinaryJoltTranscript, PreparedTranscript, SessionTranscript,
 };
 use binary_jolt_verifier::whir::error::WhirError;
-use binary_jolt_verifier::whir::lanes::{single_shape_bits, LaneRows};
+use binary_jolt_verifier::whir::lanes::LaneRows;
 use binary_jolt_verifier::whir::params::Schedule;
 use binary_jolt_verifier::whir::verify::PrivateTrace;
 use binary_jolt_verifier::whir::WhirBits;
+use binary_jolt_zk_common::rows::ObligationId;
 use binary_jolt_zk_common::{Object, Profile, Role, CATALOGUE, F128};
+use binary_jolt_zk_verifier::opening::{shape_cells, submit, Coordinates, OpeningError, TraceRead};
 use binary_jolt_zk_verifier::rows::{Plan, Recorded};
 use binary_jolt_zk_verifier::{
     session, write_header, Context, EntryError, Front, ResidualError, ZkBits, COMMITMENT_MARKER,
@@ -65,6 +69,8 @@ pub enum BodyError {
     Hiding(#[from] HidingError),
     #[error(transparent)]
     Whir(#[from] WhirError),
+    #[error(transparent)]
+    Opening(#[from] OpeningError),
     /// The private cells or trace rows overrun the row's trace schedule.
     #[error("the private layout overruns the trace schedule")]
     Layout,
@@ -78,7 +84,7 @@ impl BitsCommitmentDriver for ZkDriver {
     type ProverSetup = ();
     type TraceParameters = u8;
     type StaticProverState = <WhirBits as BitsCommitmentDriver>::StaticProverState;
-    type TraceState = ProverState;
+    type TraceState = TraceState;
 
     fn verifier_setup(setup: &()) -> &() {
         setup
@@ -109,25 +115,98 @@ impl BitsCommitmentDriver for ZkDriver {
         _: TraceCommit<'_, Self>,
         _: &Arc<[[u64; 4]]>,
         _: &mut T,
-    ) -> Result<(Commitment<Self>, ProverState), PcsDispatchError> {
+    ) -> Result<(Commitment<Self>, TraceState), PcsDispatchError> {
         Err(PcsDispatchError::UnsupportedScheme)
     }
 
-    /// Writes nothing: no opening of a private trace exists yet, and the
-    /// verifier refuses the proof where its openings start.
     fn open_trace<T: PreparedTranscript>(
         (): &(),
-        _: ProverState,
-        _: TraceOpeningRequest<'_, '_, Self>,
-        _: &mut T,
-        _: &mut Output,
+        state: TraceState,
+        request: TraceOpeningRequest<'_, '_, Self>,
+        transcript: &mut T,
+        wire: &mut Output,
     ) -> Result<(), PcsDispatchError> {
+        let opened = state.open(request, transcript, wire);
+        opened.map_err(|error| PcsDispatchError::Scheme(Box::new(error)))
+    }
+}
+
+type MainRows = Arc<[[u64; 4]]>;
+
+/// A committed private trace and what its opening needs: level 0's main rows
+/// and carried fields, the later levels, the shape that places the private
+/// fields, the plan's obligations and the residual's claims, which the
+/// hiding sink sets.
+pub struct TraceState {
+    state: ProverState,
+    values: (MainRows, Vec<F128>),
+    later: Vec<FreshLevel>,
+    shape: (Schedule, (u32, usize), usize),
+    claims: (Vec<ObligationId>, Claims),
+}
+
+impl TraceState {
+    /// Runs the finalizer and the packing reduction on the trace claim of
+    /// `request`, opens the trace from the packing claim, and sends the
+    /// opening section (`specs/zk-whir.md`, "Opening event order").
+    fn open<T: PreparedTranscript>(
+        self,
+        request: TraceOpeningRequest<'_, '_, ZkDriver>,
+        transcript: &mut T,
+        wire: &mut Output,
+    ) -> Result<(), BodyError> {
+        let TraceOpeningRequest::Public(trace) = request else {
+            return Err(BodyError::Layout);
+        };
+        let (obligations, claims) = self.claims;
+        let (schedule, shape, private) = self.shape;
+        let at = Coordinates::new(&schedule, shape, private)?;
+        let (main, carried) = self.values;
+        let mut values = packed_rows(&main);
+        values.extend(carried);
+        let reads = [TraceRead {
+            row_point: trace.row_point,
+            column_point: trace.column_point,
+        }];
+        let mut bytes = Vec::new();
+        let joint = submit(
+            take(&claims)?,
+            &obligations,
+            &reads,
+            at,
+            transcript,
+            grind(&mut bytes),
+        )?;
+        let u = joint.messages(&values);
+        bytes.extend(u.iter().flat_map(|f| f.to_raw().to_le_bytes()));
+        let packing = joint.pack(u, transcript, grind(&mut bytes))?;
+        let a = at.response(&values, packing.delta());
+        bytes.extend(a.to_raw().to_le_bytes());
+        let packed = packing.bind(a, transcript);
+        let claim = |eta| Ok(packed.claim(eta).1);
+        let proof = open_private(self.state, self.later, claim, transcript)?;
+        proof.write_ordered(&mut bytes, &schedule)?;
+        wire.send("opening", &bytes);
         Ok(())
     }
 }
 
+/// Grinds a positive finalizer site on its transcript and appends the nonce
+/// to `bytes`.
+fn grind<T: PreparedTranscript>(
+    bytes: &mut Vec<u8>,
+) -> impl FnMut(&T, GrindBits) -> Result<Option<u64>, BodyError> + '_ {
+    |transcript, bits| {
+        let pow = transcript.prepare_pow();
+        let nonce = pow.and_then(|pow| pow.search(bits.get().into()));
+        let nonce = nonce.map_err(BinaryJoltVerifierError::from)?;
+        bytes.extend(nonce.into_iter().flat_map(u64::to_le_bytes));
+        Ok(nonce)
+    }
+}
+
 /// The kind-8 proof of `witness` under the row that `preprocessing` admitted,
-/// with every private value drawn from `seed`, through the binary residual.
+/// with every private value drawn from `seed`.
 pub fn prove(
     preprocessing: &ProverPreprocessing<ZkDriver>,
     statement: &Statement,
@@ -163,14 +242,33 @@ pub fn prove(
         tree,
         carry,
     } = secrets((n_bc, shape.0.get()), &plan, &mut stream)?;
-    let record = |bytes: &[u8]| -> Result<Recorded, RecordError> {
-        Ok(front.record(&plan, bytes, &context)?.0)
-    };
+    let later = later(front.schedule(), &tree, &mut stream, &nonce)?;
+    let record =
+        |bytes: &[u8]| -> Result<Recorded, RecordError> { Ok(front.rows(&plan, bytes, &context)?) };
     let mut hiding = Hiding::new(record, &plan, (&pads, &cells));
+    let private = (pads.len() + cells.len(), hiding.claims());
+    let obligations = plan.obligations().to_vec();
     let commit = |rows: &[[u64; 4]], transcript: &mut BinaryJoltTranscript| {
         let schedule = front.schedule().clone();
-        let committed = commit_trace(row, schedule, rows, &carry, (&tree, &nonce), transcript);
-        committed.map_err(|error| BinaryJoltProverError::Scheme(Box::new(error)))
+        let committed = commit_trace(
+            row,
+            schedule.clone(),
+            rows,
+            &carry,
+            (&tree, &nonce),
+            transcript,
+        );
+        let (frame, state, main) =
+            committed.map_err(|e| BinaryJoltProverError::Scheme(Box::new(e)))?;
+        let (private, claims) = private;
+        let state = TraceState {
+            state,
+            values: (main, carry),
+            later,
+            shape: (schedule, (shape.0.get().into(), n_bc), private),
+            claims: (obligations, claims),
+        };
+        Ok((frame, state))
     };
     let front = (header, transcript);
     let admitted = (statement, &admission);
@@ -183,7 +281,7 @@ pub fn prove(
         front,
         commit,
     )?;
-    let _claims = hiding.finish()?;
+    let _unopened = hiding.finish()?;
     Ok(proof)
 }
 
@@ -208,9 +306,8 @@ fn secrets<'s>(
     let cells = cells(plan, stream)?;
     let tree = stream.standalone(Object::Trace)?;
     // S4's shape columns do not exist yet, so the shape stream is zero.
-    let W = single_shape_bits(log_T.into(), n_bc).map(|W| W.div_ceil(128));
-    let W = W.and_then(|cells| usize::try_from(cells).ok());
-    let mut carry = vec![F128::from_raw(0); W.ok_or(BodyError::Layout)?];
+    let W = shape_cells(log_T.into(), n_bc).ok_or(BodyError::Layout)?;
+    let mut carry = vec![F128::from_raw(0); W];
     carry.extend([&pads[..], &cells, &tree.bridge()?].concat());
     Ok(Secrets {
         pads,
@@ -223,7 +320,8 @@ fn secrets<'s>(
 /// Commits `rows` privately on `transcript` under the row's trace `schedule`:
 /// the rows zero-extended to the main block, then `carry`, the
 /// sample pads and each lane's opening masks and seeds from `tree`, all else
-/// zero. Returns the frame `ff || byte(set) || root || answers` and the state.
+/// zero. Returns the frame `ff || byte(set) || root || answers`, the state
+/// and the main rows.
 fn commit_trace<T: PreparedTranscript>(
     row: &RegistrationDescriptor,
     schedule: Schedule,
@@ -231,7 +329,7 @@ fn commit_trace<T: PreparedTranscript>(
     carry: &[F128],
     (tree, nonce): (&TreeLevel<'_>, &[u8; 16]),
     transcript: &mut T,
-) -> Result<(Vec<u8>, ProverState), BodyError> {
+) -> Result<(Vec<u8>, ProverState, MainRows), BodyError> {
     let set = u8::try_from(row.fields().parameter_set);
     let set = set.map_err(|_| EntryError::from(DomainError::Unknown("parameter set")))?;
     let geometry = PrivateTrace::geometry(&schedule);
@@ -280,11 +378,55 @@ fn commit_trace<T: PreparedTranscript>(
         base_mask,
     };
     transcript.append(&u64::from(set));
-    let (main, extras) = (Arc::from(main), Arc::from(extras));
+    let (main, extras) = (Arc::<[_]>::from(main), Arc::from(extras));
     let schedule = (schedule, row.hash_suite());
     let commit = commit_private_lanes(geometry, schedule, &main, extras, tree, transcript);
     let (commitment, state) = commit?;
     let mut frame = vec![COMMITMENT_MARKER, set];
     commitment.write(&mut frame);
-    Ok((frame, state))
+    Ok((frame, state, main))
+}
+
+/// The levels after level 0 of the trace `tree` on `schedule`, each a
+/// transition in the session `stream` with proof nonce `nonce`: its tag, its
+/// sample pads, each lane's opening masks and seeds, and on the last level
+/// the base mask.
+fn later(
+    schedule: &Schedule,
+    tree: &TreeLevel<'_>,
+    stream: &mut Session<'_>,
+    nonce: &[u8; 16],
+) -> Result<Vec<FreshLevel>, BodyError> {
+    let count = schedule.levels().len();
+    let mut previous = None;
+    let mut levels = Vec::new();
+    for i in 1..count {
+        let level = stream.transition(previous.as_ref().unwrap_or(tree));
+        let invalid = WhirError::InvalidSchedule { level: i };
+        let lanes = schedule.private_level(i)?.ok_or(invalid)?;
+        let LaneRows {
+            p,
+            r,
+            coefficients: D,
+            ..
+        } = lanes.rows();
+        let (mut masks, mut seeds) = (Vec::new(), Vec::new());
+        for u in 0..(lanes.values() / D) as u64 {
+            masks.extend(level.opening_mask(u, 0..p as u64)?);
+            seeds.extend(level.lane_seed(u, 0..r as u64)?);
+        }
+        let pads = level.sample_mask(0..2)?.try_into();
+        let base_mask = (i + 1 == count).then(|| level.base_mask(0..D as u64));
+        levels.push(FreshLevel {
+            tree: PrivateTree {
+                tag: level.tag(nonce),
+                base_mask: base_mask.transpose()?,
+            },
+            pads: pads.map_err(|_| BodyError::Layout)?,
+            masks,
+            seeds,
+        });
+        previous = Some(level);
+    }
+    Ok(levels)
 }

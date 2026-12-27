@@ -1491,7 +1491,7 @@ fn banks_fit_the_router_cycles_reservation() {
 fn argument_layouts_and_launch_count() {
     assert_eq!(size_of::<ImageArgs>(), 920);
     assert_eq!(size_of::<RoundArgs>(), 1192);
-    assert_eq!(size_of::<ConfigureArgs>(), 216);
+    assert_eq!(size_of::<ConfigureArgs>(), 232);
     assert_eq!(size_of::<FinishArgs>(), 104);
     assert_eq!(size_of::<EndpointArgs>(), 1328);
     assert_eq!(size_of::<TerminalArgs>(), 1112);

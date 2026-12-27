@@ -1,14 +1,14 @@
 //! Immutable family-ranked RAM inputs shared by replay, Keccak and Read.
 
-use std::sync::Arc;
-
 pub use binary_jolt_arith::keccak::KeccakPartition;
 use binary_jolt_isa::{KeccakCall, PortCall};
 use binary_jolt_prover::state::ProofScope;
 use binary_jolt_verifier::HashSuite;
 
-use super::indexed::replay::Receipt;
-use super::{invalid, DeviceTable, ProofContext, ScheduleError, TableId};
+use super::{invalid, ScheduleError};
+
+/// Completion stamp written by the device replay scatter into word 2 of the receipt.
+pub const REPLAY_COMPLETE: u64 = 0x5a32_444f_4e45;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct HistoryIdentity {
@@ -89,96 +89,5 @@ impl KeccakPartitionExt for KeccakPartition {
             }
         }
         Err(invalid())
-    }
-}
-
-/// Headers are four u32s per live record: cycle | (KeccakCall as u32)<<26,
-/// then three remapped bases in ISA port order, zero for unused ports.
-/// Payload is record-major u64s: all old words followed by all XOR deltas.
-/// Ranks span all flavours in a partition. Neither table includes padding records.
-#[derive(Clone, Debug)]
-pub struct KeccakHistory {
-    identity: Arc<HistoryIdentity>,
-    partition: KeccakPartition,
-    headers: DeviceTable<u32>,
-    payload: DeviceTable<u64>,
-    receipt: Receipt,
-}
-
-impl KeccakHistory {
-    pub(super) fn reserve(
-        ctx: &ProofContext,
-        identity: HistoryIdentity,
-        partition: KeccakPartition,
-        headers: TableId<u32>,
-        payload: TableId<u64>,
-        live: usize,
-        receipt: &Receipt,
-    ) -> Result<Self, ScheduleError> {
-        identity.check()?;
-        if live == 0 || live > 1 << identity.log_t || !ctx.same_context(&receipt.completion().ctx) {
-            return Err(invalid());
-        }
-        Ok(Self {
-            identity: Arc::new(identity),
-            partition,
-            headers: ctx.reserve(headers, live * 4)?.into_read_only(),
-            payload: ctx
-                .reserve(payload, live * partition.stride())?
-                .into_read_only(),
-            receipt: receipt.reader(),
-        })
-    }
-
-    pub(super) fn check(
-        &self,
-        receipt: &Receipt,
-        headers: u64,
-        payload: u64,
-    ) -> Result<(), ScheduleError> {
-        if self.invocation() != receipt.invocation()
-            || !self
-                .completion()
-                .lease
-                .same_claim(&receipt.completion().lease)
-            || !self.failure().lease.same_claim(&receipt.failure().lease)
-            || self.headers.device().addr() as u64 != headers
-            || self.payload.device().addr() as u64 != payload
-        {
-            return Err(invalid());
-        }
-        Ok(())
-    }
-
-    /// The Keccak record stage orders its kernels after replay and retains both leases. Check
-    /// [generation, 0, REPLAY_COMPLETE, invocation] and failure[0] on device
-    /// before touching the family, including on a queued retry.
-    pub fn completion(&self) -> &DeviceTable<u64> {
-        self.receipt.completion()
-    }
-    pub fn failure(&self) -> &DeviceTable<u32> {
-        self.receipt.failure()
-    }
-    pub fn invocation(&self) -> u64 {
-        self.receipt.invocation()
-    }
-    pub fn identity(&self) -> HistoryIdentity {
-        *self.identity
-    }
-    pub fn partition(&self) -> KeccakPartition {
-        self.partition
-    }
-    pub fn live(&self) -> usize {
-        self.headers.len() / 4
-    }
-
-    pub fn tables(
-        &self,
-        expected: HistoryIdentity,
-    ) -> Result<(&DeviceTable<u32>, &DeviceTable<u64>), ScheduleError> {
-        if expected != self.identity() {
-            return Err(invalid());
-        }
-        Ok((&self.headers, &self.payload))
     }
 }

@@ -288,7 +288,7 @@ impl FoldProgram {
         &self.shapes
     }
 
-    pub(super) fn origin(&self) -> &TraceOrigin {
+    pub(crate) fn origin(&self) -> &TraceOrigin {
         &self.origin
     }
 

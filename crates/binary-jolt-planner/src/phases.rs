@@ -3,7 +3,9 @@
 
 use std::fmt::{Display, Formatter, Result as FmtResult};
 
-use binary_jolt_verifier::whir::lanes::single_shape_bits;
+use binary_jolt_verifier::whir::lanes::{
+    padding_runs, single_shape_bits, PACKING_FIELDS, PRICED_BYTECODE_EXPONENT,
+};
 use binary_jolt_verifier::whir::params::{LevelKind, CLOSING_BITS, TERMINAL_CLOSING_BITS};
 
 use crate::bounds::{sample_batching_units, separation_error};
@@ -25,19 +27,12 @@ pub const SAMPLED_SNAPSHOT_FROM: u32 = 12;
 pub const COMMIT_SAMPLE_ERROR_BITS: u64 = 176;
 /// Degree of the packing discrepancy in `alpha`.
 pub const BRIDGE: u64 = 127;
-/// Fields of the private packing message: `U_0, ..., U_127` and `A`.
-pub const PACKING_FIELDS: u64 = 129;
 /// Units of `1/q` charged at each packing draw (`delta`, `eta`): the whole proposed loss
 /// `2/q` of the packing reduction at each, since S3 does not split it between the draws.
 const PACKING_UNITS: u64 = 2;
 /// The degree a private entry charges for its nonzero mask coefficient `epsilon`: one
 /// root among `q - 1` values, at most `2/q`.
 const MASK_UNITS: u64 = 2;
-/// The bytecode exponent `n_bc = log_K_bytecode` at which the private trace rows price the
-/// shape stream: every admitted `1 <= n_bc <= MAX_LOG_K_BYTECODE` fills the same shape cells
-/// with the same padding sites, and `n_bc = 1` leaves the longest padding-bit run. This
-/// covers the stream only; `private_carry` prices the pads at the bytecode maximum.
-pub(crate) const PRICED_BYTECODE_EXPONENT: usize = 1;
 
 /// The challenge a phase draws.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -254,10 +249,11 @@ pub fn entry_phases(
 fn private_entry(level: &Level, t: u32, ell: u64, samples: u32) -> Vec<Phase> {
     let units = |x: u64| Dyadic::units(x);
     let bits = single_shape_bits(t, PRICED_BYTECODE_EXPONENT).expect("t <= LOG_T_MAX");
-    let padding = padding_draws(t, level.k + level.c, bits)
+    let runs = padding_runs(t, level.k + level.c, bits).expect("t <= LOG_T_MAX");
+    let padding = runs
         .into_iter()
-        .filter(|&(_, h)| h > 0)
-        .map(|(bits, h)| Phase::ground(Site::Padding(bits), units(u64::from(h))));
+        .filter(|run| run.draws() > 0)
+        .map(|run| Phase::ground(Site::Padding(run.bits), units(u64::from(run.draws()))));
     padding
         .chain([
             Phase::ground(Site::EquationBatching, units(1)),
@@ -268,21 +264,6 @@ fn private_entry(level: &Level, t: u32, ell: u64, samples: u32) -> Vec<Phase> {
                 units(sample_batching_units(MASK_UNITS, u64::from(samples), ell)),
             ),
         ])
-        .collect()
-}
-
-/// `ceil(log2 m)` draws of each nonempty padding run of a one-sheet private trace of
-/// `2^t` cycles at a level 0 of `mu` variables (S3, Physical padding): the whole cells
-/// `[C, 2^mu)` after the clear prefix of `C = 2^(t + 1)` cells, then the unused high bits
-/// of the stream's last cell for `stream_bits = W + J_bits`. A run of one takes no draw:
-/// its equation keeps weight one and has no site.
-pub(crate) fn padding_draws(t: u32, mu: u32, stream_bits: u64) -> Vec<(bool, u32)> {
-    let cells = (1_u64 << mu).saturating_sub(1_u64 << (t + 1));
-    let bits = (128 - stream_bits % 128) % 128;
-    [(false, cells), (true, bits)]
-        .into_iter()
-        .filter(|&(_, m)| m > 0)
-        .map(|(unit, m)| (unit, (m - 1).bit_width()))
         .collect()
 }
 
@@ -305,7 +286,7 @@ pub fn entry_cost(
     let seconds = phases.iter().map(|p| Seconds::grinding(p.bits)).sum();
     let answers = match (index, wire) {
         (0, Wire::Clear) => 0,
-        (0, Wire::Fixed) => 16 * PACKING_FIELDS,
+        (0, Wire::Fixed) => 16 * PACKING_FIELDS as u64,
         _ => 16 * u64::from(samples),
     };
     let bytes = phases.iter().map(|p| wire.nonce(p.bits)).sum::<Bytes>() + Bytes::whole(answers);

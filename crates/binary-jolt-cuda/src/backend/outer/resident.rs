@@ -10,7 +10,6 @@ use binary_jolt_kernels::source::layout::TraceLayout;
 use jolt_field::F128;
 
 use super::OuterError;
-use crate::device::schedule::ram::ports::{history::HistoryIdentity, IndexedHistory};
 use crate::device::schedule::router_slots::CrossingMaps;
 use crate::device::{ConstantSuffix, DeviceTable, ExpandedTrace, ProofContext};
 use rayon::prelude::*;
@@ -338,39 +337,6 @@ pub(super) struct Args {
 const _: () = assert!(size_of::<Args>() == 280);
 
 impl Args {
-    /// Bind load and store (record exponent, live count) against the admitted
-    /// cut. The caller must include the returned leases in the row launch.
-    #[expect(dead_code, reason = "I3 binds the replay history to resident outer")]
-    pub(super) fn with_crossings(
-        &mut self,
-        ctx: &ProofContext,
-        expected: HistoryIdentity,
-        invocation: u64,
-        records: [Option<(usize, usize)>; 2],
-        history: &IndexedHistory,
-        trace: &ExpandedTrace,
-    ) -> Result<Vec<DeviceTable<F128>>, OuterError> {
-        expected.check()?;
-        if history.identity() != expected
-            || !history.matches_expansion(invocation, trace)
-            || !self.buffers.matches_trace(trace.index(), trace.words())
-            || self.cycles != 1u64 << expected.log_t
-            || self.lowest_address != expected.lowest_address
-            || self.ram[..self.ram_chunks as usize]
-                .iter()
-                .map(|chunk| chunk >> 16)
-                .sum::<u32>()
-                != expected.address_bits
-            || history.crossing_dimensions() != records
-        {
-            return Err(OuterError::Relation);
-        }
-        let mut leases = self.bind_maps(ctx, records, history.masks(), history.failure())?;
-        leases.push(trace.index().ordered_fields());
-        leases.extend(trace.words().iter().map(DeviceTable::ordered_fields));
-        Ok(leases)
-    }
-
     /// Binds validated [`CrossingMaps`] against the independent pre-scatter
     /// `expected_invocation` and returns all stream-ordered device leases.
     pub(super) fn bind_crossing_maps(
@@ -401,6 +367,7 @@ impl Args {
         Ok(leases)
     }
 
+    #[cfg(test)]
     fn bind_maps(
         &mut self,
         ctx: &ProofContext,

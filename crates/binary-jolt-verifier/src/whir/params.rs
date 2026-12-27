@@ -19,7 +19,7 @@ use super::error::{checked_product, try_vec, WhirError, WhirPart, WhirPhase};
 use super::fold::FoldForm;
 use super::join::JoinContext;
 use super::join_schedule::Selection;
-use super::lanes::{LaneDimensions, Lanes, SamplePrefix};
+use super::lanes::{FinalizerSites, LaneDimensions, Lanes, SamplePrefix};
 use crate::commitment::{BitsGeometry, StaticGeometry};
 use crate::grinding::{policy::DEFAULT_MAX_BITS, GrindBits};
 use jolt_field::{CanonicalBytes, F128};
@@ -852,19 +852,21 @@ impl Schedule {
 
     /// A private trace opening from the admitted zero-knowledge records: their levels and
     /// closing difficulties under the checks of every generated schedule, level 0's lanes
-    /// carrying `carry` fields, and the `[bridge, entry, base]` difficulties.
+    /// carrying `carry` fields, the `[bridge, entry, base]` difficulties and level 0's
+    /// `finalizer` sites.
     pub(crate) fn private_trace<'a>(
         mu: usize,
         rows: impl ExactSizeIterator<Item = (LevelKind, &'a LevelParameters)> + Clone,
         closing_bits: &[u8],
         carry: usize,
-        [bridge, entry, base]: [u8; 3],
+        ([bridge, entry, base], finalizer): ([u8; 3], FinalizerSites),
     ) -> Result<Self, WhirError> {
         let mut schedule = Self::from_rows(mu, rows, bridge, closing_bits)?;
         schedule.lanes = Lanes::Private {
             carry,
             entry: schedule_grind_bits(entry)?,
             base: schedule_grind_bits(base)?,
+            finalizer,
         };
         schedule.check_lanes()?;
         Ok(schedule)
@@ -878,6 +880,14 @@ impl Schedule {
             return None;
         };
         base
+    }
+
+    /// The difficulties of a private level 0's finalizer sites. A clear schedule has none.
+    pub fn finalizer_sites(&self) -> Option<FinalizerSites> {
+        let Lanes::Private { finalizer, .. } = self.lanes else {
+            return None;
+        };
+        Some(finalizer)
     }
 
     /// Whether every level sends a mask claim: the lanes are private.
@@ -948,6 +958,7 @@ impl Schedule {
                 carry,
                 entry: None,
                 base: None,
+                finalizer: FinalizerSites::default(),
             },
             ..self
         };

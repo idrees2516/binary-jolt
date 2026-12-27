@@ -245,15 +245,29 @@ fn sample_entries(log_len: u32) -> u64 {
     (1 << low) + (1 << (log_len - low))
 }
 
+/// Factored high-table entries uploaded before `ExpandSamples`, or zero when
+/// the high table uploads directly.
+fn sample_factor_entries(log_len: u32) -> u64 {
+    let high_bits = log_len.saturating_sub(SAMPLE_LOW_BITS);
+    if high_bits <= SAMPLE_LOW_BITS {
+        return 0;
+    }
+    let lower = high_bits / 2;
+    (1 << lower) + (1 << (high_bits - lower))
+}
+
 /// The tables part of a sample answer over `len` values: the tables, the
-/// per-block partials and the answers, with the launch's block count.
+/// per-block partials (which also stage the compact high factors before
+/// expansion) and the answers, with the launch's block count.
 pub(super) fn sample_parts(tables: Span, len: u64) -> Result<([u64; 3], u32), FoldedWhirError> {
     let blocks = blocks_for(len).map_err(|_| FoldedWhirError::Geometry)?;
+    let log_len = len.ilog2();
     let samples = OOD_SAMPLES as u64 * 16;
+    let partials_entries = u64::from(blocks).max(sample_factor_entries(log_len));
     let mut bump = Bump::new(tables);
     let parts = [
-        bump.take(sample_entries(len.ilog2()) * samples)?,
-        bump.take(u64::from(blocks) * samples)?,
+        bump.take(sample_entries(log_len) * samples)?,
+        bump.take(partials_entries * samples)?,
         bump.take(samples)?,
     ];
     Ok((parts, blocks))

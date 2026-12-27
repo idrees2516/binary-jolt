@@ -59,7 +59,7 @@ BJC_TREE_INLINE unsigned stripe_child(uint64_t bits, unsigned child) {
 // clobber only when the source bank is read-only.
 template <unsigned A>
 BJC_TREE_INLINE void load_row(const F128* src, F128* values) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+#ifdef __CUDA_ARCH__
   if constexpr (A > 1) {
     for (unsigned h = 0; h < A; h += 2)
       asm volatile("ld.global.v4.u64 {%0, %1, %2, %3}, [%4];" :
@@ -72,7 +72,7 @@ BJC_TREE_INLINE void load_row(const F128* src, F128* values) {
 }
 template <unsigned A>
 BJC_TREE_INLINE void load_row_ro(const F128* src, F128* values) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+#ifdef __CUDA_ARCH__
   if constexpr (A > 1) {
     for (unsigned h = 0; h < A; h += 2)
       asm("ld.global.v4.u64 {%0, %1, %2, %3}, [%4];" :
@@ -85,7 +85,7 @@ BJC_TREE_INLINE void load_row_ro(const F128* src, F128* values) {
 }
 template <unsigned A>
 BJC_TREE_INLINE void store_row(F128* dst, const F128* values) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+#ifdef __CUDA_ARCH__
   if constexpr (A > 1) {
     for (unsigned h = 0; h < A; h += 2)
       asm volatile("st.global.v4.u64 [%0], {%1, %2, %3, %4};" ::

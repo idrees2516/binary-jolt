@@ -5,9 +5,12 @@
 //! and replay expansion under fail-closed `requires_device()` enforcement.
 
 use std::mem;
+use std::sync::Arc;
 
 use binary_jolt_arith::straddle::Family as StraddleFamily;
-use binary_jolt_arith::{Bytecode, Configuration};
+use binary_jolt_arith::{Bytecode, BytecodeRow, Configuration, Layout};
+use binary_jolt_kernels::router::{cycle::RouterRoundPlan, lift::LiftPlan, shape::RouterShape};
+use binary_jolt_kernels::source::layout::TraceLayout;
 use binary_jolt_pcs::backend::CheckedCommitShape;
 use binary_jolt_prover::bitz::front::PlacedGeometry;
 use binary_jolt_prover::prover::ProverPreprocessing;
@@ -40,11 +43,101 @@ use crate::continuation_plan::bridge::IntegerBridgeCapacity;
 use crate::device::schedule::ram::ports::Prefix;
 use crate::device::schedule::reduce_family::FamilyCapacity;
 use crate::device::schedule::router_cycles::bridge::BridgeProjectionCapacity;
-use crate::device::schedule::router_cycles::HostedCyclesCapacity;
+use crate::device::schedule::router_cycles::{HostedCyclesCapacity, ImageError, ProgramBytecode};
+use crate::device::schedule::router_slots::{FoldProgram, Unsupported};
 use crate::device::schedule::ScheduleError;
+use crate::device::whir::OpeningPlan;
 use crate::device::{keccak, whir, ExpandCapacity};
 use crate::CapabilityMiss;
 use thiserror::Error;
+
+/// Program-scoped compiled planning artifacts reused across distinct cut shapes
+/// in one stream. Every cached item is immutable and carries no arena `TableId`.
+#[derive(Debug, Default)]
+pub(crate) struct StreamArtifacts {
+    program: Option<[u8; 32]>,
+    openings: Vec<Arc<OpeningPlan>>,
+    router_folds: Vec<(bool, Arc<FoldProgram>)>,
+    router_programs: Vec<Arc<ProgramBytecode>>,
+}
+
+impl StreamArtifacts {
+    pub(crate) fn bind_program(&mut self, program: [u8; 32]) {
+        if self.program != Some(program) {
+            self.router_folds.clear();
+            self.router_programs.clear();
+            self.program = Some(program);
+        }
+    }
+
+    pub(super) fn build_opening(commit: &CheckedCommitShape) -> Result<Arc<OpeningPlan>, Refusal> {
+        Ok(Arc::new(
+            OpeningPlan::new(commit).map_err(|_| Refusal::Overflow)?,
+        ))
+    }
+
+    pub(super) fn opening(
+        &mut self,
+        commit: &CheckedCommitShape,
+    ) -> Result<Arc<OpeningPlan>, Refusal> {
+        if let Some(opening) = self.openings.iter().find(|opening| opening.matches(commit)) {
+            return Ok(Arc::clone(opening));
+        }
+        let opening = Self::build_opening(commit)?;
+        self.openings.push(Arc::clone(&opening));
+        Ok(opening)
+    }
+
+    pub(crate) fn router_fold(
+        &mut self,
+        layout: &Layout,
+        straddle_load: bool,
+        shapes: &[RouterShape],
+        columns: &TraceLayout,
+        bytecode: &[BytecodeRow],
+    ) -> Result<Arc<FoldProgram>, Unsupported> {
+        if let Some((_, fold)) = self.router_folds.iter().find(|(cached_straddle, fold)| {
+            *cached_straddle == straddle_load
+                && fold.origin().layout == *layout
+                && fold.bytecode_rows() == bytecode.len()
+                && fold.shapes() == shapes
+        }) {
+            return Ok(Arc::clone(fold));
+        }
+        let fold = Arc::new(FoldProgram::from_bytecode(shapes, columns, bytecode)?);
+        self.router_folds.push((straddle_load, Arc::clone(&fold)));
+        Ok(fold)
+    }
+
+    pub(crate) fn router_program(
+        &mut self,
+        lift: &LiftPlan,
+        plan: &RouterRoundPlan,
+        layout: &TraceLayout,
+        columns: &[usize],
+        rows: &[BytecodeRow],
+    ) -> Result<Arc<ProgramBytecode>, ImageError> {
+        if let Some(program) = self
+            .router_programs
+            .iter()
+            .find(|cached| cached.matches(layout.layout(), columns, rows.len()))
+        {
+            return Ok(Arc::clone(program));
+        }
+        let program = Arc::new(ProgramBytecode::new(lift, plan, layout, rows)?);
+        self.router_programs.push(Arc::clone(&program));
+        Ok(program)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn counts(&self) -> (usize, usize, usize) {
+        (
+            self.openings.len(),
+            self.router_folds.len(),
+            self.router_programs.len(),
+        )
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum Rv64iPlanError {
@@ -476,6 +569,7 @@ impl Shape {
     /// hosted Bytecode projections + cooperative ports, and `reduce_family`) for
     /// every distinct cut in a strict release stream and binds their exact
     /// verifier-derived chain expectations onto this [`Shape`].
+    #[expect(clippy::too_many_arguments, reason = "explicit stream binding inputs")]
     pub(crate) fn declare_strict_release_stream(
         &mut self,
         cuts: &[&FamilyDescriptor],
@@ -484,11 +578,13 @@ impl Shape {
         descriptor: Option<DescriptorDigest>,
         suite: HashSuite,
         configuration: Configuration,
+        artifacts: &mut StreamArtifacts,
     ) -> Result<(), Rv64iPlanError> {
         let working = matches!(self.storage, Storage::Working { .. });
         if cuts.is_empty() || (working && cuts.len() != 1) {
             return Err(Rv64iPlanError::Geometry);
         }
+        artifacts.bind_program(program);
         self.variable_trace_rows = self.trace_log_rows.len() > 1;
         let _ = self
             .declare_memory_trace()
@@ -503,8 +599,11 @@ impl Shape {
                 .record_arithmetic(prepared.as_ref())
                 .and_then(|arith| arith.auxiliary())
             {
-                let extents =
-                    WhirExtents::record(&whir::auxiliary_shape(source)?, &mut self.whir_openings)?;
+                let extents = WhirExtents::record_with_cache(
+                    &whir::auxiliary_shape(source)?,
+                    &mut self.whir_openings,
+                    Some(artifacts),
+                )?;
                 auxiliary = Some(auxiliary.map_or(extents, |current| current.max(extents)));
             }
             if !distinct.contains(&families) {
@@ -532,7 +631,8 @@ impl Shape {
         });
         for (index, families) in distinct.into_iter().enumerate() {
             self.tables.set_variant(Some(index));
-            let (layouts, binding) = self.declare_strict_release_cut(families, bytecode)?;
+            let (layouts, binding) =
+                self.declare_strict_release_cut(families, bytecode, artifacts)?;
             self.continuation_cuts.push(layouts);
             self.release
                 .as_mut()
@@ -548,6 +648,7 @@ impl Shape {
         &mut self,
         families: &FamilyDescriptor,
         bytecode: &Bytecode,
+        artifacts: &mut StreamArtifacts,
     ) -> Result<(ContinuationLayouts, StrictReleaseCutBinding), Rv64iPlanError> {
         let layout = families.layout();
         let prepared =
@@ -603,15 +704,22 @@ impl Shape {
                 capacities.prefix_pairs,
             )?;
         }
-        self.router_slots_for_families(
+        self.router_slots_for_families_with_artifacts(
             layout,
             bytecode,
             families,
             capacities.prefix_members,
             capacities.prefix_pairs,
             family_prefix_shares(families),
+            Some(artifacts),
         )?;
-        self.router_cycles(layout, bytecode, families, &capacities.hosted_cycles)?;
+        self.router_cycles_with_artifacts(
+            layout,
+            bytecode,
+            families,
+            &capacities.hosted_cycles,
+            Some(artifacts),
+        )?;
         self.declare_router_bridge_if_fits(capacities.prefix_members, capacities.projection)?;
         self.reduce_cycles(layout, capacities.reduce_family)?;
 

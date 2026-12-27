@@ -13,6 +13,7 @@ use super::super::prime::{Charge, PrimeSource, ZkSites};
 use super::super::{check_trace_length, present_records, schedule_request, IntegerShape};
 use super::{expected_charge, fq_sends, weigh, BitzVersion, Counts, FqSites, PlanError};
 use super::{Pricing, ScheduleRequest};
+use crate::bitz::piop::{IntegerPads, RESIDUAL_ROUNDS};
 
 /// The counts of the zero-knowledge price that no Rust code derives yet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -115,10 +116,15 @@ impl ZkRequest {
     /// `L = Q + 10`: the clear integer PIOP's sends with `E` triples, the residual pairs and
     /// the batch send `(a, d)`.
     pub fn sends(&self) -> Result<u64, PlanError> {
-        let residual = 2 * ZkSites::RESIDUAL_ROUNDS + ZkSites::BATCH_SENDS;
-        fq_sends(self.request.log_records, self.request.log_N, self.equations)?
-            .checked_add(residual)
-            .ok_or(PlanError::Overflow)
+        let request = &self.request;
+        fq_sends(request.log_records, request.log_N, self.equations, true)
+    }
+
+    /// The integer pads at `r_max`.
+    pub fn pads(&self, r_max: u8) -> Result<IntegerPads, PlanError> {
+        let equations = usize::try_from(self.equations).map_err(|_| PlanError::Overflow)?;
+        let (m, n) = (self.request.log_records.into(), self.request.log_N.into());
+        IntegerPads::new(m, equations, n, r_max).map_err(|_| PlanError::Overflow)
     }
 
     /// Steps 1 and 3: every `r_max` through `r_log_cap_for(n)`, not truncated at `n`, whose
@@ -132,10 +138,9 @@ impl ZkRequest {
             ..
         } = self.request;
         let sites = ZkSites(FqSites::new(log_records, log_N, guards));
-        let sends = self.sends()?;
         let mut buckets = Vec::new();
         for r_max in 1..=version.r_log_cap_for(log_N) {
-            let pad = PadBlock::new(sends, r_max)?;
+            let pad = PadBlock::new(&self.pads(r_max)?)?;
             if let Some((source, charge)) = PrimeSource::choose_zk(defect_bits, r_max, sites)? {
                 buckets.push(Bucket {
                     r_max,
@@ -214,7 +219,7 @@ impl ZkRequest {
         let residual = self
             .equations
             .checked_mul(3)
-            .map(|e| e + 2 * ZkSites::RESIDUAL_ROUNDS + 18);
+            .map(|e| e + 2 * RESIDUAL_ROUNDS as u64 + 18);
         let batch = self.sends()?.checked_add(1).and_then(|l| l.checked_mul(5));
         let late = self.request.late.map_or(0, |late| late.elements());
         let counts = Counts {
@@ -763,7 +768,7 @@ mod tests {
         mul.request.fq_multiplications = 100;
         let version = BitzVersion::XBIGINT;
         let pricing = Pricing::new(&version.weights).unwrap();
-        let pad = PadBlock::new(mul.sends().unwrap(), 9).unwrap();
+        let pad = PadBlock::new(&mul.pads(9).unwrap()).unwrap();
         let pads = Chain::block(pad.start, pad.least_split, 9, &pricing, None).unwrap();
         let fixed = mul.fixed_work(&stubs, &pricing).unwrap();
         for (rows, scaled) in [([9, 9, 8], 732_199), ([8, 9, 9], 639_860)] {

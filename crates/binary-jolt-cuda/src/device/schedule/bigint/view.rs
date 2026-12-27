@@ -13,9 +13,7 @@ use jolt_field::F128;
 
 use super::BigintScheduleError;
 use crate::device::schedule::ram::ports::history::HistoryIdentity;
-use crate::device::schedule::ram::ports::indexed::{
-    FamilyHistory, RetainedFamily, RetainedHeaders,
-};
+use crate::device::schedule::ram::ports::FamilyHistory;
 use crate::device::DeviceTable;
 
 /// Unchecked schedule-site handles passed into [`ResidentBigintPortView::with_handles`].
@@ -185,12 +183,7 @@ impl ResidentBigintPortView {
             headers,
             old,
             deltas,
-        } = history
-        else {
-            return Err(BigintScheduleError::Shape(
-                "expected FamilyHistory::Bigint for Xbigint port view",
-            ));
-        };
+        } = history;
         Self::build(
             identity,
             invocation,
@@ -198,41 +191,6 @@ impl ResidentBigintPortView {
             headers,
             Some(old),
             deltas,
-            fault,
-        )
-    }
-
-    /// Constructs a late resident view from Z2's `IndexedProjection::family(slot)`
-    /// (retained through `MEMORY_BYTECODE` after `old` words retire at Read, with mandatory fault latch).
-    pub fn from_retained(
-        identity: HistoryIdentity,
-        invocation: u64,
-        class: &BigintClassPlacement,
-        retained: RetainedFamily<'_>,
-        fault: DeviceTable<u32>,
-    ) -> Result<Self, BigintScheduleError> {
-        let Some(RetainedHeaders::Call(headers)) = retained.headers() else {
-            return Err(BigintScheduleError::Shape(
-                "expected RetainedHeaders::Call for Xbigint port view",
-            ));
-        };
-        let Some(deltas) = retained.data() else {
-            return Err(BigintScheduleError::Shape(
-                "missing retained deltas for Xbigint port view",
-            ));
-        };
-        if retained.live() != class.live() as usize {
-            return Err(BigintScheduleError::Shape(
-                "retained live count disagrees with class placement",
-            ));
-        }
-        Self::build(
-            identity,
-            invocation,
-            class,
-            headers.clone(),
-            None,
-            deltas.clone(),
             fault,
         )
     }

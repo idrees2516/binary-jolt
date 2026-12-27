@@ -5,11 +5,6 @@ pub mod bigint;
 pub mod bytecode;
 mod compile;
 pub mod hosted_records;
-#[cfg_attr(
-    any(not(test), feature = "cuda", not(feature = "test-utils")),
-    expect(dead_code, reason = "private T2 ABI installed ahead of T2")
-)]
-pub(crate) mod joint_abi;
 pub mod outer;
 pub mod ram;
 pub(crate) mod record_check;

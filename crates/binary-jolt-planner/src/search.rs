@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use binary_jolt_arith::LOG_T_MAX;
 use binary_jolt_verifier::grinding::policy::DEFAULT_MAX_BITS;
-use binary_jolt_verifier::whir::lanes::{private_carry, single_shape_bits};
+use binary_jolt_verifier::whir::lanes::private_trace_carry;
 use binary_jolt_verifier::whir::params::LevelKind;
 use binary_jolt_verifier::whir::params::{ParameterSet, MAX_DOMAIN_VARIABLES};
 use num::bigint::BigUint;
@@ -22,7 +22,7 @@ use crate::geometry::{level0_layout, successors, Shape, LEAF_WIDTH_MAX};
 use crate::levels::{level_options, Body, Kinds};
 use crate::phases::{
     entry_cost, entry_phases, fixed_part, Phase, Site, COMMIT_SAMPLE_ERROR_BITS,
-    PRICED_BYTECODE_EXPONENT, SAMPLED_SNAPSHOT_FROM,
+    SAMPLED_SNAPSHOT_FROM,
 };
 use crate::row::{Role, Row, RowId};
 /// Snapshot exponents `s`.
@@ -384,12 +384,6 @@ pub fn has_row(t: u32, set: ParameterSet) -> bool {
     d as usize <= MAX_DOMAIN_VARIABLES
 }
 
-/// The level-0 carry of a public private single, from its shape bits at the priced bytecode
-/// exponent.
-fn ordinary_carry(t: u32) -> Option<u64> {
-    private_carry(t, single_shape_bits(t, PRICED_BYTECODE_EXPONENT)?)
-}
-
 /// Every row of the manifest of `candidates`, in manifest order: trace-role rows by
 /// (t, set), statics by `b_s`, snapshots by `s`; or, for the zero-knowledge list, one
 /// private trace row per `log T` in `1..=LOG_T_MAX` at its ordinary carry, which each has.
@@ -399,7 +393,7 @@ pub fn jobs(candidates: &Candidates) -> Vec<RowId> {
             .filter_map(|t| {
                 Some(RowId::Private {
                     t,
-                    carry: ordinary_carry(t)?,
+                    carry: private_trace_carry(t)?,
                 })
             })
             .collect();
@@ -490,8 +484,15 @@ mod tests {
     use crate::candidates::CandidatesError;
     use crate::certificate::check_trace;
     use crate::emit::parse_manifest;
-    use crate::phases::padding_draws;
     use binary_jolt_arith::MAX_LOG_K_BYTECODE;
+    use binary_jolt_verifier::whir::lanes::{
+        padding_runs, single_shape_bits, PaddingRun, PRICED_BYTECODE_EXPONENT,
+    };
+
+    fn padding_draws(t: u32, mu: u32, stream_bits: u64) -> Vec<(bool, u32)> {
+        let runs = padding_runs(t, mu, stream_bits).unwrap();
+        runs.iter().map(|run| (run.bits, run.draws())).collect()
+    }
 
     // keep: (d) The default trace set has a certified row at every supported exponent.
     #[test]
@@ -541,10 +542,13 @@ mod tests {
     // unused bits at every size
     #[test]
     fn small_private_traces_take_the_cutoff_capacity() {
-        assert_eq!(padding_draws(15, 17, 127), [(false, 16), (true, 0)]);
+        let fixture = [(false, 1 << 16, 1 << 16), (true, (1 << 17) * 128 + 383, 1)];
+        let fixture = fixture.map(|(bits, start, len)| PaddingRun { bits, start, len });
+        assert_eq!(padding_runs(15, 17, 383).unwrap(), fixture);
+        assert_eq!(padding_draws(15, 17, 383), [(false, 16), (true, 0)]);
         assert_eq!(padding_draws(16, 17, 0), []);
         for t in [11, 12, 15, 16] {
-            let row = search_private_row(t, ordinary_carry(t).unwrap()).unwrap();
+            let row = search_private_row(t, private_trace_carry(t).unwrap()).unwrap();
             let level0 = &row.levels[0].level;
             assert_eq!(level0.k + level0.c, 17, "t={t}");
             let (phases, _) = entry_phases(level0, 0, None, row.id);

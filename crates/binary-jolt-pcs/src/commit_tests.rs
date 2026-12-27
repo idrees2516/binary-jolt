@@ -7,7 +7,7 @@ use binary_jolt_transcript::ScriptedLaneInspection;
 use binary_jolt_verifier::commitment::{BitsGeometry, BitsWire};
 use binary_jolt_verifier::transcript::recorded_fixture;
 use binary_jolt_verifier::whir::code::Domain;
-use binary_jolt_verifier::whir::lanes::Lanes;
+use binary_jolt_verifier::whir::lanes::{FinalizerSites, Lanes};
 use binary_jolt_verifier::whir::params::{Schedule, OOD_SAMPLES};
 use binary_jolt_verifier::whir::sample::sample_coordinates;
 use binary_jolt_verifier::whir::{wire::WhirCommitment, WhirBits};
@@ -203,6 +203,7 @@ fn checked_extra_dimensions() -> Result<(), WhirError> {
             carry: 0,
             entry: None,
             base: None,
+            finalizer: FinalizerSites::default(),
         },
         HashSuite::default(),
         CommitMessage::Native(&[F128::zero(); 32]),

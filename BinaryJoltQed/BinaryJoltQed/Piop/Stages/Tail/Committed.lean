@@ -97,7 +97,7 @@ error of `open.columns`. The static openings draw nothing and add no error.
 
 Rust opens the trace claim and the two face claims together, in one call of
 `verify_trace_stream` at the end of `open`
-(`crates/binary-jolt-verifier/src/verifier/openings.rs:190-197`). The model stands an
+(`crates/binary-jolt-verifier/src/verifier/openings.rs:199-206`). The model stands an
 oracle for each opening, `TraceOracle` for the trace and `StaticFaceOracle` for the static
 commitment, and checks the two face claims in a stage of their own after `open.columns`. That
 stage draws nothing, so its place changes no challenge and its error is zero; the WHIR proof of
@@ -115,8 +115,8 @@ the joint opening is outside the model, as for the trace. The claims that the st
   `BytecodeFolds::Sent` (lines 484-487), which
   `crates/binary-jolt-verifier/src/stages/reduce/cycles/verify.rs::from_upstream`
   (lines 185-188) passes to the cycle record.
-* `crates/binary-jolt-verifier/src/verifier/openings.rs::open` (lines 156-198) opens the trace
-  claim together with the static face claims, which `request` (lines 271-284) gathers from the
+* `crates/binary-jolt-verifier/src/verifier/openings.rs::open` (lines 165-207) opens the trace
+  claim together with the static face claims, which `request` (lines 282-295) gathers from the
   output of `memory.bytecode` and of `memory.image`.
 -/
 
@@ -173,8 +173,8 @@ def committedCycleInputOf (x : TailInput view shape) (y : ReadStageOutput admitt
 /-- **The static openings**: the checks of the face claim of the bytecode face and then of the
 image face against the static commitment, at the end of the opening. They draw nothing, so their
 error is zero. Input claims: both face claims hold. Output claims: none.
-`crates/binary-jolt-verifier/src/verifier/openings.rs::open` (lines 156-198) with the face claims
-of `request` (lines 271-284) -/
+`crates/binary-jolt-verifier/src/verifier/openings.rs::open` (lines 165-207) with the face claims
+of `request` (lines 282-295) -/
 def staticOpeningsStage {shape : StaticShape} {staticOf : O.Data → StaticTable shape}
     (staticOracle : StaticFaceOracle staticOf) :
     Stage O (StaticFaceClaim shape .bytecode × StaticFaceClaim shape .image) Unit where

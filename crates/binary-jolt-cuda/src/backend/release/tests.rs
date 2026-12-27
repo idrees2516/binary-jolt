@@ -557,8 +557,6 @@ struct Occupied {
     pre: ProverPreprocessing<WhirBits>,
     statement: Statement,
     witness: BinaryJoltWitness,
-    #[cfg(not(feature = "cuda"))]
-    facts: Vec<CycleFacts>,
     cpu_proof: Vec<u8>,
     plan: StrictReleaseStreamPlan,
 }
@@ -712,14 +710,12 @@ fn occupied_from_elf(elf: Vec<u8>, suite: HashSuite, occupancy: Occupancy) -> Oc
         pre,
         statement,
         witness,
-        #[cfg(not(feature = "cuda"))]
-        facts: out.trace.facts,
         cpu_proof,
         plan,
     }
 }
 
-// keep: (a) the advised mask-63 front must match CPU proof bytes and the transcript in both suites
+// keep: (a) the advised mask-63 plan layout, staging gate, and CPU reference must hold in both suites
 #[cfg(not(feature = "cuda"))]
 #[test]
 fn strict_release_mask63_advised_end_to_end_both_suites() {
@@ -969,7 +965,7 @@ fn node_gkr_reuses_arena() {
     assert_eq!(HOST_ARENA_ALLOCATIONS.get() - before, 1);
 }
 
-// keep: (b) stage_host_bigint_replay_tables packs nonzero flavour indices into call headers and preserves z_link parity across cuts
+// keep: (b) stage_host_bigint_views packs nonzero flavour indices into call headers and preserves z_link parity across cuts
 #[cfg(all(not(feature = "cuda"), feature = "test-utils"))]
 #[test]
 fn strict_release_nonzero_flavour_multicut_headers_and_z_link() {
@@ -1108,8 +1104,9 @@ fn strict_release_nonzero_flavour_multicut_headers_and_z_link() {
         );
         let proof_scope = ProofScope::fixture().unwrap();
         assert!(session
-            .stage_resident_replay_bigint_for_test(&checked, proof_scope, family_witness)
-            .unwrap());
+            .stage_host_bigint_views(&checked, proof_scope, family_witness)
+            .unwrap()
+            .is_some());
         let promoted = session
             .promote_strict_bigint_resident(&checked, proof_scope, family_witness)
             .unwrap()
@@ -1273,4 +1270,151 @@ fn strict_release_t26_xbigint_cut_count_budgets() {
             assert!(shape.bigint_ports_for(families).is_none());
         }
     }
+}
+
+// keep: (a) equal-shape working cuts share one compiled layout across roles while differing families, log_t, or oracle budgets miss and reuse program artifacts
+#[test]
+fn cut_plan_cache_reuses_equal_shapes_and_separates_distinct_shapes() {
+    use crate::continuation_plan::CutPlanCache;
+    use binary_jolt_verifier::continuation::Role;
+    use std::sync::Arc;
+
+    let (pre, statement, final_pc, log_ram) =
+        release_mask63_fixture(HashSuite::Sha3_256, DescriptorPolicy::release());
+    let admit = |log_t: TraceExponent, x0: u64| {
+        let bigint_header = Some(BigintHeader {
+            integer_counts: MOpcode::ALL.map(|op| u64::from(op == MOpcode::MUL)),
+            counts: [x0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        });
+        let spec = ResidentAdmissionSpec {
+            statement: &statement,
+            log_T: log_t,
+            log_K_ram: log_ram,
+            exponents: &[0; 8],
+            final_pc,
+            integer_counts: None,
+            bigint_header,
+            require_release_policy: true,
+        };
+        admit_resident_statement(&pre, spec).unwrap()
+    };
+    let (fam_a, fam_b, fam_t13) = (
+        admit(TraceExponent::literal::<12>(), 2),
+        admit(TraceExponent::literal::<12>(), 4),
+        admit(TraceExponent::literal::<13>(), 2),
+    );
+    let cut_a_out = AdvisedCut::new(fam_a.families(), Some(5)).unwrap();
+    let cut_a_last = AdvisedCut::new(fam_a.families(), None).unwrap();
+    let cut_b_out = AdvisedCut::new(fam_b.families(), Some(5)).unwrap();
+    let cut_t13_out = AdvisedCut::new(fam_t13.families(), Some(5)).unwrap();
+
+    let (mut cache, oracle_bytes) = (CutPlanCache::default(), 64 << 20);
+    let first = cache
+        .plan_working(&pre, 12, 0, Role::First, &cut_a_out, oracle_bytes)
+        .unwrap();
+    let (_, folds0, programs0) = cache.artifact_counts();
+    let middle = cache
+        .plan_working(&pre, 12, 1, Role::Middle, &cut_a_out, oracle_bytes)
+        .unwrap();
+    let last = cache
+        .plan_working(&pre, 12, 2, Role::Last, &cut_a_last, oracle_bytes)
+        .unwrap();
+    assert!(Arc::ptr_eq(&first, &middle) && Arc::ptr_eq(&first, &last));
+    assert_eq!(cache.entry_count(), 1);
+
+    // Invalid role/index/snapshot combinations still fail on a cached shape.
+    assert!(cache
+        .plan_working(&pre, 12, 0, Role::Middle, &cut_a_out, oracle_bytes)
+        .is_err());
+    assert!(cache
+        .plan_working(&pre, 12, 1, Role::Middle, &cut_a_last, oracle_bytes)
+        .is_err());
+
+    let diff_family = cache
+        .plan_working(&pre, 12, 1, Role::Middle, &cut_b_out, oracle_bytes)
+        .unwrap();
+    assert!(!Arc::ptr_eq(&first, &diff_family));
+    assert!(
+        first.shape.matches_plan(&first.arena) && !diff_family.shape.matches_plan(&first.arena)
+    );
+    let (_, folds1, programs1) = cache.artifact_counts();
+    assert_eq!(
+        (cache.entry_count(), folds1, programs1),
+        (2, folds0, programs0)
+    );
+
+    let diff_oracle = cache
+        .plan_working(&pre, 12, 1, Role::Middle, &cut_a_out, oracle_bytes * 2)
+        .unwrap();
+    let diff_log_t = cache
+        .plan_working(&pre, 13, 0, Role::First, &cut_t13_out, oracle_bytes)
+        .unwrap();
+    assert!(!Arc::ptr_eq(&first, &diff_oracle) && !Arc::ptr_eq(&first, &diff_log_t));
+    assert_eq!(cache.entry_count(), 4);
+}
+
+// keep: (a) multi-chunk streams size to the block envelope within 31 GiB and streaming replanning refuses oversized cuts without touching the arena
+#[test]
+fn working_envelope_covers_block_growth_within_device_headroom() {
+    use crate::continuation_plan::working_envelope_bytes;
+    use crate::device::{
+        fits, fits_regenerating, select_in_place_plan, GpuError, Refusal, DEVICE_BYTES, OUTER,
+    };
+    use crate::Device;
+    use binary_jolt_verifier::whir::params::TraceOpening;
+
+    let (oracle_bytes, chunk0) = (4_624_301_568_u64, 24_480_000_000_u64);
+    assert_eq!(
+        working_envelope_bytes(chunk0, oracle_bytes, false, Some(28_465_152_512)),
+        chunk0
+    );
+    assert_eq!(
+        working_envelope_bytes(140 << 20, 50 << 20, true, Some(30 << 30)),
+        280 << 20
+    );
+    let envelope = working_envelope_bytes(chunk0, oracle_bytes, true, Some(28_465_152_512));
+    assert_eq!(envelope, (30_u64 << 30) - oracle_bytes);
+    assert!(envelope >= 27_183_830_528 && oracle_bytes + envelope + 742_578_688 < DEVICE_BYTES);
+    assert_eq!(
+        working_envelope_bytes(chunk0, oracle_bytes, true, Some(25_000_000_000)),
+        chunk0
+    );
+
+    let (small, large) = (Shape::new(8, 2, Vec::new()), Shape::new(10, 4, Vec::new()));
+    let (small_plan, large_plan) = (fits(&small).unwrap(), fits(&large).unwrap());
+    let mut device = Device::fixed_arena_for_test(
+        small_plan.clone(),
+        usize::try_from(small_plan.bytes()).unwrap(),
+    );
+    let before = device.arena_state_for_test();
+    assert!(matches!(
+        device.replan_in_place(&large, large_plan.clone()),
+        Err(GpuError::Refused(Refusal::Exceeds { peak, capacity }))
+            if peak == large_plan.bytes() && capacity == small_plan.bytes()
+    ));
+    assert_eq!(device.arena_state_for_test(), before);
+
+    let mut committed = Shape::new(14, 1, Vec::new());
+    let commit = CheckedCommitShape::trace(
+        BitsGeometry { log_rows: 14 },
+        ParameterSet::trace(5).unwrap(),
+        TraceOpening::Public,
+    )
+    .unwrap();
+    committed.commit(&commit).unwrap();
+    let _ = committed.table::<u64>(1 << 16, OUTER..=OUTER + 5).unwrap();
+    let (preferred, regen) = (
+        fits(&committed).unwrap(),
+        fits_regenerating(&committed).unwrap(),
+    );
+    assert!(regen.bytes() < preferred.bytes());
+    assert_eq!(
+        select_in_place_plan(&committed, preferred.clone(), regen.bytes()).unwrap(),
+        regen
+    );
+    assert!(matches!(
+        select_in_place_plan(&committed, preferred, regen.bytes() - 1),
+        Err(GpuError::Refused(Refusal::Exceeds { peak, capacity }))
+            if peak == regen.bytes() && capacity == regen.bytes() - 1
+    ));
 }

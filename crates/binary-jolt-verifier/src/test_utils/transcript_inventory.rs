@@ -17,9 +17,7 @@ use crate::whir::WhirBits;
 use binary_jolt_integer::{Modulus, Residue};
 use binary_jolt_transcript::LANE_RATE_BYTES;
 use jolt_field::F128;
-use jolt_transcript::{
-    ChallengeCodec, ClearDomain, KeepChallenges, ScriptedTranscript, TranscriptEvent,
-};
+use jolt_transcript::{ChallengeCodec, KeepChallenges, ScriptedTranscript, TranscriptEvent};
 use std::{cell::RefCell, error::Error, ops::Range};
 
 use crate::admission::wire_bound::WireBoundError;
@@ -265,12 +263,11 @@ pub(crate) fn replay_prime_query<R>(
             return Err(PiopError::Wire.into());
         }
         let mut transcript = ScriptedTranscript::scripted_by(native, KeepChallenges);
-        drop(piop::verify_stream(
+        drop(piop::verify_clear_stream(
             &fq,
             layout,
             &mut stream,
             &mut transcript,
-            &mut ClearDomain,
         )?);
         inspect(transcript)
     })?

@@ -445,8 +445,7 @@ proptest! {
                 | Refusal::AdviceWhirDeclared
                 | Refusal::AdviceWhirShape
                 | Refusal::ContinuationSnapshotsDeclared
-                | Refusal::ContinuationSnapshotShape
-                | Refusal::MeasuredPeak { .. },
+                | Refusal::ContinuationSnapshotShape,
             ) => {
                 prop_assert!(false, "the shape declares no commit");
             }

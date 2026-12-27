@@ -58,7 +58,7 @@ def affineMirrorDraws (widths : List ℕ) : ℕ :=
 
 /-- **A class's pointer certificate groups in the record phase**: its record point of
 `logRecords` coordinates, then its `mirrors` mirror coefficients.
-`crates/binary-jolt-verifier/src/bitz/bridge/bigint_record.rs:101`
+`crates/binary-jolt-verifier/src/bitz/bridge/bigint_record.rs:107`
 (`BigintRecordReduction::push_certificate_groups`) -/
 def bigintCertificateGroups (logRecords mirrors : ℕ) : List GroupKind :=
   [.point logRecords, .linear mirrors]

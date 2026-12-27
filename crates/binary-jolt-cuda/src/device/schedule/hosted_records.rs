@@ -13,7 +13,6 @@
 //! last round and computes the output claims, endpoint columns for binary and
 //! Keccak links and the indicators' multilinear extensions for the bigint record.
 
-pub mod binary;
 mod lower;
 pub mod ports;
 pub mod projection;

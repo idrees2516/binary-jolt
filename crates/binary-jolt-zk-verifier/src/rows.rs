@@ -14,8 +14,8 @@
 
 use crate::residual::Shape;
 use binary_jolt_verifier::{domain::StageDomain, error::BinaryJoltVerifierError, ClaimDomain};
-use binary_jolt_zk_common::residual::{variables, Cells};
-use binary_jolt_zk_common::rows::{operand, Counter, Event, ObligationId, RowError};
+use binary_jolt_zk_common::residual::{eq_table, variables, Cells};
+use binary_jolt_zk_common::rows::{combine, operand, Counter, Event, ObligationId, RowError};
 use binary_jolt_zk_common::{
     Action, AffineRow, EventId, PadIndex, PadLayout, ProductPair, ProductRow, ResidualRelation,
     ResidualVar, F128,
@@ -68,6 +68,11 @@ impl Plan {
     pub fn layout(&self) -> Result<PadLayout, RowError> {
         let sends = (self.steps()).try_fold(0, |_, step| step.map(|step| step.pads.end))?;
         PadLayout::new(sends, self.definitions.len()).map_err(|_| RowError::Overflow)
+    }
+
+    /// The stage obligations, in list order.
+    pub fn obligations(&self) -> &[ObligationId] {
+        &self.obligations
     }
 
     /// The counts that size the residual segment before any proof value is
@@ -255,6 +260,13 @@ impl StageDomain for Counting {
 
     fn receive(&mut self, event: &EventId<'_>) {
         self.event(event, Action::Send);
+    }
+
+    fn oblige_trace(&mut self, _: &[()], _: &[F128]) {
+        let last = self.plan.tape.last().map(|(event, _)| event.clone());
+        if let Some(event) = last {
+            self.oblige(&event.id());
+        }
     }
 
     fn step(&mut self, event: &EventId<'_>, action: Action) {
@@ -528,6 +540,16 @@ impl StageDomain for Recording<'_> {
         Ok(self
             .keep(read)
             .unwrap_or_else(|_| AffineRow::constant(wire)))
+    }
+
+    fn oblige_trace(&mut self, columns: &[AffineRow<F128>], column_point: &[F128]) {
+        let claim = combine(eq_table(column_point).into_iter().zip(columns));
+        let last = self.tape.checked_sub(1).and_then(|i| self.plan.tape.get(i));
+        if let Some((event, _)) = last.cloned() {
+            if let Err(error) = self.oblige(&event.id(), claim) {
+                self.error = self.error.take().or(Some(error));
+            }
+        }
     }
 
     fn error(

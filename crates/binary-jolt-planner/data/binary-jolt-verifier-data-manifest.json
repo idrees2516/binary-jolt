@@ -320,7 +320,7 @@
     {"owner":"generators","path":"crates/binary-jolt-planner/src/certificate.rs","sha256":"95bbfdbd845e49e3eeef61d9e67e4d4b0b67e488d11083c5f40004c8f3e5c948"},
     {"owner":"generators","path":"crates/binary-jolt-planner/src/emit.rs","sha256":"c6bc3bad8224bcaabd96bed13e3fc7d5f2e616f26b732fdfc64b380e599af75b"},
     {"owner":"generators","path":"crates/binary-jolt-planner/src/rust_table.rs","sha256":"e8c04ad2e3c8c51fb8358cd7808a8747cb7c372e57fe68cd3815ee3150354581"},
-    {"owner":"generators","path":"crates/binary-jolt-planner/src/search.rs","sha256":"414e853e10229d83be76e9ab54ad3ba53919cf61f8ea2217f053acd1c69d31fb"},
+    {"owner":"generators","path":"crates/binary-jolt-planner/src/search.rs","sha256":"753d5053fd7a009c166638368d04d82d7a5f5089345404b4c933d3bbaf7b5d75"},
     {"owner":"generators","path":"crates/binary-jolt-planner/src/zk_records.rs","sha256":"2786a2b6f190386682210b2fb9352d93621787c3243eb7428b7fd60a16f6acb2"},
     {"owner":"generators","path":"crates/binary-jolt-verifier/src/bitz/piop/weight/generate.rs","sha256":"6a4aa5d474cb730f46ed3ab21f2a6f61bb1a8e2ad5c0770e98c8b651aa663fdb"},
     {"owner":"generators","path":"crates/binary-jolt-verifier/src/bitz/plan/layout.rs","sha256":"2e13125f7cefa244f6c139f8aaba3114df34a6b00469d9b7b539c3dad1b5335c"},

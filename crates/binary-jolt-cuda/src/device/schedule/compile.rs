@@ -111,22 +111,6 @@ impl SchedulePlan {
         Some(u64::MAX >> (MAX_POW_BITS - bits))
     }
 
-    /// Active nonzero grind difficulty bits in schedule order (zero-difficulty
-    /// sites are omitted).
-    #[cfg_attr(
-        any(not(test), feature = "cuda", not(feature = "test-utils")),
-        expect(dead_code, reason = "consumed by T2 keyed graph capture")
-    )]
-    pub(crate) fn grind_bits(&self) -> Vec<u32> {
-        self.spans
-            .iter()
-            .filter_map(|span| match span.step {
-                Step::Grind(bits) if bits != 0 => Some(bits),
-                _ => None,
-            })
-            .collect()
-    }
-
     fn lower(
         schedule: Schedule,
         fuse_grinds: bool,

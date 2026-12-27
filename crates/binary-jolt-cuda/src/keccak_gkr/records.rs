@@ -27,9 +27,8 @@ pub mod replay;
 use super::resident::{AllocationSet, Binding, BoundPlan, Phase, ResidentPlan, CURSOR};
 use super::split::{padding, Operation, Padding, Receipt, Split};
 use super::{KeccakGkrBackend, KeccakGkrError};
-use crate::device::schedule::ram::ports::{
-    history::{KeccakPartition, KeccakPartitionExt},
-    indexed::source::REPLAY_COMPLETE,
+use crate::device::schedule::ram::ports::history::{
+    KeccakPartition, KeccakPartitionExt, REPLAY_COMPLETE,
 };
 
 const BAD: KeccakGkrError = KeccakGkrError::Order("Keccak record binding");

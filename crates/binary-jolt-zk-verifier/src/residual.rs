@@ -181,6 +181,18 @@ pub enum Equation {
     Combined,
 }
 
+impl Equation {
+    /// The residual suffix in list order.
+    pub const SUFFIX: [Self; 6] = [
+        Self::AffineBatch,
+        Self::MaskSum,
+        Self::CoverA,
+        Self::CoverB,
+        Self::Target,
+        Self::Combined,
+    ];
+}
+
 /// The stage obligations, then the residual suffix.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Opening {
@@ -527,25 +539,45 @@ pub fn conclude(bound: Bound) -> Result<(ResidualProof, Opening), ResidualError>
 #[expect(clippy::unwrap_used, reason = "a panic is how a test fails")]
 mod tests {
     use super::{absorb_send, draw, Grinds, ResidualError, Site};
+    use binary_jolt_verifier::bitz::piop::Window;
     use binary_jolt_verifier::grinding::GrindBits;
-    use binary_jolt_verifier::transcript::{recorded_fixture, BinaryJoltTranscript};
+    use binary_jolt_verifier::transcript::{
+        recorded_fixture, BinaryJoltTranscript, RecordedTranscript,
+    };
+    use binary_jolt_verifier::FieldTranscript;
     use binary_jolt_zk_common::F128;
 
-    // keep: (d) the formats spec's probe of the S2 binary residual endpoint,
-    // with an empty send before it that absorbs nothing.
+    // keep: (d) the formats spec's probes of the S2 binary residual endpoint,
+    // with an empty send before it that absorbs nothing, and of the S5 prime
+    // residual endpoint as a raw window.
     #[test]
     fn endpoint_send_matches_the_fixture() {
-        let mut tape = recorded_fixture(b"residual");
-        absorb_send(&mut tape, &[]);
-        absorb_send(&mut tape, &[1, 2, 3].map(F128::from_raw));
-        let frame: [u8; 120] = tape.absorbed().concat().try_into().unwrap();
+        let frame = |send: fn(&mut RecordedTranscript)| {
+            let mut tape = recorded_fixture(b"residual");
+            send(&mut tape);
+            tape.absorbed().concat()
+        };
         let id: [u8; 32] = std::array::from_fn(|i| i as u8);
-        let next = draw(&mut BinaryJoltTranscript::new(&id.into(), &frame)).unwrap();
+        let binary: [u8; 120] = frame(|tape| {
+            absorb_send::<_, F128>(tape, &[]);
+            absorb_send(tape, &[1, 2, 3].map(F128::from_raw));
+        })
+        .try_into()
+        .unwrap();
+        let next = draw(&mut BinaryJoltTranscript::new(&id.into(), &binary)).unwrap();
         let want = hex::decode("41828d350d56f2f782d2d5ce34bc042e").unwrap();
         assert_eq!(
             next,
             F128::from_raw(u128::from_le_bytes(want.try_into().unwrap()))
         );
+        let prime: [u8; 96] = frame(|tape| absorb_send(tape, &[4u128, 5]))
+            .try_into()
+            .unwrap();
+        let mut prime = BinaryJoltTranscript::new(&id.into(), &prime);
+        let Window(next) = FieldTranscript::<Window>::challenge(&mut prime).unwrap();
+        let want =
+            "1ad7cf613b16248d83ef13908c105f8fa68133cb27f29993f133695391ccf26e44f4f6dbdc43c0af";
+        assert_eq!(hex::encode(next), want);
     }
 
     // keep: (c) the residual's difficulties follow the S2 phase checks, and a shape above the cap refuses

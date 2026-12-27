@@ -1,31 +1,25 @@
 #![expect(clippy::unwrap_used, reason = "fixture failures fail the test")]
 
-#[cfg(feature = "cuda")]
-use std::cell::Cell;
 use std::collections::HashMap;
 use std::ptr;
 
 use binary_jolt_arith::{Addon, BitsRow, Configuration};
+#[cfg(feature = "test-utils")]
+use binary_jolt_arith::{Bytecode, CycleFacts};
 use binary_jolt_pcs::backend::CheckedCommitShape;
-#[cfg(feature = "cuda")]
-use binary_jolt_prover::commitment::{BitsCommitmentProver, CommitExecution, PcsDispatchError};
-#[cfg(feature = "cuda")]
-use binary_jolt_prover::error::BinaryJoltProverError;
 use binary_jolt_prover::plane::{BinaryJoltWitness, TraceRef, WitnessTraceRef};
-#[cfg(feature = "cuda")]
-use binary_jolt_prover::prover::{ClearSends, CpuBackend, ProvingBackend, TraceCommit, TraceRows};
 use binary_jolt_prover::state::BinaryProofState;
 use binary_jolt_prover::test_programs::{asm, program_words_fixture_with_facts, Program, PROGRAMS};
 use binary_jolt_verifier::commitment::BitsGeometry;
 use binary_jolt_verifier::program::ProgramMode;
 use binary_jolt_verifier::statement::FamilyDescriptor;
-#[cfg(feature = "cuda")]
-use binary_jolt_verifier::transcript::PreparedTranscript;
 use binary_jolt_verifier::whir::params::{ParameterSet, TraceOpening};
 use binary_jolt_verifier::whir::WhirBits;
 
 use super::host::{decode, Declined, MAX_CHUNKS};
 use super::*;
+#[cfg(not(feature = "cuda"))]
+use crate::device::OpError;
 use crate::device::{fits, whir, ArenaPlan, ExpandRefusal, Shape, DEVICE_BYTES};
 
 /// Byte-addressed arena memory, holding only the words written to it.
@@ -939,130 +933,195 @@ fn device_expansion_matches_the_cpu_words() {
     }
 }
 
-/// The CPU backend, recording how many rows the proof commits.
-#[cfg(feature = "cuda")]
-#[derive(Default)]
-struct RowsProbe(Cell<usize>);
-
-#[cfg(feature = "cuda")]
-impl ProvingBackend for RowsProbe {
-    type Sink = ClearSends;
-    type Oracle<S: BitsCommitmentProver> = S::DispatchState;
-    type Resident = ();
-
-    fn from_host_state<S: BitsCommitmentProver>(state: S::DispatchState) -> S::DispatchState {
-        state
-    }
-
-    fn host_state<S: BitsCommitmentProver>(
-        state: S::DispatchState,
-    ) -> Result<S::DispatchState, S::DispatchState> {
-        Ok(state)
-    }
-
-    fn commit_trace<S: BitsCommitmentProver, T: PreparedTranscript>(
-        &self,
-        commit: TraceCommit<'_, S>,
-        rows: TraceRows<'_>,
-        transcript: &mut T,
-        execution: CommitExecution,
-    ) -> Result<(S::Commitment, S::DispatchState), PcsDispatchError> {
-        self.0.set(rows.host().len());
-        CpuBackend.commit_trace(commit, rows, transcript, execution)
-    }
+#[cfg(feature = "test-utils")]
+struct ZicclsmLoopFixture {
+    layout: Layout,
+    bytecode: Bytecode,
+    facts: Vec<CycleFacts>,
+    bits: Vec<u64>,
+    replay: Vec<u64>,
 }
 
-/// The bytes of a verified proof of `program` through `proving`.
-#[cfg(feature = "cuda")]
-fn proof_bytes(
-    program: Program,
-    configuration: Configuration,
-    log_t: u8,
-    proving: &impl ProvingBackend<Sink = ClearSends>,
-) -> Result<Vec<u8>, BinaryJoltProverError> {
-    use binary_jolt_prover::backend::BinaryJoltBackend;
-    use binary_jolt_prover::prover::prove_owned;
-    use binary_jolt_verifier::verifier::{verify, ByteAdmission, Single, VerifyRequest};
-    let words = program.words();
-    let (statement, preprocessing, witness, _) = program_words_fixture_with_facts::<WhirBits>(
-        program,
-        log_t,
-        words,
-        3,
-        ProgramMode::Committed,
-        configuration,
-    );
-    let backend = BinaryJoltBackend::optimized();
-    let proof = prove_owned(
-        &preprocessing,
-        &statement,
-        witness,
-        &backend,
-        proving,
-        |_| {},
-    )?;
-    verify(VerifyRequest::bytes(
-        preprocessing.verifier(),
-        &statement,
-        &proof,
-        ByteAdmission::Execution,
-        Single::default(),
-    ))
-    .unwrap();
-    Ok(proof)
-}
+#[cfg(feature = "test-utils")]
+fn zicclsm_looping(iterations: u64) -> ZicclsmLoopFixture {
+    use binary_jolt_arith::BitsBuilder;
+    use binary_jolt_isa::{decode_instruction, SecondWord, SourceTraceRow};
+    use binary_jolt_prover::test_programs::{asm, interp::Machine};
+    use binary_jolt_trace::adapt_with_second_words;
+    use common::jolt_device::{MemoryConfig, MemoryLayout};
+    use jolt_riscv::{
+        RamAccess, RamRead, RamWrite, RegisterRead, RegisterState, RegisterWrite, JOLT_SUCCESS_WORD,
+    };
 
-// keep: (a) supported proofs match the CPU and release the expansion at opening, while mask 63 fails before device work
-#[cfg(feature = "cuda")]
-#[test]
-#[ignore = "device suite: cargo nextest run --run-ignored only -p binary-jolt-cuda (5090 rental)"]
-fn session_with_expansion_proves_the_cpu_bytes() {
-    use crate::{CapabilityMiss, CudaBackend, CudaError, DeviceWork};
-    use std::error::Error as StdError;
-    use std::iter;
-
-    let log_t = 10;
-    for configuration in [
-        Configuration::RV64I,
-        Configuration::RV64I.with(Addon::M),
-        mask_63(),
+    const BASE: u64 = 0x1000;
+    let config = Configuration::RV64I.with(Addon::Zicclsm);
+    let raw = vec![
+        asm::ld(10, 5, 0),
+        asm::sw(5, 6, 2),
+        asm::lhu(11, 5, 5),
+        asm::sd(5, 7, 9),
+        asm::lw(6, 5, 11),
+        asm::addi(5, 5, 3),
+        asm::addi(9, 9, -1),
+        asm::bne(9, 0, -28),
+        JOLT_SUCCESS_WORD,
+    ];
+    let mut registers = [0u64; 32];
+    for &(reg, val) in &[
+        (5usize, 1u64),
+        (6, 0xf0e1_d2c3_b4a5_9687),
+        (7, 0x7869_5a4b_3c2d_1e0f),
+        (9, iterations),
+        (10, 0x0123_4567_89ab_cdef),
+        (11, 0x1111_2222_3333_4444),
     ] {
-        let witness = fixture(Program::ByteCopy, configuration, log_t);
-        let probe = RowsProbe::default();
-        let cpu = proof_bytes(Program::ByteCopy, configuration, log_t, &probe).unwrap();
-        let mut shape = shape_with(&witness, probe.0.get(), ample(&witness));
-        shape.outer(1 << log_t).unwrap();
-        let backend = CudaBackend::new(0, &shape).unwrap();
-        let session = backend.session(&shape).unwrap();
-        let device = proof_bytes(Program::ByteCopy, configuration, log_t, &session);
-        if configuration == mask_63() {
-            let error = device.err();
-            let cause = error.as_ref().and_then(|err| {
-                iter::successors(Some(err as &dyn StdError), |&e| e.source()).find_map(|e| {
-                    e.downcast_ref::<CapabilityMiss>().or_else(|| {
-                        match e.downcast_ref::<CudaError>() {
-                            Some(CudaError::Capability(miss)) => Some(miss),
-                            _ => None,
-                        }
-                    })
-                })
-            });
-            assert_eq!(
-                cause,
-                Some(&CapabilityMiss::Configuration { configuration }),
-                "{error:?}"
-            );
-            assert_eq!(session.expansions(), 0);
-            assert_eq!(session.device_work(), DeviceWork::default());
-            continue;
+        registers[reg] = val;
+    }
+    let layout = Layout::new_with_configuration(11, 8, 0, config).unwrap();
+    let program: Vec<_> = raw
+        .iter()
+        .enumerate()
+        .map(|(i, &word)| (BASE + 4 * i as u64, word))
+        .collect();
+    let sources: Vec<_> = program
+        .iter()
+        .map(|&(pc, w)| decode_instruction(w, pc, false, &config.source_profile()).unwrap())
+        .collect();
+    let bytecode = Bytecode::preprocess(&sources, &layout).unwrap();
+    let initial_ram: Vec<_> = (0..8u64)
+        .map(|i| {
+            let word = u64::from_le_bytes(std::array::from_fn(|b| {
+                (0x11 + 8 * (i % 28) + b as u64) as u8
+            }));
+            (i, word)
+        })
+        .collect();
+    let mut machine = Machine::new(&program, BASE, 0, 8, 256)
+        .unwrap()
+        .with_misaligned_accesses();
+    for (i, &v) in registers.iter().enumerate().skip(1) {
+        machine.set_register(i as u8, v).unwrap();
+    }
+    for &(index, word) in &initial_ram {
+        machine.set_ram_word(index, word).unwrap();
+    }
+    let mut rows = Vec::new();
+    let mut second_words = Vec::new();
+    loop {
+        let pc = machine.pc();
+        let index = ((pc - BASE) / 4) as usize;
+        if raw[index] == JOLT_SUCCESS_WORD {
+            break;
         }
-        let device = device.unwrap();
-        assert_eq!(device, cpu, "{configuration:?}");
-        assert_eq!(session.expansions(), 1, "{configuration:?}");
-        assert!(
-            session.with_expanded_trace(|_| ()).is_none(),
-            "released at the opening"
+        let before = *machine.registers();
+        let row = &bytecode.decoded_rows()[index];
+        let store = row.variant.unwrap().is_store();
+        let (record, straddle) = machine.step_with_straddle().unwrap();
+        let after = *machine.registers();
+        let access = record.access.map_or(RamAccess::NoOp, |access| {
+            if let Some(second) = straddle {
+                second_words.push(SecondWord {
+                    row: rows.len() as u64,
+                    pre_value: second.before,
+                    post_value: second.after,
+                });
+            }
+            let address = 8 * access.word_index;
+            if access.is_store {
+                RamAccess::Write(RamWrite {
+                    address,
+                    pre_value: access.word_before,
+                    post_value: access.word_after,
+                })
+            } else {
+                RamAccess::Read(RamRead {
+                    address,
+                    value: access.word_before,
+                })
+            }
+        });
+        let read = |register: u8| RegisterRead {
+            register,
+            value: before[usize::from(register)],
+        };
+        let rd = usize::from(row.rd);
+        rows.push(SourceTraceRow::new(
+            index as u32,
+            pc,
+            record.next_pc,
+            RegisterState {
+                rs1: Some(read(row.rs1)),
+                rs2: Some(read(row.rs2)),
+                rd: Some(RegisterWrite {
+                    register: row.rd,
+                    pre_value: before[rd],
+                    post_value: if store { before[rd] } else { after[rd] },
+                }),
+            },
+            access,
+        ));
+    }
+    let memory = MemoryLayout::try_new(&MemoryConfig {
+        program_size: Some(0),
+        ..MemoryConfig::default()
+    })
+    .unwrap();
+    let execution =
+        adapt_with_second_words(&bytecode, &initial_ram, &memory, BASE, &rows, &second_words)
+            .unwrap();
+    let t = execution.facts.len();
+    let builder = BitsBuilder::new(&layout, &bytecode).unwrap();
+    let mut x = registers;
+    x[0] = 0;
+    let mut ram = vec![0_u64; 1 << layout.log_K_ram()];
+    for &(index, word) in &initial_ram {
+        ram[index as usize] = word;
+    }
+    let mut replay = vec![0_u64; 6 * t];
+    let mut bits = Vec::new();
+    let mut straddles = execution.straddles.iter().peekable();
+    for (i, fact) in execution.facts.iter().enumerate() {
+        let row = &bytecode.rows()[fact.bytecode_index as usize];
+        let variant = row.variant.unwrap();
+        let (sheet, _) = builder.bits_row_with_parts(fact, 0).unwrap();
+        let (rs1, rs2, rd) = (
+            usize::from(row.rs1),
+            usize::from(row.rs2),
+            usize::from(row.rd),
         );
+        let index = if variant.access().is_some() {
+            fact.ram_word_index as usize
+        } else {
+            0
+        };
+        let inc = fact.increment(variant);
+        for (k, &value) in [x[rs1], x[rs2], x[rd], ram[index], fact.next_pc, inc]
+            .iter()
+            .enumerate()
+        {
+            replay[k * t + i] = value;
+        }
+        if let Some(event) = straddles.next_if(|event| event.cycle == i) {
+            if let Some(deltas) = &event.words.xor_deltas {
+                for (word, delta) in ram[index..index + 2].iter_mut().zip(deltas) {
+                    *word ^= delta;
+                }
+            } else if rd != 0 {
+                x[rd] ^= inc;
+            }
+        } else if variant.is_store() {
+            ram[index] ^= inc;
+        } else if rd != 0 {
+            x[rd] ^= inc;
+        }
+        bits.extend(sheet);
+    }
+    ZicclsmLoopFixture {
+        layout,
+        bytecode,
+        facts: execution.facts,
+        bits,
+        replay,
     }
 }
 
@@ -1074,11 +1133,9 @@ fn session_with_expansion_proves_the_cpu_bytes() {
     ignore = "requires native CUDA; selected by the native inventory"
 )]
 fn zicclsm_raw_delays_need_no_patches() {
-    use crate::device::replay::tests::crossings::looping;
-    let case = looping(400);
-    let t = case.t();
-    let expected = case.expected();
-    let rows = expected.bits.as_chunks::<4>().0;
+    let case = zicclsm_looping(400);
+    let t = case.facts.len();
+    let rows = case.bits.as_chunks::<4>().0;
     let mut shape = Shape::new(t.ilog2(), 1, Vec::new());
     shape
         .expand(ExpandCapacity {
@@ -1098,7 +1155,7 @@ fn zicclsm_raw_delays_need_no_patches() {
         Some(std::array::from_fn::<_, 8, _>(|k| match k {
             6 => address,
             7 => ft2,
-            _ => expected.replay[k * t + i],
+            _ => case.replay[k * t + i],
         }))
     };
     #[cfg(not(feature = "cuda"))]
@@ -1118,7 +1175,7 @@ fn zicclsm_raw_delays_need_no_patches() {
         let session = backend.session(&shape).unwrap();
         let ctx = session.context();
         let offset = whir::rows_offset(&ctx.device().plan, t).unwrap();
-        let claimed = whir::stage_rows(ctx, offset, t, &expected.bits).unwrap();
+        let claimed = whir::stage_rows(ctx, offset, t, &case.bits).unwrap();
         let trace = expand(
             ctx,
             shape.expand_layout().unwrap(),

@@ -388,7 +388,6 @@ dependencies = [
  "binary-jolt-pcs",
  "binary-jolt-prover",
  "binary-jolt-trace",
- "binary-jolt-tracer",
  "binary-jolt-transcript",
  "binary-jolt-verifier",
  "common",
@@ -911,6 +910,8 @@ dependencies = [
 name = "binary-jolt-zk-prover"
 version = "0.1.0"
 dependencies = [
+ "binary-jolt-arith",
+ "binary-jolt-integer",
  "binary-jolt-pcs",
  "binary-jolt-prover",
  "binary-jolt-verifier",
@@ -946,6 +947,7 @@ name = "binary-jolt-zk-verifier"
 version = "0.1.0"
 dependencies = [
  "binary-jolt-arith",
+ "binary-jolt-integer",
  "binary-jolt-verifier",
  "binary-jolt-zk-common",
  "bytemuck",

@@ -169,6 +169,7 @@ impl ReadLayout {
                     lift: &lift,
                     inc: &source.inc,
                     compact_weights: Some(&cycle.a[0]),
+                    phase_scratch: [&cycle.a[1], &cycle.b[0], &cycle.b[1]],
                 },
             )
             .map_err(device_error)?;

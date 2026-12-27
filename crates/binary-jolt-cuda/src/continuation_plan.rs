@@ -4,6 +4,8 @@ pub(crate) mod bridge;
 #[cfg(test)]
 mod queries;
 mod release_stream;
+#[cfg(test)]
+pub(crate) use release_stream::{working_envelope_bytes, CutPlanCache};
 pub use release_stream::{ReleaseOracles, ReleaseStream, StrictReleaseStreamPlan, WorkingCut};
 
 use std::error::Error;

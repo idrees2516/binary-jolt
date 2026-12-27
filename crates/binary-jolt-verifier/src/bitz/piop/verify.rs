@@ -12,7 +12,9 @@ use jolt_transcript::{ClearDomain, FieldTranscript, RuntimePrimeChallenge, Trans
 use super::claims::recipe;
 use super::layout::IntegerLayout;
 use super::query::{batched_claim, block_weights};
-use super::rounds::{reduce_stream, Rounds};
+use super::residual::{self, Terminal};
+use super::rounds::{reduce_stream, Format, Rounds};
+use super::sampler::{draws, Window, WindowDraw};
 use super::weight::coefficient_at;
 use super::wire::PiopProof;
 use super::{LogicalBitQuery, PiopError};
@@ -48,6 +50,10 @@ pub enum PiopSend {
     Claims,
     /// The bit query's terminal value `u`.
     Value,
+    /// A round of a ZK proof's prime-field residual.
+    Residual { round: usize },
+    /// The residual's endpoints `(a, d)`, whose pads are the free cells.
+    Endpoint,
 }
 
 /// The zerocheck's challenges after `q`: `tau` over the record variables and
@@ -129,20 +135,46 @@ pub fn verify<'q, T: FieldTranscript<Residue<'q>>>(
         fq,
         layout,
         Input::Component(proof),
-        transcript,
+        (transcript, None),
         &mut ClearDomain,
     )
     .map_err(PiopError::from)
 }
 
-pub(crate) fn verify_stream<'q, T: FieldTranscript<Residue<'q>>, P: PrimeDomain<'q>>(
+/// [`verify`] over a proof body in `domain`. A domain with
+/// [`PrimeDomain::free_cells`] checks the outer terminal by the prime-field
+/// residual after `u`, not by [`OuterChallenges::check_residual`], and
+/// returns the query whose value batches the inner check and the residual.
+pub(crate) fn verify_stream<'q, T, P: PrimeDomain<'q>>(
     fq: &ProofPrime<'q>,
     layout: &IntegerLayout,
     stream: &mut Stream<'_>,
     transcript: &mut T,
     domain: &mut P,
-) -> Result<LogicalBitQuery<'q, P::Value>, BinaryJoltVerifierError> {
-    run(fq, layout, Input::Body(stream), transcript, domain)
+) -> Result<LogicalBitQuery<'q, P::Value>, BinaryJoltVerifierError>
+where
+    T: FieldTranscript<Residue<'q>> + FieldTranscript<Window>,
+{
+    let window = <T as FieldTranscript<Window>>::challenge;
+    run(
+        fq,
+        layout,
+        Input::Body(stream),
+        (transcript, Some(window)),
+        domain,
+    )
+}
+
+/// [`verify_stream`] in the clear, for a transcript without raw windows.
+#[cfg(feature = "test-utils")]
+pub(crate) fn verify_clear_stream<'q, T: FieldTranscript<Residue<'q>>>(
+    fq: &ProofPrime<'q>,
+    layout: &IntegerLayout,
+    stream: &mut Stream<'_>,
+    transcript: &mut T,
+) -> Result<LogicalBitQuery<'q>, BinaryJoltVerifierError> {
+    let input = Input::Body(stream);
+    run(fq, layout, input, (transcript, None), &mut ClearDomain)
 }
 
 impl From<PiopError> for BinaryJoltVerifierError {
@@ -230,14 +262,17 @@ impl Input<'_, '_> {
     }
 }
 
+/// A domain with free cells and a `window` runs the ZK proof.
 fn run<'q, T: FieldTranscript<Residue<'q>>, P: PrimeDomain<'q>>(
     fq: &ProofPrime<'q>,
     layout: &IntegerLayout,
     mut input: Input<'_, '_>,
-    transcript: &mut T,
+    (transcript, window): (&mut T, Option<WindowDraw<T>>),
     domain: &mut P,
 ) -> Result<LogicalBitQuery<'q, P::Value>, BinaryJoltVerifierError> {
     require_lease(fq)?;
+    let zk = domain.free_cells().zip(window);
+    let window = zk.as_ref().map(|&(_, window)| window);
     let log_slots = layout.log_slots();
     let outer_rounds = layout.zerocheck_rounds();
     let claim_count = 3 * layout.equation_slots();
@@ -248,9 +283,12 @@ fn run<'q, T: FieldTranscript<Residue<'q>>, P: PrimeDomain<'q>>(
         PiopError::OuterGrind,
         |p| p.outer_nonce,
     )?;
-    let draw = transcript
-        .challenge_vector(log_slots + layout.equation_slots() - 1)
-        .map_err(|_| PiopError::Transcript)?;
+    let draw = draws(
+        fq,
+        transcript,
+        window,
+        log_slots + layout.equation_slots() - 1,
+    )?;
     let challenges = OuterChallenges::new(fq, draw, log_slots);
     let zero = domain.constant(fq.zero());
     let (rho, outer) = match outer_rounds {
@@ -260,10 +298,10 @@ fn run<'q, T: FieldTranscript<Residue<'q>>, P: PrimeDomain<'q>>(
                 Input::Component(proof) => Rounds::Component(&proof.outer),
                 Input::Body(stream) => Rounds::Body(stream),
             },
-            transcript,
+            (&mut *transcript, window),
             (zero, &mut *domain),
             log_slots,
-            Some(&challenges.tau),
+            Format::Outer(&challenges.tau),
         )?,
         None => (Vec::new(), zero),
     };
@@ -273,14 +311,17 @@ fn run<'q, T: FieldTranscript<Residue<'q>>, P: PrimeDomain<'q>>(
         (PiopSend::Claims, claim_count),
         |p| &p.claims,
     )?;
-    challenges.check_residual((fq, &mut *domain), layout.equation_slots(), &claims, outer)?;
+    let residual = if let Some((free, window)) = zk {
+        Some((outer, free, window))
+    } else {
+        challenges.check_residual((fq, &mut *domain), layout.equation_slots(), &claims, outer)?;
+        None
+    };
 
     input.grind(transcript, draw_bits::<T>(1)?, PiopError::InnerGrind, |p| {
         p.inner_nonce
     })?;
-    let lambdas = transcript
-        .challenge_vector(claim_count)
-        .map_err(|_| PiopError::Transcript)?;
+    let lambdas = draws(fq, transcript, window, claim_count)?;
     let weights = block_weights(fq, layout, &rho);
     let claim = batched_claim((fq, &*domain), layout, &weights, &lambdas, &claims)?;
     let (point, output) = reduce_stream(
@@ -289,10 +330,10 @@ fn run<'q, T: FieldTranscript<Residue<'q>>, P: PrimeDomain<'q>>(
             Input::Component(proof) => Rounds::Component(&proof.inner),
             Input::Body(stream) => Rounds::Body(stream),
         },
-        transcript,
+        (&mut *transcript, window),
         (claim, &mut *domain),
         layout.log_bits(),
-        None,
+        Format::Inner,
     )?;
     let values = input.terminal((fq, &mut *domain), transcript, (PiopSend::Value, 1), |p| {
         std::slice::from_ref(&p.value)
@@ -302,8 +343,22 @@ fn run<'q, T: FieldTranscript<Residue<'q>>, P: PrimeDomain<'q>>(
     };
     let weight = coefficient_at(fq, layout, &weights, &rho, &lambdas, &point);
     let difference = domain.sub(&output, &domain.scale(&value, weight));
-    domain
-        .check_zero(difference)
-        .map_err(|error| P::error(error, || PiopError::InnerCheck.into()))?;
+    let Some((output, free, window)) = residual else {
+        domain
+            .check_zero(difference)
+            .map_err(|error| P::error(error, || PiopError::InnerCheck.into()))?;
+        return Ok(LogicalBitQuery { point, value });
+    };
+    let Input::Body(stream) = input else {
+        return Err(PiopError::Wire.into());
+    };
+    let terminal = Terminal {
+        eta: &challenges.eta,
+        claims: &claims,
+        output,
+        free,
+        inner: difference,
+    };
+    let value = residual::verify(fq, stream, (transcript, window), domain, (terminal, value))?;
     Ok(LogicalBitQuery { point, value })
 }

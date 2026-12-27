@@ -4,7 +4,7 @@
 use super::{wire, GrindBits, ProofDecodeError, Read, Source, Stream};
 use crate::bitz::piop::{self, IntegerLayout};
 use binary_jolt_integer::{Modulus, ProofPrime, Residue};
-use jolt_transcript::{ClearDomain, FieldTranscript};
+use jolt_transcript::FieldTranscript;
 use std::{
     cell::{Cell, RefCell},
     hint::black_box,
@@ -84,7 +84,7 @@ impl Stream<'_> {
         layout: &IntegerLayout,
         transcript: &mut impl FieldTranscript<Residue<'q>>,
     ) -> Read<()> {
-        piop::verify_stream(fq, layout, self, transcript, &mut ClearDomain).map(drop)
+        piop::verify_clear_stream(fq, layout, self, transcript).map(drop)
     }
 }
 

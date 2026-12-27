@@ -124,6 +124,7 @@ cuda_api! {
     "cudaSetDevice" => fn cuda_set_device(device: c_int) => Call::Select;
     "cudaDeviceGetAttribute" => fn cuda_device_get_attribute(value: *mut c_int, attr: c_int, device: c_int);
     "cudaDeviceGetStreamPriorityRange" => fn cuda_device_get_stream_priority_range(least: *mut c_int, greatest: *mut c_int);
+    "cudaMemGetInfo" => fn cuda_mem_get_info(free: *mut usize, total: *mut usize);
     "cudaMalloc" => fn cuda_malloc(pointer: *mut Handle, bytes: usize) => Call::Allocate(pointer, bytes);
     "cudaFree" => fn cuda_free(pointer: Handle) => Call::Free(pointer);
     "cudaStreamCreateWithFlags" => fn cuda_stream_create_with_flags(stream: *mut Handle, flags: c_uint) => Call::Stream(stream);
@@ -156,15 +157,9 @@ cuda_api! {
     "bjg_round" => fn bjg_round(left: *const c_void, right: *const c_void, n: u64, bind: *const RoundBind, scratch: Handle, partials: u64, out: Handle, stream: Handle, compressed: bool, scale: *const c_void);
     "bjg_advice_round" => fn bjg_advice_round(args: *const AdviceRound, out: Handle, scratch: Handle, partials: u64, stream: Handle);
     "bjg_advice_first" => fn bjg_advice_first(first: *const c_void, out: Handle, stream: Handle);
-    "bjg_advice_factors" => fn bjg_advice_factors(args: *const AdviceFactorArgs, stream: Handle);
-    "bjg_c2_validate_checkpoints" => fn bjg_c2_validate_checkpoints(args: *const c_void, stream: Handle);
-    "bjg_c2_pack_snapshot" => fn bjg_c2_pack_snapshot(args: *const c_void, stream: Handle);
-    "bjg_c2_pack_advice" => fn bjg_c2_pack_advice(args: *const c_void, stream: Handle);
     "bjg_schedule_round" => fn bjg_schedule_round(dense: *mut DenseTail, scratch: Handle, partials: u64, out: Handle, stream: Handle);
     "bjg_schedule" => fn bjg_schedule(ops: *const Command, begin: u32, end: u32, data: Handle, sponge: Handle, round: Handle, native_width: u32, dense: *const DenseTail, stream: Handle);
     "bjg_schedule_grind" => fn bjg_schedule_grind(ops: *const Command, begin: u32, index: u32, data: Handle, sponge: Handle, round: Handle, native_width: u32, scratch: Handle, sms: u32, bits: u32, stream: Handle);
-    #[cfg_attr(any(not(test), feature = "cuda", not(feature = "test-utils")), expect(dead_code, reason = "consumed by T2/C2 grind hooks"))]
-    "bjg_schedule_grind_bounded" => fn bjg_schedule_grind_bounded(sponge: Handle, bits: u32, limit: u64, scratch: Handle, out_nonce: Handle, failure_latch: Handle, failure_bit: u32, sms: u32, stream: Handle);
     "bjg_ram_final_words" => fn bjg_ram_final_words(out: Handle, trace: *const u64, inc: *const u64, initial: *const c_void, cycles: u64, initial_count: u64, entries: u64, stream: Handle);
     "bjg_ram_compact_initial" => fn bjg_ram_compact_initial(src: *const u64, word_count: u64, expected_len: u64, dst: Handle, scratch: Handle, stream: Handle);
     "bjg_outer_round" => fn bjg_outer_round(args: *const RoundArgs, zero_high: bool, stream: Handle);
@@ -173,11 +168,12 @@ cuda_api! {
     "bjg_outer_rows" => fn bjg_outer_rows(args: *const RowArgs, stream: Handle);
     "bjg_outer_decode" => fn bjg_outer_decode(args: *const DecodeArgs, stream: Handle);
     "binary_jolt_launch_image" => fn bjg_image(stream: Handle, args: *const ImageArgs);
+    #[cfg(feature = "cuda")]
+    "binary_jolt_m_records_launch" => fn binary_jolt_m_records_launch(args: *const c_void, stream: Handle);
+    #[cfg(feature = "cuda")]
     "binary_jolt_x_pack_replay_launch" => fn binary_jolt_x_pack_replay_launch(args: *const c_void, stream: Handle);
+    #[cfg(feature = "cuda")]
     "binary_jolt_x_ingress_launch" => fn binary_jolt_x_ingress_launch(args: *const c_void, stream: Handle);
-    "binary_jolt_merge_words_launch" => fn binary_jolt_merge_words_launch(args: *const c_void, max_group_rows: u32, stream: Handle);
-    "binary_jolt_device_trace_expand" => fn binary_jolt_device_trace_expand(ordinal: c_uint, stream: u64, args: *const c_void, padding: c_uint);
-    "binary_jolt_z_replay_scatter" => fn binary_jolt_z_replay_scatter(args: *const c_void, ctrl: *const c_void, boundaries: *const c_void, stream: Handle);
 }
 
 #[repr(C)]
@@ -195,20 +191,6 @@ pub(crate) struct AdviceRound {
     pub low_bits: u32,
 }
 const _: () = assert!(size_of::<AdviceRound>() == 80);
-
-#[repr(C)]
-pub(crate) struct AdviceFactorArgs {
-    pub address: *const c_void,
-    pub bit: *const c_void,
-    pub out: Handle,
-    pub start_word: u64,
-    pub full_words: u64,
-    pub address_bits: u32,
-    pub low_bits: u32,
-    pub split: u32,
-    pub has_partial: u32,
-}
-const _: () = assert!(size_of::<AdviceFactorArgs>() == 56);
 
 /// `cudaMemcpy`, counting the bytes of an accepted copy in `telemetry`.
 ///

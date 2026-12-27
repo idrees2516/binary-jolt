@@ -39,7 +39,7 @@ still open.
   which stores only $P_{\mathrm{lower}} = 1$. A full-width class has `logBound = 128`, so $k \ge 1$
   and the prime share is at least $1 + 2^{-128}$: the bound says nothing. Rust prices the
   sampled branch with the published floors (`prime_count_floor`,
-  `crates/binary-jolt-verifier/src/bitz/plan/prime.rs:297-303`). A useful bound needs the
+  `crates/binary-jolt-verifier/src/bitz/plan/prime.rs:293-299`). A useful bound needs the
   interval with the published counts (`PublishedPrimeCountBound`).
 * **The sampled completeness error needs an affordable plan.** On the sampled branch `fits`
   checks only the ceiling of the interval. Nothing requires the work meter to come from an

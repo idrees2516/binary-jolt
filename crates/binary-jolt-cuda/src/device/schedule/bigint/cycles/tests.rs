@@ -20,7 +20,7 @@ use binary_jolt_verifier::statement::CheckedInputs;
 use binary_jolt_verifier::HashSuite;
 use jolt_field::One;
 
-use crate::device::schedule::ram::ports::indexed::FamilyHistory;
+use crate::device::schedule::ram::ports::FamilyHistory;
 use crate::device::schedule::router_cycles::SCANNED_FIELDS;
 #[cfg(feature = "cuda")]
 use crate::device::{Device, DeviceTelemetry};
