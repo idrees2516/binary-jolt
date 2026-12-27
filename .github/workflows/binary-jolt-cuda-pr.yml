@@ -58,7 +58,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends cuda-nvcc-13-4 cuda-cudart-dev-13-4
           "$CUDA_HOME/bin/nvcc" --version | sha256sum | awk '{print "version=" $1}' >> "$GITHUB_OUTPUT"
-      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2
+      - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2
         with:
           cache: false
       # Sole saver of the binary-jolt-cuda cache. binary-jolt-cuda.yml's lint job restores it.
@@ -97,7 +97,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2
+      - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2
         with:
           cache: false
       # The wire suite in rust-binary-jolt-pr.yml saves this cache on main pushes.
@@ -106,7 +106,7 @@ jobs:
           prefix-key: v0-rust-ubuntu24
           shared-key: proof-suites
           save-if: false
-      - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2
+      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2
         with:
           tool: nextest
       - name: Run CPU proof golden tests

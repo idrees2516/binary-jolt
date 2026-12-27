@@ -72,7 +72,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends cuda-nvcc-13-4 cuda-cudart-dev-13-4
           "$CUDA_HOME/bin/nvcc" --version
           "$CUDA_HOME/bin/nvcc" --version | sha256sum | awk '{print "version=" $1}' >> "$GITHUB_OUTPUT"
-      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2
+      - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2
         with:
           components: clippy
           cache: false
@@ -118,7 +118,7 @@ jobs:
           for flag in avx2 pclmulqdq; do
             grep -qw "$flag" /proc/cpuinfo || { echo "::error::runner CPU lacks $flag"; exit 1; }
           done
-      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2
+      - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2
         with:
           cache: false
       # The wire suite in rust-binary-jolt-pr.yml saves this cache on main pushes.
@@ -128,7 +128,7 @@ jobs:
           shared-key: proof-suites
           save-if: false
       - name: Install nextest
-        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2
+        uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2
         with:
           tool: nextest
       - name: Run CPU proof golden tests
