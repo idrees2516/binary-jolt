@@ -3011,6 +3011,9 @@ If no schedule fits the budget, it tries a shared block of slots.
 | [`Tests/Ext/Keccak.lean`](BinaryJoltQed/Tests/Ext/Keccak.lean) | Xkeccak known-answer tests | hand-written |
 | [`Tests/Piop/BinaryPointerSuffix.lean`](BinaryJoltQed/Tests/Piop/BinaryPointerSuffix.lean) | A binary pointer whose capacity is not a power of two | hand-written |
 | [`Tests/Piop/SpartanOuter.lean`](BinaryJoltQed/Tests/Piop/SpartanOuter.lean) | Spartan's outer Sum-check protocol against the executable verifier | hand-written |
+| [`Guan/Defs/Scheduler.lean`](BinaryJoltQed/Guan/Defs/Scheduler.lean) | The Guan IVC compiler's interval scheduler, in core Lean | hand-written |
+| [`Guan/Proofs/Scheduler.lean`](BinaryJoltQed/Guan/Proofs/Scheduler.lean) | The Guan scheduler's laws, proved | hand-written |
+| [`Guan/Proofs/Soundness.lean`](BinaryJoltQed/Guan/Proofs/Soundness.lean) | The fold algebra's binding under collision resistance | hand-written |
 | [`NumberTheory/ChebyshevExplicit.lean`](BinaryJoltQed/NumberTheory/ChebyshevExplicit.lean) | Chebyshev's factorial combination and explicit bounds for the prime sums | hand-written |
 | [`NumberTheory/PrimeIntervals.lean`](BinaryJoltQed/NumberTheory/PrimeIntervals.lean) | Unconditional prime counts for the sampling intervals | hand-written |
 | [`Records/PublicTiles/Class.lean`](BinaryJoltQed/Records/PublicTiles/Class.lean) | Public class counts and dyadic tiles | hand-written |

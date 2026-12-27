@@ -13,6 +13,9 @@ description = "Flock zero-check kernels and the flat reduction of the fixed netl
 [features]
 default = []
 test-utils = []
+# The memory-bounded batch schedule: the RAM-capped streaming mode of the
+# queue backend's flat reductions.
+stream-sumcheck = []
 # Counts the kernel's field multiplications through jolt-field's counters.
 mul-count = ["jolt-field/binary-mul-count"]
 
@@ -21,7 +24,12 @@ binary-jolt-sha256-gkr = { workspace = true }
 jolt-field = { workspace = true, features = ["binary"] }
 thiserror = { workspace = true }
 
+[[example]]
+name = "queue-throughput"
+required-features = ["test-utils", "stream-sumcheck"]
+
 [dev-dependencies]
+binary-jolt-keccak-f = { path = "../binary-jolt-keccak-f" }
 sha2 = { workspace = true }
 binary-jolt-flock = { path = ".", default-features = false, features = [
   "test-utils",

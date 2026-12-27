@@ -23,6 +23,10 @@ pub enum ProveError {
     /// A residual table does not vanish, so no zero-check proof exists.
     #[error("a residual table does not vanish")]
     NonVanishing,
+    /// The schedule's byte budget admits no batch for the family: the flat
+    /// reduction's fixed material alone exceeds it.
+    #[error("the budget admits no batch for the family")]
+    Budget,
 }
 
 /// Why a proof was rejected.

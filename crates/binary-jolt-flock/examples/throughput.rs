@@ -490,7 +490,7 @@ fn main() {
         #[cfg(not(feature = "mul-count"))]
         let (prove_muls, verify_muls) = (0u64, 0u64);
 
-        println!("  2^{log_instances} instances ({n}):",);
+        println!("  2^{log_instances} instances ({n}):");
         println!("    witness  : {witness_s:.3} s (generation, once)");
         println!("    prove    : {}", line("s", &prove_t));
         println!("    verify   : {}", line("s", &verify_t));

@@ -428,8 +428,18 @@ name = "binary-jolt-flock"
 version = "0.1.0"
 dependencies = [
  "binary-jolt-flock",
+ "binary-jolt-keccak-f",
  "binary-jolt-sha256-gkr",
  "jolt-field",
+ "sha2 0.11.0",
+ "thiserror",
+]
+
+[[package]]
+name = "binary-jolt-guan"
+version = "0.1.0"
+dependencies = [
+ "blake3",
  "sha2 0.11.0",
  "thiserror",
 ]
@@ -839,6 +849,15 @@ dependencies = [
  "spongefish",
  "syn 3.0.10",
  "tracing",
+]
+
+[[package]]
+name = "binary-jolt-twist"
+version = "0.1.0"
+dependencies = [
+ "binary-jolt-twist",
+ "jolt-field",
+ "thiserror",
 ]
 
 [[package]]

@@ -1,4 +1,4 @@
-//! The flat Flock reduction of the fixed SHA-256 compression netlist.
+//! The flat Flock reduction of the fixed netlist families.
 //!
 //! Five independent zero-checks — one per layer of the netlist — prove the
 //! layer's residual table vanishes over the (instance, gate) cube: the
@@ -12,9 +12,17 @@
 //! decompose onto the flat table's coordinates — the boundary bits and the
 //! wire bits of every layer's bus, the constraint accounting of the flat
 //! model — and one final degree-2 sum-check over the (instance, flat
-//! coordinate) cube batches all fifteen of them with challenge mixing and
+//! coordinate) cube batches all `3 × depth` of them with challenge mixing and
 //! ends in a single ordinary multilinear opening on the flat table, which the
 //! caller authenticates against its commitment.
+//!
+//! The reduction is family-generic: any [`Netlist`] passes — the SHA-256
+//! compression family through [`prove`], the Keccak-f[1600] and Merkle-step
+//! families through [`crate::queue`] — with the family's label bound into
+//! the transcript head so proofs of different families cannot be spliced.
+//! The final sum-check's flat table is never materialized as field elements:
+//! round zero consumes the instances' own bits and only the folded half
+//! table is lifted, the flat table riding one byte per cell to that point.
 //!
 //! # Security
 //!
@@ -28,13 +36,16 @@
 use crate::zerocheck::{eq_at, eq_table, fold, prove_zerocheck, verify_zerocheck, Challenger};
 use crate::F128;
 use crate::{ProveError, VerifierError};
-use binary_jolt_sha256_gkr::netlist::Term;
+use binary_jolt_sha256_gkr::netlist::{Netlist, Term};
 use binary_jolt_sha256_gkr::sha256::netlist;
 use binary_jolt_sha256_gkr::witness::HonestWitness;
 use std::time::Instant;
 
 /// The transcript domain label.
 pub const FLOCK_DOMAIN: &[u8] = b"binary-jolt-flock-v1";
+
+/// The SHA-256 compression family's label.
+pub const SHA256_FAMILY: &[u8] = b"sha256-compression";
 
 /// A returned opening: authenticate the flat table at `point` against `value`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -67,7 +78,7 @@ pub struct FinalProof {
 /// A complete flat Flock reduction proof.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Proof {
-    /// The five zero-checks, top layer first.
+    /// The zero-checks, top layer first.
     pub layers: Vec<LayerProof>,
     /// The final batching sum-check over the flat table.
     pub final_check: FinalProof,
@@ -100,9 +111,11 @@ fn flat_coord(term: &Term, boundary_bits: usize, bases: &[usize]) -> usize {
     }
 }
 
-/// The shared protocol head: both sides observe the domain and the dimensions.
-fn observe_head<T: Challenger>(challenger: &mut T, log_instances: usize) {
+/// The shared protocol head: both sides observe the domain, the family's
+/// label and the dimensions.
+fn observe_head<T: Challenger>(challenger: &mut T, family: &[u8], log_instances: usize) {
     challenger.observe_bytes(FLOCK_DOMAIN);
+    challenger.observe_bytes(family);
     challenger.observe(&F128::from_raw(u128::try_from(log_instances).unwrap_or(0)));
 }
 
@@ -118,10 +131,39 @@ struct InstanceValues {
     buses: Vec<Vec<bool>>,
 }
 
+/// The per-netlist wire coordinates of the flat table: `wire_coords[r]` is
+/// the `(layer, slot)` the flat coordinate `boundary_bits + r` reads.
+fn wire_coords(net: &Netlist) -> Vec<(usize, usize)> {
+    let mut coords = Vec::new();
+    for (layer, spec) in net.layers.iter().enumerate() {
+        for slot in 0..spec.wires {
+            coords.push((layer, slot));
+        }
+    }
+    coords
+}
+
+/// The flat table's bit at coordinate `j` of one instance: a boundary bit,
+/// a wire bit, or the padding's zero.
+fn flat_bit(
+    instance: &InstanceValues,
+    wire_coords: &[(usize, usize)],
+    boundary_bits: usize,
+    j: usize,
+) -> bool {
+    if j < boundary_bits {
+        instance.boundary_bits[j]
+    } else {
+        wire_coords
+            .get(j - boundary_bits)
+            .is_some_and(|&(layer, slot)| instance.buses[layer][slot])
+    }
+}
+
 /// The form-value bit tables of one layer: `a`, `b` and `c ⊕ o` per
 /// (instance, gate), with the wire gates' own output bit folded into `c_o`.
 fn layer_bit_tables(
-    net: &binary_jolt_sha256_gkr::netlist::Netlist,
+    net: &Netlist,
     instances: &[InstanceValues],
     layer: usize,
     gate_pad: usize,
@@ -148,7 +190,7 @@ fn layer_bit_tables(
 /// The decomposition of one layer's claims: one coefficient vector per claim
 /// over the flat coordinates, plus the constant each claim carries.
 fn decompose(
-    net: &binary_jolt_sha256_gkr::netlist::Netlist,
+    net: &Netlist,
     boundary_bits: usize,
     bases: &[usize],
     layer: usize,
@@ -197,7 +239,32 @@ fn weight_table(claims: &[(&Claim, F128)], flat_pad: usize) -> Vec<F128> {
     table
 }
 
-/// Prove that the flat table satisfies every layer's residual.
+/// Check a witness against a netlist family: one row per instance, each row
+/// the family's own boundary word count.
+fn check_witness(
+    net: &Netlist,
+    log_instances: usize,
+    witness: &HonestWitness,
+) -> Result<(), ProveError> {
+    if log_instances > crate::MAX_LOG_INSTANCES {
+        return Err(ProveError::Shape);
+    }
+    if witness.boundary.words.len() != 1usize << log_instances {
+        return Err(ProveError::InputLength);
+    }
+    if witness
+        .boundary
+        .words
+        .iter()
+        .any(|row| row.len() != net.boundary_words)
+    {
+        return Err(ProveError::InputLength);
+    }
+    Ok(())
+}
+
+/// Prove that the flat table satisfies every layer's residual for the
+/// SHA-256 compression family.
 ///
 /// Bind the commitment digest to the challenger before calling. The proof opens
 /// the flat table `F` (boundary bits and wire bits) at the point returned by
@@ -212,10 +279,17 @@ pub fn prove<T: Challenger>(
     log_instances: usize,
     witness: &HonestWitness,
 ) -> Result<Proof, ProveError> {
-    prove_impl(challenger, log_instances, witness, None)
+    prove_family(
+        challenger,
+        &netlist(),
+        SHA256_FAMILY,
+        log_instances,
+        witness,
+    )
 }
 
-/// Prove, returning the phase timings of the run.
+/// Prove the SHA-256 compression family, returning the phase timings of the
+/// run.
 ///
 /// The same reduction as [`prove`], with [`Timings`] for the host-calibration
 /// measurements; the instrumentation observes no challenges and changes no
@@ -228,8 +302,57 @@ pub fn prove_timed<T: Challenger>(
     log_instances: usize,
     witness: &HonestWitness,
 ) -> Result<(Proof, Timings), ProveError> {
+    prove_timed_family(
+        challenger,
+        &netlist(),
+        SHA256_FAMILY,
+        log_instances,
+        witness,
+    )
+}
+
+/// Prove that the flat table satisfies every layer's residual for a netlist
+/// family.
+///
+/// The family's label is bound into the transcript head, so a proof of one
+/// family cannot be replayed as another. Otherwise the contract is
+/// [`prove`]'s: bind the commitment digest first, authenticate the opening
+/// the caller's verifier returns.
+///
+/// # Errors
+/// Returns [`ProveError`] for a batch outside the admitted range, a witness
+/// whose rows do not match the family's boundary, or a residual table that
+/// does not vanish.
+pub fn prove_family<T: Challenger>(
+    challenger: &mut T,
+    net: &Netlist,
+    family: &[u8],
+    log_instances: usize,
+    witness: &HonestWitness,
+) -> Result<Proof, ProveError> {
+    prove_impl(challenger, net, family, log_instances, witness, None)
+}
+
+/// Prove a netlist family, returning the phase timings of the run.
+///
+/// # Errors
+/// Returns the same errors as [`prove_family`].
+pub fn prove_timed_family<T: Challenger>(
+    challenger: &mut T,
+    net: &Netlist,
+    family: &[u8],
+    log_instances: usize,
+    witness: &HonestWitness,
+) -> Result<(Proof, Timings), ProveError> {
     let mut timings = Timings::default();
-    let proof = prove_impl(challenger, log_instances, witness, Some(&mut timings))?;
+    let proof = prove_impl(
+        challenger,
+        net,
+        family,
+        log_instances,
+        witness,
+        Some(&mut timings),
+    )?;
     Ok((proof, timings))
 }
 
@@ -258,17 +381,13 @@ pub struct LayerTimings {
 
 fn prove_impl<T: Challenger>(
     challenger: &mut T,
+    net: &Netlist,
+    family: &[u8],
     log_instances: usize,
     witness: &HonestWitness,
     mut timings: Option<&mut Timings>,
 ) -> Result<Proof, ProveError> {
-    if log_instances > crate::MAX_LOG_INSTANCES {
-        return Err(ProveError::Shape);
-    }
-    if witness.boundary.words.len() != 1usize << log_instances {
-        return Err(ProveError::InputLength);
-    }
-    let net = netlist();
+    check_witness(net, log_instances, witness)?;
     let depth = net.depth();
     let boundary_bits = net.boundary_words * 32;
     let mut bases = Vec::with_capacity(depth);
@@ -281,7 +400,7 @@ fn prove_impl<T: Challenger>(
     let flat_pad = flat_coords.next_power_of_two();
     let flat_log = var_log(flat_coords);
 
-    observe_head(challenger, log_instances);
+    observe_head(challenger, family, log_instances);
 
     let start = Instant::now();
     let instances: Vec<InstanceValues> = witness
@@ -318,7 +437,7 @@ fn prove_impl<T: Challenger>(
 
         let tau = sample_point(challenger, rounds);
         let start = Instant::now();
-        let [a_bits, b_bits, c_bits] = layer_bit_tables(&net, &instances, layer, gate_pad);
+        let [a_bits, b_bits, c_bits] = layer_bit_tables(net, &instances, layer, gate_pad);
         let tables_ns = start.elapsed().as_nanos() as u64;
         // The round-zero products ride inside the kernel; the runner measures
         // the kernel itself in isolation at the standard widths.
@@ -326,10 +445,9 @@ fn prove_impl<T: Challenger>(
         let (zerocheck, bound_challenges) =
             prove_zerocheck(challenger, &tau, &a_bits, &b_bits, &c_bits, rounds)?;
         let rounds_ns = start.elapsed().as_nanos() as u64;
-
         let bound_gate: Vec<F128> = bound_challenges[..gate_log].to_vec();
         let start = Instant::now();
-        let (coeffs, consts) = decompose(&net, boundary_bits, &bases, layer, &bound_gate, flat_pad);
+        let (coeffs, consts) = decompose(net, boundary_bits, &bases, layer, &bound_gate, flat_pad);
         let decompose_ns = start.elapsed().as_nanos() as u64;
 
         // The claims' bound instance point: the trailing challenges.
@@ -365,61 +483,95 @@ fn prove_impl<T: Challenger>(
     });
 
     let n = instances.len();
-    let w_tab = weight_table(&weighted, flat_pad);
-    let mut flat = Vec::with_capacity(n * flat_pad);
-    for instance in &instances {
-        let mut bits = instance.boundary_bits.clone();
-        for bus in &instance.buses {
-            bits.extend_from_slice(bus);
+    let mut w_tab = weight_table(&weighted, flat_pad);
+    let coords = wire_coords(net);
+    let rounds = log_instances + flat_log;
+    let mut messages = Vec::with_capacity(rounds);
+    let mut challenges = Vec::with_capacity(rounds);
+
+    // Round zero consumes the flat table as the instances' own bits: the
+    // padding cells are zero and the table is never lifted to field elements
+    // whole — only the folded half table is, one field element per two cells.
+    let mut message = [zero(), zero(), zero()];
+    for k in 0..w_tab.len() / 2 {
+        let (w0, w1) = (w_tab[2 * k], w_tab[2 * k + 1]);
+        let (q0, q1) = (
+            flat_bit(
+                &instances[2 * k / flat_pad],
+                &coords,
+                boundary_bits,
+                2 * k % flat_pad,
+            ),
+            flat_bit(
+                &instances[(2 * k + 1) / flat_pad],
+                &coords,
+                boundary_bits,
+                (2 * k + 1) % flat_pad,
+            ),
+        );
+        let (dw, dq) = (w1 + w0, q0 ^ q1);
+        if q0 {
+            message[0] += w0;
+            message[1] += dw;
         }
-        for j in 0..flat_pad {
-            flat.push(F128::from_raw(u128::from(u8::from(
-                j < bits.len() && bits[j],
-            ))));
-        }
+        message[1] += w0 * F128::from_raw(u128::from(u8::from(dq)));
+        message[2] += dw * F128::from_raw(u128::from(u8::from(dq)));
+    }
+    let balanced = message[1] + message[2];
+    if balanced != claimed_total {
+        return Err(ProveError::NonVanishing);
+    }
+    for d in &message {
+        challenger.observe(d);
+    }
+    let r0 = challenger.challenge();
+    challenges.push(r0);
+    messages.push(message);
+    fold(&mut w_tab, r0);
+
+    // The flat table's fold of round zero: `q[k] = q0 + r0·(q0 ⊕ q1)` for
+    // each pair, the same values the whole-table fold would produce.
+    let mut q_tab: Vec<F128> = Vec::with_capacity(n * flat_pad / 2);
+    for k in 0..n * flat_pad / 2 {
+        let (q0, q1) = (
+            flat_bit(
+                &instances[2 * k / flat_pad],
+                &coords,
+                boundary_bits,
+                2 * k % flat_pad,
+            ),
+            flat_bit(
+                &instances[(2 * k + 1) / flat_pad],
+                &coords,
+                boundary_bits,
+                (2 * k + 1) % flat_pad,
+            ),
+        );
+        let dq = F128::from_raw(u128::from(u8::from(q0 ^ q1)));
+        q_tab.push(F128::from_raw(u128::from(u8::from(q0))) + r0 * dq);
     }
 
-    let rounds = log_instances + flat_log;
-    let mut messages = Vec::new();
-    let mut challenges = Vec::new();
-    let mut tables = [w_tab, flat];
-    for round in 0..rounds {
-        let [w, q] = &tables;
-        let half = w.len() / 2;
+    for _round in 1..rounds {
+        let half = w_tab.len() / 2;
         let mut message = [zero(), zero(), zero()];
         for k in 0..half {
-            let (w0, w1) = (w[2 * k], w[2 * k + 1]);
-            let (q0, q1) = (q[2 * k], q[2 * k + 1]);
+            let (w0, w1) = (w_tab[2 * k], w_tab[2 * k + 1]);
+            let (q0, q1) = (q_tab[2 * k], q_tab[2 * k + 1]);
             let (dw, dq) = (w1 + w0, q1 + q0);
-            if round == 0 {
-                // The flat table is bits: the weighted terms are conditional adds.
-                if q0 != zero() {
-                    message[0] += w0;
-                    message[1] += dw;
-                }
-                message[1] += w0 * dq;
-            } else {
-                message[0] += w0 * q0;
-                message[1] += w0 * dq + dw * q0;
-            }
+            message[0] += w0 * q0;
+            message[1] += w0 * dq + dw * q0;
             message[2] += dw * dq;
         }
-        let balanced = message[1] + message[2];
-        if round == 0 && balanced != claimed_total {
-            return Err(ProveError::NonVanishing);
-        }
-        for v in &message {
-            challenger.observe(v);
+        for d in &message {
+            challenger.observe(d);
         }
         let r = challenger.challenge();
         challenges.push(r);
-        for table in &mut tables {
-            fold(table, r);
-        }
+        fold(&mut w_tab, r);
+        fold(&mut q_tab, r);
         messages.push(message);
     }
-    let [_, q] = &tables;
-    let opening_value = q[0];
+    let opening_value = q_tab[0];
     challenger.observe(&opening_value);
     let final_ns = start.elapsed().as_nanos() as u64;
 
@@ -437,7 +589,8 @@ fn prove_impl<T: Challenger>(
     })
 }
 
-/// Verify a flat Flock proof and return the opening on the flat table.
+/// Verify a flat Flock proof for the SHA-256 compression family and return
+/// the opening on the flat table.
 ///
 /// Bind the same commitment digest to the challenger before calling.
 /// Authenticate the returned [`Opening`] against the committed flat table
@@ -451,10 +604,27 @@ pub fn verify<T: Challenger>(
     proof: &Proof,
     challenger: &mut T,
 ) -> Result<Opening, VerifierError> {
+    verify_family(&netlist(), SHA256_FAMILY, log_instances, proof, challenger)
+}
+
+/// Verify a flat Flock proof of a netlist family.
+///
+/// The family's label must be the prover's, and the netlist the family's own:
+/// a different family's proof fails the claim checks.
+///
+/// # Errors
+/// Returns [`VerifierError`] for a malformed proof, a sum-check that does not
+/// balance, or a claim inconsistent with the netlist.
+pub fn verify_family<T: Challenger>(
+    net: &Netlist,
+    family: &[u8],
+    log_instances: usize,
+    proof: &Proof,
+    challenger: &mut T,
+) -> Result<Opening, VerifierError> {
     if log_instances > crate::MAX_LOG_INSTANCES {
         return Err(VerifierError::Shape);
     }
-    let net = netlist();
     let depth = net.depth();
     let boundary_bits = net.boundary_words * 32;
     let mut bases = Vec::with_capacity(depth);
@@ -470,7 +640,7 @@ pub fn verify<T: Challenger>(
     if proof.layers.len() != depth {
         return Err(VerifierError::MessageCount);
     }
-    observe_head(challenger, log_instances);
+    observe_head(challenger, family, log_instances);
 
     let mut pools: Vec<Vec<Claim>> = vec![Vec::new(); depth];
     for (top, layer_proof) in proof.layers.iter().enumerate() {
@@ -487,7 +657,7 @@ pub fn verify<T: Challenger>(
         let bound_gate: Vec<F128> = bound.challenges[..gate_log].to_vec();
         let bound_inst: Vec<F128> = bound.challenges[gate_log..].to_vec();
 
-        let (coeffs, consts) = decompose(&net, boundary_bits, &bases, layer, &bound_gate, flat_pad);
+        let (coeffs, consts) = decompose(net, boundary_bits, &bases, layer, &bound_gate, flat_pad);
         let inst_table = eq_table(&bound_inst);
         for (t, value) in layer_proof.claims.iter().enumerate() {
             pools[layer].push(Claim {
@@ -513,7 +683,7 @@ pub fn verify<T: Challenger>(
         return Err(VerifierError::MessageCount);
     }
     let mut value = claimed_total;
-    let mut challenges = Vec::new();
+    let mut challenges = Vec::with_capacity(rounds);
     for message in &proof.final_check.messages {
         for d in message {
             challenger.observe(d);

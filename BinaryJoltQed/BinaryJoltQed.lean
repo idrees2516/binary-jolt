@@ -124,6 +124,9 @@ import BinaryJoltQed.Ext.Keccak.Proofs.Step
 import BinaryJoltQed.Ext.Memory
 import BinaryJoltQed.Ext.Window
 import BinaryJoltQed.Ext.Zbc
+import BinaryJoltQed.Guan.Defs.Scheduler
+import BinaryJoltQed.Guan.Proofs.Scheduler
+import BinaryJoltQed.Guan.Proofs.Soundness
 import BinaryJoltQed.Hart.Agreement.Tactic
 import BinaryJoltQed.Hart.Agreement
 import BinaryJoltQed.Hart.Decode

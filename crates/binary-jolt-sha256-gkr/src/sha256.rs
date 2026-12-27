@@ -184,39 +184,78 @@ fn sigma1_form(x: &WordForms) -> WordForms {
     xor_words(&xor_words(&r17, &r19), &s10)
 }
 
-/// The boundary word forms of the sequences.
-struct Sequences;
+/// The readable words of one compression inside a family netlist: the
+/// chaining value's and block's word forms — constants where the family
+/// fixes them, boundary words where the instance supplies them — and the
+/// boundary word indices of the advice sequences and the outputs.
+///
+/// The compression netlist's own compression is the all-boundary instance;
+/// the Merkle family's first compression holds the initial chaining value
+/// and the second the fixed padding block, both folded into the forms.
+#[derive(Clone)]
+pub(crate) struct Compression {
+    /// The chaining value's word forms, `cv[0..8]`.
+    pub(crate) cv: [WordForms; 8],
+    /// The block's word forms, `block[0..16]`.
+    pub(crate) block: [WordForms; 16],
+    /// Boundary word index of `a_1`.
+    pub(crate) a: usize,
+    /// Boundary word index of `e_1`.
+    pub(crate) e: usize,
+    /// Boundary word index of `W_16`.
+    pub(crate) w16: usize,
+    /// Boundary word index of the first output word.
+    pub(crate) out: usize,
+}
 
-impl Sequences {
+impl Compression {
+    /// The compression netlist's own compression: every readable word a
+    /// boundary word, the advice and outputs at the record's indices.
+    fn standard() -> Self {
+        Self {
+            cv: std::array::from_fn(|j| word_form(CV + j)),
+            block: std::array::from_fn(|k| word_form(BLOCK + k)),
+            a: A,
+            e: E,
+            w16: W16,
+            out: OUT,
+        }
+    }
+
     /// The `a`-register value at round entry `s`, `s` in `-3..=64`.
-    fn a_form(s: i32) -> WordForms {
+    fn a_form(&self, s: i32) -> WordForms {
         match s {
-            s if s >= 1 => word_form(A + s as usize - 1),
-            0 => word_form(CV),
-            -1 => word_form(CV + 1),
-            -2 => word_form(CV + 2),
-            _ => word_form(CV + 3),
+            s if s >= 1 => word_form(self.a + s as usize - 1),
+            0 => self.cv[0].clone(),
+            -1 => self.cv[1].clone(),
+            -2 => self.cv[2].clone(),
+            _ => self.cv[3].clone(),
         }
     }
 
     /// The `e`-register value at round entry `s`, `s` in `-3..=64`.
-    fn e_form(s: i32) -> WordForms {
+    fn e_form(&self, s: i32) -> WordForms {
         match s {
-            s if s >= 1 => word_form(E + s as usize - 1),
-            0 => word_form(CV + 4),
-            -1 => word_form(CV + 5),
-            -2 => word_form(CV + 6),
-            _ => word_form(CV + 7),
+            s if s >= 1 => word_form(self.e + s as usize - 1),
+            0 => self.cv[4].clone(),
+            -1 => self.cv[5].clone(),
+            -2 => self.cv[6].clone(),
+            _ => self.cv[7].clone(),
         }
     }
 
     /// The schedule word `W_k`.
-    fn w_form(k: usize) -> WordForms {
+    fn w_form(&self, k: usize) -> WordForms {
         if k < 16 {
-            word_form(BLOCK + k)
+            self.block[k].clone()
         } else {
-            word_form(W16 + k - 16)
+            word_form(self.w16 + k - 16)
         }
+    }
+
+    /// The output word `H'_j`.
+    fn out_form(&self, j: usize) -> WordForms {
+        word_form(self.out + j)
     }
 }
 
@@ -229,32 +268,33 @@ impl Sequences {
 /// count.
 #[must_use]
 pub fn netlist() -> Netlist {
+    let comp = Compression::standard();
     let mut builder = Builder::new();
     for s in 1..=64 {
-        round_gates(&mut builder, s);
+        round_gates(&mut builder, s, &comp);
     }
     for k in 16..64 {
-        schedule_gates(&mut builder, k);
+        schedule_gates(&mut builder, k, &comp);
     }
-    feedforward_gates(&mut builder);
+    feedforward_gates(&mut builder, &comp);
     crate::builder::finish(BOUNDARY_WORDS, builder)
 }
 
 /// The gates of round `s`, one-based: `Ch`, `Maj`, the `T` reduction, and the two
 /// sum checks. The registers entering round `s` are `a_{s-1}` and `e_{s-1}`, with
 /// the other six read as older values of the same two sequences.
-fn round_gates(builder: &mut Builder, s: usize) {
+pub(crate) fn round_gates(builder: &mut Builder, s: usize, comp: &Compression) {
     let round = i32::try_from(s).unwrap_or(1);
-    let e_now = Sequences::e_form(round - 1);
-    let e_prev = Sequences::e_form(round - 2);
-    let e_prev2 = Sequences::e_form(round - 3);
-    let e_prev3 = Sequences::e_form(round - 4);
-    let a_now = Sequences::a_form(round - 1);
-    let a_prev = Sequences::a_form(round - 2);
-    let a_prev2 = Sequences::a_form(round - 3);
-    let a_prev3 = Sequences::a_form(round - 4);
+    let e_now = comp.e_form(round - 1);
+    let e_prev = comp.e_form(round - 2);
+    let e_prev2 = comp.e_form(round - 3);
+    let e_prev3 = comp.e_form(round - 4);
+    let a_now = comp.a_form(round - 1);
+    let a_prev = comp.a_form(round - 2);
+    let a_prev2 = comp.a_form(round - 3);
+    let a_prev3 = comp.a_form(round - 4);
     let k_word = constant_word(K[s - 1]);
-    let w_now = Sequences::w_form(s - 1);
+    let w_now = comp.w_form(s - 1);
     let bits: Vec<usize> = (0..crate::builder::WORD).collect();
 
     // Ch(e, f, g) = e·(f ⊕ g) ⊕ g, one AND per bit.
@@ -280,44 +320,44 @@ fn round_gates(builder: &mut Builder, s: usize) {
 
     // e_s = a_{s-3} + T, three addends: one more carry-save adder and the final check.
     let (u4, v4) = builder.csa(&a_prev3, &u3, &shift_word(&v3));
-    let e_result = word_form(E + s - 1);
+    let e_result = word_form(comp.e + s - 1);
     builder.add_check(&e_result, &u4, &shift_word(&v4));
 
     // a_s = T + Σ0(a_s) + Maj(a_s, a_{s-1}, a_{s-2}), four addends.
     let sigma0 = big_sigma0_form(&a_now);
     let (u5, v5) = builder.csa(&sigma0, &maj, &u3);
     let (u6, v6) = builder.csa(&shift_word(&v3), &u5, &shift_word(&v5));
-    let a_result = word_form(A + s - 1);
+    let a_result = word_form(comp.a + s - 1);
     builder.add_check(&a_result, &u6, &shift_word(&v6));
 }
 
 /// The schedule check `W_k = σ1(W_{k-2}) + W_{k-7} + σ0(W_{k-15}) + W_{k-16}`.
-fn schedule_gates(builder: &mut Builder, k: usize) {
-    let sigma1 = sigma1_form(&Sequences::w_form(k - 2));
-    let w7 = Sequences::w_form(k - 7);
-    let sigma0 = sigma0_form(&Sequences::w_form(k - 15));
-    let w16 = Sequences::w_form(k - 16);
+pub(crate) fn schedule_gates(builder: &mut Builder, k: usize, comp: &Compression) {
+    let sigma1 = sigma1_form(&comp.w_form(k - 2));
+    let w7 = comp.w_form(k - 7);
+    let sigma0 = sigma0_form(&comp.w_form(k - 15));
+    let w16 = comp.w_form(k - 16);
     let (u1, v1) = builder.csa(&sigma1, &w7, &sigma0);
     let (u2, v2) = builder.csa(&u1, &shift_word(&v1), &w16);
-    let result = Sequences::w_form(k);
+    let result = comp.w_form(k);
     builder.add_check(&result, &u2, &shift_word(&v2));
 }
 
 /// The feedforward checks `H'_j = cv[j] + final register j`.
-fn feedforward_gates(builder: &mut Builder) {
+pub(crate) fn feedforward_gates(builder: &mut Builder, comp: &Compression) {
     let finals = [
-        Sequences::a_form(64),
-        Sequences::a_form(63),
-        Sequences::a_form(62),
-        Sequences::a_form(61),
-        Sequences::e_form(64),
-        Sequences::e_form(63),
-        Sequences::e_form(62),
-        Sequences::e_form(61),
+        comp.a_form(64),
+        comp.a_form(63),
+        comp.a_form(62),
+        comp.a_form(61),
+        comp.e_form(64),
+        comp.e_form(63),
+        comp.e_form(62),
+        comp.e_form(61),
     ];
     for (j, final_reg) in finals.iter().enumerate() {
-        let cv_word = word_form(CV + j);
-        let result = word_form(OUT + j);
+        let cv_word = comp.cv[j].clone();
+        let result = comp.out_form(j);
         builder.add_check(&result, &cv_word, final_reg);
     }
 }
@@ -444,14 +484,15 @@ pub fn compress_with_hints(cv: &[u32; 8], block: &[u32; 16]) -> HintedTrace {
 /// layer's linear gates — the lincheck — as before.
 #[must_use]
 pub fn netlist_carry_hint() -> Netlist {
+    let comp = Compression::standard();
     let mut builder = Builder::new();
     for s in 1..=64 {
-        round_hint_gates(&mut builder, s);
+        round_hint_gates(&mut builder, s, &comp);
     }
     for k in 16..64 {
-        schedule_hint_gates(&mut builder, k);
+        schedule_hint_gates(&mut builder, k, &comp);
     }
-    feedforward_gates(&mut builder);
+    feedforward_gates(&mut builder, &comp);
     crate::builder::finish(HINT_BOUNDARY_WORDS, builder)
 }
 
@@ -470,18 +511,18 @@ fn schedule_hint_words(k: usize) -> [WordForms; 2] {
 /// The carry-hint gates of round `s`, one-based: every partial sum is a
 /// boundary word checked by a two-addend relation, and the `Ch` and `Maj`
 /// hint words carry their own depth-1 AND checks.
-fn round_hint_gates(builder: &mut Builder, s: usize) {
+fn round_hint_gates(builder: &mut Builder, s: usize, comp: &Compression) {
     let round = i32::try_from(s).unwrap_or(1);
-    let e_now = Sequences::e_form(round - 1);
-    let e_prev = Sequences::e_form(round - 2);
-    let e_prev2 = Sequences::e_form(round - 3);
-    let e_prev3 = Sequences::e_form(round - 4);
-    let a_now = Sequences::a_form(round - 1);
-    let a_prev = Sequences::a_form(round - 2);
-    let a_prev2 = Sequences::a_form(round - 3);
-    let a_prev3 = Sequences::a_form(round - 4);
+    let e_now = comp.e_form(round - 1);
+    let e_prev = comp.e_form(round - 2);
+    let e_prev2 = comp.e_form(round - 3);
+    let e_prev3 = comp.e_form(round - 4);
+    let a_now = comp.a_form(round - 1);
+    let a_prev = comp.a_form(round - 2);
+    let a_prev2 = comp.a_form(round - 3);
+    let a_prev3 = comp.a_form(round - 4);
     let k_word = constant_word(K[s - 1]);
-    let w_now = Sequences::w_form(s - 1);
+    let w_now = comp.w_form(s - 1);
     let [t1, t2, t3, t4, ch, maj, p1] = round_hint_words(s);
 
     // Ch(e, f, g) = e·(f ⊕ g) ⊕ g: the hint word carries the AND check.
@@ -503,24 +544,24 @@ fn round_hint_gates(builder: &mut Builder, s: usize) {
 
     // The register updates: e_s = a_{s-3} + t4 and a_s = p1 + Maj under
     // p1 = t4 + Σ0(a).
-    let e_result = word_form(E + s - 1);
+    let e_result = word_form(comp.e + s - 1);
     builder.add_check(&e_result, &a_prev3, &t4);
     let sigma0 = big_sigma0_form(&a_now);
     builder.add_check(&p1, &t4, &sigma0);
-    let a_result = word_form(A + s - 1);
+    let a_result = word_form(comp.a + s - 1);
     builder.add_check(&a_result, &p1, &maj);
 }
 
 /// The carry-hint gates of schedule word `k`: two partial sums and the
 /// committed word's own two-addend check.
-fn schedule_hint_gates(builder: &mut Builder, k: usize) {
-    let sigma1 = sigma1_form(&Sequences::w_form(k - 2));
-    let w7 = Sequences::w_form(k - 7);
-    let sigma0 = sigma0_form(&Sequences::w_form(k - 15));
-    let w16 = Sequences::w_form(k - 16);
+fn schedule_hint_gates(builder: &mut Builder, k: usize, comp: &Compression) {
+    let sigma1 = sigma1_form(&comp.w_form(k - 2));
+    let w7 = comp.w_form(k - 7);
+    let sigma0 = sigma0_form(&comp.w_form(k - 15));
+    let w16 = comp.w_form(k - 16);
     let [q1, q2] = schedule_hint_words(k);
     builder.add_check(&q1, &sigma1, &w7);
     builder.add_check(&q2, &q1, &sigma0);
-    let result = Sequences::w_form(k);
+    let result = comp.w_form(k);
     builder.add_check(&result, &q2, &w16);
 }

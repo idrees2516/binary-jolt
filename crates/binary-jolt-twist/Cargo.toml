@@ -1,0 +1,33 @@
+[package]
+name = "binary-jolt-twist"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+authors = ["Jolt Contributors"]
+repository = "https://github.com/a16z/binary-jolt"
+homepage = "https://github.com/a16z/binary-jolt"
+publish = false
+description = "The Frobenius folding algebra and the BinaryTwist/BinaryShout batched checks over GF(2^128)"
+
+[features]
+default = []
+test-utils = []
+# Counts the kernels' field multiplications through jolt-field's counters.
+mul-count = ["jolt-field/binary-mul-count"]
+
+[dependencies]
+jolt-field = { workspace = true, features = ["binary"] }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+binary-jolt-twist = { path = ".", default-features = false, features = [
+  "test-utils",
+] }
+
+[lints]
+workspace = true
+
+[package.metadata.cargo-machete]
+# This self dev-dependency activates the test challenger for tests; no Rust import is needed.
+ignored = ["binary-jolt-twist"]
