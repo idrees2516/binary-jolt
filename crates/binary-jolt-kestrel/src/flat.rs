@@ -456,7 +456,7 @@ impl AjtaiPublic {
         forward_elements(&plan, &elements, true, &mut ntt_band);
         let mut leaf_band = vec![0_u64; params.rows * params.kappa * leaf_np * NTT_LEN];
         forward_elements(&leaf_plan, &elements, true, &mut leaf_band);
-        for (row, column) in columns.into_iter().enumerate() {
+        for column in columns.into_iter() {
             band.push(column);
         }
         Self {
@@ -773,7 +773,7 @@ impl AjtaiPublic {
         // every prime (the digit magnitudes sit far under the 31-bit lane).
         let mut digits = vec![RingElt::zero(); positions];
         for (k, t_k) in t_j.iter().enumerate() {
-            for (f, &word) in t_k.coefficients().iter().enumerate() {
+            for f in 0..crate::ring::RING_DIM {
                 let centered = t_k.centered_coefficient_at(f);
                 let mut rem = centered;
                 for digit in 0..DIGITS_PER_COEFFICIENT {
@@ -1046,7 +1046,7 @@ pub fn leaf_conductor_fold(
 
 #[cfg(test)]
 mod tests {
-    use super::{AjtaiParams, AjtaiPublic, ColumnSource, OpenError, OwnedColumns};
+    use super::{AjtaiParams, AjtaiPublic, OpenError, OwnedColumns};
     use crate::ring::RingElt;
 
     fn sample_column(seed: u64, rows: usize) -> Vec<RingElt> {

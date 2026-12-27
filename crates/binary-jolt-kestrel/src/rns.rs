@@ -1063,11 +1063,6 @@ mod vec {
         }
     }
 }
-#[cfg(target_arch = "x86_64")]
-pub(crate) use vec::forward_batch8;
-#[cfg(target_arch = "x86_64")]
-pub(crate) use vec::inverse_batch8;
-
 impl RnsPlan {
     /// The batched forward transform of eight elements under prime `u`:
     /// the SoA buffer holds coefficient-major, lane-minor plain residues
