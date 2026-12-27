@@ -177,3 +177,61 @@ the next Qed milestone, priced but not attempted here.
   and its non-canonical rejections and the leaf digest's binding.
 - `binary-jolt-planner`: 43 tests, including the ledger's decimal
   rendering and the exact within-target verdicts.
+
+## The addendum: the k-layer folding, the mechanization, the parity run (2026-12-27)
+
+The roadmap items the L1 spike priced are now landed on this branch
+(`1465131`), tested on the 6vgem sandbox cell:
+
+- **`folding.rs`** — the k-layer folding with the per-layer denominator
+  reset, the piece the spike held as its roadmap item: k layers of
+  commit → fold → reset at the `ColumnStream`/`AjtaiPublic` seam. The
+  root is fixed before the Kane–Nelson projection `J` derives from its
+  digest (Lemma 4.4's non-circularity order, enforced structurally);
+  the reset hands the next layer a strict integer witness with its norm
+  certified in the Table 7 direct scope; the verifier recomputes every
+  identity itself — the A·leaf wall, the `J · lift(leaf)` congruence over
+  the integers, the next-layer root binding from the handed-up witness.
+  The norm ledger runs both ways with exact BigUint arithmetic: the
+  reset's caps stay flat under the modulus at every layer count of the
+  paper's 64-bit regime, while the unreset comparator crosses it — the
+  Proposition 4.3 cliff at our own constants. The wire carries both
+  modes (the reveal and the digest tail) through the Table 17 codecs.
+  Eleven new tests: the honest k-layer proofs verify at k ∈ {1..3},
+  tampered projections/leaves/roots rejected, the J-derivation's
+  non-circularity, the ledger's flat profile and cliff, the two-pass
+  commit's seam identity with the flat lane, and the wire roundtrips.
+
+- **`BinaryJoltQed/Kestrel/`** — the mechanization the deep dive priced,
+  now attempted and landed: `Fejer.lean` (the exact second-moment
+  identity over the Rademacher hypercube by real induction — the engine
+  under Lemma 3.4; Markov's inequality in its counting form as pure
+  integer arithmetic; the three-regime classification with the paper's
+  explicit constants), `Kn.lean` (the KN row action, the zero-bucketing
+  moment instance reusing the Fejér engine, Theorem 3.8's constants
+  decide-checked), and `Folding.lean` (the ledger's arithmetic both ways
+  mirroring `folding.rs` exactly, Lemma 4.4's transcript order as an
+  inductive state machine). Core-only Lean 4.36, zero `sorry`, zero
+  custom axioms, `lake build` green (the standalone verification project;
+  the full BinaryJoltQed tree imports them).
+
+- **`kestrel_bench`** — the benchmark parity harness: their M-ladder
+  cells (2^20..2^26 coordinates, the Lattice Jolt guest shapes) re-run
+  on our lane beside our folding cells, with the paper's published
+  constants carried as reference — Talon is not public and nothing
+  claims to measure it. The four numbers per change; the witness a
+  regenerating column stream, nothing the witness's size ever resident.
+  The digest-tail wire at k = 3 lands in the 44 KiB class beside the
+  paper's 59.8 KiB proofs — the same proof anatomy scale from opposite
+  directions, now within a factor.
+
+- `kn.rs`'s moment comment corrected to the exact identity
+  (`E[‖Jw‖²] = 32·‖w‖²`) the Lean file mechanizes.
+
+The tests: 89 green on the sandbox cell (29 codec + 60 kestrel, the
+folding suite included). The honest costs stay in plain sight: the
+commit runs scalar Rust ring arithmetic against the paper's vaes SIMD
+(their 4.13 GB/s against our lane's cell timings in the parity JSON),
+the round-by-round folding sumcheck transcript is carried as its
+terminal claim (the elision the flat spike's precedent prices), and the
+centered-lift uniqueness lemma rides the roadmap with the transcript.
