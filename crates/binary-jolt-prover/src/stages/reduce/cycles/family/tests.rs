@@ -879,6 +879,7 @@ fn source_basis_above_tile_cut_preserves_later_slot_bits() {
 #[test]
 fn column_stream_matches_recorded_rounds_and_terminal_partials() {
     use super::{prove_columns, prove_columns_stream, FamilyMember, TensorClaim, Wire};
+    use binary_jolt_transcript::event::ClearSends;
     use binary_jolt_verifier::transcript::recorded_fixture;
 
     let zero = F128::zero();
@@ -928,6 +929,7 @@ fn column_stream_matches_recorded_rounds_and_terminal_partials() {
         F128::one(),
         zero,
         (&mut transcript, &mut wire),
+        &mut ClearSends,
     )
     .unwrap();
     assert_eq!(actual, expected);

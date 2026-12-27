@@ -4,10 +4,10 @@ import BinaryJoltQed.Piop.Router.Cycles.Defs.Summand
 # The native configuration of the router cycle batch
 
 Under a trace configuration with families and ports, batch `router.cycles` changes in two
-independent ways (`docs/executable-layer/mask3-events.md`). Its native part depends on the
-configuration and the occupied families. These determine the router formulas, the binary link
-members that follow the routers, the extra wire cells and the initial link draws.
-Its hosted members are a separate list (`Configured.lean`). This file describes the native part.
+independent ways (`docs/arklib-model/epoch1-events.md`, section "Router cycles"). Its native part
+depends on the configuration and the occupied families. These determine the router formulas, the
+binary link members that follow the routers, the extra wire cells and the initial link draws. Its
+hosted members are a separate list (`Configured.lean`). This file describes the native part.
 
 Every member reads the configured oracles (`ConfiguredOracles`): an oracle bundle whose data holds
 the committed table with its family sheets and any auxiliary oracle, with a projection to the trace
@@ -44,7 +44,7 @@ None. The statements are in `Statements.lean`.
 
 ## References
 
-* `docs/executable-layer/mask3-events.md`.
+* `docs/arklib-model/epoch1-events.md`, section "Router cycles".
 -/
 
 noncomputable section
@@ -58,7 +58,7 @@ open BinaryJoltQed.Verifier.Stages.Router.Cycles (Values)
 /-! ### Oracles and members -/
 
 -- CHECK: the concrete bundle of the configured commitment and of the auxiliary oracle comes from
--- the oracle area (`docs/executable-layer/mask3-events.md`).
+-- the oracle area (`docs/arklib-model/epoch1-events.md`, section "Trace opening").
 /-- The oracles that a configured router cycle batch reads: an oracle bundle, and the projection
 from its data to the trace table (sheet zero) that the five base routers read. Under a
 configuration with families, the data is the committed table with $t$ plus the logarithm of the
@@ -116,7 +116,7 @@ structure MemberBatch (admitted : Admitted) (B : OracleBundle) (Stmt : Type)
 /-- The hosted members of a batch with native opening type `NativeOpening`. Their own message
 `Opening` contains only additional cells. For example, both straddle links read the same native
 `RdPre`, and the load link also reads the native `Inc`.
-`crates/binary-jolt-verifier/src/stages/router/cycles/straddle.rs::StraddleValues::members` -/
+`crates/binary-jolt-verifier/src/stages/router/cycles/straddle.rs::StraddleValues::pairs` -/
 structure HostedBatch (admitted : Admitted) (B : OracleBundle) (Stmt NativeOpening : Type)
     extends MemberData admitted B Stmt where
   /-- Each hosted member reads the cycle point, the canonical native openings and all hosted
@@ -286,9 +286,8 @@ def NativeBatch.base (admitted : Admitted) :
 
 A link member reduces a family link to two sums at the same input claim $z_{\rm link}$:
 the trace-side sum, which is the member's claim in this batch, and the record-side sum, which a
-later batch checks with $z_{\rm link}$ as its target
-(`crates/binary-jolt-verifier/src/stages/link/binary.rs::members` at `9780f8d31a`). This batch carries the
-record-side equalities unchanged (`pendingLinks`). -/
+later batch checks with $z_{\rm link}$ as its target.
+This batch carries the record-side equalities unchanged (`pendingLinks`). -/
 structure NativeConfiguration (admitted : Admitted) (oracles : ConfiguredOracles admitted)
     (Stmt : Type) (phase : Option LinkPhase) where
   /-- The router input inside the statement. -/
@@ -298,8 +297,7 @@ structure NativeConfiguration (admitted : Admitted) (oracles : ConfiguredOracles
   /-- The honest link input claims. -/
   linkClaimsAt : HonestLinkClaims Stmt oracles.bundle.Data phase
   /-- Each record-side sum equals its sent target. The straddle address term uses the word
-  point $x_{0:6}$ of the earlier slot point $x$, in addition to the fresh link draws.
-  `crates/binary-jolt-verifier/src/stages/reduce/ports/straddle/members.rs::plan_link_table` at `9780f8d31a` -/
+  point $x_{0:6}$ of the earlier slot point $x$, in addition to the fresh link draws. -/
   pendingLinks : (Fin 17 → F128) → LinkData phase → oracles.bundle.Data → Prop
   /-- The family claims that the link phase reduces. Without that phase the core input
   language alone specifies the obligations. -/

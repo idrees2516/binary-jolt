@@ -65,13 +65,13 @@ impl StraddlePoints {
 
 /// The router values a straddle family's first three members target.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct StraddleBound {
+pub struct StraddleBound<V = F128> {
     /// `W_P(r_3)`.
-    pub weights: F128,
+    pub weights: V,
     /// `Cnt_P(r_3)`.
-    pub count: F128,
+    pub count: V,
     /// `z_P`.
-    pub link: F128,
+    pub link: V,
 }
 
 /// The cycle point a straddle family's `Φ` reads.

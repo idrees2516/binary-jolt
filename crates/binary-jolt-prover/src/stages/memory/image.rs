@@ -1,5 +1,6 @@
 //! Degree-two committed-image reduction over the image region, without a trace pass.
-use crate::recorder::{ClaimRecorder, StreamRecorder};
+use crate::recorder::{ClaimRecorder, StepRecorder, Steps, StreamRecorder};
+use binary_jolt_transcript::event::Sends;
 use binary_jolt_transcript::schedule::Output as Wire;
 
 use crate::backend::delegate_kernels;
@@ -24,6 +25,7 @@ use binary_jolt_verifier::stages::memory::image::{
     MemoryImageBatchInputClaims, MemoryImageBatchInputPoints, MemoryImageBatchOutputClaims,
     MemoryImageBatchOutputPoints, Output,
 };
+use binary_jolt_verifier::stages::engine::{Batch, Instance};
 use binary_jolt_verifier::stages::memory::read::Output as MemoryReadBatchOutput;
 use binary_jolt_verifier::stages::router::slots::Output as RouterSlotsBatchOutput;
 use binary_jolt_verifier::statement::CheckedInputs;
@@ -35,7 +37,7 @@ use jolt_kernels::{
 use jolt_poly::UnivariatePoly;
 use jolt_prover::ProverError;
 use jolt_sumcheck::{ProveRounds, SequentialRounds, SumcheckError, SumcheckRecorder};
-use jolt_transcript::{FieldTranscript, ProverTranscript};
+use jolt_transcript::{ClearDomain, FieldTranscript, ProverTranscript};
 use jolt_utils::unsafe_allocate_zero_vec;
 use jolt_verifier::stages::relations::ConcreteSumcheck;
 use rayon::prelude::{
@@ -76,14 +78,10 @@ pub fn prove<
 where
     MemoryImageBatchSumchecks<F128>: StageProver<F128, B, BinaryProofState<D>>,
 {
-    let (rounds, ram_initial_image, output) = run(
-        checked,
-        kernels,
-        transcript,
-        router_slots,
-        memory_read,
-        ClaimRecorder::default(),
-    )?;
+    let inputs = verify::from_upstream(checked, router_slots, memory_read)
+        .map_err(BinaryJoltVerifierError::from)?;
+    let recorder = ClaimRecorder::new(steps(&inputs)?);
+    let (rounds, ram_initial_image, output) = run(checked, kernels, transcript, inputs, recorder)?;
     let values = StaticColumns(output.face_claim().columns.to_vec());
     Ok((
         ImageBatchProof {
@@ -100,6 +98,7 @@ pub fn prove_stream<
     D: DigitWord,
     S: BitsCommitmentScheme,
     T: FieldTranscript<F128> + ProverTranscript,
+    E: Sends<F128>,
 >(
     checked: &CheckedInputs<'_, S>,
     kernels: &mut KernelContext<'_, F128, B, BinaryJoltPlane, BinaryProofState<D>>,
@@ -107,25 +106,29 @@ pub fn prove_stream<
     router_slots: &RouterSlotsBatchOutput,
     memory_read: &MemoryReadBatchOutput,
     wire: &mut Wire,
+    sends: &mut E,
 ) -> Result<Output, BinaryJoltProverError>
 where
     MemoryImageBatchSumchecks<F128>: StageProver<F128, B, BinaryProofState<D>>,
 {
-    let recorder = StreamRecorder::new(wire, "memory.image").send_inputs(0..1);
-    let (_, _, output) = run(
-        checked,
-        kernels,
-        transcript,
-        router_slots,
-        memory_read,
-        recorder,
-    )?;
+    let inputs = verify::from_upstream(checked, router_slots, memory_read)
+        .map_err(BinaryJoltVerifierError::from)?;
+    let mut steps = steps(&inputs)?;
+    let recorder = StreamRecorder::new(wire, &mut steps, sends);
+    let (_, _, output) = run(checked, kernels, transcript, inputs, recorder)?;
     Ok(output)
+}
+
+/// The batch's steps, read from the verifier's plan.
+pub fn steps(inputs: &Inputs) -> Result<Steps, BinaryJoltProverError> {
+    let instance = Instance::<_, ClearDomain>::new(inputs)?;
+    let stage = <Inputs as Batch<ClearDomain>>::STAGE;
+    Ok(Steps::new(stage, instance.plan().events()))
 }
 
 fn run<
     B: ?Sized,
-    R: SumcheckRecorder<F128>,
+    R: SumcheckRecorder<F128> + StepRecorder,
     D: DigitWord,
     S: BitsCommitmentScheme,
     T: FieldTranscript<F128> + ProverTranscript,
@@ -133,15 +136,12 @@ fn run<
     checked: &CheckedInputs<'_, S>,
     kernels: &mut KernelContext<'_, F128, B, BinaryJoltPlane, BinaryProofState<D>>,
     transcript: &mut T,
-    router_slots: &RouterSlotsBatchOutput,
-    memory_read: &MemoryReadBatchOutput,
+    Inputs { batch, points }: Inputs,
     recorder: R,
 ) -> Result<(R::Proof, F128, Output), BinaryJoltProverError>
 where
     MemoryImageBatchSumchecks<F128>: StageProver<F128, B, BinaryProofState<D>>,
 {
-    let Inputs { batch, points } = verify::from_upstream(checked, router_slots, memory_read)
-        .map_err(BinaryJoltVerifierError::from)?;
     let geometry = checked
         .static_geometry()
         .ok_or(BinaryJoltVerifierError::ProofShape(
@@ -171,7 +171,7 @@ where
         transcript,
         ram_initial_image,
         points,
-        proved.output_claims,
+        proved.output_claims.image_init_eval.columns,
         proved.output_points,
     )?;
     Ok((proved.recorded.proof, ram_initial_image, output))

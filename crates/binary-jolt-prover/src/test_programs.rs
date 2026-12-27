@@ -14,7 +14,7 @@
 use std::sync::Arc;
 
 use self::{interp::Machine, replay::State};
-use crate::commitment::{transparent::TransparentBits, BitsCommitmentProver};
+use crate::commitment::{driver::BitsCommitmentDriver, transparent::TransparentBits};
 use crate::key::StaticBytecode;
 use crate::plane::BinaryJoltWitness;
 use crate::prover::ProverPreprocessing;
@@ -25,6 +25,7 @@ use binary_jolt_arith::{
 };
 use binary_jolt_isa::{decode_instruction, INSTRUCTION_BYTES};
 use binary_jolt_verifier::admission::{descriptor::rows, Admission, DescriptorPolicy};
+use binary_jolt_verifier::commitment::BitsCommitmentScheme;
 use binary_jolt_verifier::program::{MachineConfig, ProgramMode};
 use binary_jolt_verifier::statement::{CheckedInputs, Statement};
 use common::constants::RAM_START_ADDRESS;
@@ -274,7 +275,7 @@ pub fn program_facts_under(
 /// The fixture of `words` run as `program_kind`, with the facts its witness was built from.
 /// `iterations` is the counting loop's expected final counter.
 pub fn program_words_fixture_with_facts<
-    S: BitsCommitmentProver<ProverSetup = (), VerifierSetup = ()>,
+    S: BitsCommitmentDriver<ProverSetup = (), Scheme: BitsCommitmentScheme<VerifierSetup = ()>>,
 >(
     program_kind: Program,
     log_T: u8,
@@ -349,10 +350,10 @@ pub fn program_words_fixture_with_facts<
     let preprocessing = if matches!(program_kind, Program::CountingLoop)
         && configuration == Configuration::RV64I
         && mode == ProgramMode::Committed
-        && S::BACKEND_ID == Some(1)
+        && S::Scheme::BACKEND_ID == Some(1)
         && log_T > 20
     {
-        let row = rows::benchmark(configuration, 2).unwrap();
+        let row = rows::fixture(configuration, 2).unwrap();
         let admission = Admission::admit(DescriptorPolicy::experimental(), &row.encode()).unwrap();
         ProverPreprocessing::<S>::admitted(
             Arc::clone(&bytecode),

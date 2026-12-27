@@ -71,7 +71,7 @@ impl Corruption {
                 let at = log
                     .iter()
                     .skip_while(|item| item.label != "keccak.output_flags")
-                    .filter(|item| matches!(item.label, "computed" | "round"))
+                    .filter(|item| item.label == "keccak.gkr")
                     .flat_map(|item| item.range.clone().step_by(16))
                     .nth(index)
                     .unwrap();

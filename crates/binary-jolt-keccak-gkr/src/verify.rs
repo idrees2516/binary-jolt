@@ -7,11 +7,16 @@
 //! in segment `m` is `eq(point, (y, m)) * weights[j] * mu[i]`. A pack is sixteen consecutive steps.
 
 use crate::{
+    claims::{output_claim, slice_claim, word_claim},
     keccak::{along, LANES, LANE_VARS, LOCAL_VARS, RC, ROUNDS, WORD_VARS},
-    primitives::multilinear::{dot, eq_table, eq_table_into, multilinear_eval, poly_eval},
-    transcript::{product_point, require, sumcheck, RoundForm, Transcript},
+    primitives::multilinear::{dot, eq_table, eq_table_into, multilinear_eval},
+    transcript::{
+        check_zero, combine, cursor, evaluate, product_point, require, sumcheck, Cursor, RoundForm,
+        Transcript, Values,
+    },
     Challenger, Claims, OutputClaim, Shape, VerifierError, F128,
 };
+use jolt_transcript::{ClaimDomain, ClearDomain};
 use std::iter::Sum;
 use weights::Weights;
 
@@ -50,8 +55,8 @@ const RMFE_PROJECT: [u64; PACK] = [
     0x4000_0000_0000,
 ];
 
-struct Claim {
-    value: F128,
+struct Claim<V> {
+    value: V,
     mu: [F128; PACK], // the weight of each instance of a pack
     point: Vec<F128>, // a pack index, then a segment index
     weights: Weights,
@@ -89,7 +94,11 @@ const PROJECT_BY_COEFFICIENT: [u16; PRODUCT_BITS] = {
     masks
 };
 
-fn project_product(weights: &[F128; PACK], product: &[F128]) -> F128 {
+fn project_product<D: ClaimDomain<F128>>(
+    domain: &D,
+    weights: &[F128; PACK],
+    product: &[D::Value],
+) -> D::Value {
     let mut subsets = [[ZERO; 16]; 4];
     for (group, table) in weights.as_chunks::<4>().0.iter().zip(&mut subsets) {
         for (bit, weight) in group.iter().enumerate() {
@@ -100,29 +109,25 @@ fn project_product(weights: &[F128; PACK], product: &[F128]) -> F128 {
         }
     }
     let [a, b, c, d] = &subsets;
-    product
-        .iter()
-        .zip(PROJECT_BY_COEFFICIENT)
-        .map(|(&value, mask)| {
-            let [low, high] = mask.to_le_bytes();
-            value
-                * (a[usize::from(low & 15)]
-                    + b[usize::from(low >> 4)]
-                    + c[usize::from(high & 15)]
-                    + d[usize::from(high >> 4)])
-        })
-        .sum()
+    let weights = PROJECT_BY_COEFFICIENT.into_iter().map(|mask| {
+        let [low, high] = mask.to_le_bytes();
+        a[usize::from(low & 15)]
+            + b[usize::from(low >> 4)]
+            + c[usize::from(high & 15)]
+            + d[usize::from(high >> 4)]
+    });
+    combine(domain, weights, product)
 }
 
-fn layer_prologue(
-    transcript: &mut Transcript,
+fn layer_prologue<D: Values>(
+    transcript: &mut Transcript<'_, '_, '_, D>,
     shape: Shape,
     step: usize,
-    claim: &Claim,
-) -> Result<([F128; PACK], F128, F128), VerifierError> {
+    claim: &Claim<D::Value>,
+) -> Result<([F128; PACK], F128, D::Value), VerifierError> {
     // The product polynomial is the weighted sum of the packs' unprojected chi.
-    transcript.with_scalars::<PRODUCT_BITS, _>(|ch, product| {
-        let projected = project_product(&claim.mu, product);
+    transcript.with_scalars::<PRODUCT_BITS, _>(|ch, domain, product| {
+        let projected = project_product(domain, &claim.mu, product);
         // iota flips known positions of lane 0 in every instance.
         let segment_point = &claim.point[shape.pack_vars()..];
         let mut segments = [ZERO; ROUNDS.next_power_of_two()];
@@ -136,34 +141,35 @@ fn layer_prologue(
                 .enumerate()
                 .map(|(segment, weight)| (weight, RC[shape.depth * (segment + 1) - step - 1])),
         );
-        require(
-            projected + iota * F128::sum(claim.mu.iter().copied()) == claim.value,
-            VerifierError::KeccakProduct,
-        )?;
+        let iota = domain.constant(iota * F128::sum(claim.mu.iter().copied()));
+        let residual = domain.add(&domain.add(&projected, &iota), &claim.value);
+        check_zero(domain, residual, VerifierError::KeccakProduct)?;
 
         // At the product point each pack is one field element.
         let s = product_point(ch).ok_or(VerifierError::SubfieldChallenge)?;
         let mu = instance_weights(s);
         let kappa = F128::sum(mu.iter().copied());
-        Ok((mu, kappa, poly_eval(product, s)))
+        Ok((mu, kappa, evaluate(domain, product, s)))
     })
 }
 
-fn layer_rounds(
-    transcript: &mut Transcript,
+fn layer_rounds<D: Values>(
+    transcript: &mut Transcript<'_, '_, '_, D>,
     point: &mut [F128],
-    mut value: F128,
-) -> Result<([F128; LOCAL_VARS], F128), VerifierError> {
+    mut value: D::Value,
+) -> Result<([F128; LOCAL_VARS], D::Value), VerifierError> {
     for r in point {
-        (*r, value) = transcript.sumcheck_round(3, value, RoundForm::Equality(*r))?;
+        (*r, value) = transcript.sumcheck_round(3, &value, RoundForm::Equality(*r))?;
     }
     let mut local = [ZERO; LOCAL_VARS];
     let value = sumcheck(transcript, value, 4, &mut local)?;
     Ok((local, value))
 }
 
-fn layer_terminals(transcript: &mut Transcript) -> Result<[F128; 3], VerifierError> {
-    transcript.with_scalars(|_, fields| Ok(*fields))
+fn layer_terminals<D: Values>(
+    transcript: &mut Transcript<'_, '_, '_, D>,
+) -> Result<[D::Value; 3], VerifierError> {
+    transcript.with_scalars(|_, _, fields| Ok(fields.clone()))
 }
 
 fn layer_position(
@@ -176,21 +182,27 @@ fn layer_position(
     Ok((lanes, bit_point))
 }
 
-fn layer_term(
-    claim: &Claim,
+/// The terminal `w (κ t0 + (κ + t1) t2)` as `κ t0`, the pair `(κ + t1, t2)` and `w`.
+pub type LayerTerm<V> = (V, (V, V), F128);
+
+fn layer_term<D: ClaimDomain<F128>>(
+    domain: &D,
+    claim: &Claim<D::Value>,
     kappa: F128,
-    [t0, t1, t2]: [F128; 3],
+    [t0, t1, t2]: &[D::Value; 3],
     lanes: &[F128; 1 << LANE_VARS],
     bit_point: &[F128; WORD_VARS],
-) -> F128 {
-    claim.weights.at_point(lanes, bit_point) * (kappa * t0 + (kappa + t1) * t2)
+) -> LayerTerm<D::Value> {
+    let pair = (domain.add(t1, &domain.constant(kappa)), t2.clone());
+    let weight = claim.weights.at_point(lanes, bit_point);
+    (domain.scale(t0, kappa), pair, weight)
 }
 
-fn layer_draw(
-    transcript: &mut Transcript,
-    claim: &mut Claim,
+fn layer_draw<D: Values>(
+    transcript: &mut Transcript<'_, '_, '_, D>,
+    claim: &mut Claim<D::Value>,
     mu: [F128; PACK],
-    [t0, t1, t2]: [F128; 3],
+    [t0, t1, t2]: [D::Value; 3],
     lanes: &[F128; 1 << LANE_VARS],
     bit_point: &[F128; WORD_VARS],
 ) {
@@ -201,7 +213,9 @@ fn layer_draw(
         let j = lane * K_BITS;
         lanes[lane] + beta * (lanes[along(j, 4) / K_BITS] + beta * lanes[along(j, 3) / K_BITS])
     });
-    claim.value = t0 + beta * (t1 + beta * t2);
+    let domain = &*transcript.domain;
+    let high = domain.add(&t1, &domain.scale(&t2, beta));
+    claim.value = domain.add(&t0, &domain.scale(&high, beta));
     claim.mu = mu;
     claim.weights = Weights::after_linear(&weights, bit_point);
 }
@@ -218,11 +232,11 @@ fn slot_weights(segment: &[F128], slot: &[F128], first: usize, count: usize) -> 
     )
 }
 
-fn slot_sumcheck(
-    transcript: &mut Transcript,
+fn slot_sumcheck<D: Values>(
+    transcript: &mut Transcript<'_, '_, '_, D>,
     shape: Shape,
-    value: F128,
-) -> Result<(Vec<F128>, F128), VerifierError> {
+    value: D::Value,
+) -> Result<(Vec<F128>, D::Value), VerifierError> {
     let mut point = vec![ZERO; shape.slot_log()];
     let value = sumcheck(transcript, value, 3, &mut point)?;
     Ok((point, value))
@@ -246,22 +260,23 @@ pub fn verify(
 ) -> Result<Claims, VerifierError> {
     let mut claim = verify_head(ch, shape, output, messages)?;
     for _ in 0..shape.depth() {
-        claim.advance_layer(ch)?;
+        claim.advance_layer(ch, &mut ClearDomain)?;
     }
-    claim.verify_tail(ch)
+    claim.verify_tail(ch, &mut ClearDomain)
 }
 
 /// The verifier's current layer claim and the remaining proof messages.
-pub struct VerificationClaim<'a> {
+pub struct VerificationClaim<'a, V = F128> {
     shape: Shape,
     output: &'a OutputClaim,
-    remaining: Option<&'a [F128]>,
+    values: &'a [V; LANES],
+    remaining: Cursor<'a>,
     segment: Vec<F128>,
     lane_point: Vec<F128>,
     lanes: Vec<F128>,
-    committed: F128,
+    committed: V,
     layer: usize,
-    claim: Claim,
+    claim: Claim<V>,
 }
 
 /// Bind the GKR statement, draw the initial vector and read the first scalar.
@@ -274,31 +289,43 @@ pub fn verify_head<'a>(
     output: &'a OutputClaim,
     messages: &'a [F128],
 ) -> Result<VerificationClaim<'a>, VerifierError> {
-    start(ch, shape, output, Some(messages))
+    start(
+        ch,
+        &mut ClearDomain,
+        shape,
+        output,
+        &output.lanes,
+        Some(messages),
+    )
 }
 
 /// Start a reduction whose scalar payloads and grinds share the caller's stream.
+/// `values` are the domain's values of the output lanes that `output` binds.
 ///
 /// # Errors
 /// Rejects an invalid point or a missing first scalar.
-pub fn verify_head_stream<'a>(
+pub fn verify_head_stream<'a, D: Values>(
     ch: &mut dyn Challenger,
+    domain: &mut D,
     shape: Shape,
     output: &'a OutputClaim,
-) -> Result<VerificationClaim<'a>, VerifierError> {
-    start(ch, shape, output, None)
+    values: &'a [D::Value; LANES],
+) -> Result<VerificationClaim<'a, D::Value>, VerifierError> {
+    start(ch, domain, shape, output, values, None)
 }
 
-fn start<'a>(
+fn start<'a, D: Values>(
     ch: &mut dyn Challenger,
+    domain: &mut D,
     shape: Shape,
     output: &'a OutputClaim,
+    values: &'a [D::Value; LANES],
     messages: Option<&'a [F128]>,
-) -> Result<VerificationClaim<'a>, VerifierError> {
+) -> Result<VerificationClaim<'a, D::Value>, VerifierError> {
     let instance = &output.instance;
     require(instance.len() == shape.n_log(), VerifierError::Shape)?;
     crate::transcript::bind(ch, shape, &output.lanes);
-    let mut transcript = Transcript::new(ch, messages);
+    let mut transcript = Transcript::new(ch, domain, cursor(messages));
     let segment = transcript.samples(shape.seg_log());
     let point = [&instance[4..], &segment[..]].concat();
     // The first claim combines the output lanes as words: bit z of a word weighs x^z.
@@ -309,16 +336,18 @@ fn start<'a>(
             .try_into()
             .map_err(|_| VerifierError::Shape)?,
     );
-    let last = eq_table(&segment)[shape.segments() - 1] * dot(&lanes[..LANES], &output.lanes);
+    let domain = &*transcript.domain;
+    let last = combine(domain, lanes[..LANES].iter().copied(), values);
+    let last = domain.scale(&last, eq_table(&segment)[shape.segments() - 1]);
     let committed = if shape.segments() > 1 {
         transcript.next_scalar()?
     } else {
-        ZERO
+        transcript.domain.constant(ZERO)
     };
     let mut mu = [ZERO; PACK];
     eq_table_into(&instance[..4], &mut mu);
     let claim = Claim {
-        value: committed + last,
+        value: transcript.domain.add(&committed, &last),
         mu,
         point,
         weights,
@@ -326,6 +355,7 @@ fn start<'a>(
     Ok(VerificationClaim {
         shape,
         output,
+        values,
         remaining: transcript.remaining(),
         segment,
         lane_point,
@@ -336,29 +366,37 @@ fn start<'a>(
     })
 }
 
-impl VerificationClaim<'_> {
+impl<V: Clone> VerificationClaim<'_, V> {
     /// Verify the next layer in protocol order.
     ///
     /// # Errors
     /// Returns a typed error at the end of the layer sequence or on a failed layer.
-    pub fn verify_layer(mut self, ch: &mut dyn Challenger) -> Result<Self, VerifierError> {
-        self.advance_layer(ch)?;
+    pub fn verify_layer<D: Values<Value = V>>(
+        mut self,
+        ch: &mut dyn Challenger,
+        domain: &mut D,
+    ) -> Result<Self, VerifierError> {
+        self.advance_layer(ch, domain)?;
         Ok(self)
     }
 
-    fn advance_layer(&mut self, ch: &mut dyn Challenger) -> Result<(), VerifierError> {
+    fn advance_layer<D: Values<Value = V>>(
+        &mut self,
+        ch: &mut dyn Challenger,
+        domain: &mut D,
+    ) -> Result<(), VerifierError> {
         require(self.layer < self.shape.depth(), VerifierError::Shape)?;
-        let mut transcript = Transcript::new(ch, self.remaining);
+        let mut transcript = Transcript::new(ch, domain, self.remaining);
         let (mu, kappa, value) =
             layer_prologue(&mut transcript, self.shape, self.layer, &self.claim)?;
         let (local, value) = layer_rounds(&mut transcript, &mut self.claim.point, value)?;
         let terminals = layer_terminals(&mut transcript)?;
         self.remaining = transcript.remaining();
         let (lanes, bit_point) = layer_position(&local)?;
-        require(
-            layer_term(&self.claim, kappa, terminals, &lanes, bit_point) == value,
-            VerifierError::KeccakLayer,
-        )?;
+        let domain = &mut *transcript.domain;
+        let (affine, pair, weight) =
+            layer_term(domain, &self.claim, kappa, &terminals, &lanes, bit_point);
+        domain.terminal(affine, pair, weight, value, VerifierError::KeccakLayer)?;
         layer_draw(
             &mut transcript,
             &mut self.claim,
@@ -369,50 +407,6 @@ impl VerificationClaim<'_> {
         );
         self.layer += 1;
         Ok(())
-    }
-
-    /// Absorb and check the product, then draw its filtered point.
-    ///
-    /// # Errors
-    /// Rejects an exhausted layer sequence, a failed product or an exhausted point draw.
-    pub fn layer_prologue(
-        &mut self,
-        ch: &mut dyn Challenger,
-    ) -> Result<([F128; PACK], F128, F128), VerifierError> {
-        require(self.layer < self.shape.depth(), VerifierError::Shape)?;
-        let mut transcript = Transcript::new(ch, self.remaining);
-        let result = layer_prologue(&mut transcript, self.shape, self.layer, &self.claim)?;
-        self.remaining = transcript.remaining();
-        Ok(result)
-    }
-
-    /// Absorb the three layer terminal openings.
-    ///
-    /// # Errors
-    /// Rejects a truncated proof.
-    pub fn layer_terminals(&mut self, ch: &mut dyn Challenger) -> Result<[F128; 3], VerifierError> {
-        let mut transcript = Transcript::new(ch, self.remaining);
-        let terminals = layer_terminals(&mut transcript)?;
-        self.remaining = transcript.remaining();
-        Ok(terminals)
-    }
-
-    /// The terminal expression and the position weights reused by the beta draw.
-    ///
-    /// # Errors
-    /// Rejects an invalid local point layout.
-    pub fn layer_term<'p>(
-        &self,
-        kappa: F128,
-        terminals: [F128; 3],
-        local: &'p [F128; LOCAL_VARS],
-    ) -> Result<(F128, [F128; 1 << LANE_VARS], &'p [F128; WORD_VARS]), VerifierError> {
-        let (lanes, bit_point) = layer_position(local)?;
-        Ok((
-            layer_term(&self.claim, kappa, terminals, &lanes, bit_point),
-            lanes,
-            bit_point,
-        ))
     }
 
     /// The equality point for the pack and segment axes.
@@ -431,16 +425,145 @@ impl VerificationClaim<'_> {
         Ok(())
     }
 
-    /// Draw beta after the layer's terminal identity has passed.
-    pub fn layer_draw(
+    /// Verify the boundary openings and finish consuming the proof.
+    ///
+    /// # Errors
+    /// Returns a typed error if a layer remains, a check fails, or the proof has extra data.
+    pub fn verify_tail<D: Values<Value = V>>(
+        self,
+        ch: &mut dyn Challenger,
+        domain: &mut D,
+    ) -> Result<Claims<V>, VerifierError> {
+        let committed = self.committed.clone();
+        self.verify_tail_inner(ch, domain, committed)
+    }
+
+    fn verify_tail_inner<D: Values<Value = V>>(
+        &self,
+        ch: &mut dyn Challenger,
+        domain: &mut D,
+        committed: V,
+    ) -> Result<Claims<V>, VerifierError> {
+        let Self {
+            shape,
+            output,
+            values,
+            remaining,
+            segment,
+            lane_point,
+            lanes,
+            committed: _,
+            layer,
+            claim,
+        } = self;
+        require(*layer == shape.depth(), VerifierError::Shape)?;
+        let mut stream = Transcript::new(ch, domain, *remaining);
+        let transcript = &mut stream;
+        let instance = &output.instance;
+        // The middle states, whose instance weights are an eq already: slice 0 holds the slot's weight, the others x^z times it.
+        let mut middle = None;
+        if shape.segments() > 1 {
+            let (slot, value) = slot_sumcheck(transcript, *shape, committed)?;
+            let (slot_lanes, segment) = slot_weights(segment, &slot, 1, shape.segments() - 1);
+            let word = transcript.next_scalar()?;
+            let domain = &mut *transcript.domain;
+            let weight = segment * dot(&slot_lanes[..LANES], &lanes[..LANES]);
+            let residual = domain.add(&domain.scale(&word, weight), &value);
+            check_zero(domain, residual, VerifierError::KeccakMiddleOpening)?;
+            middle = Some(word_claim(domain, [instance, &slot[..]].concat(), &word));
+        }
+        // The inputs: the instances of a pack first, then the slot.
+        let mut low = [ZERO; 4];
+        let value = sumcheck(transcript, claim.value.clone(), 3, &mut low)?;
+        let (slot, value) = slot_sumcheck(transcript, *shape, value)?;
+        let (slot_lanes, segment) = slot_weights(
+            &claim.point[shape.pack_vars()..],
+            &slot,
+            0,
+            shape.segments(),
+        );
+        let inputs = transcript.with_scalars::<K_BITS, _>(|ch, domain, slices| {
+            let weight = multilinear_eval(&claim.mu, &low)? * segment;
+            let opened = claim.weights.at_slices(domain, &slot_lanes, slices);
+            let residual = domain.add(&domain.scale(&opened, weight), &value);
+            check_zero(domain, residual, VerifierError::KeccakInputOpening)?;
+            let point = [low.as_slice(), &claim.point[..shape.pack_vars()], &slot].concat();
+            Ok(slice_claim(ch, domain, point, slices))
+        })?;
+        stream.finish()?;
+        Ok(Claims {
+            middle,
+            inputs,
+            output: output_claim(domain, instance, lane_point, values),
+        })
+    }
+}
+
+/// A tick runs the layers it shares with another relation.
+impl<V: Clone> VerificationClaim<'_, V> {
+    /// Absorb and check the product, then draw its filtered point.
+    ///
+    /// # Errors
+    /// Rejects an exhausted layer sequence, a failed product or an exhausted point draw.
+    pub fn layer_prologue<D: Values<Value = V>>(
         &mut self,
         ch: &mut dyn Challenger,
+        domain: &mut D,
+    ) -> Result<([F128; PACK], F128, V), VerifierError> {
+        require(self.layer < self.shape.depth(), VerifierError::Shape)?;
+        let mut transcript = Transcript::new(ch, domain, self.remaining);
+        let result = layer_prologue(&mut transcript, self.shape, self.layer, &self.claim)?;
+        self.remaining = transcript.remaining();
+        Ok(result)
+    }
+
+    /// Absorb the three layer terminal openings.
+    ///
+    /// # Errors
+    /// Rejects a truncated proof.
+    pub fn layer_terminals<D: Values<Value = V>>(
+        &mut self,
+        ch: &mut dyn Challenger,
+        domain: &mut D,
+    ) -> Result<[V; 3], VerifierError> {
+        let mut transcript = Transcript::new(ch, domain, self.remaining);
+        let terminals = layer_terminals(&mut transcript)?;
+        self.remaining = transcript.remaining();
+        Ok(terminals)
+    }
+
+    /// The terminal as its affine part, pending pair and weight, and the
+    /// position weights reused by the beta draw.
+    ///
+    /// # Errors
+    /// Rejects an invalid local point layout.
+    #[expect(
+        clippy::type_complexity,
+        reason = "the terminal's parts and the two position tables the beta draw reuses"
+    )]
+    pub fn layer_term<'p, D: Values<Value = V>>(
+        &self,
+        domain: &D,
+        kappa: F128,
+        terminals: &[V; 3],
+        local: &'p [F128; LOCAL_VARS],
+    ) -> Result<(LayerTerm<V>, [F128; 1 << LANE_VARS], &'p [F128; WORD_VARS]), VerifierError> {
+        let (lanes, bit_point) = layer_position(local)?;
+        let term = layer_term(domain, &self.claim, kappa, terminals, &lanes, bit_point);
+        Ok((term, lanes, bit_point))
+    }
+
+    /// Draw beta after the layer's terminal identity has passed.
+    pub fn layer_draw<D: Values<Value = V>>(
+        &mut self,
+        ch: &mut dyn Challenger,
+        domain: &mut D,
         mu: [F128; PACK],
-        terminals: [F128; 3],
+        terminals: [V; 3],
         lanes: &[F128; 1 << LANE_VARS],
         bit_point: &[F128; WORD_VARS],
     ) {
-        let mut transcript = Transcript::new(ch, self.remaining);
+        let mut transcript = Transcript::new(ch, domain, self.remaining);
         layer_draw(
             &mut transcript,
             &mut self.claim,
@@ -452,20 +575,11 @@ impl VerificationClaim<'_> {
         self.layer += 1;
     }
 
-    /// Verify the boundary openings and finish consuming the proof.
-    ///
-    /// # Errors
-    /// Returns a typed error if a layer remains, a check fails, or the proof has extra data.
-    pub fn verify_tail(self, ch: &mut dyn Challenger) -> Result<Claims, VerifierError> {
-        let committed = self.committed;
-        self.verify_tail_inner(ch, committed)
-    }
-
     /// The first scalar captured before any layer, for middle-opening tests.
     #[cfg(any(test, feature = "test-utils"))]
     #[must_use]
-    pub const fn committed(&self) -> F128 {
-        self.committed
+    pub const fn committed(&self) -> &V {
+        &self.committed
     }
 
     /// Try a different scalar at the middle opening.
@@ -473,76 +587,13 @@ impl VerificationClaim<'_> {
     /// # Errors
     /// Returns a typed error if a layer remains, a check fails, or the proof has extra data.
     #[cfg(any(test, feature = "test-utils"))]
-    pub fn verify_tail_with_committed(
+    pub fn verify_tail_with_committed<D: Values<Value = V>>(
         &self,
         ch: &mut dyn Challenger,
-        committed: F128,
-    ) -> Result<Claims, VerifierError> {
-        self.verify_tail_inner(ch, committed)
-    }
-
-    fn verify_tail_inner(
-        &self,
-        ch: &mut dyn Challenger,
-        committed: F128,
-    ) -> Result<Claims, VerifierError> {
-        let Self {
-            shape,
-            output,
-            remaining,
-            segment,
-            lane_point,
-            lanes,
-            committed: _,
-            layer,
-            claim,
-        } = self;
-        require(*layer == shape.depth(), VerifierError::Shape)?;
-        let mut stream = Transcript::new(ch, *remaining);
-        let transcript = &mut stream;
-        let instance = &output.instance;
-        // The middle states, whose instance weights are an eq already: slice 0 holds the slot's weight, the others x^z times it.
-        let mut middle = None;
-        if shape.segments() > 1 {
-            let (slot, value) = slot_sumcheck(transcript, *shape, committed)?;
-            let (slot_lanes, segment) = slot_weights(segment, &slot, 1, shape.segments() - 1);
-            let word = transcript.next_scalar()?;
-            require(
-                segment * dot(&slot_lanes[..LANES], &lanes[..LANES]) * word == value,
-                VerifierError::KeccakMiddleOpening,
-            )?;
-            middle = Some(crate::claims::word_claim(
-                [instance.as_slice(), &slot].concat(),
-                word,
-            ));
-        }
-        // The inputs: the instances of a pack first, then the slot.
-        let mut low = [ZERO; 4];
-        let value = sumcheck(transcript, claim.value, 3, &mut low)?;
-        let (slot, value) = slot_sumcheck(transcript, *shape, value)?;
-        let (slot_lanes, segment) = slot_weights(
-            &claim.point[shape.pack_vars()..],
-            &slot,
-            0,
-            shape.segments(),
-        );
-        let inputs = transcript.with_scalars::<K_BITS, _>(|ch, slices| {
-            require(
-                multilinear_eval(&claim.mu, &low)?
-                    * segment
-                    * claim.weights.at_slices(&slot_lanes, slices)
-                    == value,
-                VerifierError::KeccakInputOpening,
-            )?;
-            let point = [low.as_slice(), &claim.point[..shape.pack_vars()], &slot].concat();
-            Ok(crate::claims::slice_claim(ch, point, slices))
-        })?;
-        stream.finish()?;
-        Ok(Claims {
-            middle,
-            inputs,
-            output: crate::claims::output_claim(output, lane_point),
-        })
+        domain: &mut D,
+        committed: V,
+    ) -> Result<Claims<V>, VerifierError> {
+        self.verify_tail_inner(ch, domain, committed)
     }
 }
 
@@ -575,15 +626,16 @@ mod tests {
     fn component_payloads_borrow_proof_storage() {
         let mut ch = TestChallenger::new(b"borrowed");
         let messages = [ZERO; PRODUCT_BITS + K_BITS];
-        let mut transcript = Transcript::new(&mut ch, Some(&messages));
+        let mut clear = ClearDomain;
+        let mut transcript = Transcript::new(&mut ch, &mut clear, cursor(Some(&messages)));
         transcript
-            .with_scalars::<PRODUCT_BITS, _>(|_, fields| {
+            .with_scalars::<PRODUCT_BITS, _>(|_, _, fields| {
                 assert_eq!(fields.as_ptr(), messages.as_ptr());
                 Ok(())
             })
             .unwrap();
         transcript
-            .with_scalars::<K_BITS, _>(|_, fields| {
+            .with_scalars::<K_BITS, _>(|_, _, fields| {
                 assert_eq!(fields.as_ptr(), messages[PRODUCT_BITS..].as_ptr());
                 Ok(())
             })

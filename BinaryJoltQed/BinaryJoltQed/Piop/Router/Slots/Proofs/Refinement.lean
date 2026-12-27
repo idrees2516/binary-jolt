@@ -214,7 +214,7 @@ theorem routerSlots_decision_agreement : RouterSlotsDecisionAgreement := by
   dsimp only
   simp only [List.all_eq_true, hDecision, hResult, replay_output]
   unfold run
-  simp only [FS.runReplay_bind, absorbMsg, FS.runReplay, hLaneA, hLaneB, hCoefficient, hRounds]
+  simp only [FS.runReplay_bind, hLaneA, hLaneB, hCoefficient, hRounds]
   split
   · rw [FS.runReplay_bind, replay_absorbValues]
     rfl

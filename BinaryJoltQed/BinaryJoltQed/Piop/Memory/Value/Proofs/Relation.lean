@@ -114,7 +114,7 @@ private theorem ramValue_iff_opening :
     RamValueIdentity config input witness ↔
       input.ramVal = mleAt input.aRam fun word => mleAt input.p fun bit =>
         mleAt input.r₄ fun cycle => portRamValTable config input.γp witness word bit cycle := by
-  rw [RamValueIdentity, CharTwo.add_eq_iff_eq_add]
+  rw [RamValueIdentity, RamValueIdentityWith, CharTwo.add_eq_iff_eq_add]
   refine iff_of_eq (congrArg (input.ramVal = ·) ?_)
   simp only [portRamValTable, Tables.protectedRamVal, Tables.ramVal, mleAt_add, mleAt_const]
   rw [initial_opening, protection_opening]
@@ -128,7 +128,7 @@ private theorem ramFinal_iff_opening :
     RamFinalIdentity config input witness ↔
       input.ramFinal = mleAt input.aRam fun word => mleAt input.p fun bit =>
         portRamFinalTable config witness word bit := by
-  rw [RamFinalIdentity, CharTwo.add_eq_iff_eq_add]
+  rw [RamFinalIdentity, RamFinalIdentityWith, CharTwo.add_eq_iff_eq_add]
   refine iff_of_eq (congrArg (input.ramFinal = ·) ?_)
   simp only [portRamFinalTable, Tables.ramFinal, mleAt_add, mleAt_sum,
     mleAt_mul_const, mleAt_const_mul, initial_opening, Finset.sum_add_distrib]

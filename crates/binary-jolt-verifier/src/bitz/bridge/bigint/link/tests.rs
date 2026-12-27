@@ -7,7 +7,6 @@ use crate::bitz::bridge::coverage::check_coverage;
 use crate::grinding::{PhaseTable, VectorProver};
 use crate::points::eq_index;
 use crate::proof::RouterCycleValues;
-use crate::stages::hosted::HostedMember;
 use crate::stages::link::record::RecordRelation;
 use crate::stages::reduce::ports::tests::{mulmod_family, random_fields, reference_base};
 use crate::stages::reduce::ports::{
@@ -17,12 +16,15 @@ use crate::stages::router::cycles::ports::tests::{f, router, INC};
 use crate::stages::router::cycles::ports::{
     check_port_advice_coverage, ClassLink, ClassLinkValues, PortLinkValues, PortLinks, PortRegister,
 };
+use crate::stages::router::cycles::sent_outputs;
 use crate::transcript::recorded_fixture;
 use binary_jolt_arith::family::segments::{Placement, Rect};
 use binary_jolt_arith::integer::placement::RecordPlacement;
 use binary_jolt_arith::{Addon, Configuration, Layout};
 use binary_jolt_isa::BigintFlavour;
 use jolt_field::{One, Zero, F128};
+use jolt_transcript::ClearDomain;
+use std::convert::identity;
 
 const LOG_T: usize = 4;
 /// Every fixture record's call pointer.
@@ -78,8 +80,13 @@ fn prepared(placement: &BigintPlacement) -> (Vec<BigintRecordReduction>, BigintC
     ])
     .unwrap();
     let mut vectors = VectorProver::for_statement(phases.planned_phases());
-    let registered =
-        RegisteredBigint::register(placement, &[], (&mut transcript, &mut vectors)).unwrap();
+    let registered = RegisteredBigint::register(
+        &ClearDomain,
+        placement,
+        &[],
+        (&mut transcript, &mut vectors),
+    )
+    .unwrap();
     let r_bit: Vec<_> = random_fields(0x31).take(6).collect();
     let r_3: Vec<_> = random_fields(0x32).take(LOG_T).collect();
     let phi = |offset: usize| eq_index(&r_3, BASE + offset).unwrap();
@@ -96,6 +103,7 @@ fn prepared(placement: &BigintPlacement) -> (Vec<BigintRecordReduction>, BigintC
         coverage,
     };
     let reductions = registered.prepare(
+        &ClearDomain,
         placement,
         &cycle,
         &r_bit,
@@ -117,8 +125,8 @@ fn closes(reduction: &BigintRecordReduction) -> bool {
         .map(|bit| F128::from_raw(u128::from(bit)))
         .collect::<Vec<_>>();
     let values = reduction.outputs_from_indicators(&[], &raw).unwrap();
-    let member = reduction.member(values).unwrap();
-    member.expected_final_claim(&[]).unwrap() == member.input_claim()
+    let terminal = reduction.terminal(&values, &mut ClearDomain, &[]).unwrap();
+    terminal.affine == reduction.input_claim()
 }
 
 // keep: (c) a port-mode record adds β_coverage·live·Φ_{r_3} at offset zero only, matching count_c = Φ_{r_3}(call)
@@ -137,6 +145,7 @@ fn reject_class_without_ports() {
     let phases = PhaseTable::for_phases([registration_phase(&classes)]).unwrap();
     let mut vectors = VectorProver::for_statement(phases.planned_phases());
     assert!(RegisteredBigint::register(
+        &ClearDomain,
         &classes,
         &[],
         (&mut recorded_fixture(b"missing-ports"), &mut vectors)
@@ -160,8 +169,11 @@ fn class_counts_close_the_shared_advice_coverage_equation() {
         count_m + eq_index(&r_3, BASE).unwrap() + cycle.coverage[1],
     );
     let bridge = Some((&classes, &cycle));
-    check_port_advice_coverage(&honest, count_m, bridge).unwrap();
-    assert!(check_port_advice_coverage(&honest, count_m, None).is_err());
+    let check = |classes| {
+        check_port_advice_coverage(&mut ClearDomain, (&honest, count_m), classes, identity)
+    };
+    check(bridge).unwrap();
+    assert!(check(None).is_err());
 }
 
 // keep: (b) the M table's coverage check adds the port-mode classes' count_c to count_M, so a key with both closes Advice(r_3) only with both
@@ -178,15 +190,22 @@ fn m_coverage_adds_the_port_mode_class_counts() {
     let honest: RouterCycleValues = router(None, count_m + eq_index(&r_3, BASE).unwrap());
     let check = |bridge| {
         let mut transcript = recorded_fixture(b"rf-m-coverage");
-        check_coverage(&m_table, &[count_m], (&honest, bridge), &mut transcript)
+        check_coverage(
+            &mut ClearDomain,
+            &m_table,
+            (&[count_m], &[count_m]),
+            (&honest, bridge),
+            &mut transcript,
+        )
     };
     let _ = check(Some((&classes, &cycle))).unwrap();
     assert!(check(None).is_err());
 }
 
-// keep: (d) a class's outputs are w_c, then inc_link as owner or alias, then its registers
+// keep: (d) a class's outputs are w_c, then inc_link as owner or alias, then its
+// registers, and it sends w_c and inc_link as owner but only w_c as alias
 #[test]
-fn class_link_absorbs_inc_link_after_w_c() {
+fn class_link_outputs_put_inc_link_after_w_c() {
     let link = ClassLink::new(BigintFlavour::from_index(0).unwrap(), 2).unwrap();
     let links = PortLinks {
         flags: Vec::new(),
@@ -205,7 +224,11 @@ fn class_link_absorbs_inc_link_after_w_c() {
         inc_link: None,
         ..owned.clone()
     };
-    for (values, native, inc) in [(owned, None, f(0x77)), (aliased, Some(INC), INC)] {
+    let cases = [
+        (owned, None, f(0x77), true),
+        (aliased, Some(INC), INC, false),
+    ];
+    for (values, native, inc, owns_inc) in cases {
         let members = links.members(
             &draws,
             &values,
@@ -219,7 +242,10 @@ fn class_link_absorbs_inc_link_after_w_c() {
             PortRegister::RdPre => f(3),
         });
         let expected: Vec<_> = [f(41), inc].into_iter().chain(registers).collect();
-        assert_eq!(members.unwrap()[0].output_claims(), expected);
+        let outputs = members.unwrap()[0].outputs.clone();
+        assert_eq!(outputs, expected);
+        let sent = sent_outputs(&outputs, &links.actions(owns_inc)[0]).unwrap();
+        assert_eq!(sent, [&[f(41), inc][..], &[f(41)]][usize::from(!owns_inc)]);
     }
 }
 

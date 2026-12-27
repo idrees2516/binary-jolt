@@ -37,8 +37,10 @@ impl FamilyDescriptor {
         let kind = family.kind();
         let capacity = if let Some(flags) = &self.partial_flags {
             flags.capacity(kind, 0)
-        } else if let Some(records) = self.declarations.as_deref() {
-            records.family_capacity(FamilyKind::from_code(kind)?)
+        } else if let Some(declarations) = &self.declarations {
+            declarations
+                .entries()
+                .family_capacity(FamilyKind::from_code(kind)?)
         } else {
             self.flags().ok()?.capacity(kind, 0)
         };

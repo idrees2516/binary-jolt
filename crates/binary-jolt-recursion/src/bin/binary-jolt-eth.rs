@@ -6,8 +6,6 @@ use std::{
 };
 
 use binary_jolt_recursion::pin_host_allocator;
-#[cfg(feature = "node-row-profile")]
-use binary_jolt_recursion::scoped_eth::block::LeafProfile;
 use binary_jolt_recursion::{
     scoped_eth::{block, sha256},
     PipelineResult,
@@ -158,25 +156,6 @@ enum Experimental {
         #[arg(long)]
         node_key: PathBuf,
     },
-    #[cfg(feature = "node-row-profile")]
-    ProfileLeaves {
-        #[command(flatten)]
-        bundle: BundleArgs,
-        inputs: PathBuf,
-        output: PathBuf,
-        #[arg(long, value_names = ["START", "END"], num_args = 2)]
-        window: Vec<usize>,
-        /// Measure one Node over two consecutive base chunks.
-        #[arg(long, value_name = "START", conflicts_with = "window")]
-        pair: Option<usize>,
-    },
-    #[cfg(feature = "node-row-profile")]
-    ProfileNode {
-        inputs: PathBuf,
-        public: PathBuf,
-        advice: PathBuf,
-        output: PathBuf,
-    },
     ProfileBlock {
         #[command(flatten)]
         bundle: BundleArgs,
@@ -213,33 +192,6 @@ impl Experimental {
                 &bundle.bundle,
                 &fs::read(node_key)?,
             ),
-            #[cfg(feature = "node-row-profile")]
-            Self::ProfileLeaves {
-                bundle,
-                inputs,
-                output,
-                window,
-                pair,
-            } => block::profile_leaves(
-                Campaign::read(&bundle.approved)?.suite,
-                &bundle.block_pins,
-                &bundle.bundle,
-                &inputs,
-                &output,
-                match (window.as_slice(), pair) {
-                    ([], None) => LeafProfile::Singletons,
-                    ([], Some(start)) => LeafProfile::Pair(start),
-                    ([start, end], None) => LeafProfile::Subtree(*start..*end),
-                    _ => return Err("expected a half-open chunk interval".into()),
-                },
-            ),
-            #[cfg(feature = "node-row-profile")]
-            Self::ProfileNode {
-                inputs,
-                public,
-                advice,
-                output,
-            } => block::profile_node(&inputs, &public, &advice, &output),
             Self::ProfileBlock {
                 bundle,
                 output,

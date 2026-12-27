@@ -45,13 +45,13 @@ use num::{BigInt, BigRational, Integer, One, Zero};
 use serde_json::{json, Value};
 
 use crate::bitz_inventory::{Inventory, Site};
+use crate::candidates::Candidates;
 use crate::certificate::{check, Certified};
 use crate::compose::Bound;
 use crate::emit::parse_manifest;
 use crate::exact::{bits_for, Dyadic, FIELD_BITS};
 use crate::phases::{Phase as WhirPhase, Site as WhirSite};
 use crate::row::{Row, RowId};
-use crate::search::parameter_sets;
 pub use bootstrap::bootstrap;
 pub use reader::{continuation_file, render_certificate};
 #[cfg(test)]
@@ -63,7 +63,10 @@ use whir::exponents;
 const WHIR_MANIFEST: &str = include_str!("../../../../scripts/binary_jolt_johnson_schedules.json");
 
 fn certified_schedules() -> Result<Certified, Box<dyn Error>> {
-    Ok(check(&parse_manifest(WHIR_MANIFEST, &parameter_sets())?)?)
+    Ok(check(&parse_manifest(
+        WHIR_MANIFEST,
+        &Candidates::legacy(),
+    )?)?)
 }
 
 fn roles(row: &RegistrationDescriptor) -> Vec<Role> {

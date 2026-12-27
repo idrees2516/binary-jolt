@@ -13,7 +13,7 @@ use binary_jolt_verifier::{
     bitz::{
         auxiliary::{
             self,
-            reduce::{self, AuxMember},
+            reduce::{self, AuxDraw, AuxHost},
             AuxError, AuxSource,
         },
         exponent::{claims::BitClaim, verify, BitzError, PublicInput},
@@ -21,8 +21,10 @@ use binary_jolt_verifier::{
         plan::{AuxRoot, BitzVersion},
         sparse::PROLOGUE_TAG,
     },
+    error::BinaryJoltVerifierError,
     stages::{
-        hosted::{verify_standalone, HostSchedule, HostedMember},
+        engine::{HostedOnly, Member},
+        hosted::HostSchedule,
         reduce::cycles::columns::{ColumnsClaim, PARTIALS},
     },
     transcript::{recorded_fixture, with_recorded_absorb_override, RecordedTranscript},
@@ -31,7 +33,7 @@ use binary_jolt_verifier::{
 use jolt_field::F128;
 use jolt_poly::CompressedPoly;
 use jolt_sumcheck::CompressedSumcheckProof;
-use jolt_transcript::{BytesMsg, Encoding, Transcript, TranscriptEvent};
+use jolt_transcript::{BytesMsg, ClearDomain, Encoding, Transcript, TranscriptEvent};
 use jolt_verifier::VerifierError;
 use num_bigint::BigUint;
 
@@ -197,7 +199,7 @@ enum Failure {
     Commit(AuxError),
     Exponent(BitzError),
     Reduce(AuxError),
-    Hosted(VerifierError),
+    Hosted(BinaryJoltVerifierError),
     Open(AuxError),
     Trailing,
 }
@@ -233,19 +235,19 @@ fn verify_case(
         };
         transcript.append_bytes(PROLOGUE_TAG);
         let claims = endpoints(&auxiliary_claims(&claims));
-        let member = AuxMember::draw(committed.source(), &claims, &wire.endpoint, transcript)
-            .map_err(Failure::Reduce)?;
-        let schedule = HostSchedule::standalone(&[member.degrees()])
+        let draw =
+            AuxDraw::new(committed.source(), &claims, transcript).map_err(Failure::Reduce)?;
+        let host = AuxHost {
+            draw: &draw,
+            index: 0,
+        };
+        let schedule = HostSchedule::standalone(&[draw.degrees()])
             .unwrap()
             .into_schedule();
-        let endpoints = verify_standalone(
-            "auxiliary-fixture",
-            &[&member],
-            &schedule,
-            &wire.rounds,
-            transcript,
-        )
-        .map_err(Failure::Hosted)?;
+        let members = vec![(&host as Member<_>, draw.input_in(&ClearDomain), PARTIALS)];
+        let endpoints = HostedOnly::new("auxiliary-fixture", &schedule, members)
+            .verify(transcript, &wire.rounds, wire.endpoint.to_vec())
+            .map_err(Failure::Hosted)?;
         let pending = committed
             .into_pending(&endpoints[0].point, wire.endpoint)
             .map_err(Failure::Reduce)?;
@@ -605,10 +607,12 @@ fn a_changed_reduction_fails_its_terminal_check() {
             assert!(
                 matches!(
                     failure,
-                    Failure::Hosted(VerifierError::StageClaimSumcheckFailed {
-                        ref stage,
-                        ref reason,
-                    }) if stage == "auxiliary-fixture"
+                    Failure::Hosted(BinaryJoltVerifierError::Verifier(
+                        VerifierError::StageClaimSumcheckFailed {
+                            ref stage,
+                            ref reason,
+                        }
+                    )) if stage == "auxiliary-fixture"
                         && reason == "the reduced claim disagrees with the native and hosted outputs"
                 ),
                 "{position}: {failure:?}"
@@ -684,13 +688,12 @@ fn the_session_follows_the_plan() {
         ..proved.claims[0].clone()
     };
     assert!(matches!(
-        AuxMember::draw(
+        AuxDraw::new(
             committed.source(),
             &[AuxiliaryEndpoint {
                 terms: input_claim.terms,
                 value: input_claim.value
             }],
-            &proved.wire.endpoint,
             &mut transcript
         ),
         Err(AuxError::Term)

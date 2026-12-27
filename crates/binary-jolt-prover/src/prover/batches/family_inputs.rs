@@ -7,6 +7,7 @@ use crate::error::BinaryJoltProverError;
 use crate::family::{BigintRecordSource, FamilyWitness, ResidentBigintSource};
 use crate::plane::BinaryJoltWitness;
 use binary_jolt_arith::layout::BitsRow;
+use binary_jolt_transcript::event::Sends;
 use binary_jolt_transcript::schedule::Output;
 use binary_jolt_verifier::grinding::VectorProver;
 use binary_jolt_verifier::proof::RouterCycleValues;
@@ -178,6 +179,7 @@ impl G2Run {
         values: (&RouterCycleValues, PortClasses<'_>),
         r_3: &[F128],
         transcript: (&mut T, &mut VectorProver, &mut Output),
+        sends: &mut impl Sends<F128>,
     ) -> Result<(), BinaryJoltProverError> {
         let no_records = families
             .integer_placement()
@@ -191,7 +193,7 @@ impl G2Run {
             }
             None => return Err(shape()),
         };
-        self.prepare_records(rows, values, r_3, transcript)
+        self.prepare_records(rows, values, r_3, transcript, sends)
     }
 }
 

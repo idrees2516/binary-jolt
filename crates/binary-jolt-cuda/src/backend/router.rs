@@ -8,24 +8,23 @@ use std::sync::atomic::Ordering;
 use std::sync::PoisonError;
 
 use binary_jolt_arith::straddle::Family;
-use binary_jolt_arith::{Bytecode, Configuration, Layout};
+#[cfg(feature = "test-utils")]
+use binary_jolt_arith::Bytecode;
+use binary_jolt_arith::Layout;
 use binary_jolt_kernels::memory::ports::RamPortEvents;
-use binary_jolt_kernels::router::inner_recipe::InnerFoldRecipe;
 use binary_jolt_prover::error::BinaryJoltProverError;
 use binary_jolt_prover::state::ProofScope;
+use binary_jolt_transcript::event::Action;
 use binary_jolt_transcript::schedule::{
     replay_filtered, Failure, FieldSource, Output as WireOutput, ReducedClaim, Run, Schedule,
-    Values,
+    ValueRange, Values,
 };
 use binary_jolt_transcript::LaneKeccak;
-use binary_jolt_verifier::commitment::BitsCommitmentScheme;
-use binary_jolt_verifier::statement::CheckedInputs;
 use binary_jolt_verifier::transcript::BinaryJoltTranscript;
 use jolt_field::F128;
 use jolt_sumcheck::SumcheckError;
 use jolt_transcript::{protocol_tag, ProverState};
 
-use crate::device::family_prefix_shares;
 use crate::device::schedule::router_cycles::bridge::{BridgeProjectionLayout, CompactBridgeLayout};
 use crate::device::schedule::router_slots::{
     CrossingUploadLayout, ResidentPrefixTables, TraceOrigin,
@@ -68,68 +67,6 @@ impl RouterLayouts {
         self.cycles
             .as_ref()
             .is_some_and(|cycles| cycles.origin.layout == *layout && cycles.binary == occupied)
-    }
-
-    /// Authorizes non-strict Z3 configuration checks before ingress when both
-    /// `router.slots` and `router.cycles` are declared for `configuration`.
-    /// Full mask-63 / Xbigint capability remains closed until I4.
-    pub(crate) fn covers_z3_configuration(&self, configuration: Configuration) -> bool {
-        if configuration.xbigint()
-            || configuration.xgf128()
-            || !InnerFoldRecipe::supports_configuration(configuration)
-        {
-            return false;
-        }
-        matches!(
-            (&self.slots, &self.cycles),
-            (Some(slots), Some(cycles))
-                if slots.origin.layout.configuration() == configuration
-                    && cycles.origin.layout.configuration() == configuration
-        )
-    }
-
-    /// Authorizes non-strict Z3 program checks before ingress when both router
-    /// layouts match `program`'s exact layout and bytecode digest.
-    pub(crate) fn covers_z3_program(&self, program: &Bytecode) -> bool {
-        if !self.covers_z3_configuration(program.configuration()) {
-            return false;
-        }
-        matches!(
-            (&self.slots, &self.cycles),
-            (Some(slots), Some(cycles))
-                if TraceOrigin::new(&slots.origin.layout, program.rows()) == slots.origin
-                    && cycles.origin == slots.origin
-        )
-    }
-
-    /// Authorizes non-strict Z3 router paths when both `router.slots` and
-    /// `router.cycles` are explicitly declared with matching layout, bytecode,
-    /// `straddle_load` geometry, and port-prefix share count. Full mask-63 /
-    /// Xbigint capability stays closed until I4.
-    pub(crate) fn covers_z3_routers<S: BitsCommitmentScheme>(
-        &self,
-        checked: &CheckedInputs<'_, S>,
-    ) -> bool {
-        let layout = checked.layout();
-        let configuration = layout.configuration();
-        let families = checked.families();
-        if configuration.xbigint()
-            || configuration.xgf128()
-            || families.bigint_placement().is_some()
-            || !InnerFoldRecipe::supports_configuration(configuration)
-            || (!families.binary().is_empty() && !configuration.zbc())
-        {
-            return false;
-        }
-        let expected_shares = family_prefix_shares(families);
-        matches!(
-            (&self.slots, &self.cycles),
-            (Some(slots), Some(cycles))
-                if slots.origin.layout == *layout
-                    && cycles.origin.layout == *layout
-                    && slots.straddle_load() == families.has_straddle_load()
-                    && slots.prefix_shares() == expected_shares
-        )
     }
 }
 
@@ -270,6 +207,21 @@ fn values(schedule: &Schedule, claims: &[F128]) -> Result<Values, ScheduleError>
         *slot = Some(*claim);
     }
     Ok(Values::new(fields, Vec::new()))
+}
+
+/// Marks each run of skipped value slots derived, in slot order.
+fn mark_skipped(slots: &[Action], values: &mut Values) -> Result<(), ScheduleError> {
+    let mut start = 0;
+    for group in slots.chunk_by(|a, b| a == b) {
+        let len = group.len() as u32;
+        if group.first() == Some(&Action::Skip) {
+            values
+                .mark_derived(ValueRange { start, len })
+                .map_err(|_| shape_error())?;
+        }
+        start += len;
+    }
+    Ok(())
 }
 
 fn finish_and_replay(

@@ -26,6 +26,7 @@ moved to the bit positions of the layout, and each unused slot carries zero form
 * `liveBlocks`, `p1Layout`: the shared layout's class blocks and the P1 layout.
 * `canonicalTiles`: the shared layout's ordering of live records.
 * `MLayout.Admitted`: the layouts that Rust's constructors return.
+* `MLayout.Placed`: the geometry the leaf compiler reads, without the bit-exponent check.
 * `MLayout.slotRecord`, `MLayout.bitPosition`: the record of each slot and the position of each
   of its logical bits.
 * `MLayout.slotForm`, `MLayout.ResidualBounded`, `MLayout.toIntegerSystem`: the integer system of
@@ -224,14 +225,27 @@ def isPowerOfTwo (width : ℕ) : Bool := decide (width = 2 ^ Nat.clog 2 width)
 `crates/binary-jolt-arith/src/family/capacity/entries.rs::RecordType::id` -/
 def widenBit (opcode : MOpcode) : ℕ := 2 ^ (6 + opcode.index.val)
 
+/-- **Rust's order of M rank spans**: decreasing height, then opcode, then first rank. Each
+entry is `(opcode, first rank, h)`.
+`crates/binary-jolt-arith/src/family/capacity/slots.rs:142` (`SlotSpans::with_widen_mask`) -/
+def rankBefore (left right : MOpcode × ℕ × ℕ) : Bool :=
+  decide (right.2.2 < left.2.2 ∨ right.2.2 = left.2.2 ∧
+    (left.1.index < right.1.index ∨ left.1 = right.1 ∧ left.2.1 ≤ right.2.1))
+
+/-- **Rust's order of M bit pieces**: decreasing area, then opcode, first rank and first bit.
+`crates/binary-jolt-arith/src/family/capacity/slots.rs:142` (`SlotSpans::with_widen_mask`) -/
+def pieceBefore (left right : BitPiece) : Bool :=
+  decide (right.logArea < left.logArea ∨ right.logArea = left.logArea ∧
+    (left.span.opcode.index < right.span.opcode.index ∨
+      left.span.opcode = right.span.opcode ∧ (left.span.firstRank < right.span.firstRank ∨
+        left.span.firstRank = right.span.firstRank ∧ left.firstBit ≤ right.firstBit)))
+
 /-- **The P1 spans for a widen mask.** See `SlotSpans`.
 `crates/binary-jolt-arith/src/family/capacity/slots.rs::SlotSpans::with_widen_mask` -/
 def slotSpansWith (capacities : MOpcode → ℕ) (widenMask : ℕ) : SlotSpans :=
   let ranks := MOpcode.all.flatMap fun opcode =>
     (dyadicRanges (capacities opcode)).map fun (first, log) => (opcode, first, log)
-  let sorted := ranks.mergeSort fun (left right : MOpcode × ℕ × ℕ) =>
-    decide (right.2.2 < left.2.2 ∨ right.2.2 = left.2.2 ∧
-      (left.1.index < right.1.index ∨ left.1 = right.1 ∧ left.2.1 ≤ right.2.1))
+  let sorted := ranks.mergeSort rankBefore
   let spans := sorted.zipIdx.map fun ((opcode, first, log), index) =>
     (⟨opcode, first, log, ((sorted.take index).map fun rank => 2 ^ rank.2.2).sum⟩ : SlotSpan)
   let unplaced := spans.flatMap fun span =>
@@ -239,11 +253,7 @@ def slotSpansWith (capacities : MOpcode → ℕ) (widenMask : ℕ) : SlotSpans :
     if isPowerOfTwo width || (widenMask &&& widenBit span.opcode != 0) then
       [(⟨span, 0, Nat.clog 2 width, 0⟩ : BitPiece)]
     else (dyadicRanges width).map fun (first, log) => (⟨span, first, log, 0⟩ : BitPiece)
-  let ordered := unplaced.mergeSort fun (left right : BitPiece) =>
-    decide (right.logArea < left.logArea ∨ right.logArea = left.logArea ∧
-      (left.span.opcode.index < right.span.opcode.index ∨
-        left.span.opcode = right.span.opcode ∧ (left.span.firstRank < right.span.firstRank ∨
-          left.span.firstRank = right.span.firstRank ∧ left.firstBit ≤ right.firstBit)))
+  let ordered := unplaced.mergeSort pieceBefore
   let pieces := ordered.zipIdx.map fun (piece, index) =>
     { piece with offset := ((ordered.take index).map fun prior => 2 ^ prior.logArea).sum }
   ⟨spans, pieces, (spans.map fun span => 2 ^ span.logHeight).sum,
@@ -351,6 +361,45 @@ def MLayout.Admitted (layout : MLayout) : Prop :=
         ((layout.blocks.map fun block => block.opcode.integerClass.logicalBits).foldr max 0) ∧
       layout.logBits = layout.logSlots + logWidth ∧
       TilesAdmitted layout.counts layout.logSlots tiles
+
+/-- **A placed M layout**: the geometry that the leaf compiler reads. It is `MLayout.Admitted`
+without the bit-exponent check of a per-class layout: the widen mask may give more bits than
+the default mask of the M classes alone. Rust compares the exponent of the whole layout it
+compiles under the mask with that of the same layout under the default mask
+(`crates/binary-jolt-verifier/src/bitz/piop/layout.rs:497-511`). For a layout of M classes alone
+that is the check of `MLayout.Admitted`. For a joint layout it is a check of the joint exponent,
+so the layout of its M classes is placed but need not be admitted.
+`crates/binary-jolt-verifier/src/bitz/piop/layout.rs::IntegerLayout::bind_bigint_counts`,
+`crates/binary-jolt-verifier/src/bitz/piop/layout.rs::IntegerLayout::from_shared` -/
+def MLayout.Placed (layout : MLayout) : Prop :=
+  layout.logBits ≤ maxLogBits ∧
+  ((∃ op, layout.capacities op ≠ 0) ∧ (∀ op, layout.capacities op < 2 ^ 32) ∧
+    (∀ op, layout.counts op ≤ layout.capacities op)) ∧
+  match layout.placement with
+  | .perClass _ => ∃ widenMask, layout = p1Layout layout.capacities layout.counts widenMask
+  | .shared logWidth tiles =>
+      layout.blocks = layout.classBlocks ∧
+      layout.logSlots = Nat.clog 2 ((MOpcode.all.map layout.capacities).sum) ∧
+      logWidth = Nat.clog 2
+        ((layout.blocks.map fun block => block.opcode.integerClass.logicalBits).foldr max 0) ∧
+      layout.logBits = layout.logSlots + logWidth ∧
+      TilesAdmitted layout.counts layout.logSlots tiles
+
+/-- An admitted layout is placed: admission adds only the bit-exponent check. -/
+theorem MLayout.Admitted.placed {layout : MLayout} (h : layout.Admitted) : layout.Placed := by
+  obtain ⟨bits, capacities, selected⟩ := h
+  refine ⟨bits, capacities, ?_⟩
+  generalize layout.placement = placement at selected ⊢
+  cases placement with
+  | perClass rectangles =>
+      obtain ⟨widenMask, _, eq⟩ := selected
+      exact ⟨widenMask, eq⟩
+  | shared logWidth tiles => exact selected
+
+/-- The live prefix of a placed layout fits in its reservation.
+`crates/binary-jolt-arith/src/family/capacity/maps.rs::Reserved::bind` -/
+theorem MLayout.Placed.live_le {layout : MLayout} (h : layout.Placed) (op : MOpcode) :
+    layout.counts op ≤ layout.capacities op := h.2.1.2.2 op
 
 /-- The live prefix fits even when no record of this opcode executes.
 `crates/binary-jolt-arith/src/family/capacity/maps.rs::Reserved::bind` -/

@@ -10,7 +10,6 @@ pieces within each block.
 namespace BinaryJoltQed.Piop.Integer.Records.LeafProof
 
 open LayoutProof
-open private dyadic_ranges from BinaryJoltQed.Piop.Integer.Records.Proofs.Layout.Geometry
 
 /-- A class is keyed by its opcode and physical source. -/
 abbrev Entry := MOpcode × LeafSource
@@ -115,7 +114,8 @@ private theorem catalog_parts (op : MOpcode) (split : Bool) :
   cases split with
   | true =>
     have ranges := congrArg (List.flatMap fun col =>
-      (op.sourceReads col).map fun read => (op, read.1)) (dyadic_ranges op.integerClass.logicalBits)
+      (op.sourceReads col).map fun read => (op, read.1))
+      (flatMap_dyadicExponents_eq_range op.integerClass.logicalBits)
     simpa only [classParts, dyadicRanges, ↓reduceIte, List.flatMap_map, List.flatMap_assoc,
       Function.comp_def, MOpcode.columnClasses, Nat.zero_add] using ranges
   | false =>
@@ -172,7 +172,7 @@ theorem by_opcode {l : MLayout} (ha : l.Admitted) {b : Block} (hb : b ∈ l.bloc
   | perClass rs =>
     obtain ⟨i, first, get, same, zero⟩ := first_block (l := l)
       (List.mem_map_of_mem (f := Block.opcode) hb)
-    obtain ⟨split, localEq⟩ := local_parts hp ha get
+    obtain ⟨split, localEq⟩ := local_parts hp ha.placed get
     rw [same] at localEq
     have scan (rects : List Rectangle) :
         (((rects.filter fun r => l.rankStarts.getD r.block 0 == 0).flatMap fun r =>
@@ -205,7 +205,7 @@ theorem by_opcode {l : MLayout} (ha : l.Admitted) {b : Block} (hb : b ∈ l.bloc
     erw [scan rs, localEq]
     exact catalog_parts _ _
   | shared w ts =>
-    rw [← (shared_geometry hp ha).1] at nd
+    rw [← (shared_geometry hp ha.placed).1] at nd
     have only (bs : List Block) (hnd : (bs.map Block.opcode).Nodup) (mem : b ∈ bs) :
         ((bs.flatMap fun a => a.opcode.columnClasses 0 a.opcode.integerClass.logicalBits).filter
           fun entry => decide (entry.1 = b.opcode)) =
@@ -250,8 +250,8 @@ theorem owner (l : MLayout) {op : MOpcode} {src : LeafSource}
 /-- A live opcode has a block in either placement. -/
 theorem present {l : MLayout} (ha : l.Admitted) {op : MOpcode} (h : l.counts op ≠ 0) :
     ∃ b ∈ l.blocks, b.opcode = op := by
-  obtain ⟨_, _, slot⟩ := live_slot ha (Nat.pos_of_ne_zero h)
-  exact List.mem_map.mp (slot_class ha slot)
+  obtain ⟨_, _, slot⟩ := live_slot ha.placed (Nat.pos_of_ne_zero h)
+  exact List.mem_map.mp (slot_class ha.placed slot)
 
 /-- A logical read occurs in the catalog of its block. -/
 theorem original_mem {l : MLayout} (ha : l.Admitted) {b : Block} (hb : b ∈ l.blocks)
@@ -273,7 +273,7 @@ theorem block_exists {l : MLayout} (ha : l.Admitted) : ∃ b, b ∈ l.blocks := 
   obtain ⟨op, pos⟩ := ha.2.1.1
   have mem : op ∈ l.classBlocks.map Block.opcode := by
     simp [MLayout.classBlocks, Function.comp_def, pos, catalog_mem]
-  obtain ⟨b, hb, _⟩ := List.mem_map.mp ((class_opcodes ha op).mpr mem)
+  obtain ⟨b, hb, _⟩ := List.mem_map.mp ((class_opcodes ha.placed op).mpr mem)
   exact ⟨b, hb⟩
 
 /-- Every admitted layout contains a first-operand class. -/
@@ -308,7 +308,7 @@ private theorem catalog_decoder (op : MOpcode) :
 theorem parts {p : SparsePlan} (ha : p.Admitted) {b : Block} (hb : b ∈ p.layout.classBlocks) :
     (p.shape.piecesOf b.opcode).map DecoderSource.part =
       if SparseShape.hasDecoder b.opcode then [.quotient, .gap] else [] := by
-  obtain ⟨span, hs, eq⟩ := List.mem_map.mp ((class_opcodes ha.1 b.opcode).mpr
+  obtain ⟨span, hs, eq⟩ := List.mem_map.mp ((class_opcodes ha.1.placed b.opcode).mpr
     (List.mem_map_of_mem (f := Block.opcode) hb))
   have scan := by_opcode ha.1 hs
   rw [eq] at scan
@@ -343,7 +343,7 @@ theorem decoder_owner {p : SparsePlan} (ha : p.Admitted) {d : DecoderSource}
     (hd : d ∈ p.shape.decoderPieces) :
     SparseShape.hasDecoder d.opcode ∧ ∃ b ∈ p.shape.blocks, b.opcode = d.opcode := by
   obtain ⟨b, hb, eq⟩ := owner _ (List.mem_iff_getElem?.mpr ⟨_, decoder_get p.layout hd⟩)
-  obtain ⟨c, hc, ce⟩ := List.mem_map.mp ((class_opcodes ha.1 d.opcode).mp
+  obtain ⟨c, hc, ce⟩ := List.mem_map.mp ((class_opcodes ha.1.placed d.opcode).mp
     (List.mem_map.mpr ⟨b, hb, eq⟩))
   refine ⟨?_, c, hc, ce⟩
   have h := parts ha hc

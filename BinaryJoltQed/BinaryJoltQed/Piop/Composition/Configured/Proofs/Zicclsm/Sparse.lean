@@ -46,7 +46,6 @@ variable {bundle : OracleBundle} {layout : ConfiguredLayout}
   (view : BridgeView bundle) (placement : MPlacement layout)
   (data : bundle.Data)
 
-set_option maxHeartbeats 220000 in
 /-- Physical endpoint evaluation uses the pointer pullback at native sources. -/
 def columns : Columns where
   read op source w :=

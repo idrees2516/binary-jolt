@@ -12,6 +12,9 @@ claims, deferred residuals and checks of earlier batches that this batch passes 
 ## Main definitions
 
 * `RegisterIdentity`: the register value claim is the sum of the earlier register writes.
+* `RamValueIdentityWith`, `RamFinalIdentityWith`: the two RAM identities with a genesis term $g$,
+  the evaluation of the starting RAM. `Piop/Memory/Value/Defs/GenesisRecord.lean` reads $g$
+  from the interface record.
 * `RamValueIdentity`: the protected RAM value claim is the initial memory plus the earlier RAM
   writes and port writes, plus the protection term.
 * `RamFinalIdentity`: the final RAM claim is the initial memory plus all RAM writes and port
@@ -44,16 +47,16 @@ def RegisterIdentity (config : ValueConfig) (input : ValueInput config)
     incrementTable config witness input.p cycle
 
 -- See `docs/arklib-model/mask3-ports.md`, item 6, for the native protection term.
-/-- The RAM value identity $\mathrm{RamVal} + \iota = \sum_j \mathrm{lt}(j, r_4)
-(\mathrm{RamRa}(a_{\rm ram}, j) \mathrm{Store}(j) \mathrm{Inc}(p, j) +
+/-- The RAM value identity with the genesis term $g$: $\mathrm{RamVal} + g = \sum_j
+\mathrm{lt}(j, r_4) (\mathrm{RamRa}(a_{\rm ram}, j) \mathrm{Store}(j) \mathrm{Inc}(p, j) +
 \sum_P \mathrm{WA}_P(a_{\rm ram}, p, j)) + w \, \mathrm{eq}(r_4, j) \mathrm{Store}(j)
-\mathrm{Inc}(p, j)$ over the Boolean cycles $j$, with $\iota = \tilde M_0(a_{\rm ram}, p)$ and
-$w = \gamma_p \tilde C(a_{\rm ram})$. The claim is about the protected value table, so the
-protection term stays in the identity.
+\mathrm{Inc}(p, j)$ over the Boolean cycles $j$, with $w = \gamma_p \tilde C(a_{\rm ram})$. The
+genesis term $g$ is the evaluation of the starting RAM at $(a_{\rm ram}, p)$. The claim is about
+the protected value table, so the protection term stays in the identity.
 `crates/binary-jolt-verifier/src/claims/val_evaluation.rs::RamValEvaluationSymbolic` -/
-def RamValueIdentity (config : ValueConfig) (input : ValueInput config)
+def RamValueIdentityWith (config : ValueConfig) (genesis : F128) (input : ValueInput config)
     (witness : config.Oracle.Data) : Prop :=
-  input.ramVal + initialMemoryAt config input.aRam input.p =
+  input.ramVal + genesis =
     ∑ cycle, (beforeTable input.r₄ cycle *
         (ramAddressTable config witness input.aRam cycle * storeTable config witness cycle *
             incrementTable config witness input.p cycle +
@@ -61,16 +64,30 @@ def RamValueIdentity (config : ValueConfig) (input : ValueInput config)
       protectionWeightAt config input.γp input.aRam * equalityTable input.r₄ cycle *
         storeTable config witness cycle * incrementTable config witness input.p cycle)
 
-/-- The final RAM identity $\mathrm{RamFinal} + \iota = \sum_j (\mathrm{RamRa}(a_{\rm ram}, j)
-\mathrm{Store}(j) \mathrm{Inc}(p, j) + \sum_P \mathrm{WA}_P(a_{\rm ram}, p, j))$ over the Boolean
-cycles $j$, with $\iota = \tilde M_0(a_{\rm ram}, p)$.
+/-- The final RAM identity with the genesis term $g$: $\mathrm{RamFinal} + g =
+\sum_j (\mathrm{RamRa}(a_{\rm ram}, j) \mathrm{Store}(j) \mathrm{Inc}(p, j) +
+\sum_P \mathrm{WA}_P(a_{\rm ram}, p, j))$ over the Boolean cycles $j$.
 `crates/binary-jolt-verifier/src/claims/val_evaluation.rs::RamValEvaluationSymbolic` -/
-def RamFinalIdentity (config : ValueConfig) (input : ValueInput config)
+def RamFinalIdentityWith (config : ValueConfig) (genesis : F128) (input : ValueInput config)
     (witness : config.Oracle.Data) : Prop :=
-  input.ramFinal + initialMemoryAt config input.aRam input.p =
+  input.ramFinal + genesis =
     ∑ cycle, (ramAddressTable config witness input.aRam cycle * storeTable config witness cycle *
         incrementTable config witness input.p cycle +
       portWriteTable config witness input.aRam input.p cycle)
+
+/-- The RAM value identity of the epoch-1 model: `RamValueIdentityWith` with the genesis term
+$\iota = \tilde M_0(a_{\rm ram}, p)$, the public initial-memory evaluation (`initialMemoryAt`).
+`crates/binary-jolt-verifier/src/claims/val_evaluation.rs::RamValEvaluationSymbolic` -/
+def RamValueIdentity (config : ValueConfig) (input : ValueInput config)
+    (witness : config.Oracle.Data) : Prop :=
+  RamValueIdentityWith config (initialMemoryAt config input.aRam input.p) input witness
+
+/-- The final RAM identity of the epoch-1 model: `RamFinalIdentityWith` with the genesis term
+$\iota = \tilde M_0(a_{\rm ram}, p)$, the public initial-memory evaluation (`initialMemoryAt`).
+`crates/binary-jolt-verifier/src/claims/val_evaluation.rs::RamValEvaluationSymbolic` -/
+def RamFinalIdentity (config : ValueConfig) (input : ValueInput config)
+    (witness : config.Oracle.Data) : Prop :=
+  RamFinalIdentityWith config (initialMemoryAt config input.aRam input.p) input witness
 
 /-- The true input claims of the value evaluation: the three identities hold on the attached
 oracle data. The value evaluation binds only fresh cycle coordinates, so this language carries

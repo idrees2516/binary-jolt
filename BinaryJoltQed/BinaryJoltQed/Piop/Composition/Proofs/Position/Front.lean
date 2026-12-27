@@ -1,3 +1,4 @@
+import BinaryJoltQed.Piop.Composition.Defs.SampledPhases
 import BinaryJoltQed.Piop.Composition.Proofs.Position.Trace
 
 /-!
@@ -40,6 +41,13 @@ private theorem ideal_nontrivial (rank : Fin 12) (choice : Fin 5) :
   obtain ⟨fixed, second, different⟩ := bounds rank choice
   exact ⟨⟨⟨_, prothPrimes_prime rank, fixed⟩, ⟨_, secondPrime_prime rank, second⟩,
     fun same => different (congrArg Subtype.val same)⟩⟩
+
+/-- Rust's sampler reads raw 128-bit draws that can take two different values, so the challenge
+of raw draws counts as a draw in the phase labels.
+`crates/binary-jolt-verifier/src/bitz/prime/sampler.rs::sample` -/
+theorem rawDraws_nontrivial : Nontrivial RawDraws :=
+  ⟨⟨fun _ => ⟨0, Nat.two_pow_pos 128⟩, fun _ => ⟨1, Nat.one_lt_two_pow (by decide)⟩,
+    fun same => Nat.zero_ne_one (congrArg Fin.val (congrFun same ⟨0, by decide⟩))⟩⟩
 
 namespace LivePlan
 
@@ -158,10 +166,13 @@ private theorem round_ids (batch : Batch) (layer : ℕ) (name : String) (prices 
     List.map_map]
   rfl
 
-/-- Distinct low words give distinct wide draws. -/
-local instance wide_nontrivial : Nontrivial WideDraw :=
-  ⟨⟨⟨0, Nat.two_pow_pos _⟩, ⟨1, Nat.one_lt_two_pow (by decide)⟩,
+/-- Distinct low words give distinct draws below a positive power of two. -/
+private theorem fin_two_pow_nontrivial {n : ℕ} (h : n ≠ 0) : Nontrivial (Fin (2 ^ n)) :=
+  ⟨⟨⟨0, Nat.two_pow_pos n⟩, ⟨1, Nat.one_lt_two_pow h⟩,
     fun eq => Nat.zero_ne_one (congrArg Fin.val eq)⟩⟩
+
+/-- Distinct low words give distinct wide draws. -/
+local instance wide_nontrivial : Nontrivial WideDraw := fin_two_pow_nontrivial (by decide)
 
 /-- Each wide-field round sends two words and draws a single challenge. -/
 private theorem modular_loop (layer n : ℕ)
@@ -345,6 +356,26 @@ private theorem sampled_ids {choice : Fin 5} (prime : live.plan.prime = .sampled
   by_cases empty : live.front.stage.plan.system.jointDrawCount = 0 <;>
     simp only [empty, ↓reduceIte] at modular ⊢ <;> exact modular
 
+/-- The raw draws of Rust's sampler precede the joint modular draw and all record rounds, at the
+same position as the ideal prime draw.
+`crates/binary-jolt-verifier/src/bitz/piop/layout.rs::IntegerLayout::equation_slots` -/
+private theorem sampled_raw_ids {choice : Fin 5} (prime : live.plan.prime = .sampled choice)
+    (work : SamplerWork) :
+    Spells (PhaseMap.sampledRaw live.front.stage.plan.system (idealInterval live.plan.rank choice)
+      work) ((arithmeticPhases inst.header.integerCapacity live.plan).map Phase.id) := by
+  have := rawDraws_nontrivial
+  have initial : Spells (spec := primeProtocolSpec (.sampled (idealInterval live.plan.rank choice)
+      work)) (fun _ => some ⟨.bitzArithmetic, 0, .draw 0⟩) [⟨.bitzArithmetic, 0, .draw 0⟩] :=
+    .challenge rfl (.done _)
+  have modular := initial.append (modular_ids live.front.stage.plan.system true)
+  have equations := (congrArg MLayout.equationCount live.layout_eq).trans
+    (live.plan.bound_equationCount _ _)
+  simp only [arithmeticPhases, prime, ← equations, List.map_append, round_ids,
+    List.length_replicate, List.append_assoc, live.layout_plan.2.2.1, live.layout_plan.2.2.2.1,
+    live.joint_count]
+  by_cases empty : live.front.stage.plan.system.jointDrawCount = 0 <;>
+    simp only [empty, ↓reduceIte] at modular ⊢ <;> exact modular
+
 /-- The selected level chain fixes the exponent phase labels for every split.
 `crates/binary-jolt-verifier/src/grinding/coverage/bitz.rs::PhaseTable::append_exponent_rows` -/
 private theorem exponent :
@@ -370,6 +401,17 @@ theorem spells_single_sampled {choice : Fin 5} (prime : live.plan.prime = .sampl
         Phase.id) := by
   rw [List.map_append]
   exact (live.sampled_ids prime).append live.exponent
+
+/-- A single level with a sampled modulus, drawn by Rust's sampler from raw draws, spells the
+arithmetic and exponent phase identifiers of the plan, for every sampler work meter. -/
+theorem spells_single_sampled_raw {choice : Fin 5} (prime : live.plan.prime = .sampled choice)
+    (work : SamplerWork) :
+    Spells (PhaseMap.single live.front.stage (PhaseMap.sampledRaw live.front.stage.plan.system
+      (idealInterval live.plan.rank choice) work))
+      ((arithmeticPhases inst.header.integerCapacity live.plan ++ exponentPhases live.plan).map
+        Phase.id) := by
+  rw [List.map_append]
+  exact (live.sampled_raw_ids prime work).append live.exponent
 
 /-- The auxiliary commitment leaves the exponent labels unchanged. -/
 private theorem payload :
@@ -400,6 +442,17 @@ theorem spells_multiple_sampled {choice : Fin 5} (prime : live.plan.prime = .sam
         Phase.id) := by
   rw [List.map_append]
   exact (live.sampled_ids prime).append live.payload
+
+/-- A multilevel plan with a sampled modulus, drawn by Rust's sampler from raw draws, spells the
+arithmetic and exponent phase identifiers of the plan, for every sampler work meter. -/
+theorem spells_multiple_sampled_raw {choice : Fin 5} (prime : live.plan.prime = .sampled choice)
+    (work : SamplerWork) :
+    Spells (PhaseMap.multiple live.front.stage (PhaseMap.sampledRaw live.front.stage.plan.system
+      (idealInterval live.plan.rank choice) work))
+      ((arithmeticPhases inst.header.integerCapacity live.plan ++ exponentPhases live.plan).map
+        Phase.id) := by
+  rw [List.map_append]
+  exact (live.sampled_raw_ids prime work).append live.payload
 
 /-- Exactly a nonempty sparse draw contributes a prologue phase.
 `crates/binary-jolt-verifier/src/bitz/sparse.rs::SparseGeometry::prologue_draws` -/

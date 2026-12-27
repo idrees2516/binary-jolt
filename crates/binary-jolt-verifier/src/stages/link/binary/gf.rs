@@ -5,14 +5,16 @@ use super::{
 };
 use crate::bitz::bridge::records::RecordRelation;
 use crate::bitz::bridge::weights::{prefix_mass, Omega};
+use crate::domain::{StageDomain, Sum};
+use crate::error::BinaryJoltVerifierError;
 use crate::points;
-use crate::stages::hosted::HostedMember;
-use crate::stages::link::record::{evaluate_products, ProductTerm};
+use crate::stages::link::record::{ProductTerm, RecordCheckError};
 use crate::stages::reduce::cycles::family::{TensorClaim, TensorRead, Window};
 use binary_jolt_arith::family::capacity::{ranges, RecordEntries, RecordType};
 use binary_jolt_arith::family::segments::Rect;
 use binary_jolt_arith::FamilyKind;
 use jolt_field::{One, Zero, F128};
+use jolt_transcript::{ClaimDomain, ClearDomain};
 use jolt_verifier::VerifierError;
 
 impl BinaryRecordShape {
@@ -44,18 +46,19 @@ pub fn pack_h(class: RecordType, h: u64) -> Result<F128, VerifierError> {
 
 /// Xgf128 opens the full high increment. Each live Zbc tile contributes one
 /// restriction of the endpoint equality polynomial and its own packing weights.
-pub fn packed_claim(
+pub fn packed_claim<D: StageDomain>(
+    domain: &mut D,
     shape: &BinaryRecordShape,
     rects: &[Rect],
     point: &[F128],
-    high: F128,
+    high: D::Value,
     records: &RecordEntries,
-) -> Result<TensorClaim, VerifierError> {
+) -> Result<TensorClaim<D::Value>, BinaryJoltVerifierError> {
     if shape.is_gf() {
-        return shape
-            .read_claims(rects, point, vec![packed_read()], &[high], false)?
+        return Ok(shape
+            .read_claims(domain, rects, point, vec![packed_read()], &[high], false)?
             .pop()
-            .ok_or_else(|| error("missing Xgf128 high claim"));
+            .ok_or_else(|| error("missing Xgf128 high claim"))?);
     }
     let capacity = shape.physical_capacity(rects)?;
     let tiles = records
@@ -63,18 +66,18 @@ pub fn packed_claim(
         .map_err(error)?;
     let invalid = || error("invalid Zbc tile geometry");
     if point.len() != shape.records() || tiles.live() > capacity {
-        return Err(invalid());
+        return Err(invalid().into());
     }
     if tiles.live() == 0 {
-        if !high.is_zero() {
-            return Err(error("nonzero Zbc claim on an empty family"));
-        }
+        domain
+            .check_zero(high.clone())
+            .map_err(|e| D::error(e, || error("nonzero Zbc claim on an empty family").into()))?;
         let mut zero = packed_read();
         zero.weights.fill(F128::zero());
-        return shape
-            .read_claims(rects, point, vec![zero], &[high], false)?
+        return Ok(shape
+            .read_claims(domain, rects, point, vec![zero], &[high], false)?
             .pop()
-            .ok_or_else(invalid);
+            .ok_or_else(invalid)?);
     }
     let mut reads = Vec::with_capacity(tiles.tiles().len());
     // The first segment begins with the word in both natural and compact layouts.
@@ -108,7 +111,7 @@ pub fn packed_claim(
         }
         windows.push(Window::Eq(low.to_vec()));
         if tile.log_size > log || log + 6 + width >= u64::BITS {
-            return Err(invalid());
+            return Err(invalid().into());
         }
         let variables = 6 + width + tile.log_size;
         let start = (tile.global_start - first)
@@ -170,14 +173,14 @@ pub(super) fn reads(
 /// The equality factor, live mask and masked gather weight are public. The
 /// prover opens only the pointer reads and any Xgf128 IncHi at the record endpoint.
 #[derive(Clone, Debug)]
-pub struct RecordReduction {
+pub struct RecordReduction<V = F128> {
     shape: BinaryRecordShape,
     rects: Vec<Rect>,
     live: usize,
     r_bit: Vec<F128>,
     omega: Omega,
     coverage: F128,
-    input: F128,
+    input: V,
     tau: Vec<F128>,
     degrees: Vec<usize>,
     reads: Vec<BinaryRead>,
@@ -186,7 +189,9 @@ pub struct RecordReduction {
 
 impl RecordReduction {
     pub const PUBLIC: usize = 3;
+}
 
+impl<V: Clone> RecordReduction<V> {
     #[expect(
         clippy::too_many_arguments,
         reason = "the two cycle points and transcript draws are fixed by different stages"
@@ -197,7 +202,7 @@ impl RecordReduction {
         live: usize,
         points: (&[F128], &[F128], &[F128]),
         (omega, coverage, write): (Omega, F128, F128),
-        input: F128,
+        input: V,
         tau: Vec<F128>,
         mirror: &[F128],
     ) -> Result<Self, VerifierError> {
@@ -207,7 +212,7 @@ impl RecordReduction {
         let coefficients = MirrorCoefficients::split(shape.pointer(), mirror).map_err(error)?;
         let (reads, certificate) = reads(&shape, points, coefficients)?;
         let degrees = vec![shape.gf_degree()?; shape.records()];
-        let start = Self::PUBLIC;
+        let start = RecordReduction::PUBLIC;
         let direct_end = start + certificate.factor_reads();
         let write_start = direct_end + certificate.reads().len();
         let mut terms = certificate.terms(start, &[vec![1]]);
@@ -239,8 +244,8 @@ impl RecordReduction {
     pub fn degrees(&self) -> &[usize] {
         &self.degrees
     }
-    pub fn input_claim(&self) -> F128 {
-        self.input
+    pub fn input_claim(&self) -> V {
+        self.input.clone()
     }
     pub fn read_count(&self) -> usize {
         self.reads.len()
@@ -263,7 +268,9 @@ impl RecordReduction {
     pub fn terms(&self) -> &[ProductTerm] {
         &self.terms
     }
+}
 
+impl RecordReduction {
     pub fn member(&self, values: Vec<F128>) -> Result<RecordCheck<'_>, VerifierError> {
         if values.len() != self.read_count() {
             return Err(error("binary endpoint dimensions"));
@@ -273,15 +280,6 @@ impl RecordReduction {
             values,
         })
     }
-
-    pub fn claims(
-        &self,
-        point: &[F128],
-        values: &[F128],
-    ) -> Result<Vec<TensorClaim>, VerifierError> {
-        self.shape
-            .read_claims(&self.rects, point, self.reads.clone(), values, false)
-    }
 }
 
 pub struct RecordCheck<'a> {
@@ -289,32 +287,108 @@ pub struct RecordCheck<'a> {
     values: Vec<F128>,
 }
 
-impl HostedMember for RecordCheck<'_> {
-    fn absorbs_input(&self) -> bool {
-        false
-    }
-    fn degrees(&self) -> &[usize] {
-        self.reduction.degrees()
-    }
-    fn input_claim(&self) -> F128 {
-        self.reduction.input_claim()
-    }
-    fn output_claims(&self) -> &[F128] {
+impl RecordCheck<'_> {
+    pub fn values(&self) -> &[F128] {
         &self.values
     }
-    fn expected_final_claim(&self, point: &[F128]) -> Result<F128, VerifierError> {
-        let r = self.reduction;
+}
+
+impl<V: Clone> RecordReduction<V> {
+    pub fn claims<D: ClaimDomain<F128, Value = V>>(
+        &self,
+        domain: &D,
+        point: &[F128],
+        values: &[V],
+    ) -> Result<Vec<TensorClaim<V>>, VerifierError> {
+        self.shape.read_claims(
+            domain,
+            &self.rects,
+            point,
+            self.reads.clone(),
+            values,
+            false,
+        )
+    }
+
+    /// The record relation at `point` over the sent `values`.
+    pub fn terminal<D: StageDomain<Value = V>>(
+        &self,
+        values: &[V],
+        domain: &mut D,
+        point: &[F128],
+    ) -> Result<Sum<V>, BinaryJoltVerifierError> {
+        let r = self;
         let live = prefix_mass(point, r.live)?;
         let weight = r.omega.evaluate(point, &r.r_bit)? + live * r.coverage;
-        let mut values = Vec::with_capacity(RecordReduction::PUBLIC + self.values.len());
-        values.extend([points::eq(point, &r.tau).map_err(error)?, live, weight]);
-        values.extend_from_slice(&self.values);
-        evaluate_products(
-            &values,
-            r.terms
-                .iter()
-                .map(|term| (term.coefficient, term.factors.iter().copied())),
-        )
-        .map_err(error)
+        let public = [points::eq(point, &r.tau).map_err(error)?, live, weight];
+        term_sum(&r.terms, &public, values, domain)
+    }
+}
+
+/// `Σ_t c_t·Π_k column_k` over the `public` columns, then the sent `values`.
+pub(crate) fn term_sum<D: StageDomain>(
+    terms: &[ProductTerm],
+    public: &[F128],
+    values: &[D::Value],
+    domain: &mut D,
+) -> Result<Sum<D::Value>, BinaryJoltVerifierError> {
+    let mut sum = Sum::new(domain.constant(F128::zero()));
+    for term in terms {
+        // A unit scale costs no product.
+        let mut scale = (term.coefficient != F128::one()).then_some(term.coefficient);
+        let mut left = None;
+        let mut last = None;
+        for &column in &term.factors {
+            if let Some(&value) = public.get(column) {
+                scale = Some(scale.map_or(value, |scale| scale * value));
+                continue;
+            }
+            let value = values.get(column - public.len()).ok_or_else(|| {
+                error(RecordCheckError::Column {
+                    column,
+                    columns: public.len() + values.len(),
+                })
+            })?;
+            if let Some(previous) = last.replace(value.clone()) {
+                left = Some(match left {
+                    None => previous,
+                    Some(left) => domain.product(left, previous).map_err(|e| {
+                        D::error(e, || error("invalid intermediate product").into())
+                    })?,
+                });
+            }
+        }
+        let Some(right) = last else {
+            let scale = scale.unwrap_or_else(F128::one);
+            sum.affine = domain.add(&sum.affine, &domain.constant(scale));
+            continue;
+        };
+        match (left, scale) {
+            (None, None) => sum.affine = domain.add(&sum.affine, &right),
+            (None, Some(scale)) => sum.add_scaled(domain, &right, scale),
+            (Some(left), scale) => {
+                let right = match scale {
+                    Some(scale) => domain.scale(&right, scale),
+                    None => right,
+                };
+                sum.add_product(domain, left, right)?;
+            }
+        }
+    }
+    Ok(sum)
+}
+
+impl RecordCheck<'_> {
+    pub fn expected_final_claim(&self, point: &[F128]) -> Result<F128, VerifierError> {
+        (self.reduction)
+            .terminal(&self.values, &mut ClearDomain, point)
+            .map(|sum| sum.affine)
+            .map_err(|failure| {
+                if let BinaryJoltVerifierError::Verifier(source) = failure {
+                    source
+                } else {
+                    error(failure)
+                }
+            })
     }
 }

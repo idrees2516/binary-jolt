@@ -545,8 +545,11 @@ impl<'a, 'b> JoinWork<'a, 'b> {
         self.bridge_nonce = trace.bridge_nonce();
         let trace_level = trace.level()?;
         let static_level = statics.level()?;
-        let trace_table = DomainTable::new(trace_level.c, trace_level.d)?;
-        let static_table = DomainTable::new(static_level.c, static_level.d)?;
+        let table = |body: &Body<'_>, level: &Level| {
+            DomainTable::for_domain(body.context.schedule().domain(), level.c, level.d)
+        };
+        let trace_table = table(&trace, trace_level)?;
+        let static_table = table(&statics, static_level)?;
         let schedule = &self.schedule.tail;
         let first = schedule
             .levels()

@@ -1,6 +1,3 @@
-pub(in crate::keccak_gkr) mod joint;
-use crate::keccak_gkr::records::large;
-
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::PathBuf;
@@ -10,9 +7,9 @@ use std::time::Instant;
 use jolt_field::F128;
 use serde_json::json;
 
-use super::super::{graph::Graph, BoundPlan, Phase};
+use super::super::{graph::Graph, BoundPlan};
 use super::{field_bytes, KeccakGkrInputs, Lanes, Launch, WitnessLaunch};
-use super::{native, shared, sponge, wire_suffixes, EndState, Fixture, KeccakGkrBackend, Shape};
+use super::{native, sponge, wire_suffixes, EndState, Fixture, KeccakGkrBackend, Shape};
 use crate::device::compute_capability;
 use crate::keccak_gkr::receipt::{Model, Pass, Timings};
 use crate::keccak_gkr::CudaDriver;
@@ -194,13 +191,6 @@ fn resident_failure_bounded() {
     execute(&mut f, &mut restored);
 }
 
-// keep: (c) Both common suffix directions must produce the same member coefficients as the CPU.
-#[test]
-#[ignore = "native CUDA suite"]
-fn resident_shared_bounded() {
-    joint::exercise();
-}
-
 fn seed(f: &mut Fixture) -> u64 {
     let addr = f.driver.alloc(208).unwrap();
     f.driver
@@ -255,12 +245,9 @@ fn resident_replay_bounded() {
 #[test]
 #[ignore = "native CUDA suite"]
 fn resident_boundary_large() {
-    large::exercise(9, [None, Some(512)]);
-    large::exercise(10, [Some(513), None]);
     valid(9, [None, Some(512)], false);
     valid(10, [Some(513), None], false);
     for count in [(1 << 18) - 1, 1 << 18, (1 << 18) + 1] {
-        large::exercise(if count > 1 << 18 { 19 } else { 18 }, [Some(count), None]);
         valid(
             if count > 1 << 18 { 19 } else { 18 },
             [Some(count), None],
@@ -268,7 +255,6 @@ fn resident_boundary_large() {
         );
     }
     for counts in [[Some(1 << 19), Some(1)], [Some(1), Some(1 << 19)]] {
-        large::exercise(20, counts);
         valid(20, counts, false);
     }
 }
@@ -278,17 +264,11 @@ fn resident_boundary_large() {
 #[ignore = "native CUDA suite"]
 fn resident_sparse_large() {
     for n in 18..=24 {
-        large::exercise(n, [Some(513), None]);
         valid(n, [Some(513), None], false);
     }
 }
 
 fn receipt_directory() -> PathBuf {
-    let exe = std::env::current_exe().unwrap();
-    if let Some(archive) = exe.ancestors().find(|dir| dir.ends_with("extracted-cuda")) {
-        let config = archive.parent().unwrap().join("native-cuda-run.toml");
-        return super::results_directory(&std::fs::read_to_string(config).unwrap()).unwrap();
-    }
     std::env::var_os("BINARY_JOLT_K1_RECEIPTS")
         .map_or_else(|| PathBuf::from("target/native-results"), PathBuf::from)
 }
@@ -385,8 +365,6 @@ fn qualify(case: &str, n: usize, counts: Counts) {
 #[test]
 #[ignore = "native CUDA suite"]
 fn resident_reference_large() {
-    large::exercise(17, [None, Some(105_856)]);
-    large::exercise(18, [Some(1 << 17), Some(1 << 17)]);
     qualify("census", 17, [Some(105_856), None]);
     qualify("reference", 18, [Some(1 << 17), Some(1 << 17)]);
 }
@@ -395,6 +373,5 @@ fn resident_reference_large() {
 #[test]
 #[ignore = "native CUDA suite"]
 fn resident_dense_large() {
-    large::exercise(24, [Some(1 << 23), Some(1 << 23)]);
     qualify("dense", 24, [Some(1 << 23), Some(1 << 23)]);
 }

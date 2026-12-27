@@ -228,7 +228,7 @@ theorem routerCycles_decision_agreement : RouterCyclesDecisionAgreement := by
   simp only [List.all_eq_true, hDecision, hResult, output, hList, List.cons_append,
     List.nil_append]
   unfold run
-  simp only [FS.runReplay_bind, replay_absorbValues, replay_challenge, hVector, hRounds]
+  simp only [FS.runReplay_bind, replay_challenge, hVector, hRounds]
   split
   · rw [FS.runReplay_bind, replay_absorbValues]
     rfl

@@ -114,16 +114,11 @@ impl NativeTerminals {
             branch: next()?,
             should_branch: next()?,
             exit: self.exit.then(&mut next).transpose()?,
-            common_inc_link: None,
             ports: Default::default(),
         };
         if fields.next().is_some() {
             return Err(shape_error());
         }
         Ok(wire)
-    }
-
-    pub(super) fn zero_wire(self) -> Result<RouterCycleValues, ScheduleError> {
-        self.wire(&vec![F128::zero(); self.openings().len()])
     }
 }

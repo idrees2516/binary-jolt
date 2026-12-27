@@ -92,8 +92,8 @@ def CycleSource.reads : CycleSource → List BridgeRead
 The reserved M table requires advice at index ten. Each occupied straddle family
 adds one count before the shift outputs. A load also adds an increment before
 the branch values. `read` starts at this source's first read. Indicator zero equals one plus the sum of the seven stored indicators.
-`crates/binary-jolt-verifier/src/proof/router_cycle/stream.rs::CycleInputs::read_native`,
-`crates/binary-jolt-verifier/src/bitz/bridge/claims.rs::SourceId::native_claim` -/
+`crates/binary-jolt-verifier/src/stages/router/cycles/shape.rs::read_links`,
+`crates/binary-jolt-verifier/src/bitz/bridge/claims.rs::SourceId::native_value` -/
 def CycleSource.value (extraCells : ℕ) (weight native read : ℕ → F128) :
     CycleSource → F128
   | .rs1 => native 0
@@ -133,7 +133,7 @@ namespace CyclePlan
 variable (plan : CyclePlan view)
 
 /-- The verifier reads one count per occupied straddle family and the optional increment.
-`crates/binary-jolt-verifier/src/proof/router_cycle/stream.rs::CycleInputs::read_native` -/
+`crates/binary-jolt-verifier/src/stages/router/cycles/shape.rs::read_links` -/
 def extraCells : ℕ :=
   view.straddleLoad.toNat + view.straddleStore.toNat + plan.hasIncrement.toNat
 
@@ -149,7 +149,7 @@ def start (index : Fin view.sourceCount) : ℕ :=
     (plan.source previous).reads).length
 
 /-- The member occupies every cycle round and sends only weights and reads.
-`crates/binary-jolt-verifier/src/bitz/bridge/gather.rs::CycleGather::new` -/
+`crates/binary-jolt-verifier/src/verifier/lanes.rs::Gather::reads` -/
 def shape : MemberShape where
   windowLength := view.logT
   degrees := fun _ => 2
@@ -160,7 +160,7 @@ def shape : MemberShape where
 /-- **The cycle gather of the M records.** The host receives the prefix residual as this
 member's input claim. The terminal combines the pushed weights with the reconstructed source
 values using the prefix coefficients. Every read comes from the suffix of the output vector.
-`crates/binary-jolt-verifier/src/bitz/bridge/gather.rs::CycleGather::expected_final_claim` -/
+`crates/binary-jolt-verifier/src/bitz/bridge/gather.rs::cycle_pairs` -/
 def member
     (weights : Fin view.sourceCount → Fin (2 ^ view.logRecords) → Fin (2 ^ wordBits) → F128)
     (pending : PendingCycleClaim view.sourceCount) : HostedMember bundle plan.shape where
@@ -188,7 +188,7 @@ uses the native word bits and committed columns of that cycle. The router opens 
 words at the shared word-bit point and its own cycle point, while each committed column
 has its own multilinear extension. These are identities of the individual input tables,
 before the gathers are weighted or summed.
-`crates/binary-jolt-verifier/src/bitz/bridge/claims.rs::SourceId::native_claim` -/
+`crates/binary-jolt-verifier/src/bitz/bridge/claims.rs::SourceId::native_value` -/
 def NativeTablesAgree (pending : PendingCycleClaim view.sourceCount)
     {nativeShape : NativeShape} (native : NativePart bundle nativeShape) : Prop :=
   ∃ hRounds : nativeShape.rounds = view.logT,

@@ -7,9 +7,12 @@
 //! Each summand is a weight times a multilinear cycle form, so every round has
 //! degree 2, and the terminal value at `r_3` reads only the output claims.
 
+use crate::domain::{Pairs, StageDomain};
 use crate::points::{lift, PointsError};
 use binary_jolt_isa::PortCall;
 use jolt_field::F128;
+#[cfg(any(test, feature = "test-utils"))]
+use jolt_transcript::ClearDomain;
 use jolt_verifier::VerifierError;
 
 /// A per-cycle source of a link term.
@@ -52,32 +55,50 @@ impl LinkTerm {
     }
 }
 
+/// Each weight group's weight and its affine form `Σ coefficient · source`;
+/// the link's terminal is the sum of their products.
+pub(crate) fn link_pairs<D: StageDomain>(
+    domain: &D,
+    terms: &[LinkTerm],
+    weights: &[D::Value],
+    source: impl Fn(LinkSource) -> Option<D::Value>,
+) -> Result<Pairs<D::Value>, VerifierError> {
+    terms
+        .chunk_by(|left, right| left.weight == right.weight)
+        .map(|group| {
+            let weight = group
+                .first()
+                .and_then(|first| weights.get(first.weight))
+                .ok_or_else(|| shape("missing link weight"))?;
+            let mut value = domain.constant(F128::default());
+            for term in group {
+                value = match term.source {
+                    Some(cell) => {
+                        let cell = source(cell).ok_or_else(|| shape("missing link source"))?;
+                        domain.add_scaled(&value, &cell, term.coefficient)
+                    }
+                    None => domain.add(&value, &domain.constant(term.coefficient)),
+                };
+            }
+            Ok((weight.clone(), value))
+        })
+        .collect()
+}
+
+#[cfg(any(test, feature = "test-utils"))]
 pub(crate) fn evaluate_link(
     terms: &[LinkTerm],
     weights: &[F128],
     source: impl Fn(LinkSource) -> Option<F128>,
 ) -> Result<F128, VerifierError> {
-    terms
-        .chunk_by(|left, right| left.weight == right.weight)
-        .try_fold(F128::default(), |sum, group| {
-            let weight = group
-                .first()
-                .and_then(|first| weights.get(first.weight))
-                .ok_or_else(|| shape("missing link weight"))?;
-            let value = group.iter().try_fold(F128::default(), |value, term| {
-                let scaled = match term.source {
-                    Some(cell) => {
-                        term.coefficient
-                            * source(cell).ok_or_else(|| shape("missing link source"))?
-                    }
-                    None => term.coefficient,
-                };
-                Ok::<_, VerifierError>(value + scaled)
-            })?;
-            Ok(sum + *weight * value)
-        })
+    let pairs = link_pairs(&ClearDomain, terms, weights, source)?;
+    Ok(pairs
+        .into_iter()
+        .map(|(weight, value)| weight * value)
+        .sum())
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 pub(crate) fn evaluate_slots(
     slots: Vec<LinkOutput>,
     weights: &[F128],
@@ -99,36 +120,36 @@ pub(crate) fn evaluate_slots(
 /// at `r_3`) that every port member reads. Each aliases the router's cell; the
 /// increment is the one `inc_link` cell.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct PortCells {
-    pub inc_link: F128,
-    pub rs1_value: F128,
-    pub rs2_value: F128,
-    pub rd_pre_value: F128,
-    pub advice: F128,
-    pub imm: F128,
+pub struct PortCells<V = F128> {
+    pub inc_link: V,
+    pub rs1_value: V,
+    pub rs2_value: V,
+    pub rd_pre_value: V,
+    pub advice: V,
+    pub imm: V,
 }
 
-impl PortCells {
-    pub fn register(&self, register: PortRegister) -> F128 {
+impl<V: Clone> PortCells<V> {
+    pub fn register(&self, register: PortRegister) -> V {
         match register {
-            PortRegister::Rs1 => self.rs1_value,
-            PortRegister::Rs2 => self.rs2_value,
-            PortRegister::RdPre => self.rd_pre_value,
+            PortRegister::Rs1 => self.rs1_value.clone(),
+            PortRegister::Rs2 => self.rs2_value.clone(),
+            PortRegister::RdPre => self.rd_pre_value.clone(),
         }
     }
 
-    fn source(&self, source: LinkSource) -> Option<F128> {
+    pub(crate) fn source(&self, source: LinkSource) -> Option<V> {
         Some(match source {
-            LinkSource::Inc => self.inc_link,
+            LinkSource::Inc => self.inc_link.clone(),
             LinkSource::Register(register) => self.register(register),
-            LinkSource::Advice => self.advice,
-            LinkSource::Imm => self.imm,
+            LinkSource::Advice => self.advice.clone(),
+            LinkSource::Imm => self.imm.clone(),
             LinkSource::Code | LinkSource::Address => return None,
         })
     }
 }
 
-fn shape(reason: &str) -> VerifierError {
+pub(crate) fn shape(reason: &str) -> VerifierError {
     VerifierError::StageClaimSumcheckFailed {
         stage: "router.cycles:ports".to_owned(),
         reason: reason.to_owned(),
@@ -146,6 +167,7 @@ pub struct FlagLinkClaims {
 }
 
 impl FlagLinkClaims {
+    #[cfg(any(test, feature = "test-utils"))]
     /// The weights, `inc_link` at slot `F`, the shared registers in register
     /// order, `Advice`, `Imm` and `count_P`.
     pub fn outputs(&self, link: &FlagLink) -> Result<Vec<F128>, VerifierError> {
@@ -163,6 +185,7 @@ impl FlagLinkClaims {
         })
     }
 
+    #[cfg(any(test, feature = "test-utils"))]
     /// `Σ_f W_f(r_3) T_f(r_3)`, with `codes[f] = ĉ_f(r_bit)`.
     pub fn final_claim(
         &self,
@@ -188,6 +211,7 @@ pub struct ClassLinkClaims {
 }
 
 impl ClassLinkClaims {
+    #[cfg(any(test, feature = "test-utils"))]
     /// The weight, `inc_link` at slot 1, then the used registers.
     pub fn outputs(&self, link: &ClassLink) -> Result<Vec<F128>, VerifierError> {
         evaluate_slots(link.output_slots(), &[self.weight], |source| {
@@ -195,6 +219,7 @@ impl ClassLinkClaims {
         })
     }
 
+    #[cfg(any(test, feature = "test-utils"))]
     /// `w_c (Σ_π α_{c,π} Reg_π(r_3) + α_{c,inc} Inc(r_3))`.
     pub fn final_claim(
         &self,

@@ -6,7 +6,9 @@ use crate::ids::{
 };
 use binary_jolt_arith::Configuration;
 use jolt_field::{JoltField, Ring};
-use jolt_protocol_traits::claims::{InputClaims, MissingOpeningValue, NoChallenges, OutputClaims};
+use jolt_protocol_traits::claims::{
+    InputClaims, MapCells, MissingOpeningValue, NoChallenges, OutputClaims,
+};
 use jolt_protocol_traits::expr::{derived, opening, Expr, SymbolicSumcheck};
 use serde::{Deserialize, Serialize};
 pub mod ports;
@@ -29,6 +31,15 @@ macro_rules! configured_outputs {
                 Ok(Self {
                     $($field: resolve(&$id).ok_or(MissingOpeningValue { id: $id })?),+,
                     $($optional: resolve(&$optional_id)),+
+                })
+            }
+        }
+        impl<A, B> MapCells<A, B, OpeningId> for $name<A> {
+            type Mapped = $name<B>;
+            fn try_map_cells<E>(&self, f: &mut impl FnMut(&OpeningId, &A) -> Result<B, E>) -> Result<$name<B>, E> {
+                Ok($name {
+                    $($field: f(&$id, &self.$field)?),+,
+                    $($optional: self.$optional.as_ref().map(|cell| f(&$optional_id, cell)).transpose()?),+
                 })
             }
         }
@@ -173,7 +184,7 @@ pub struct RouterCycleShiftInputClaims<C> {
 #[derive(Clone, Debug, PartialEq, Eq, OutputClaims, Serialize, Deserialize)]
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 #[protocol(ids = crate::ids)]
-#[claims(crate = "jolt_protocol_traits::claims")]
+#[claims(crate = "jolt_protocol_traits::claims", map_cells)]
 #[relation(RouterCycleShift)]
 pub struct RouterCycleShiftOutputClaims<C> {
     #[opening(Rs2Value)]
@@ -356,7 +367,7 @@ pub struct RouterCycleCompareInputClaims<C> {
 #[derive(Clone, Debug, PartialEq, Eq, OutputClaims, Serialize, Deserialize)]
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 #[protocol(ids = crate::ids)]
-#[claims(crate = "jolt_protocol_traits::claims")]
+#[claims(crate = "jolt_protocol_traits::claims", map_cells)]
 #[relation(RouterCycleCompare)]
 pub struct RouterCycleCompareOutputClaims<C> {
     #[opening(Rs1Value)]

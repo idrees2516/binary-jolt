@@ -282,6 +282,9 @@ fn committed_wire_bytes(proof: &CommittedOpeningProof) -> usize {
                 overflow, values, ..
             } => 32 + 16 * (overflow.len() + values.len()),
             WhirLevelMessage::Final { values, overflow } => 16 * (values.len() + overflow.len()),
+            WhirLevelMessage::Base(base) => {
+                16 * (base.overflow.len() + base.masked.len() + 3) + nonce(base.nonce)
+            }
         };
         message
             + 16 * proof.rounds.iter().map(|r| r.values().len()).sum::<usize>()
@@ -487,6 +490,24 @@ fn production_selected_join_roundtrips_with_a_nonterminal_trace_prefix() {
     let verifier = fixture.verify(&commitment, &decoded, None).unwrap();
     assert_eq!(prover.events(), verifier.events());
     assert_eq!(prover.state(), verifier.state());
+    // A clear prefix level carries no mask claim.
+    let CommittedOpeningProof::Joined(mut masked) = proof else {
+        panic!("join expected")
+    };
+    masked.trace.prefix[0].mask = Some(F128::one());
+    let masked = CommittedOpeningProof::Joined(masked);
+    let spurious = WhirError::CountMismatch {
+        level: 0,
+        part: WhirPart::LaneValues,
+        expected: 0,
+        actual: 1,
+    };
+    let written = masked.write(&mut Vec::new(), fixture.context(), Configuration::RV64I);
+    assert_eq!(written.err(), Some(spurious.clone()));
+    assert_eq!(
+        fixture.verify(&commitment, &masked, None).err(),
+        Some(spurious)
+    );
 }
 
 /// A proof opened on another compatible source schedule does not verify

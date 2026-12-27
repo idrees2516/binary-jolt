@@ -31,8 +31,8 @@ namespace BinaryJoltQed.Verifier.Whir
 open Transcript
 
 /-- The field element whose 128-bit word is `word` modulo $2^{128}$. Bit $j$ of the word is the
-coefficient of $x^j$ in the polynomial basis. A domain position $x$ maps to `ofRaw x`.
-`crates/binary-jolt-verifier/src/whir/fold.rs::position_point` -/
+coefficient of $x^j$ in the polynomial basis. A position $x$ of the clear domain maps to
+`ofRaw x`. `crates/binary-jolt-verifier/src/whir/code.rs::Domain::point` -/
 def ofRaw (word : Nat) : F128 := BF128Ghash.ofBitVec (BitVec.ofNat 128 word)
 
 /-- The raw basis vector $\beta_l$: the field element whose word is $2^l$. -/

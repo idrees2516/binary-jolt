@@ -2,7 +2,7 @@ mod memory;
 mod occupancy;
 
 use binary_jolt_arith::family::capacity::{
-    CapacityError, RecordEntries, RecordEntry, RecordType, SlotSpans,
+    CapacityError, RecordType, Reservation, Reservations, SlotSpans,
 };
 use binary_jolt_arith::keccak::KeccakPartition;
 use binary_jolt_arith::TraceExponent;
@@ -546,17 +546,11 @@ impl<'a> BlockCensus<'a> {
                 "observed records exceed the declared profile",
             ));
         }
-        let entries = declaration
+        let reservations = declaration
             .iter()
-            .map(|(ty, b)| {
-                RecordEntry::new(
-                    ty,
-                    b,
-                    ty.has_count().then_some(counts[usize::from(ty.id())]),
-                )
-            })
+            .map(|(ty, b)| Reservation::new(ty, b))
             .collect::<Result<Vec<_>, _>>()?;
-        let spans = SlotSpans::new(&RecordEntries::new(entries)?);
+        let spans = SlotSpans::new(&Reservations::new(reservations)?);
         let class_slots = spans.assigned_slots();
         let p1_domain_bits = spans.log_bits().map_or(0, |log| 1u64 << log);
         self.class_slots += class_slots;

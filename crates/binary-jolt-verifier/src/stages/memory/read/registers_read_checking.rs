@@ -51,7 +51,7 @@ impl<F: JoltField> RegistersReadChecking<F> {
             r_3,
         })
     }
-    pub(crate) fn with_pair_reads(mut self, occupied: bool) -> Self {
+    pub fn with_pair_reads(mut self, occupied: bool) -> Self {
         self.symbolic.pair = occupied;
         self
     }

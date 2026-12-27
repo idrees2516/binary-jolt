@@ -9,17 +9,31 @@ import Mathlib.Tactic.LinearCombination
 /-!
 # Completeness and soundness of one Keccak GKR layer
 
-The field has characteristic two and the packing projects products of embeddings to bitwise
-ANDs. An honest prover then makes every layer accept with a true next claim. A false claim gives
-a true next claim with probability at most `layerError`. `layer_rbr` in
-`BinaryJoltQed.Piop.Keccak.Proofs.Rounds` splits this error by challenge.
+One layer of the Keccak GKR checks the product coefficients, draws `s`, runs the pack, segment
+and position rounds, checks the terminal values and draws `β`. This file proves it complete and
+sound. It needs two facts: the field has characteristic two, and the packing projects products
+of embeddings to bitwise ANDs.
+
+The pieces fit as follows.
+* The packing facts turn the product check into the claim (`projectProduct_embedding`).
+* The round facts say each round update evaluates the round polynomial (`eqRound_eq`,
+  `cubicRound_eq`, `quadRound_eq`).
+* `honestLayerProver` is the honest prover as an explicit term. `honestLayerProver_complete`
+  shows that it makes the layer accept with a true next claim.
+* `layer_round_bounds` bounds each challenge. `layer_sound` sums these bounds to `layerError`.
+  `layer_rbr` in `BinaryJoltQed.Piop.Keccak.Proofs.Rounds` splits the error by challenge.
 
 ## Main statements
 
 * `projectProduct_embedding`, `polyEval_embedding`: the packing in the field.
 * `eqRound_eq`, `cubicRound_eq`, `quadRound_eq`: each round update evaluates the round
   polynomial.
-* `layer_complete`, `layer_sound`: one layer.
+* `honestLayerProver`, `honestLayerProver_complete`: the honest prover of one layer.
+* `layer_round_bounds`, `layer_complete`, `layer_sound`: one layer.
+
+The prover is `ProvingClaim::prove_layer`
+(`crates/binary-jolt-keccak-gkr/src/backend.rs:404`). The verifier is `advance_layer`
+(`crates/binary-jolt-keccak-gkr/src/verify.rs:383`).
 -/
 
 namespace BinaryJoltQed.Piop.Keccak
@@ -84,7 +98,10 @@ theorem quadRound_eq [CharP F 2] (c0 c1 c2 x : F) :
   simp only [quadRound, Matrix.cons_val_zero, Matrix.cons_val_one]
   linear_combination (c0 + c2) * x * CharTwo.two_eq_zero (R := F)
 
-/-- The same four estimates serve both the round-by-round statement and the full layer. -/
+/-- **Each challenge of a layer has its round-by-round bound.** One challenge turns a false
+relation into a true one with probability at most its share. The product point costs
+`(productBits - 1) / |S|`. Each pack, segment and position round costs `3 / |F|`, and `β`
+costs `2 / |F|`. The field has characteristic two and the packing is correct (`hcorrect`). -/
 theorem layer_round_bounds [Fintype F] [DecidableEq F] [CharP F 2] (params : Params F)
     (hcorrect : params.rmfe.Correct) (shape : Shape) (step : Fin shape.depth) (before : States) :
     LayerRoundByRound params shape step before := by
@@ -171,8 +188,55 @@ private theorem verify_layer_eq [DecidableEq F] (params : Params F) (step : Fin 
 
 end Transcript
 
+/-- **The honest prover of a layer**, as an explicit term. It sends the packed product
+(`packedProduct`), the honest pack and position round coefficients (`packCoeffs`,
+`positionCoeffs`) and the three linear parts of the round at the final point. The claim is
+`claim`, and `before` are the states before the round. Each message depends only on the
+challenges drawn before it.
+`crates/binary-jolt-keccak-gkr/src/backend.rs:404` (`ProvingClaim::prove_layer`) -/
+noncomputable def honestLayerProver (params : Params F) {shape : Shape} (claim : Claim shape F)
+    (before : States) : LayerProver shape F params.rmfe.productBits :=
+  let frame (s : F) : LayerFrame shape F := ⟨params.rmfe, before, s, claim.point, claim.weights⟩
+  ⟨packedProduct params.rmfe claim before, fun s k r => packCoeffs (frame s) k r,
+    fun s r k p => positionCoeffs (frame s) r k p, fun s => (frame s).values⟩
+
+/-- **The honest prover makes the layer accept against every challenge**, and the next claim
+holds on the states before the round. The premise `hholds` says the claim holds on the states
+after the round. The field has characteristic two and the packing is correct (`hcorrect`).
+`crates/binary-jolt-keccak-gkr/src/backend.rs:404` (`ProvingClaim::prove_layer`) -/
+theorem honestLayerProver_complete [DecidableEq F] [CharP F 2] (params : Params F)
+    (hcorrect : params.rmfe.Correct) {shape : Shape} (step : Fin shape.depth)
+    (claim : Claim shape F) (before : States)
+    (hholds : claim.Holds (layerStates shape step.val before))
+    (challenges : LayerChallenges shape F) :
+    ∃ next, verifyLayer params step claim
+        ((honestLayerProver params claim before).messages challenges) challenges = some next ∧
+      next.Holds before := by
+  have check := packedProduct_check (projectProduct_embedding hcorrect) step claim before
+  have start := packedProduct_eval hcorrect (polyEval_embedding params.rmfe) claim before
+  let frame (s : F) : LayerFrame shape F := ⟨params.rmfe, before, s, claim.point, claim.weights⟩
+  let prover := honestLayerProver params claim before
+  obtain ⟨s, r, p, beta⟩ := challenges
+  have packed : (frame s).PackHolds shape.yVars r (afterPack claim prover s r) :=
+    fold_complete (frame s).PackHolds (packUpdate claim prover s) _ (start s)
+      (fun k r v hv => pack_step (frame s) k r v hv) r
+  have localDone : (frame s).PositionHolds r localVars p (afterPosition claim prover s r p) :=
+    fold_complete ((frame s).PositionHolds r) (positionUpdate prover s r) _
+      ((pack_end _ _ _).mp packed) (fun k p v hv => position_step (frame s) r k p v hv) p
+  have terminal : layerTerm claim.weights (∑ i, instanceWeights params.rmfe s i)
+      ((honestLayerProver params claim before).terminals s r p) p =
+        afterPosition claim (honestLayerProver params claim before) s r p :=
+    ((position_end _ _ _ _).mp localDone).symm
+  have accepted : checkProduct params.rmfe step claim
+      (honestLayerProver params claim before).product := check.mpr hholds
+  refine ⟨nextClaim (instanceWeights params.rmfe s) r p beta ((frame s).values r p), ?_,
+    (nextClaim_iff (frame s) r p _ beta).mpr rfl⟩
+  rw [verify_layer_eq, if_pos accepted, if_pos terminal]
+  rfl
+
 /-- An honest prover makes the layer accept against every challenge, and the next claim holds on
-the states before the round. The field has characteristic two and the packing is correct
+the states before the round. `honestLayerProver` is one. The field has characteristic two and
+the packing is correct
 (`crates/binary-jolt-keccak-gkr/src/backend.rs::ProvingClaim::prove_layer`). -/
 theorem layer_complete [DecidableEq F] [CharP F 2] (params : Params F)
     (hcorrect : params.rmfe.Correct) {shape : Shape} (step : Fin shape.depth)
@@ -181,40 +245,9 @@ theorem layer_complete [DecidableEq F] [CharP F 2] (params : Params F)
     ∃ prover : LayerProver shape F params.rmfe.productBits,
       ∀ challenges : LayerChallenges shape F,
         ∃ next, verifyLayer params step claim (prover.messages challenges) challenges = some next ∧
-          next.Holds before := by
-  obtain ⟨product, check, start⟩ := honest_product params hcorrect step claim before
-    (projectProduct_embedding hcorrect) (polyEval_embedding params.rmfe)
-  let frame (s : F) : LayerFrame shape F := ⟨params.rmfe, before, s, claim.point, claim.weights⟩
-  have packs (s : F) (k : Fin shape.yVars) (r : Fin shape.yVars → F) :
-      ∃ c : Fin 2 → F, ∀ v, (frame s).PackHolds k.val r v → ∀ x,
-        (frame s).PackHolds (k.val + 1) (Function.update r k x)
-          (eqRound (claim.point k) c x v) := by
-    obtain ⟨c, hc⟩ := pack_step (frame s) k r _ rfl
-    refine ⟨c, fun v hv => ?_⟩
-    rw [hv]
-    exact hc
-  have positions (s : F) (r : Fin shape.yVars → F) (k : Fin localVars) (p : Fin localVars → F) :
-      ∃ c : Fin 3 → F, ∀ v, (frame s).PositionHolds r k.val p v → ∀ x,
-        (frame s).PositionHolds r (k.val + 1) (Function.update p k x) (cubicRound c x v) := by
-    obtain ⟨c, hc⟩ := position_step (frame s) r k p _ rfl
-    refine ⟨c, fun v hv => ?_⟩
-    rw [hv]
-    exact hc
-  choose pack hp using packs
-  choose positionRound hl using positions
-  let prover : LayerProver shape F params.rmfe.productBits :=
-    ⟨product, pack, positionRound, fun s => (frame s).values⟩
-  refine ⟨prover, ?_⟩
-  rintro ⟨s, r, p, beta⟩
-  have packed : (frame s).PackHolds shape.yVars r (afterPack claim prover s r) :=
-    fold_complete (frame s).PackHolds (packUpdate claim prover s) _ (start s) (hp s) r
-  have localDone : (frame s).PositionHolds r localVars p (afterPosition claim prover s r p) :=
-    fold_complete ((frame s).PositionHolds r) (positionUpdate prover s r) _
-      ((pack_end _ _ _).mp packed) (hl s r) p
-  have terminal := ((position_end _ _ _ _).mp localDone).symm
-  refine ⟨nextClaim (instanceWeights params.rmfe s) r p beta ((frame s).values r p), ?_,
-    (nextClaim_iff (frame s) r p _ beta).mpr rfl⟩
-  rw [verify_layer_eq, ite_eq_left (check.mpr hholds), ite_eq_left terminal]
+          next.Holds before :=
+  ⟨honestLayerProver params claim before,
+    honestLayerProver_complete params hcorrect step claim before hholds⟩
 
 /-- Suppose the claim about the states after the round is false. Then against challenges from
 `layerSpace`, any adaptive prover gets an accepted true next claim with probability at most

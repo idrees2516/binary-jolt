@@ -1,5 +1,4 @@
 use super::*;
-use binary_jolt_verifier::stages::reduce::cycles::verify::Inputs;
 
 #[test]
 fn bytecode_batches_match_definitions_and_terminal_opening() {
@@ -126,13 +125,12 @@ fn bytecode_batches_match_definitions_and_terminal_opening() {
             a_bc,
         )
     );
+    let columns = &proof.output_claims.bits_reduction.columns;
     let (challenges, points) = proved
-        .verify_terminal(inputs, &proof.output_claims, &mut transcript)
+        .verify_terminal(&ReductionShape::default(), inputs, columns, &mut transcript)
         .unwrap();
-    batch.append_output_claims(&mut transcript, &proof.output_claims);
     assert_eq!(*rho, transcript.challenge_vector(8).unwrap());
     let cycle = &points.bits_reduction.columns[0];
-    let columns = &proof.output_claims.bits_reduction.columns;
     for (y, value) in columns.iter().enumerate() {
         assert_eq!(
             *value,
@@ -159,40 +157,40 @@ fn bytecode_batches_match_definitions_and_terminal_opening() {
     let mut stage_transcript = recorded_fixture(b"rv64i-bytecode-batches");
     let state = retained(&commitment, &mut stage_transcript);
     let bytecode_rounds = address.recorded.proof.clone();
-    let (previous, _) = verify6a::verify_hosting_with_rounds(
+    let inputs6a = verify6a::from_points(&checked, f.points.clone(), f.inputs.clone()).unwrap();
+    let draws =
+        verify6a::draw_host_challenges(&checked, &inputs6a.batch, &mut stage_transcript).unwrap();
+    let claims = &address.output_claims.bytecode_read_address;
+    let fields = [vec![claims.address_claim], claims.columns.clone()].concat();
+    let mut evidence = Decoded::hosted(
+        "memory.bytecode",
+        &mut stage_transcript,
+        &bytecode_rounds,
+        fields,
+    );
+    let shape = Shape {
+        senders: Vec::new(),
+        columns: Some(checked.preprocessing().key().map(|_| claims.columns.len())),
+    };
+    let (previous, ..) = verify6a::verify(
         &checked,
-        &BytecodeAddressValues {
-            address_claim: address.output_claims.bytecode_read_address.address_claim,
-            columns: Some(StaticColumns(
-                address.output_claims.bytecode_read_address.columns.clone(),
-            )),
-        },
-        RoundEvidence::Owned(&bytecode_rounds),
-        &mut stage_transcript,
-        verify6a::from_points(&checked, f.points.clone(), f.inputs.clone()).unwrap(),
-        |_| Ok(Vec::new()),
+        inputs6a.view(),
+        &draws,
+        &shape,
+        (&mut evidence, &mut ClearDomain),
     )
     .unwrap();
-    assert_eq!(previous.bytecode_folds, h_values);
-    let final_output = verify6b::verify_inputs(
-        &BatchProof {
-            rounds: proof.recorded.proof.clone(),
-            values: BitsColumns(columns.clone()),
-        },
-        &mut stage_transcript,
-        Inputs {
-            batch: ReduceCyclesBatchSumchecks {
-                bytecode_read_cycle: batch.bytecode_read_cycle.clone(),
-                ram_ra_product: batch.ram_ra_product.clone(),
-                bits_reduction: batch.bits_reduction.clone(),
-                chunk_mirror: batch.chunk_mirror.clone(),
-            },
-            claims: inputs.clone(),
-            points: input_points.clone(),
-        },
-    )
-    .unwrap();
-    assert_eq!(final_output.point, *cycle);
+    assert_eq!(previous.bytecode_folds.values(&ClearDomain), h_values);
+    let (_, final_points) = proved
+        .verify_terminal(
+            &ReductionShape::default(),
+            inputs,
+            columns,
+            &mut stage_transcript,
+        )
+        .unwrap();
+    let final_point = &final_points.bits_reduction.columns[0];
+    assert_eq!(final_point, cycle);
     let final_rho = stage_transcript.challenge_vector(8).unwrap();
     TransparentBits::verify_opening(
         &(),
@@ -200,7 +198,7 @@ fn bytecode_batches_match_definitions_and_terminal_opening() {
         &BitsOpening {
             geometry: opening.geometry,
             column_point: &final_rho,
-            row_point: &final_output.point,
+            row_point: final_point,
             columns,
         },
         opening_proof,
@@ -208,7 +206,7 @@ fn bytecode_batches_match_definitions_and_terminal_opening() {
     )
     .unwrap();
     assert_eq!(stage_transcript.state(), prover.state());
-    let projected = batch.expand(columns).unwrap();
+    let projected = batch.project(&ClearDomain, columns.clone()).unwrap();
     assert_eq!(
         projected.bytecode_read_cycle,
         proof.output_claims.bytecode_read_cycle

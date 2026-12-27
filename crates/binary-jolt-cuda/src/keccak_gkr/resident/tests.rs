@@ -10,7 +10,6 @@ use binary_jolt_keccak::{
 use binary_jolt_transcript::{schedule::EndState, LaneKeccak};
 use jolt_field::F128;
 use jolt_transcript::{prover_transcript, FieldTranscript, ProverState, Transcript};
-use std::path::{Path, PathBuf};
 
 use super::{
     lease::Ticket, AllocationSet, Binding, KeccakGkrBackend, ResidentPlan, Shape, CURSOR, STATE,
@@ -545,32 +544,6 @@ fn dispatch_failure_ownership() {
         ));
         assert!(f.plan.proof(status, &[]).is_err());
     }
-}
-
-// The native runner writes this section with json.dumps next to the extracted
-// archive. Its absolute JUnit path identifies this run even with concurrent jobs.
-fn results_directory(config: &str) -> Option<PathBuf> {
-    let (_, junit) = config.rsplit_once("[profile.default.junit]")?;
-    let path = junit.trim_start().lines().next()?.strip_prefix("path = ")?;
-    let report: PathBuf = serde_json::from_str(path).ok()?;
-    if !report.is_absolute() || report.file_name()? != "native-cuda.xml" {
-        return None;
-    }
-    report.parent().map(Path::to_owned)
-}
-
-// keep: (a) Captured timing receipts belong to the run that produced the native test report.
-#[test]
-fn native_results_directory() {
-    let config = r#"[profile.default.junit]
-path = "/build/out dir/results-123/native-cuda.xml"
-"#;
-    assert_eq!(
-        results_directory(config).unwrap(),
-        Path::new("/build/out dir/results-123")
-    );
-    assert!(results_directory(&config.replace("/build", "build")).is_none());
-    assert!(results_directory(&config.replace("native-cuda", "other")).is_none());
 }
 
 // keep: (e) A corrupted captured copy must fail even when the original device wire is correct.

@@ -96,7 +96,7 @@ def verifyMiddle [DecidableEq F] {shape : Shape} (params : Params F)
     let value := foldRounds
       (fun k value => quadRound (messages.middleRounds k) (middleSlot k) value) committed
     let slot : Fin shape.slotLog → F :=
-      fun i => middleSlot ⟨i.val, by simpa [Shape.middleRoundCount, h] using i.isLt⟩
+      fun i => middleSlot ⟨i.val, by simp [Shape.middleRoundCount, h]⟩
     let word := messages.middleWord ⟨0, by simp [Shape.middleCount, h]⟩
     let lanes := ∑ lane : Fin 25, eqAt (slotLane slot) lane.val * eqAt head.2 lane.val
     if slotSegment head.1 slot 1 (shape.segments - 1) * lanes * word = value then

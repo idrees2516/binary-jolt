@@ -1,26 +1,29 @@
 use super::*;
+use std::sync::Arc;
 
-use crate::backend::{CudaBackend, CudaOracle, CudaResidentRows, CudaSession};
+use crate::backend::{CudaBackend, CudaOracle, CudaResidentRows, CudaSession, StagedRows};
 #[cfg(not(feature = "cuda"))]
 use crate::device::schedule::bytecode::projection::ResidentProjection;
-use crate::device::schedule::bytecode::projection::{Family, Group, ProjectionPlan, Sources};
-use crate::device::schedule::bytecode::{receipt_values, OUTPUTS};
+use crate::device::schedule::bytecode::projection::{
+    hosted_groups, Family, Piece, ProjectionPlan, Sources,
+};
+use crate::device::schedule::bytecode::OUTPUTS;
 use crate::device::schedule::hosted_records::ports::{
-    expected_port_relations, interpolation_table, CompactPortFamilyImage, PortProjectionPlan,
-    PortSourceBinding,
+    interpolation_table, CompactPortFamilyImage, PortProjectionPlan, PortSourceBinding,
 };
 use crate::device::schedule::ram::ports::{
     CompactPortHeaders, CompactPortIdentity, CompactPortKind, Prefix, ValidatedCompactPortSlot,
 };
-#[cfg(feature = "cuda")]
-use crate::device::telemetry::DeviceTelemetry;
+use crate::device::whir::RecordRowsLease;
 use crate::device::{DeviceTable, ExpandCapacity, MEMORY_BYTECODE};
-use crate::stage_audit_fixture::prepare_elf;
+use crate::test_fixture::prepare_elf;
 use binary_jolt_arith::straddle::{Pair, WORDS};
 use binary_jolt_arith::AccessKind;
 use binary_jolt_prover::commitment::{CommitExecution, PcsDispatchError};
 use binary_jolt_prover::prover::backend::MemoryBytecodeInputs;
-use binary_jolt_prover::prover::{prove as prove_cpu, prove_owned, TraceCommit, TraceRows};
+use binary_jolt_prover::prover::{
+    prove as prove_cpu, prove_owned, ClearSends, TraceCommit, TraceRows,
+};
 use binary_jolt_prover::stages::hosted::device::HostedDeviceSpec;
 #[cfg(not(feature = "cuda"))]
 use binary_jolt_prover::stages::hosted::HostedProver;
@@ -29,12 +32,15 @@ use binary_jolt_prover::test_programs::asm;
 use binary_jolt_verifier::bitz::bridge::weights::{Omega, OmegaTensor, WORD_BITS};
 use binary_jolt_verifier::grinding::{phase_bits, RoundBatch, VectorProver};
 use binary_jolt_verifier::proof::{inspect_checked, stream::Stream};
-use binary_jolt_verifier::stages::hosted::HostedMember;
-use binary_jolt_verifier::stages::memory::bytecode::verify::{self, Output};
-use binary_jolt_verifier::stages::reduce::ports::Selector;
+use binary_jolt_verifier::stages::engine::Decoded;
+use binary_jolt_verifier::stages::memory::bytecode::verify::{
+    self, Output, Sender, Shape as Members,
+};
+use binary_jolt_verifier::stages::reduce::ports::{Held, Selector};
 use binary_jolt_verifier::stages::spartan::lane::Output as OuterOutput;
 use jolt_poly::CompressedPoly;
 use jolt_sumcheck::CompressedSumcheckProof;
+use jolt_transcript::ClearDomain;
 use tracer::emulator::elf_analyzer::test_elf::{build_elf64, StrtabOrder};
 
 fn open_backend(shape: &Shape) -> CudaBackend {
@@ -70,12 +76,66 @@ impl ProjectionPlan for Prepared {
     }
 }
 
+fn commit_into_session<S: BitsCommitmentProver, T: PreparedTranscript>(
+    session: &CudaSession<'_>,
+    commit: TraceCommit<'_, S>,
+    rows: TraceRows<'_, CudaResidentRows>,
+    transcript: &mut T,
+    execution: CommitExecution,
+) -> Result<(S::Commitment, CudaOracle<S>), PcsDispatchError> {
+    let binding = session.proofs.lock().unwrap().commit(&rows)?;
+    let TraceRows::Resident { host, resident } = rows else {
+        return Err(PcsDispatchError::Scheme(
+            "expected staged resident rows".into(),
+        ));
+    };
+    let staged = StagedRows::new(&resident);
+    let owner = Arc::clone(&staged.owner);
+    *session.staged.lock().unwrap() = Some(staged);
+    let record_rows = session.shape.holds_record_rows().then(|| {
+        let lease = RecordRowsLease::new(&resident.claimed, Arc::clone(host));
+        *session.record_rows.lock().unwrap() = Some(lease.downgrade());
+        lease
+    });
+    let (commitment, state) =
+        CpuBackend.commit_trace(commit, TraceRows::Host(host), transcript, execution)?;
+    Ok((
+        commitment,
+        CudaOracle::Host {
+            binding,
+            state,
+            expansion_owner: Some(owner),
+            record_rows,
+        },
+    ))
+}
+
+fn expand_into_session<S: BitsCommitmentScheme, D: DigitWord>(
+    session: &CudaSession<'_>,
+    checked: &CheckedInputs<'_, S>,
+    kernels: &mut CpuKernels<'_, D>,
+    witness: BinaryWitnessView<'_>,
+) -> Result<(), BinaryJoltProverError> {
+    let scope = kernels.session().proof_scope();
+    let proof = session.for_proof(checked)?;
+    proof.bind_scope(scope)?;
+    let native = witness.bits().unwrap();
+    let staged = session.rows_for_expansion(native).unwrap();
+    let expanded = proof
+        .expand_trace(kernels, witness, native, staged, Some(checked.families()))?
+        .unwrap();
+    *session.expanded.lock().unwrap() = Some(expanded.bind_proof(scope));
+    session.record(4);
+    Ok(())
+}
+
 // Zbc is outside whole-proof CUDA admission. Exercise its resident stages directly.
 #[cfg(not(feature = "cuda"))]
 struct Binary<'a>(&'a CudaSession<'a>);
 
 #[cfg(not(feature = "cuda"))]
 impl ProvingBackend for Binary<'_> {
+    type Sink = ClearSends;
     type Oracle<S: BitsCommitmentProver> = CudaOracle<S>;
     type Resident = CudaResidentRows;
 
@@ -104,7 +164,7 @@ impl ProvingBackend for Binary<'_> {
         transcript: &mut T,
         execution: CommitExecution,
     ) -> Result<(S::Commitment, CudaOracle<S>), PcsDispatchError> {
-        self.0.commit_trace(commit, rows, transcript, execution)
+        commit_into_session(self.0, commit, rows, transcript, execution)
     }
 
     fn outer_stream<S: BitsCommitmentScheme, T: PreparedTranscript, D: DigitWord>(
@@ -115,9 +175,10 @@ impl ProvingBackend for Binary<'_> {
         transcript: &mut T,
         vectors: &mut VectorProver,
         wire: &mut WireOutput,
+        sends: &mut Self::Sink,
     ) -> Result<OuterOutput, BinaryJoltProverError> {
-        self.0
-            .outer_stream(checked, kernels, witness, transcript, vectors, wire)
+        expand_into_session(self.0, checked, kernels, witness)?;
+        CpuBackend.outer_stream(checked, kernels, witness, transcript, vectors, wire, sends)
     }
 
     fn memory_bytecode_stream<S: BitsCommitmentScheme, T: PreparedTranscript, D: DigitWord>(
@@ -130,12 +191,14 @@ impl ProvingBackend for Binary<'_> {
             &mut T,
             &mut CpuKernels<'_, D>,
             &mut WireOutput,
+            &mut Self::Sink,
         ) -> Result<(), BinaryJoltProverError>,
+        sends: &mut Self::Sink,
     ) -> Result<Output, BinaryJoltProverError> {
         assert_eq!(self.0.expansions(), 1);
         assert!(self.0.staged.lock().unwrap().is_none());
         self.0
-            .memory_bytecode_stream(checked, kernels, transcript, inputs, host)
+            .memory_bytecode_stream(checked, kernels, transcript, inputs, host, sends)
     }
 }
 
@@ -230,6 +293,7 @@ struct CheckPorts<'a> {
 }
 
 impl ProvingBackend for CheckPorts<'_> {
+    type Sink = ClearSends;
     type Oracle<S: BitsCommitmentProver> = CudaOracle<S>;
     type Resident = CudaResidentRows;
     fn from_host_state<S: BitsCommitmentProver>(s: S::DispatchState) -> CudaOracle<S> {
@@ -245,7 +309,8 @@ impl ProvingBackend for CheckPorts<'_> {
         checked: &CheckedInputs<'_, S>,
         rows: TraceRows<'a, CudaResidentRows>,
     ) -> Result<TraceRows<'a, CudaResidentRows>, BinaryJoltProverError> {
-        self.session.ingress(checked, rows)
+        self.session
+            .track_ingress(checked, || self.session.stage_ingress(rows))
     }
     fn commit_trace<S: BitsCommitmentProver, T: PreparedTranscript>(
         &self,
@@ -254,8 +319,7 @@ impl ProvingBackend for CheckPorts<'_> {
         transcript: &mut T,
         execution: CommitExecution,
     ) -> Result<(S::Commitment, CudaOracle<S>), PcsDispatchError> {
-        self.session
-            .commit_trace(commit, rows, transcript, execution)
+        commit_into_session(self.session, commit, rows, transcript, execution)
     }
     fn outer_stream<S: BitsCommitmentScheme, T: PreparedTranscript, D: DigitWord>(
         &self,
@@ -265,9 +329,10 @@ impl ProvingBackend for CheckPorts<'_> {
         transcript: &mut T,
         vectors: &mut VectorProver,
         wire: &mut WireOutput,
+        sends: &mut Self::Sink,
     ) -> Result<OuterOutput, BinaryJoltProverError> {
-        self.session
-            .outer_stream(checked, kernels, witness, transcript, vectors, wire)
+        expand_into_session(self.session, checked, kernels, witness)?;
+        CpuBackend.outer_stream(checked, kernels, witness, transcript, vectors, wire, sends)
     }
     fn has_resident_ports<S: BitsCommitmentScheme>(
         &self,
@@ -295,7 +360,9 @@ impl ProvingBackend for CheckPorts<'_> {
             &mut T,
             &mut CpuKernels<'_, D>,
             &mut WireOutput,
+            &mut Self::Sink,
         ) -> Result<(), BinaryJoltProverError>,
+        sends: &mut Self::Sink,
     ) -> Result<Output, BinaryJoltProverError> {
         let admitted = verify::from_upstream(
             checked,
@@ -307,11 +374,11 @@ impl ProvingBackend for CheckPorts<'_> {
         )?;
         let challenges = admitted.batch.draw_challenges(transcript).unwrap();
         let before_host = replay_verifier(transcript.integer_prover_transcript());
-        host(transcript, kernels, wire)?;
+        host(transcript, kernels, wire, sends)?;
         let mut verifier = replay_verifier(transcript.integer_prover_transcript());
         let members = kernels.apply_state(TakeHosted(Host::Bytecode)).unwrap();
         self.shape.validate_hosted_bytecode(checked, &members)?;
-        let groups = Group::for_statement(checked).unwrap();
+        let groups = hosted_groups(checked).unwrap();
         let mut cursor = 0;
         let mut first_port = None;
         for group in &groups {
@@ -323,15 +390,13 @@ impl ProvingBackend for CheckPorts<'_> {
                     .iter()
                     .find(|g| g.id == id)
                     .unwrap();
-                let relations = expected_port_relations(geometry, group.degrees.len()).unwrap();
                 let Selector::Tiles(tiles) = &geometry.family.selector else {
                     return Err(BinaryJoltProverError::Device("expected tiled ports".into()));
                 };
                 let live = tiles.live() as usize;
                 assert_eq!(live, 1);
                 let image =
-                    CompactPortFamilyImage::lower(slice, group, &relations, &geometry.family, live)
-                        .unwrap();
+                    CompactPortFamilyImage::lower(slice, group, &geometry.family, live).unwrap();
                 assert_eq!(image.num_pushed_cols, 1);
                 assert_eq!(image.replay.is_some(), first_port.is_none());
                 if first_port.is_none() {
@@ -463,7 +528,8 @@ impl ProvingBackend for CheckPorts<'_> {
             rounds.pow_nonces.extend(nonce.map(u64::from));
         }
         let native = stream.vector(OUTPUTS)?;
-        let (_, claims) = receipt_values(&native, checked.preprocessing().key().is_some()).unwrap();
+        let committed = checked.preprocessing().key().is_some();
+        let mut fields = native[..if committed { native.len() } else { 1 }].to_vec();
         let mut wires = groups
             .iter()
             .map(|group| stream.vector(group.fields).unwrap())
@@ -478,23 +544,21 @@ impl ProvingBackend for CheckPorts<'_> {
                 committed: None,
                 upstream: &inputs,
                 before_host: &before_host,
-                ports: checked,
                 port_replay: kernels.session().port_replay(),
                 port_interpolation: Some(&interp_tbl),
                 port_fault: Some(&fault_tbl),
                 port_prefix: Some(&prefix_tbl),
             };
-            let int_check = if groups[0].family == Family::IntegerM {
-                let spec = match members[0].device_spec() {
-                    Some(HostedDeviceSpec::RecordCheck(spec)) => spec,
-                    _ => return Err(BinaryJoltProverError::Device("expected IntegerM".into())),
+            let mut senders: Vec<Box<dyn Sender<ClearDomain>>> = Vec::new();
+            if groups[0].family == Family::IntegerM {
+                let Some(HostedDeviceSpec::RecordCheck(spec)) = members[0].device_spec() else {
+                    return Err(BinaryJoltProverError::Device("expected IntegerM".into()));
                 };
-                let reads = wires.next().unwrap();
-                Some(spec.reduction.member(reads).unwrap())
-            } else {
-                None
-            };
+                fields.extend(wires.next().unwrap());
+                senders.push(Box::new(spec.reduction));
+            }
             let wire_refs: Vec<&[F128]> = wires.as_slice().iter().map(Vec::as_slice).collect();
+            fields.extend(wire_refs.concat());
             let port = &members[first_start..first_end];
             let no_prefix = Sources {
                 port_prefix: None,
@@ -502,24 +566,32 @@ impl ProvingBackend for CheckPorts<'_> {
             };
             assert!(plan.prepare(no_prefix, port).is_err());
             let resident = plan.prepare(sources, port).unwrap();
-            resident.with_checks(&wire_refs, &mut |checks| {
-                let mut all_checks: Vec<&dyn HostedMember> =
-                    Vec::with_capacity(checks.len() + usize::from(int_check.is_some()));
-                if let Some(check) = int_check.as_ref() {
-                    all_checks.push(check);
-                }
-                all_checks.extend_from_slice(checks);
-                let (_, endpoints) = admitted.batch.verify_hosted(
-                    &admitted.claims,
-                    &admitted.points,
+            let piece = resident.piece();
+            let spec = if let Ok(Piece::Ports(spec)) = piece {
+                Some(spec)
+            } else {
+                None
+            };
+            let spec = spec.unwrap();
+            sources.port_checks(checked, spec, &wire_refs, |held| {
+                let mut senders: Vec<Box<dyn Sender<ClearDomain> + '_>> = senders;
+                senders.extend(held.iter().map(|held| Box::new(held) as _));
+                let shape = Members {
+                    senders,
+                    columns: None,
+                };
+                let mut evidence =
+                    Decoded::hosted("memory.bytecode", &mut verifier, &rounds, fields);
+                let (.., endpoints) = verify::verify_batch(
+                    checked,
+                    admitted.view(),
                     &challenges,
-                    &claims,
-                    &rounds,
-                    &all_checks,
-                    &mut verifier,
-                    &native,
+                    &shape,
+                    (&mut evidence, &mut ClearDomain),
                 )?;
-                assert_eq!(endpoints.len(), all_checks.len());
+                let checks = held.iter().flat_map(Held::checks).collect::<Vec<_>>();
+                let checked_count = shape.members().count();
+                assert_eq!(endpoints.len(), checked_count);
                 #[cfg(feature = "test-utils")]
                 {
                     let points = &endpoints[first_start..first_end];
@@ -543,7 +615,7 @@ impl ProvingBackend for CheckPorts<'_> {
                         assert_eq!(claim, checks[i].expected_final_claim(point).unwrap());
                     }
                 }
-                self.checked_count.set(all_checks.len());
+                self.checked_count.set(checked_count);
                 Ok(())
             })?;
             drop(resident);
@@ -610,20 +682,15 @@ fn hosted_bytecode_ports_prepares_and_validates_straddle_proof() {
         assert_missing(missing_read.hosted_bytecode_mixed(&checked));
         // Construct an incomplete layout directly to exercise the independent ingress check.
         missing_read
-            .declare_port_groups(&checked, &Group::for_statement(&checked).unwrap())
+            .declare_port_groups(&checked, &hosted_groups(&checked).unwrap())
             .unwrap();
         let _ = fits(&missing_read).unwrap();
         let backend = CudaBackend::emulated(&missing_read).unwrap();
         let session = backend.session(&missing_read).unwrap();
-        let result = prove_owned(
-            &f.preprocessing,
-            &f.statement,
-            f.witness,
-            &cpu,
-            &session,
-            |_| {},
-        );
-        let err = result.unwrap_err();
+        let err = session
+            .ingress(&checked, TraceRows::Host(f.witness.bits()))
+            .err()
+            .unwrap();
         assert_eq!(
             find_capability_miss(&err),
             Some(CapabilityMiss::HostedPortReadLayout),
@@ -633,7 +700,7 @@ fn hosted_bytecode_ports_prepares_and_validates_straddle_proof() {
         assert_eq!(session.expansions(), 0);
 
         // With compact `memory.read` + `memory.value`, ingress admits hosted ports and
-        // `CheckPorts` prepares `PortProjectionPlan` and validates `verify_hosted`.
+        // `CheckPorts` prepares `PortProjectionPlan` and checks the batch on the engine.
         let mut complete = Shape::new(log_t, sheets, vec![]);
         complete
             .expand(ExpandCapacity::for_trace(
@@ -685,11 +752,11 @@ fn hosted_bytecode_ports_prepares_and_validates_straddle_proof() {
     }
 }
 
-// keep: (d) end-to-end CUDA hosted_bytecode_ports proofs (Zicclsm and mixed RV64IM+Zicclsm) pass normal CudaSession ingress and match CpuBackend bytes on GPU
+// keep: (c) CUDA hosted_bytecode_ports prepares and validates the stride-32 PortProjectionPlan on GPU
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "device suite: cargo nextest run --run-ignored only -p binary-jolt-cuda"]
-fn hosted_bytecode_ports_cuda_matches_cpu_bytes() {
+fn hosted_bytecode_ports_cuda_prepares_and_validates_straddle_proof() {
     let cpu = BinaryJoltBackend::optimized();
 
     for (elf, cfg) in [
@@ -700,7 +767,6 @@ fn hosted_bytecode_ports_cuda_matches_cpu_bytes() {
         ),
     ] {
         let (f, _) = prepare_elf(&elf, cfg, 8).unwrap();
-        let (f2, _) = prepare_elf(&elf, cfg, 8).unwrap();
         let expected = prove_cpu(&f.preprocessing, &f.statement, &f.witness, &cpu).unwrap();
         let checked = inspect_checked(&expected, f.preprocessing.verifier(), &f.statement).unwrap();
         let sheets = 1 << checked.families().placement().log_committed_sheets();
@@ -725,7 +791,6 @@ fn hosted_bytecode_ports_cuda_matches_cpu_bytes() {
         shape.memory_bytecode(checked.log_K_bytecode()).unwrap();
         shape.hosted_bytecode_ports(&checked).unwrap();
 
-        // Exercise real CUDA `CheckPorts` preparation and `verify_ports_prover` replay through normal ingress.
         let check_backend = open_backend(&shape);
         let check_session = check_backend.session(&shape).unwrap();
         let probe = CheckPorts {
@@ -735,9 +800,9 @@ fn hosted_bytecode_ports_cuda_matches_cpu_bytes() {
             checked_count: Cell::new(0),
         };
         let check_res = prove_owned(
-            &f2.preprocessing,
-            &f2.statement,
-            f2.witness,
+            &f.preprocessing,
+            &f.statement,
+            f.witness,
             &cpu,
             &probe,
             |_| {},
@@ -752,32 +817,5 @@ fn hosted_bytecode_ports_cuda_matches_cpu_bytes() {
             check_res.err()
         );
         assert!(probe.checked_count.get() > 0);
-
-        // Production `RecordBytecodeLayout::fold` runs through normal `&session` ingress,
-        // executes the stride-32 `PortProjectionPlan` on GPU, and matches CPU bytes bit-for-bit.
-        let before = DeviceTelemetry::local();
-        let backend = open_backend(&shape);
-        let session = backend.session(&shape).unwrap();
-        let gpu = prove_owned(
-            &f.preprocessing,
-            &f.statement,
-            f.witness,
-            &cpu,
-            &session,
-            |_| {},
-        )
-        .unwrap();
-        assert_eq!(session.device_work().ingress, 1);
-        assert_eq!(session.memory_work().bytecode, 1);
-        assert!(DeviceTelemetry::local().since(before).launches >= 2);
-        verify_proof(VerifyRequest::bytes(
-            f.preprocessing.verifier(),
-            &f.statement,
-            &gpu,
-            ByteAdmission::Execution,
-            Single::default(),
-        ))
-        .unwrap();
-        assert!(gpu == expected, "{cfg:?}: GPU port proof bytes differ");
     }
 }

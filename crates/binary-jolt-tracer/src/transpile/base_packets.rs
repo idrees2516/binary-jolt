@@ -11,6 +11,8 @@ mod native;
 mod plan;
 pub use plan::NativeBasePlan;
 mod producer;
+mod replay;
+pub(super) use replay::NodeReplay;
 pub(super) mod release;
 mod segment_cache;
 pub use checkpoint::NativeBaseCheckpoint;
@@ -20,11 +22,12 @@ pub(super) use cut::WRITE;
 pub(super) use execution::NativeBaseLog;
 pub use execution::{
     NativeBaseExecution, NativeSegmentOptimization, NativeSegmentOptions, NativeSegmentProgram,
-    PreparedSegmentKey,
+    PrebuiltScoutArtifact,
 };
 pub(super) use native::memory_base;
 pub use producer::NativeBaseProgram;
 pub use release::{NativeBaseBinary, NativeBasePreload};
+pub use segment_cache::PrebuiltScoutManifest;
 pub(crate) use segment_cache::{has_segments, segment_key};
 
 /// Execution state at a transport boundary, with absolute row ordinals.

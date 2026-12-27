@@ -24,6 +24,7 @@ pub use crate::claims::router_cycle::ports::{
     ClassLink, ClassLinkDraw, FlagLink, FlagLinkDraw, LinkFlavour, PortRegister,
 };
 pub use coverage::{check_port_advice_coverage, PortClasses};
+#[cfg(any(test, feature = "test-utils"))]
 pub use members::PortLinkMember;
 pub use values::{ClassLinkValues, FlagLinkValues, IncOwner, PortLinkValues};
 

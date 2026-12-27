@@ -149,8 +149,11 @@ impl FamilyDescriptor {
 
 impl<S: BitsCommitmentScheme> CheckedInputs<'_, S> {
     pub(super) fn refresh_straddle_tiles(&mut self) -> Result<(), BinaryJoltVerifierError> {
-        if let Some(records) = self.families.declarations.as_deref() {
-            if self.port_families.bind_straddle_tiles(records)? {
+        if let Some(declarations) = &self.families.declarations {
+            if self
+                .port_families
+                .bind_straddle_tiles(declarations.clear()?)?
+            {
                 return Ok(());
             }
         }

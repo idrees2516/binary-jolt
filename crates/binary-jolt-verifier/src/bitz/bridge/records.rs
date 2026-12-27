@@ -16,8 +16,8 @@ use jolt_verifier::VerifierError;
 use std::ops::Range;
 
 /// The record relation, the one owner of its factor order and degree:
-/// the prover builds its record kernel from it and the verifier evaluates its
-/// terminal with it. The factors are `live`, the batched weight
+/// the prover builds its record kernel from it, and the verifier takes its
+/// round degree from it. The factors are `live`, the batched weight
 /// `ω_β(·, r_bit) + β_cov`, then one digit `D_u` per pointer digit, lowest
 /// first; the digits are the member's output claims.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,26 +71,6 @@ impl RecordRelation {
             .chain(std::iter::once(weight))
             .chain(first_digit..first_digit + self.digits)
             .collect()
-    }
-
-    /// The terminal `live · weight · Π_u D_u`.
-    pub fn terminal(
-        self,
-        live: F128,
-        weight: F128,
-        digits: &[F128],
-    ) -> Result<F128, VerifierError> {
-        self.masked_terminal(live * weight, digits)
-    }
-
-    /// The multilinear extension of the masked weight times the pointer factors.
-    pub fn masked_terminal(self, weight: F128, digits: &[F128]) -> Result<F128, VerifierError> {
-        if digits.len() != self.digits {
-            return Err(failure("one digit claim per pointer digit"));
-        }
-        Ok(digits
-            .iter()
-            .fold(weight, |product, &digit| product * digit))
     }
 }
 

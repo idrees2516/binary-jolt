@@ -46,7 +46,7 @@ use binary_jolt_verifier::verifier::{replay_bytes, verify, Single, VerifyRequest
 use binary_jolt_verifier::whir::WhirBits;
 use jolt_field::{Zero, F128};
 use jolt_sumcheck::ProveRounds;
-use jolt_transcript::{Transcript, TranscriptEvent, WORD_BYTES};
+use jolt_transcript::{ClearDomain, Transcript, TranscriptEvent, WORD_BYTES};
 use jolt_verifier::VerifierError;
 use std::sync::Arc;
 use tracer::emulator::elf_analyzer::test_elf::{build_elf64, StrtabOrder};
@@ -873,7 +873,8 @@ fn a_missing_class_coverage_rejects() {
     ])
     .unwrap();
     let mut vectors = VectorProver::for_statement(phases.planned_phases());
-    let registered = RegisteredBigint::register(placement, &[], (&mut t, &mut vectors)).unwrap();
+    let registered =
+        RegisteredBigint::register(&ClearDomain, placement, &[], (&mut t, &mut vectors)).unwrap();
     let cycle = BigintCycleValues {
         pushed: Vec::new(),
         inc: None,
@@ -881,8 +882,14 @@ fn a_missing_class_coverage_rejects() {
         owned_tag: None,
         coverage: Vec::new(),
     };
-    let Err(error) = registered.prepare(placement, &cycle, r_bit, r_3, (&mut t, &mut vectors))
-    else {
+    let Err(error) = registered.prepare(
+        &ClearDomain,
+        placement,
+        &cycle,
+        r_bit,
+        r_3,
+        (&mut t, &mut vectors),
+    ) else {
         panic!("a class without its coverage entry was prepared");
     };
     assert!(

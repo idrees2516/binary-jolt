@@ -32,7 +32,7 @@ accepted each proof, so the Lean scheme must accept it. For each run the test:
   `crates/binary-jolt-arith/src/layout.rs::SHEET_COLUMNS`;
   `crates/binary-jolt-verifier/src/stages/reduce/cycles/verify.rs::verify_stream`, one append per
   column in the batch driver's absorb at
-  `crates/binary-jolt-verifier/src/stages/hosted.rs::append_outputs`), and the row
+  `crates/binary-jolt-verifier/src/stages/mod.rs::append_output_values`), and the row
   point is the last `log_T` single-element draws before the columns, the reduce sum-check challenges
   in draw order. Rust builds the opening request from the folded row point and columns
   (`crates/binary-jolt-verifier/src/verifier/openings.rs::request`) and passes it to `verify_trace_stream`

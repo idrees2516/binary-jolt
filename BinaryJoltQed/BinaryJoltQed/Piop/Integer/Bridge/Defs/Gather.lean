@@ -110,7 +110,7 @@ def slotsPrefixInput (shape : NativeShape) (sourceCount : ℕ)
 members and the exit after the six word-bit rounds. The prover sends the absorbed native exit
 $c_{\mathrm{native}}$, and the output carries the residual.
 `crates/binary-jolt-verifier/src/bitz/bridge/slots/stream.rs::verify_stream`,
-`crates/binary-jolt-verifier/src/sumcheck/stream.rs::Channel::reduce_prefix` -/
+`crates/binary-jolt-verifier/src/sumcheck/stream.rs::Channel::reduce_prefix_in` -/
 def slotsPrefixProtocol (native : NativePart O shape) (view : BridgeView O)
     (gatherWeights : Fin view.sourceCount → Fin (2 ^ view.logRecords) → Fin (2 ^ wordBits) → F128) :=
   prefixProtocol native (gatherMembers view gatherWeights) wordBits
@@ -143,7 +143,7 @@ def pendingOfPrefix (shape : NativeShape) (sourceCount : ℕ)
 /-- **The cycle gather polynomial** over the cycle variables:
 $\sum_j \alpha_j \, \tilde W_j(r_{\mathrm{bit}}, X) \, \tilde S_j(r_{\mathrm{bit}}, X)$. It sums
 over the cycle cube to $\sum_j \alpha_j G_j(r_{\mathrm{bit}})$.
-`crates/binary-jolt-verifier/src/bitz/bridge/gather.rs::CycleGather` -/
+`crates/binary-jolt-verifier/src/bitz/bridge/gather.rs::cycle_pairs` -/
 def cycleGatherSummand (view : BridgeView O)
     (gatherWeights : Fin view.sourceCount → Fin (2 ^ view.logRecords) → Fin (2 ^ wordBits) → F128)
     (pending : PendingCycleClaim view.sourceCount) (data : O.Data) :
@@ -202,7 +202,7 @@ def readStart (view : BridgeView O) (source : Fin view.sourceCount) : ℕ :=
 indicators of a position digit give its binary expansion or its one-hot expansion,
 including the affine term for zero. Affine word sources add the authenticated increment
 read to the native opening.
-`crates/binary-jolt-verifier/src/bitz/bridge/claims.rs::SourceId::native_claim` -/
+`crates/binary-jolt-verifier/src/bitz/bridge/claims.rs::SourceId::native_value` -/
 def SourceId.nativeClaim (source : SourceId) (native : GatherSources)
     (read : ℕ → F128) (bitPoint : Fin wordBits → F128) : F128 :=
   match source with
@@ -224,7 +224,7 @@ def SourceId.nativeClaim (source : SourceId) (native : GatherSources)
 
 /-- The native list is the expansion of the configured cells. The sources selected
 from those cells are the extensions of the trace tables at the common points.
-`crates/binary-jolt-verifier/src/stages/router/cycles/verify.rs::expand` -/
+`crates/binary-jolt-verifier/src/stages/router/cycles/shape.rs::output_claims` -/
 def NativeValuesAgree (view : BridgeView O) (data : O.Data) (bitPoint : Fin wordBits → F128)
     (cyclePoint : Fin view.logT → F128) (values : List F128) : Prop :=
   let opening := fun source => multilinearAt cyclePoint
@@ -254,7 +254,7 @@ def readValue (view : BridgeView O) (data : O.Data) (bitPoint : Fin wordBits →
   | .column index => view.bitsColumnAt data index cyclePoint
 
 /-- The cycle gather reports one pushed weight per source followed by the column reads.
-`crates/binary-jolt-verifier/src/bitz/bridge/gather.rs::CycleGather::new` -/
+`crates/binary-jolt-verifier/src/verifier/lanes.rs::Gather::reads` -/
 def cycleGatherShape (view : BridgeView O) (readCount : ℕ) : MemberShape where
   windowLength := view.logT
   degrees := fun _ => 2
@@ -265,8 +265,8 @@ def cycleGatherShape (view : BridgeView O) (readCount : ℕ) : MemberShape where
 /-- **The cycle gather member** runs over the cycle variables at degree two. Its terminal
 multiplies each pushed weight by the source reconstructed from the native openings and the
 source's own range of column reads at the same point.
-`crates/binary-jolt-verifier/src/bitz/bridge/gather.rs::CycleGather::new`,
-`crates/binary-jolt-verifier/src/bitz/bridge/gather.rs::CycleGather::expected_final_claim` -/
+`crates/binary-jolt-verifier/src/verifier/lanes.rs::Gather::reads`,
+`crates/binary-jolt-verifier/src/bitz/bridge/gather.rs::cycle_pairs` -/
 def cycleGatherMember (view : BridgeView O)
     (gatherWeights : Fin view.sourceCount → Fin (2 ^ view.logRecords) → Fin (2 ^ wordBits) → F128)
     (pending : PendingCycleClaim view.sourceCount) {readCount : ℕ}

@@ -106,6 +106,7 @@ fn resolve_levels(
         .map(|level| {
             let (leaves, digests) = level.witness.resolve(replies)?;
             Ok(WhirLevelProof {
+                mask: None,
                 rounds: level.rounds,
                 round_nonces: level.round_nonces,
                 batch_nonce: level.batch_nonce,

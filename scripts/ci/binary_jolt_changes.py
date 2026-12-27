@@ -75,8 +75,6 @@ LEAN_INPUTS = (
 CUDA_INPUTS = (
     "crates/binary-jolt-cuda/*",
     "scripts/binary-jolt-cuda*",
-    "scripts/binary_jolt_cuda*",
-    "scripts/cuda_inventory/*",
     "scripts/ci/binary_jolt_changes.py",
     "scripts/ci/run_binary_proof_tests.py",
     "scripts/ci/proof_test_results.py",

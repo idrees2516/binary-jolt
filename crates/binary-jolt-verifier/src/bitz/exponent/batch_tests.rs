@@ -10,6 +10,7 @@ use crate::{
     transcript::BinaryJoltTranscript,
 };
 use jolt_field::F128;
+use jolt_transcript::ClearDomain;
 
 fn interpolate(point: &[F128], values: impl IntoIterator<Item = F128>) -> F128 {
     equality_table(point)
@@ -73,7 +74,9 @@ fn root_pairs_and_unused_slot_match_explicit_interpolation() {
     let slot_point = [low_slot, high_slot];
     let explicit = interpolate(&slot_point, [root, root, terminal, ONE]);
     assert_eq!(
-        batch.root_claim(&slot_point, &[root], terminal).unwrap(),
+        batch
+            .root_claim(&ClearDomain, &slot_point, &[root], terminal)
+            .unwrap(),
         explicit
     );
 }
@@ -110,18 +113,18 @@ fn padded_leaf_matches_explicit_cube_and_rejects_wrong_masks() {
     };
     let explicit_claim = interpolate(&point, explicit_cube(true));
     batch
-        .check_leaf_claim(&point, &leaves, explicit_claim)
+        .check_leaf_claim(&mut ClearDomain, &point, &leaves, explicit_claim)
         .unwrap();
     let unmasked_claim = interpolate(&point, explicit_cube(false));
     assert!(matches!(
-        batch.check_leaf_claim(&point, &leaves, unmasked_claim),
+        batch.check_leaf_claim(&mut ClearDomain, &point, &leaves, unmasked_claim),
         Err(BitzError::LeafClaim)
     ));
     for index in 0..leaves.len() {
         let mut changed = leaves;
         *changed.get_mut(index).unwrap() += ONE;
         assert!(matches!(
-            batch.check_leaf_claim(&point, &changed, explicit_claim),
+            batch.check_leaf_claim(&mut ClearDomain, &point, &changed, explicit_claim),
             Err(BitzError::LeafClaim)
         ));
     }
@@ -153,11 +156,19 @@ fn combined_opened_leaves_bind_parity_at_the_shared_split() {
             values: vec![generator; 3],
             tensors: input.level_tensors().unwrap(),
         };
-        let mut partials = [0; 16];
-        *partials.first_mut().unwrap() = 1;
-        let (terms, target) = batch
-            .combine_opened(&input, &opened, &partials, coefficients.to_vec())
-            .unwrap();
+        let combine = |first| {
+            let mut partials = [0; 16];
+            *partials.first_mut().unwrap() = first;
+            (batch.combine_opened(
+                &ClearDomain,
+                &prime,
+                &opened,
+                &partials,
+                coefficients.to_vec(),
+            ))
+            .unwrap()
+        };
+        let (terms, target) = combine(1);
 
         // Each of the two bit tables has one set bit at (row 0, column 0).
         let [left, right, first_parity, next, last_parity] = coefficients;
@@ -174,10 +185,7 @@ fn combined_opened_leaves_bind_parity_at_the_shared_split() {
         );
         assert_eq!(target, left_value + right_value);
 
-        *partials.first_mut().unwrap() = 0;
-        let (_, changed) = batch
-            .combine_opened(&input, &opened, &partials, coefficients.to_vec())
-            .unwrap();
+        let (_, changed) = combine(0);
         assert_eq!(changed + last_parity, target);
     });
 }

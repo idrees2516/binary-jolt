@@ -170,7 +170,7 @@ def familyMembers (view : TableView admitted O) (shape : BatchShape admitted) :
   · exact noMembers
 
 /-- The input claims of the host, natives first, then the members
-(`crates/binary-jolt-verifier/src/stages/hosted.rs::reduce`): the four native inputs, the family
+(`crates/binary-jolt-verifier/src/stages/engine.rs::verify`): the four native inputs, the family
 input when the family is checked, and the family input when it defers. -/
 def hostClaims (view : TableView admitted O) (shape : BatchShape admitted)
     (input : ConfiguredInput view shape) (coefficients : MemberCoefficients shape) :

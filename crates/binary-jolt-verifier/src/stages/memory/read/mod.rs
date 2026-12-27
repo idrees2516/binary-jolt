@@ -7,20 +7,19 @@ pub mod verify;
 
 use crate::error::BinaryJoltVerifierError;
 use crate::points::PointsError;
-use crate::proof::batch_geometry;
+use crate::proof::batch_prelude;
 use crate::statement::LOG_T_MAX;
 use binary_jolt_arith::Layout;
 use common::jolt_device::{JoltDevice, MemoryConfig, MemoryLayout};
 use jolt_field::{JoltField, Zero, F128};
 use jolt_program::preprocess::PublicIoMemory;
-use jolt_verifier::stages::relations::{absorbed_opening_values, SumcheckBatch};
+use jolt_verifier::stages::relations::SumcheckBatch;
 pub use ports::{RamPortFields, RamPortPlan};
 pub use ram_output_check::RamOutputCheck;
 pub use ram_read_checking::RamReadChecking;
-use ram_read_checking::RamReadCheckingOutputClaims;
 pub use registers_read_checking::RegistersReadChecking;
 use std::sync::Arc;
-pub use verify::Output;
+pub use verify::{Output, ReadClaims};
 
 /// Batch `memory.read` places RAM addresses before cycles and aligns the configured register-address suffix with registers.
 #[derive(SumcheckBatch)]
@@ -74,23 +73,6 @@ impl<F: JoltField> MemoryReadBatchSumchecks<F> {
     }
 }
 
-impl<F: JoltField> MemoryReadBatchOutputClaims<F> {
-    /// The batch's absorbed output values without the port openings, which
-    /// close the RAM member's canonical order and follow the hosted outputs.
-    pub fn native_values(&self) -> Vec<F> {
-        let ram = &self.ram_read_checking;
-        let mut values =
-            absorbed_opening_values::<F, RegistersReadChecking<F>>(&self.registers_read_checking);
-        values.extend(absorbed_opening_values::<F, RamReadChecking<F>>(
-            &RamReadCheckingOutputClaims::native(ram.ram_ra, ram.ram_val),
-        ));
-        if let Some(output) = &self.ram_output_check {
-            values.extend(absorbed_opening_values::<F, RamOutputCheck<F>>(output));
-        }
-        values
-    }
-}
-
 impl MemoryReadBatchSumchecks<F128> {
     /// Constructs bounded geometry instances without a witness or statement-sized public data.
     /// Rejects unsupported trace widths before allocation; concrete constructors establish the remaining point bounds.
@@ -141,4 +123,4 @@ impl MemoryReadBatchSumchecks<F128> {
         })
     }
 }
-memory_read_batch_sumchecks_members!(batch_geometry);
+memory_read_batch_sumchecks_members!(batch_prelude);

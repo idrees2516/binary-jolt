@@ -104,21 +104,50 @@ theorem honestLeafValue_bits (x : Fin (schedule.parentVars schedule.layerCount) 
     honestLeafValue schedule point (fun l i => bitValue (b l i)) x =
       schedule.honestLeafValue point b x := rfl
 
-variable (s : LeafSources) (sch : ExponentSchedule s.system.logBits)
-  (a : Option (AdvicePlacement s))
+variable (s : SplitSources) (sch : ExponentSchedule s.system.logBits) (a : LeafMode s)
 
 /-- Physical reads affect only the original level. All partials are Boolean. -/
 noncomputable def entries (d : (exponentOracles s sch).Data) (l i : ℕ) : ConcreteBF128Ghash :=
   match a with
-  | none => bitValue (frontTables s sch d l i)
-  | some placement =>
-    if l = 0 then placement.logicalEntry (configuredData s sch sch.hasAuxiliary d) i
+  | .boolean => bitValue (frontTables s sch d l i)
+  | .physical read =>
+    if l = 0 then read.entry (configuredData s sch sch.hasAuxiliary d) i
     else bitValue (frontTables s sch d l i)
 
 /-- Interpret pending claims using the same reads as the input query. -/
 def outputLanguage : Set (ExponentClaims s sch × (exponentOracles s sch).Data) :=
   match a with
-  | none => exponentClaimsLanguage s sch
-  | some placement => placement.outputLanguage sch
+  | .boolean => exponentClaimsLanguage s sch
+  | .physical read => read.outputLanguage sch
+
+/-! ### The M-extension modes -/
+
+variable (s : LeafSources)
+
+/-- The class value of the advice placement's physical read is the class's contribution. -/
+theorem toPhysicalRead_value (placement : AdvicePlacement s) (d : s.bundle.Data)
+    (w : Fin (2 ^ s.layout.logBits) → ConcreteBF128Ghash) (k : Fin s.classes.length) :
+    placement.toPhysicalRead.value d w k = contribution s d placement k w := by
+  change placement.sourceValue ⟨k, s.sourceWeight w (s.classes.get k), 0⟩ d = _
+  unfold AdvicePlacement.sourceValue contribution
+  rw [tensor_endpoint]
+  rfl
+
+/-- Both leaf modes of the M-extension sources satisfy their split identity: the honest split
+identity without advice, the physical total with an advice placement.
+`crates/binary-jolt-verifier/src/bitz/front.rs::advice_claims` -/
+theorem leafMode_total (a : Option (AdvicePlacement s)) : (a : LeafMode s).TotalEq := by
+  cases a with
+  | none => exact compiledSourceSum_eq s
+  | some placement =>
+    intro d w
+    exact (Finset.sum_congr rfl fun k _ => toPhysicalRead_value s placement d w k).trans
+      (physical_total s d placement w)
+
+/-- The physical read of an advice placement reads the placement's pending claims. -/
+theorem toPhysicalRead_outputLanguage (placement : AdvicePlacement s)
+    (sch : ExponentSchedule s.system.logBits) :
+    placement.toPhysicalRead.outputLanguage sch = placement.outputLanguage sch :=
+  rfl
 
 end BinaryJoltQed.Piop.Integer.ExponentModel

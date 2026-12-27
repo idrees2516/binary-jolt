@@ -29,7 +29,7 @@ use binary_jolt_verifier::statement::Statement;
 use binary_jolt_verifier::transcript::with_recorded_absorb_override;
 use binary_jolt_verifier::verifier::{verify, ByteAdmission, Single, VerifyRequest};
 use jolt_field::{CanonicalBytes, Field, One, Zero, F128};
-use jolt_transcript::{FieldTranscript, Transcript};
+use jolt_transcript::{ClearDomain, FieldTranscript, Transcript};
 use std::cell::{Cell, RefCell};
 
 type Faces = (
@@ -57,7 +57,10 @@ fn faces(
         &[],
     )
     .unwrap();
-    let router_cycles_output = router.read_cycles(&checked).unwrap().output;
+    let router_cycles_output = router
+        .read_cycles(&checked, &mut ClearDomain)
+        .unwrap()
+        .output;
     let router_slots_output = router.slots;
     let channel = &mut router.channel;
     let memory_read_output = memory_read::verify::verify_stream(
@@ -66,6 +69,8 @@ fn faces(
         &mut router.phases,
         &router_slots_output,
         &router_cycles_output,
+        memory_read::verify::ReadInputs::upstream(&router_slots_output, &router_cycles_output),
+        &mut ClearDomain,
     )
     .unwrap()
     .output;
@@ -74,6 +79,7 @@ fn faces(
         channel,
         &router_slots_output,
         &memory_read_output,
+        &mut ClearDomain,
     )
     .unwrap();
     let memory_value_output = memory_value::verify::verify_stream(
@@ -85,6 +91,7 @@ fn faces(
         &Default::default(),
         Default::default(),
         |_, _| None,
+        &mut ClearDomain,
     )
     .unwrap();
     let inputs = memory_bytecode::verify::from_upstream(
@@ -118,7 +125,20 @@ fn faces(
     );
     let weights = relation.public_weights(coefficients).unwrap();
     let points = relation.public_points().clone();
-    let memory_bytecode_output = inputs.verify_native_stream(&checked, channel).unwrap();
+    let draws = memory_bytecode::verify::draw_host_challenges(
+        &checked,
+        &inputs.batch,
+        &mut channel.transcript,
+    );
+    let draws = draws.unwrap();
+    let (memory_bytecode_output, ..) = memory_bytecode::verify::verify(
+        &checked,
+        inputs.view(),
+        &draws,
+        &Default::default(),
+        (channel, &mut ClearDomain),
+    )
+    .unwrap();
     (memory_image_output, memory_bytecode_output, points, weights)
 }
 

@@ -312,7 +312,7 @@ theorem load_decoded (lowestAddress pc : Word) (op : LoadOp) (rd rs1 : Reg) (imm
   by_cases hd : rd = 0
   · have hv : row.variant = some (withRdX0 (loadVariant op)) := by subst hrow; simp [sourceRow, hd]
     simp only [DecodedRelation, Configured.DecodedRelation, hv, BytecodeRow.outputs, loadOutput_load_x0, storeInc_load_x0,
-      shiftOutput, branchOutput, straddleOutput, exitOutput, rv64i_zicclsm, rv64i_ap, rv64i_hid,
+      shiftOutput, branchOutput, straddleOutput, exitOutput, rv64i_ap, rv64i_hid,
       loadVariant_x0_line, accessLine, RailRelation, form_word, form_nil, hstores, hd]
     rw [hctrl]
     simp [Adder.rows_iff, Sources.fromParts, hft, himm]
@@ -322,7 +322,7 @@ theorem load_decoded (lowestAddress pc : Word) (op : LoadOp) (rd rs1 : Reg) (imm
     · have hl := loadOutput_eq op (Sources.fromParts row base parts lowestAddress) (by rw [hpos]; exact hal)
       rw [hpos] at hl
       simp only [DecodedRelation, Configured.DecodedRelation, hv, BytecodeRow.outputs, hl, storeInc_load,
-        shiftOutput, branchOutput, straddleOutput, exitOutput, rv64i_zicclsm, rv64i_ap, rv64i_hid,
+        shiftOutput, branchOutput, straddleOutput, exitOutput, rv64i_ap, rv64i_hid,
         loadVariant_line, accessLine, RailRelation, form_word, form_nil, hstores, hd]
       rw [hctrl]
       simp [Adder.rows_iff, Sources.fromParts, hft, himm, hal]
@@ -384,7 +384,7 @@ theorem store_decoded (lowestAddress pc : Word) (op : StoreOp) (rs2 rs1 : Reg) (
     simp only [Sources.fromParts] at hl
     rw [← hl, xor_left_iff]
     simp only [DecodedRelation, Configured.DecodedRelation, hv, BytecodeRow.outputs, hstores,
-      shiftOutput, branchOutput, straddleOutput, exitOutput, rv64i_zicclsm, rv64i_ap, rv64i_hid,
+      shiftOutput, branchOutput, straddleOutput, exitOutput, rv64i_ap, rv64i_hid,
       storeVariant_line, accessLine, RailRelation, form_word, loadOutput_store]
     rw [hctrl]
     simp [Adder.rows_iff, Sources.fromParts, hft, himm, hal]

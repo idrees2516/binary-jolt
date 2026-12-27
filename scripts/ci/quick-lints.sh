@@ -76,6 +76,8 @@ run_check 'TOML formatting' taplo fmt --check
 run_check 'Unused dependencies' cargo machete
 run_check 'Unused dependencies with metadata' cargo machete --with-metadata
 run_check 'Keccak verifier-only dependency graph' python3 -B crates/binary-jolt-keccak/tests/check_verify_only.py
+run_check 'ZK dependency direction' python3 -B scripts/ci/check_zk_dependency_direction.py
+run_check 'ZK dependency direction checker tests' python3 -B -m unittest scripts.tests.test_zk_dependency_direction -v
 run_check 'Keccak-f licence files' check_keccak_f_licences
 run_check 'Specs index' python3 -B scripts/check_specs_index.py
 run_check 'Specs index checker tests' python3 -B -m unittest scripts.tests.test_check_specs_index -v

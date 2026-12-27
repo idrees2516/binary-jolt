@@ -29,7 +29,6 @@ the last column absorb and every reduction input with the independent readers.
   (four). It splits the `memory.read` point into its first $a$ and last $t$ coordinates. Rust reads
   the five folds after the `router.slots` rounds
   (`crates/binary-jolt-verifier/src/bitz/bridge/slots/stream.rs::verify_stream`,
-  `crates/binary-jolt-verifier/src/bitz/bridge/slots/stream.rs::verify_inputs`,
   `crates/binary-jolt-verifier/src/proof/stream.rs::Stream::values`);
 * `memory.bytecode` has $19 + 4b$ events and ends with the absorb of its address claim, the
   section's last 16 bytes, which locates the start of `reduce.cycles` in Rust's events. The test
@@ -57,8 +56,8 @@ For each run the test:
 * flips the first byte of column `tamperedColumn`. Rust absorbs the columns only after the
   terminal check
   (`crates/binary-jolt-verifier/src/stages/reduce/cycles/verify.rs::verify_stream` runs the batch
-  driver, `crates/binary-jolt-verifier/src/stages/hosted.rs::HostedRounds::check_terminal` then
-  `crates/binary-jolt-verifier/src/stages/hosted.rs::append_outputs`),
+  through `crates/binary-jolt-verifier/src/stages/engine.rs::verify`, which checks the terminal equation before
+  `crates/binary-jolt-verifier/src/stages/mod.rs::append_output_values`),
   so the rounds still accept and Rust fails the terminal equation with
   `TerminalMismatch { batch: "reduce.cycles" }`
   (`crates/binary-jolt-verifier/src/error.rs::BinaryJoltVerifierError::TerminalMismatch`). The

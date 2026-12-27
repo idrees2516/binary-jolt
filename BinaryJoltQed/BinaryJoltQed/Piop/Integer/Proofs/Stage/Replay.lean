@@ -118,7 +118,7 @@ private theorem exponentPoint_consumes {n : ℕ} {point : Fin n → F128}
   · exact vectorPoint_consumes drawn
 
 /-- Each round consumes one coordinate after absorbing its coefficients and checking its nonce.
-`crates/binary-jolt-verifier/src/bitz/exponent/gkr.rs::LayerVerifier::verify_round` -/
+`crates/binary-jolt-verifier/src/bitz/exponent/gkr.rs::LayerVerifier::fold` -/
 private theorem layerRounds_consumes {n : ℕ} {point : Fin n → F128}
     {coefficients : Fin n → Fin 4 → F128} {stream unused : List F128}
     {nonces : Fin n → Option UInt64}

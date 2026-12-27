@@ -46,15 +46,6 @@ impl EqualityFactors {
     }
 }
 
-/// A class-local window whose high equality factor reads row `(record - first) >> high_shift`.
-#[derive(Clone, Copy, Debug)]
-pub struct RecordWindow {
-    pub first: usize,
-    pub end: usize,
-    pub low_records: usize,
-    pub high_shift: usize,
-}
-
 /// Uses of one equality functional with coefficients folded at the word-bit point.
 pub struct WeightGroup {
     pub equality: EqualityFactors,

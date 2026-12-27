@@ -19,8 +19,27 @@ open private rankLocation from BinaryJoltQed.Spec.Proofs.Integer
 
 variable {shape : Spec.Shape} {inst : Instance shape} (live : LivePlan inst)
 
--- Reconstructing the descriptor reduces the padded and unpadded layouts at the live counts.
-set_option maxHeartbeats 700000 in
+/-- A reserved layout keeps the word format and the pointer count of the advice layout. -/
+private theorem reserved_format (capacities : Fin Verifier.mClassCount → ℕ) (interleave : Bool)
+    (chunks : ℕ) (padded : Bool) :
+    (reservedLayout capacities interleave chunks padded).inWord =
+        (adviceLayout capacities interleave chunks).inWord ∧
+      (reservedLayout capacities interleave chunks padded).pointerChunks = chunks := by
+  have count : (adviceLayout capacities interleave chunks).pointerChunks = chunks := rfl
+  cases padded <;> simp only [reservedLayout, Bool.false_eq_true, ↓reduceIte, count, and_self]
+
+/-- Every physical layout reserves the placement's M capacities. -/
+private theorem physical_capacity (inst : Instance shape) (layout : PhysicalLayout inst) :
+    (layout.placement inst).capacity = fun op => shape.placement.integerCapacity op.index :=
+  rfl
+
+/-- Every physical layout keeps the admitted rectangles after the straddle prefix. -/
+private theorem physical_rectangles (inst : Instance shape) (layout : PhysicalLayout inst) :
+    (layout.placement inst).rectangles =
+      inst.admitted.placement.rects.drop (layout.placement inst).prefixSegments.length := by
+  rw [(acceptedFields inst).2.1]
+  rfl
+
 /-- The selected suffix fixes the shared stride, padded ranks and optional upper segment. -/
 theorem LivePlan.integer_dimensions :
     let p := live.front.packing.placement
@@ -37,14 +56,16 @@ theorem LivePlan.integer_dimensions :
   obtain ⟨interleave, chunks, padded, allowed, chosen⟩ :=
     selected_parameters (shapeLayout inst).1 reserved
   have integer := Option.some.inj (live.placed.symm.trans chosen)
+  have format := reserved_format shape.placement.integerCapacity interleave chunks padded
   have count : placement.pointerChunks = chunks := by
     change live.integer.pointerChunks = chunks
     rw [integer]
-    cases padded <;> rfl
+    exact format.2
   have suffix : placement.UsesSuffix inst.admitted := by
-    apply selected_suffix placement _ header.symm (capacities := shape.placement.integerCapacity)
-      rfl (fun op => capacityBound inst op.index) (capacityFits inst) reserved
-      (count.symm ▸ allowed) interleave
+    refine selected_suffix placement _ header.symm (capacities := shape.placement.integerCapacity)
+      (physical_capacity inst physical) (fun op => capacityBound inst op.index)
+      (capacityFits inst) reserved (count.symm ▸ allowed) interleave ?_ ?_
+      (physical_rectangles inst physical)
     · rw [placed, live.placed, count]
       change some live.integer = some (reservedLayout shape.placement.integerCapacity interleave chunks
         (decide ((∑ opcode, shape.placement.integerCapacity opcode) ≠ live.integer.ranks)))
@@ -54,8 +75,7 @@ theorem LivePlan.integer_dimensions :
     · rw [count]
       change live.integer.inWord = (adviceLayout shape.placement.integerCapacity interleave chunks).inWord
       rw [integer]
-      cases padded <;> rfl
-    · rw [placed]; rfl
+      exact format.1
   obtain ⟨layout, selected, _, dimensions⟩ := suffix.2.2.2 live.allocated.ne'
   rw [placed, live.placed, Option.some.injEq] at selected
   subst layout

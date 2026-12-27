@@ -6,7 +6,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use binary_jolt_pcs::query::QueryReadback;
-use binary_jolt_prover::prover::record_warm_teardown_fault;
 use jolt_field::F128;
 
 use super::{backend, ArenaLaunch, Failure};
@@ -223,6 +222,7 @@ pub(super) struct WorkerWhirStream {
 
 impl WorkerWhirStream {
     pub(super) fn new(ctx: ProofContext, cancelled: Arc<AtomicBool>) -> Result<Self, GpuError> {
+        ctx.device().check_healthy()?;
         let ordinal = ctx.device().ordinal;
         let mut resources = WorkerResources {
             stream: ptr::null_mut(),
@@ -267,11 +267,8 @@ impl WorkerWhirStream {
             Ok(())
         })();
         if let Err(error) = init {
-            if ctx.is_strict_teardown() {
-                Self::release_resources_strict(&ctx, ordinal, &mut resources);
-            } else {
-                Self::release_resources(ordinal, &mut resources);
-            }
+            ctx.record_worker_fault(&error);
+            Self::release_resources(&ctx, ordinal, &mut resources);
             return Err(error);
         }
         Ok(Self {
@@ -295,25 +292,18 @@ impl WorkerWhirStream {
             .resources
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let strict = self.ctx.is_strict_teardown();
         let mut fenced = !guard.unfenced;
         if !guard.stream.is_null() {
-            if let Err(error) = self.select_device() {
-                if strict {
-                    fenced = false;
-                    guard.unfenced = true;
-                    self.record_teardown_fault(&error);
-                }
+            if self.select_device().is_err() {
+                fenced = false;
+                guard.unfenced = true;
             }
-            if let Err(error) = Self::sync_stream(guard.stream) {
-                if strict {
-                    fenced = false;
-                    guard.unfenced = true;
-                    self.record_teardown_fault(&error);
-                }
+            if self.sync_stream(guard.stream).is_err() {
+                fenced = false;
+                guard.unfenced = true;
             }
         }
-        if (!strict || fenced) && !guard.pinned.is_null() && guard.pinned_bytes != 0 {
+        if fenced && !guard.pinned.is_null() && guard.pinned_bytes != 0 {
             // SAFETY: stream has drained and mutex excludes concurrent DMA into `guard.pinned`.
             unsafe { ptr::write_bytes(guard.pinned.cast::<u8>(), 0, guard.pinned_bytes) };
         }
@@ -327,19 +317,12 @@ impl WorkerWhirStream {
             .resources
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let strict = self.ctx.is_strict_teardown();
         if !guard.stream.is_null() {
-            if let Err(error) = self.select_device() {
-                if strict {
-                    guard.unfenced = true;
-                    self.record_teardown_fault(&error);
-                }
+            if self.select_device().is_err() {
+                guard.unfenced = true;
             }
-            if let Err(error) = Self::sync_stream(guard.stream) {
-                if strict {
-                    guard.unfenced = true;
-                    self.record_teardown_fault(&error);
-                }
+            if self.sync_stream(guard.stream).is_err() {
+                guard.unfenced = true;
             }
         }
     }
@@ -365,65 +348,39 @@ impl WorkerWhirStream {
         self.select_device()?;
         // SAFETY: `worker_stream` and `handoff` belong to `self.ordinal`.
         let status = unsafe { cuda_stream_wait_event(worker_stream, handoff, 0) };
-        Self::check("cudaStreamWaitEvent", status)
+        self.check("cudaStreamWaitEvent", status)
     }
 
     fn select_device(&self) -> Result<(), GpuError> {
         // SAFETY: selects this context's validated CUDA device ordinal on the calling thread.
         let status = unsafe { cuda_set_device(self.ordinal) };
-        Self::check("cudaSetDevice", status)
+        self.check("cudaSetDevice", status)
     }
 
-    fn sync_stream(stream: Handle) -> Result<(), GpuError> {
+    fn sync_stream(&self, stream: Handle) -> Result<(), GpuError> {
         // SAFETY: `stream` is this worker's private non-blocking stream while locked.
         let status = unsafe { cuda_stream_synchronize(stream) };
-        Self::check("cudaStreamSynchronize", status)
+        self.check("cudaStreamSynchronize", status)
     }
 
     fn check_active(&self) -> Result<(), GpuError> {
         if self.is_cancelled() {
             return Err(OpError::ForeignTable.into());
         }
-        Ok(())
+        self.ctx.device().check_healthy()
     }
 
-    fn check(call: &'static str, status: Status) -> Result<(), GpuError> {
+    fn check(&self, call: &'static str, status: Status) -> Result<(), GpuError> {
         if status == SUCCESS {
             Ok(())
         } else {
-            Err(GpuError::from_status(call, status))
+            let error = GpuError::from_status(call, status);
+            self.ctx.record_worker_fault(&error);
+            Err(error)
         }
     }
 
-    fn record_teardown_fault(&self, error: &GpuError) {
-        self.ctx.record_worker_fault(error);
-        record_warm_teardown_fault(|| format!("snapshot worker teardown failed: {error}"));
-    }
-
-    fn release_resources(ordinal: i32, resources: &mut WorkerResources) {
-        // SAFETY: non-null handles were created by this `WorkerWhirStream` on `ordinal`.
-        unsafe {
-            let _ = cuda_set_device(ordinal);
-            if !resources.stream.is_null() {
-                let _ = cuda_stream_synchronize(resources.stream);
-            }
-            if !resources.pinned.is_null() {
-                let _ = cuda_free_host(resources.pinned);
-                resources.pinned = ptr::null_mut();
-                resources.pinned_bytes = 0;
-            }
-            if !resources.handoff.is_null() {
-                let _ = cuda_event_destroy(resources.handoff);
-                resources.handoff = ptr::null_mut();
-            }
-            if !resources.stream.is_null() {
-                let _ = cuda_stream_destroy(resources.stream);
-                resources.stream = ptr::null_mut();
-            }
-        }
-    }
-
-    fn release_resources_strict(ctx: &ProofContext, ordinal: i32, resources: &mut WorkerResources) {
+    fn release_resources(ctx: &ProofContext, ordinal: i32, resources: &mut WorkerResources) {
         let mut first_error: Option<GpuError> = None;
         let mut record = |error: GpuError| {
             let _ = first_error.get_or_insert(error);
@@ -481,13 +438,11 @@ impl WorkerWhirStream {
         }
         if let Some(error) = first_error {
             ctx.record_worker_fault(&error);
-            record_warm_teardown_fault(|| format!("snapshot worker teardown failed: {error}"));
         } else if !fenced {
             let error = GpuError::Busy {
                 ordinal: ordinal as usize,
             };
             ctx.record_worker_fault(&error);
-            record_warm_teardown_fault(|| format!("snapshot worker stream unfenced: {error}"));
         }
     }
 }
@@ -498,11 +453,7 @@ impl Drop for WorkerWhirStream {
             .resources
             .get_mut()
             .unwrap_or_else(PoisonError::into_inner);
-        if self.ctx.is_strict_teardown() {
-            Self::release_resources_strict(&self.ctx, self.ordinal, resources);
-        } else {
-            Self::release_resources(self.ordinal, resources);
-        }
+        Self::release_resources(&self.ctx, self.ordinal, resources);
     }
 }
 
@@ -540,12 +491,9 @@ impl WhirStream for WorkerWhirStream {
             let status = unsafe {
                 cuda_memcpy_async(dest, guard.pinned, len, MEMCPY_HOST_TO_DEVICE, guard.stream)
             };
-            Self::check("cudaMemcpyAsync", status)?;
-            if let Err(error) = Self::sync_stream(guard.stream) {
-                if self.ctx.is_strict_teardown() {
-                    guard.unfenced = true;
-                    self.record_teardown_fault(&error);
-                }
+            self.check("cudaMemcpyAsync", status)?;
+            if let Err(error) = self.sync_stream(guard.stream) {
+                guard.unfenced = true;
                 return Err(error);
             }
             at += len;
@@ -585,12 +533,9 @@ impl WhirStream for WorkerWhirStream {
                         guard.stream,
                     )
                 };
-                Self::check("cudaMemcpyAsync", status)?;
-                if let Err(error) = Self::sync_stream(guard.stream) {
-                    if self.ctx.is_strict_teardown() {
-                        guard.unfenced = true;
-                        self.record_teardown_fault(&error);
-                    }
+                self.check("cudaMemcpyAsync", status)?;
+                if let Err(error) = self.sync_stream(guard.stream) {
+                    guard.unfenced = true;
                     return Err(error);
                 }
                 if self.is_cancelled() {
@@ -625,11 +570,8 @@ impl WhirStream for WorkerWhirStream {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         self.select_device()?;
-        if let Err(error) = Self::sync_stream(guard.stream) {
-            if self.ctx.is_strict_teardown() {
-                guard.unfenced = true;
-                self.record_teardown_fault(&error);
-            }
+        if let Err(error) = self.sync_stream(guard.stream) {
+            guard.unfenced = true;
             return Err(error);
         }
         Ok(())
@@ -645,7 +587,7 @@ impl WhirStream for WorkerWhirStream {
         let worker_stream = guard.stream;
         self.select_device()?;
         // SAFETY: `handoff` and `worker_stream` belong to `self.ordinal`.
-        Self::check("cudaEventRecord", unsafe {
+        self.check("cudaEventRecord", unsafe {
             cuda_event_record(handoff, worker_stream)
         })?;
         self.ctx.launch(
@@ -669,7 +611,7 @@ impl WhirStream for WorkerWhirStream {
         self.select_device()?;
         // SAFETY: `device` covers `bytes` inside the arena.
         let status = unsafe { cuda_memset_async(device, 0, bytes, guard.stream) };
-        Self::check("cudaMemsetAsync", status)
+        self.check("cudaMemsetAsync", status)
     }
 
     #[cfg(feature = "cuda")]
@@ -681,7 +623,7 @@ impl WhirStream for WorkerWhirStream {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         self.select_device()?;
-        Self::check(
+        self.check(
             launch.name(),
             super::kernels::enqueue(base, launch, guard.stream),
         )
@@ -701,17 +643,17 @@ impl WhirStream for WorkerWhirStream {
         self.select_device()?;
         match launches {
             [] => Ok(()),
-            [launch] => Self::check(
+            [launch] => self.check(
                 launch.name(),
                 super::kernels::enqueue(base, launch, guard.stream),
             ),
             [weight @ ArenaLaunch::BridgeWeight { .. }, last] if coefficient_pair(weight, last) => {
-                Self::check(
+                self.check(
                     BRIDGE_COEFFICIENTS,
                     enqueue_prefix(base, &launches[..1], last, guard.stream),
                 )
             }
-            [setup @ .., last] => Self::check(
+            [setup @ .., last] => self.check(
                 "WHIR graph",
                 submit_graph(guard.stream, || {
                     enqueue_prefix(base, setup, last, guard.stream)
@@ -723,29 +665,26 @@ impl WhirStream for WorkerWhirStream {
     #[cfg(not(feature = "cuda"))]
     fn launch(&self, launch: &ArenaLaunch) -> Result<(), GpuError> {
         self.check_active()?;
-        Err(GpuError::from_status(launch.name(), ERROR_NO_DEVICE))
+        self.check(launch.name(), ERROR_NO_DEVICE)
     }
 }
 
 #[cfg(all(test, not(feature = "cuda")))]
 mod tests {
-    use super::{WorkerResources, WorkerWhirStream};
+    use super::{WhirStream, WorkerResources, WorkerWhirStream};
     use crate::device::{ffi, Device, GpuError, Shape};
-    use binary_jolt_prover::prover::{WarmFaultScope, WarmRequestFault};
     use std::ffi::c_void;
     use std::ptr::NonNull;
     use std::sync::atomic::AtomicBool;
     use std::sync::{Arc, Mutex};
 
-    // keep: (b) warm snapshot worker teardown failures poison parent context, skip unfenced scrub, and fault the request
+    // keep: (b) snapshot worker teardown failures poison parent context and device while skipping unfenced scrub
     #[test]
     #[expect(clippy::unwrap_used, reason = "emulated device setup must succeed")]
-    fn warm_worker_stream_teardown_fault_poisons_context_and_flag() {
+    fn worker_stream_teardown_fault_poisons_context_and_device() {
         let shape = Shape::new(8, 2, Vec::new());
-        let device = Device::emulated_strict(&shape).unwrap();
+        let device = Device::emulated(&shape).unwrap();
         let ctx = device.begin().unwrap();
-        let fault = Arc::new(WarmRequestFault::default());
-        let _scope = WarmFaultScope::enter(Arc::clone(&fault));
 
         let mut backing = vec![0xAB_u8; 64];
         let worker = WorkerWhirStream {
@@ -765,11 +704,52 @@ mod tests {
         ffi::emulation::disable();
         worker.cancel();
         assert!(backing.iter().all(|&byte| byte == 0xAB));
-        assert!(fault.is_faulted());
         ffi::emulation::enable();
         assert!(matches!(ctx.sync(), Err(GpuError::Device(_))));
         ffi::emulation::disable();
         drop(worker);
         assert!(backing.iter().all(|&byte| byte == 0xAB));
+        ffi::emulation::enable();
+        drop(ctx);
+        assert!(matches!(
+            device.finish_idle(),
+            Err(GpuError::NoDevice(_) | GpuError::Device(_))
+        ));
+    }
+
+    // keep: (b) failed worker CUDA submissions latch the owning device, block new work, and allow drain
+    #[test]
+    #[expect(clippy::unwrap_used, reason = "emulated device setup must succeed")]
+    fn worker_stream_submission_fault_latches_device_and_allows_drain() {
+        let shape = Shape::new(8, 2, Vec::new());
+        let device = Device::emulated(&shape).unwrap();
+        let ctx = device.begin().unwrap();
+
+        let mut backing = vec![0_u8; 64];
+        let worker = WorkerWhirStream {
+            ctx: ctx.clone(),
+            ordinal: 0,
+            resources: Mutex::new(WorkerResources {
+                stream: NonNull::<c_void>::dangling().as_ptr(),
+                handoff: NonNull::<c_void>::dangling().as_ptr(),
+                pinned: backing.as_mut_ptr().cast(),
+                pinned_bytes: backing.len(),
+                unfenced: false,
+            }),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        };
+
+        ffi::emulation::disable();
+        assert!(matches!(worker.zero(0, 8), Err(GpuError::NoDevice(_))));
+
+        ffi::emulation::enable();
+        assert!(matches!(worker.zero(0, 8), Err(GpuError::NoDevice(_))));
+        assert_eq!(ffi::emulation::calls(), Some(0));
+
+        worker.drain();
+        assert_eq!(ffi::emulation::calls(), Some(2));
+        drop(worker);
+        drop(ctx);
+        assert!(matches!(device.finish_idle(), Err(GpuError::NoDevice(_))));
     }
 }

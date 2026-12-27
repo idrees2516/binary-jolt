@@ -99,7 +99,7 @@ private theorem or_rail (a b c : Word) (h : a &&& b = c ^^^ a ^^^ b) : c = a |||
 /-- Soundness of the decoded update for one instruction constructor. -/
 private def SoundCase (i : Instr) : Prop :=
   ∀ (prog : Program) (w : Window K) (σ : State K) (base : BaseWords) (parts : SourceParts)
-    (hi : i.inS1 = true) (hob : Obligations prog w σ (rowOf w.lowestAddress σ.pc i) base parts),
+    (_hi : i.inS1 = true) (hob : Obligations prog w σ (rowOf w.lowestAddress σ.pc i) base parts),
     base.nextPc.getLsbD 0 = false →
     DecodedRelation w.lowestAddress (rowOf w.lowestAddress σ.pc i) base parts →
     exec w i σ = some (post σ (rowOf w.lowestAddress σ.pc i) base parts hob.ramIndex)
@@ -125,7 +125,7 @@ private theorem lui_sound (rd : Reg) (imm : BitVec 20) : SoundCase (K := K) (.lu
   have h2 := hob.rs2
   by_cases hd : rd = 0#5
   decode_sound h1 h2 hrel hrail hrd hnpc hctrl hd
-  all_goals simp [hnpc, hrd, hrail, hd, State.write]
+  all_goals simp [hnpc, hrail, hd, State.write]
 
 /-- The decoded equations give the machine's `auipc` update. -/
 private theorem auipc_sound (rd : Reg) (imm : BitVec 20) : SoundCase (K := K) (.auipc rd imm) := by
@@ -135,7 +135,7 @@ private theorem auipc_sound (rd : Reg) (imm : BitVec 20) : SoundCase (K := K) (.
   have h2 := hob.rs2
   by_cases hd : rd = 0#5
   decode_sound h1 h2 hrel hrail hrd hnpc hctrl hd
-  all_goals simp [hnpc, hrd, hrail, hd, State.write]
+  all_goals simp [hnpc, hrd, hd, State.write]
 
 /-- The decoded equations give the machine's `jal` update. -/
 private theorem jal_sound (rd : Reg) (imm : BitVec 21) : SoundCase (K := K) (.jal rd imm) := by
@@ -145,7 +145,7 @@ private theorem jal_sound (rd : Reg) (imm : BitVec 21) : SoundCase (K := K) (.ja
   have h2 := hob.rs2
   by_cases hd : rd = 0#5
   decode_sound h1 h2 hrel hrail hrd hnpc hctrl hd
-  all_goals simp [hnpc, hrd, hrail, hd, State.write]
+  all_goals simp [hnpc, hrd, hd, State.write]
 
 /-- The decoded equations give the machine's `jalr` update. -/
 private theorem jalr_sound (rd rs1 : Reg) (imm : BitVec 12) : SoundCase (K := K) (.jalr rd rs1 imm) := by

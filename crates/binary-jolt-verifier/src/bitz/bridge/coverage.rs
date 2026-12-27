@@ -2,25 +2,35 @@
 
 use super::certificate::PointerCertificate;
 use super::claims::SourceGather;
+use super::claims::VirtualBitClaim;
 use super::classes::{draw_membership, MEMBERSHIP_SOURCES};
 use super::failure;
 use super::records::{RecordRelation, RecordShape};
 use super::verify::combine_gathers;
 use super::weights::{prefix_mass, Omega, SourceBudgets};
 use crate::bitz::leaves::PrimitiveEndpoint;
+use crate::domain::{StageDomain, Sum};
 use crate::error::BinaryJoltVerifierError;
 use crate::grinding::{GrindingError, GroupKind, PhaseGroups, PhaseSite, VectorChallenges};
+use crate::points::eq;
 use crate::proof::stream::{Channel, Source};
 use crate::proof::RouterCycleValues;
-use crate::stages::hosted::HostedMember;
+#[cfg(any(test, feature = "test-utils"))]
+use crate::stages::engine::Hosted;
+use crate::stages::link::binary::gf::{term_sum, RecordReduction as ProductReduction};
 use crate::stages::link::pointer::MirrorCoefficients;
+use crate::stages::link::record::ProductTerm;
 use crate::stages::reduce::cycles::family::TensorClaim;
 use crate::stages::router::cycles::ports::{check_port_advice_coverage, PortClasses};
 use crate::transcript::Fields128;
 use binary_jolt_arith::integer::placement::RecordPlacement;
-use jolt_field::F128;
-use jolt_transcript::FieldTranscript;
+use binary_jolt_transcript::event::{Encoding, EventId, Message};
+use jolt_field::{Zero, F128};
+#[cfg(any(test, feature = "prover"))]
+use jolt_transcript::ClearDomain;
+use jolt_transcript::{ClaimDomain, FieldTranscript};
 use jolt_verifier::VerifierError;
+use std::convert::identity;
 
 pub fn membership_phase(placement: &RecordPlacement) -> Option<PhaseGroups> {
     Some(membership_groups(placement.log_records()? as usize))
@@ -56,18 +66,27 @@ pub(crate) fn pointer_groups(log_records: usize, widths: &[u32], gathers: usize)
 }
 
 /// The coverage equation must be checked and absorbed before drawing pointer weights.
-pub struct BoundCoverage(F128);
+pub struct BoundCoverage<V = F128>(V);
 
-pub struct RegisteredCoverage {
+pub struct RegisteredCoverage<V = F128> {
     placement: RecordPlacement,
-    gathers: Vec<SourceGather>,
+    gathers: Vec<SourceGather<V>>,
     terms: usize,
 }
 
-impl RegisteredCoverage {
-    pub fn register<T: FieldTranscript<F128>>(
+impl<V> RegisteredCoverage<V> {
+    pub fn gathers(&self) -> &[SourceGather<V>] {
+        &self.gathers
+    }
+}
+
+impl<V: Clone> RegisteredCoverage<V> {
+    /// Combines `endpoints` and the public membership claims into one gather
+    /// per source over `domain`.
+    pub fn register<D: StageDomain<Value = V>, T: FieldTranscript<F128>>(
+        domain: &D,
         placement: &RecordPlacement,
-        endpoints: &[PrimitiveEndpoint],
+        endpoints: &[PrimitiveEndpoint<V>],
         (transcript, vectors): (&mut T, &mut impl VectorChallenges<T>),
     ) -> Result<Self, BinaryJoltVerifierError> {
         let (gathers, terms) = if let Some(log_records) = placement.log_records() {
@@ -91,11 +110,16 @@ impl RegisteredCoverage {
                 })
                 .ok_or_else(|| failure("M gather size overflow"))?;
             let membership = draw_membership(placement, log_records, (transcript, vectors))?;
+            let lift = |claim: VirtualBitClaim| {
+                claim.try_map(|v| Ok::<_, BinaryJoltVerifierError>(domain.constant(v)))
+            };
+            let [advice, imm] = membership.map(lift);
+            let membership: [_; 2] = [advice?, imm?];
             let claims = endpoints
                 .iter()
                 .map(|endpoint| (Some(endpoint.opcode), &endpoint.claim))
                 .chain(membership.iter().map(|claim| (None, claim)));
-            let gathers = combine_gathers(claims, placement, &budgets, transcript)?;
+            let gathers = combine_gathers(domain, claims, placement, &budgets, transcript)?;
             (gathers, terms)
         } else if endpoints.is_empty() {
             (Vec::new(), 0)
@@ -109,46 +133,38 @@ impl RegisteredCoverage {
         })
     }
 
-    pub fn gathers(&self) -> &[SourceGather] {
-        &self.gathers
-    }
-
-    pub fn read_coverage<'a, S: Source<'a>, T: FieldTranscript<F128>>(
+    pub fn read_coverage<'a, S: Source<'a>, T: FieldTranscript<F128>, D: StageDomain<Value = V>>(
         &self,
         channel: &mut Channel<'a, S, T>,
-        values: (&RouterCycleValues, PortClasses<'_>),
-    ) -> Result<BoundCoverage, BinaryJoltVerifierError> {
+        values: (&RouterCycleValues<V>, PortClasses<'_, V>),
+        domain: &mut D,
+    ) -> Result<BoundCoverage<V>, BinaryJoltVerifierError> {
         let count = usize::from(self.placement.pointer().is_some());
-        let contributions = channel.stream.vector(count)?;
-        Ok(check_coverage(
+        let wire = channel.stream.vector(count)?;
+        if count > 0 {
+            domain.receive(&integer_coverage_event());
+        }
+        let contributions = domain.coefficients(&wire)?;
+        let sent = (&contributions[..], &wire[..]);
+        check_coverage(
+            domain,
             &self.placement,
-            &contributions,
+            sent,
             values,
             &mut channel.transcript,
-        )?)
+        )
     }
 
-    #[cfg(feature = "prover")]
-    pub fn write_coverage<T: FieldTranscript<F128>>(
+    /// The record reduction, whose input claim stays a domain value.
+    pub fn prepare<D: StageDomain<Value = V>, T: FieldTranscript<F128>>(
         &self,
-        emit: impl FnOnce(&[F128]),
-        contributions: &[F128],
-        values: (&RouterCycleValues, PortClasses<'_>),
-        transcript: &mut T,
-    ) -> Result<BoundCoverage, VerifierError> {
-        let bound = check_coverage(&self.placement, contributions, values, transcript)?;
-        emit(contributions);
-        Ok(bound)
-    }
-
-    pub fn prepare<T: FieldTranscript<F128>>(
-        &self,
-        pushed: &[F128],
-        coverage: BoundCoverage,
+        domain: &D,
+        pushed: &[V],
+        coverage: BoundCoverage<V>,
         r_bit: &[F128],
         r_3: &[F128],
         (transcript, vectors): (&mut T, &mut impl VectorChallenges<T>),
-    ) -> Result<Vec<RecordReduction>, BinaryJoltVerifierError> {
+    ) -> Result<Vec<RecordReduction<V>>, BinaryJoltVerifierError> {
         let placement = &self.placement;
         if pushed.len() != self.gathers.len() || r_3.len() != placement.log_t() as usize {
             return Err(failure("integer cycle outputs disagree with public placement").into());
@@ -159,16 +175,16 @@ impl RegisteredCoverage {
         let (omega, input, beta, tau, mirror) =
             vectors.phase(transcript, PhaseSite::PointerCertificate, |draws| {
                 let mut omega = Omega::with_capacity(self.terms);
-                let mut input = F128::default();
+                let mut input = domain.constant(F128::default());
                 let coefficients = draws.linear_scalars(self.gathers.len())?;
-                for ((gather, &value), coefficient) in
+                for ((gather, value), coefficient) in
                     self.gathers.iter().zip(pushed).zip(coefficients)
                 {
                     omega.add_scaled(coefficient, &gather.omega);
-                    input += coefficient * value;
+                    input = domain.add_scaled(&input, value, coefficient);
                 }
                 let beta = draws.scalar()?;
-                input += beta * coverage.0;
+                input = domain.add_scaled(&input, &coverage.0, beta);
                 let tau = draws.point_scalars(log_records as usize)?;
                 let mirror =
                     draws.linear_scalars(MirrorCoefficients::affine_draws(pointer.widths()))?;
@@ -185,6 +201,12 @@ impl RegisteredCoverage {
                 .collect(),
             r_3.len(),
         )?;
+        let start = ProductReduction::PUBLIC;
+        let mut terms = certificate.relation().terms(start, 1);
+        // The terminal scales their sum by the common equality factor once.
+        for term in &mut terms {
+            term.factors.retain(|&column| column != 0);
+        }
         Ok(vec![RecordReduction {
             degrees: RecordReduction::planned_degrees(placement)?,
             shape,
@@ -193,27 +215,65 @@ impl RegisteredCoverage {
             omega,
             coverage: beta,
             r_bit: r_bit.to_vec(),
+            terms,
         }])
     }
 }
 
-/// Absorbs the M table's coverage contribution after checking the advice
-/// coverage equation with it and the port-mode classes' counts.
-pub fn check_coverage<T: FieldTranscript<F128>>(
-    placement: &RecordPlacement,
-    contributions: &[F128],
-    (values, classes): (&RouterCycleValues, PortClasses<'_>),
-    transcript: &mut T,
-) -> Result<BoundCoverage, VerifierError> {
-    if contributions.len() != usize::from(placement.pointer().is_some()) {
-        return Err(failure("one coverage contribution for a live M table"));
+/// The identity of product `index`'s coverage count, bound after `router.cycles`.
+pub fn binary_coverage_event(index: usize) -> EventId<'static> {
+    coverage_event("cycles.binary_coverage", index)
+}
+
+/// The identity of the M table's coverage contribution, sent only when a pointer is placed.
+pub fn integer_coverage_event() -> EventId<'static> {
+    coverage_event("cycles.integer_coverage", 0)
+}
+
+fn coverage_event(stage: &'static str, occurrence: usize) -> EventId<'static> {
+    EventId {
+        stage,
+        message: Message::Output,
+        member: 0,
+        occurrence,
+        encoding: Encoding::Vector,
+        width: 1,
     }
-    let count_m = contributions.first().copied().unwrap_or_default();
-    check_port_advice_coverage(values, count_m, classes)?;
+}
+
+#[cfg(feature = "prover")]
+impl RegisteredCoverage {
+    pub fn write_coverage<T: FieldTranscript<F128>>(
+        &self,
+        send: impl FnOnce(&[F128]) -> Vec<F128>,
+        contributions: &[F128],
+        values: (&RouterCycleValues, PortClasses<'_>),
+        transcript: &mut T,
+    ) -> Result<BoundCoverage, BinaryJoltVerifierError> {
+        let sent = send(contributions);
+        let sent = (contributions, &sent[..]);
+        check_coverage(&mut ClearDomain, &self.placement, sent, values, transcript)
+    }
+}
+
+/// Absorbs the `sent` M table's coverage contribution after checking the
+/// advice coverage equation over `domain` with its value and the port-mode
+/// classes' counts.
+pub fn check_coverage<D: StageDomain, T: FieldTranscript<F128>>(
+    domain: &mut D,
+    placement: &RecordPlacement,
+    (contributions, sent): (&[D::Value], &[F128]),
+    (values, classes): (&RouterCycleValues<D::Value>, PortClasses<'_, D::Value>),
+    transcript: &mut T,
+) -> Result<BoundCoverage<D::Value>, BinaryJoltVerifierError> {
+    if contributions.len() != usize::from(placement.pointer().is_some()) {
+        return Err(failure("one coverage contribution for a live M table").into());
+    }
+    let count_m = (contributions.first().cloned()).unwrap_or_else(|| domain.constant(F128::zero()));
+    check_port_advice_coverage(domain, (values, count_m.clone()), classes, identity)?;
     if !contributions.is_empty() {
         transcript.append(
-            &Fields128::new(contributions, contributions.len())
-                .map_err(|e| failure(e.to_string()))?,
+            &Fields128::new(sent, contributions.len()).map_err(|e| failure(e.to_string()))?,
         );
     }
     Ok(BoundCoverage(count_m))
@@ -221,15 +281,18 @@ pub fn check_coverage<T: FieldTranscript<F128>>(
 
 /// The canonical record relation plus MirrorCertificate in the same member.
 /// The first d certificate outputs are the record relation's primitive digits.
+/// Its stored terms keep the live mask as their only public factor; the
+/// terminal scales their sum once by the equality factor.
 #[derive(Clone, Debug)]
-pub struct RecordReduction {
+pub struct RecordReduction<V = F128> {
     shape: RecordShape,
     certificate: PointerCertificate,
-    input: F128,
+    input: V,
     omega: Omega,
     coverage: F128,
     r_bit: Vec<F128>,
     degrees: Vec<usize>,
+    terms: Vec<ProductTerm>,
 }
 
 impl RecordReduction {
@@ -243,14 +306,24 @@ impl RecordReduction {
         Ok(vec![relation.masked_degree(); log_records as usize])
     }
 
+    pub fn claims(
+        &self,
+        point: &[F128],
+        values: &[F128],
+    ) -> Result<Vec<TensorClaim>, VerifierError> {
+        self.certificate.claims(point, values)
+    }
+}
+
+impl<V: Clone> RecordReduction<V> {
     pub fn certificate(&self) -> &PointerCertificate {
         &self.certificate
     }
     pub fn shape(&self) -> &RecordShape {
         &self.shape
     }
-    pub fn input_claim(&self) -> F128 {
-        self.input
+    pub fn input_claim(&self) -> V {
+        self.input.clone()
     }
     pub fn degrees(&self) -> &[usize] {
         &self.degrees
@@ -268,53 +341,55 @@ impl RecordReduction {
     pub fn coverage_coefficient(&self) -> F128 {
         self.coverage
     }
-    pub fn member(&self, values: Vec<F128>) -> Result<RecordCheck<'_>, VerifierError> {
-        if values.len() != self.certificate.read_count() {
-            return Err(failure("record reduction output count"));
-        }
-        Ok(RecordCheck {
-            reduction: self,
-            values,
-        })
-    }
-    pub fn claims(
+
+    /// `weight·Π_u D_u + eq(τ, point)·OneHot_P` at `point` over the sent `values`.
+    pub fn terminal<D: StageDomain<Value = V>>(
         &self,
+        values: &[V],
+        domain: &mut D,
         point: &[F128],
-        values: &[F128],
-    ) -> Result<Vec<TensorClaim>, VerifierError> {
-        self.certificate.claims(point, values)
+    ) -> Result<Sum<V>, BinaryJoltVerifierError> {
+        if values.len() != self.certificate.read_count() {
+            return Err(failure("record reduction output count").into());
+        }
+        let weight = self.weight(point)?;
+        let tau = self.certificate.tau();
+        if point.len() != tau.len() {
+            return Err(failure("pointer certificate endpoint has the wrong dimension").into());
+        }
+        let equality = eq(tau, point).map_err(|error| failure(error.to_string()))?;
+        let public = [equality, prefix_mass(point, self.shape.live())?, weight];
+        let mut sum = term_sum(&self.terms, &public, values, domain)?.scale(domain, equality);
+        let digits = values.iter().take(self.shape.digits().len()).cloned();
+        sum.add_chain(domain, digits, weight)?;
+        Ok(sum)
+    }
+
+    pub(crate) fn verifier_claims<D: ClaimDomain<F128, Value = V>>(
+        &self,
+        domain: &D,
+        point: &[F128],
+        values: &[V],
+    ) -> Result<Vec<TensorClaim<V>>, VerifierError> {
+        self.certificate.claims_with(domain, point, values, true)
     }
 }
 
-pub struct RecordCheck<'a> {
-    reduction: &'a RecordReduction,
-    values: Vec<F128>,
-}
-impl HostedMember for RecordCheck<'_> {
-    fn absorbs_input(&self) -> bool {
-        false
-    }
-
+#[cfg(any(test, feature = "test-utils"))]
+impl Hosted<ClearDomain, F128, Vec<F128>> for RecordReduction {
     fn degrees(&self) -> &[usize] {
-        &self.reduction.degrees
+        &self.degrees
     }
-    fn input_claim(&self) -> F128 {
-        self.reduction.input
+    fn input(&self, &claim: &F128, _: &mut ClearDomain) -> Result<F128, BinaryJoltVerifierError> {
+        Ok(claim)
     }
-    fn output_claims(&self) -> &[F128] {
-        &self.values
-    }
-    fn expected_final_claim(&self, point: &[F128]) -> Result<F128, VerifierError> {
-        let reduction = self.reduction;
-        let digits = self
-            .values
-            .get(..reduction.shape.digits().len())
-            .ok_or_else(|| failure("record reduction digit count"))?;
-        Ok(reduction
-            .shape
-            .relation()
-            .masked_terminal(reduction.weight(point)?, digits)?
-            + reduction.certificate.terminal(point, &self.values)?)
+    fn terminal(
+        &self,
+        outputs: &Vec<F128>,
+        point: &[F128],
+        domain: &mut ClearDomain,
+    ) -> Result<Option<Sum<F128>>, BinaryJoltVerifierError> {
+        RecordReduction::terminal(self, outputs, domain, point).map(Some)
     }
 }
 

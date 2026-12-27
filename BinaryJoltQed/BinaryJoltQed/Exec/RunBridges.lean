@@ -208,7 +208,7 @@ theorem Committed.toBits_ofTable {R : Type} [CommRing R] {logT : ℕ}
   congr 1
   have hq : (32 * j.val + c.val / 8) / 32 = j.val := by omega
   have hr : (32 * j.val + c.val / 8) % 32 = c.val / 8 := by omega
-  rw [hget _ hp, tableByte, dif_pos hp]
+  rw [hget _ hp, tableByte, dite_eq_left hp]
   simp only [hq, hr]
   exact testBit_rowByte _ c
 
@@ -251,7 +251,7 @@ variable {F : Type} [Field F] [CharP F 2] [DecidableEq F] {inp : Inputs F} {ctx 
   {prog : Program} {w : Window (2 ^ logKRam ctx.widths)} {panic : Bool}
   {σf : Rv64i.State (2 ^ logKRam ctx.widths)}
 
-omit [DecidableEq F] in
+omit [CharP F 2] [DecidableEq F] in
 /-- A 64-bit word whose bits embed in `F` as the bits of `v` is `v`. -/
 theorem toBitVec_eq_of_ofBool {x : UInt64} {v : BitVec 64}
     (h : ∀ i : Fin 64, (ofBool (bitOf x i.val) : F) = ofBool (v.getLsbD i.val)) :
@@ -261,6 +261,7 @@ theorem toBitVec_eq_of_ofBool {x : UInt64} {v : BitVec 64}
   rw [← bitOf_eq_getLsbD x i hi]
   cases hb : bitOf x i <;> cases hv : v.getLsbD i <;> simp_all [ofBool]
 
+omit [DecidableEq F] in
 /-- **The scan follows the honest run.** When the committed rows are the bytes of the honest
 table of a run of `prog` in a window `w` (`Run.honestTable`) and the run satisfies the
 completeness premises `Run.HonestPremises` (it runs $T$ cycles from `Run.initialState` and halts
@@ -294,6 +295,7 @@ theorem stateBefore_honest (h : inp.Represents ctx)
     rw [← hbits] at e
     exact e
 
+omit [DecidableEq F] in
 /-- **The scan's final RAM on the honest table** is the final RAM of the run, under the
 hypotheses of `stateBefore_honest`. -/
 theorem scan_honestTable (h : inp.Represents ctx)

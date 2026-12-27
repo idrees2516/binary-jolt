@@ -1,4 +1,5 @@
 use super::*;
+use crate::admission::bounds::MAX_FRONTEND_MEMBERS;
 use crate::admission::continuation_tests::{chunk_roles, public_fixture};
 use crate::admission::descriptor::rows;
 use crate::admission::{Admission, DescriptorPolicy};
@@ -8,6 +9,7 @@ use crate::grinding::{PhaseSite, RoundBatch};
 use crate::hash_suite::{HashSuite, SuiteHasher};
 use crate::key::ProgramKey;
 use crate::proof::execution_header::RegisteredHeaderLayout;
+use crate::proof::ports::PortWire;
 use binary_jolt_arith::Addon;
 use common::constants::RAM_START_ADDRESS as PC;
 
@@ -127,4 +129,26 @@ fn hosting_matches_feat() {
         };
         assert_eq!(digest, expected, "{suite:?} program mode {mode}");
     }
+}
+
+// keep: (e) the front end counts hosted cycle members toward its limit of 144
+#[test]
+fn frontend_admits_144_members_and_rejects_145() {
+    let families = FamilyDescriptor::new(&Layout::new(10, 10, 0).unwrap(), 20, &[], &[]).unwrap();
+    let members = |straddles| {
+        let mut hosting = Hosting::native();
+        (0..straddles).for_each(|_| hosting.add_straddle_member(20));
+        let shape = ProgramShape::Public { log_K_bytecode: 10 };
+        let ports = PortWire::default();
+        resources::staged_frontend(shape, &families, Role::Single, &hosting, ports)
+            .map(|(bound, _)| bound.members)
+    };
+    let free = MAX_FRONTEND_MEMBERS - members(0).unwrap();
+    assert_eq!(members(free).unwrap(), 144);
+    assert!(matches!(
+        members(free + 1),
+        Err(BinaryJoltVerifierError::ProofDecode(
+            ProofDecodeError::Dimensions
+        ))
+    ));
 }

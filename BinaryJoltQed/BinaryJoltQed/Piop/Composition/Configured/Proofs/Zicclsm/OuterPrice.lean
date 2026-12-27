@@ -63,6 +63,15 @@ theorem outer_host_price (deg : List.ofFn (degreeSchedule (outerShape t) ms) =
       ((ScheduleInputs.ofShape s).hosted .spartanOuter) from deg]
   exact degree_mem _ _ _ _
 
+/-- The outer host's degree schedule is the ledger's list of hosted degrees. The native rounds
+of the outer host have degree three. The members' windows then pad that list to the longest
+window. This holds for every time dimension `logT` and every list of member shapes. -/
+theorem outer_degree_schedule_eq (logT : ℕ) (members : List MemberShape) :
+    List.ofFn (degreeSchedule (outerShape logT) members) =
+      hostedDegrees (outerShape logT).rounds 3
+        (members.map fun member => List.ofFn member.degrees) :=
+  hosted_degrees_eq (outerShape logT) members 3 (fun _ => rfl)
+
 /-- Without a BitZ plan the outer host has no sparse members and the scheduled degrees. -/
 theorem outer_degrees_empty (h : s.bitzPlan = none) (ht : t = s.logT) :
     List.ofFn (degreeSchedule (outerShape t) []) =

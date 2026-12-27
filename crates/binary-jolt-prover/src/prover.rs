@@ -14,9 +14,9 @@ pub mod backend;
 #[cfg(not(target_os = "zkvm"))]
 use crate::stages::link::keccak::framework::KeccakChain;
 pub use backend::{
-    BoundSourcePayload, CpuBackend, CpuKernels, FrontTicket, FrontTicketKey, FrontTicketMeta,
-    ProvingBackend, ResidentRowHandle, SourceTicket, SourceTicketBinding, TraceCommit,
-    TraceOpeningRequest, TraceRows,
+    BoundSourcePayload, ClearSends, CpuBackend, CpuKernels, FrontTicket, FrontTicketKey,
+    FrontTicketMeta, LinearTraceRequest, ProvingBackend, ResidentRowHandle, SinkBackend,
+    SourceTicket, SourceTicketBinding, StageSink, TraceCommit, TraceOpeningRequest, TraceRows,
 };
 #[cfg(not(target_os = "zkvm"))]
 pub use backend::{IntegerRun, SharedBitzAdapter, SharedBitzSource};
@@ -35,13 +35,15 @@ pub use descriptor::PendingAdviceCommit;
 #[cfg(all(feature = "test-utils", not(target_os = "zkvm")))]
 pub mod mutant;
 
+#[cfg(feature = "test-utils")]
+use crate::commitment::driver::VerifierSetup;
 use crate::key::ProverStatic;
 use crate::key::StaticBytecode;
 use crate::optimized::source::SourcePreparation;
 use crate::plane::clear_spare_columns;
 use crate::{
     backend::BinaryJoltBackend,
-    commitment::{BitsCommitmentProver, CommitExecution, PcsDispatchError},
+    commitment::{driver::BitsCommitmentDriver, BitsCommitmentProver, PcsDispatchError},
     error::BinaryJoltProverError,
     family::{BigintRecordSource, FamilyWitness},
     plane::{BinaryJoltPlane, BinaryJoltWitness, DigitWord, InitialRam, TraceRef, WitnessTrace},
@@ -52,18 +54,12 @@ use crate::{
         TakeReadChecks, TakeRouterSlots, TakeRouters, TakeTail,
     },
 };
-use binary_jolt_arith::integer::MOpcode;
+use backend::driver::{DriverBackend, TraceSource};
 use binary_jolt_arith::BitsRow;
 use binary_jolt_arith::Bytecode;
 use binary_jolt_arith::LOG_SHEET_COLUMNS;
-use binary_jolt_keccak::{EventSchedule, Shape};
-use binary_jolt_kernels::product_tree::ProductRoundInterpolation;
-#[cfg(feature = "test-utils")]
-use binary_jolt_pcs::open::fault::HostClosingWork;
 #[cfg(feature = "test-utils")]
 use binary_jolt_verifier::key::ProgramKey;
-#[cfg(feature = "test-utils")]
-use binary_jolt_verifier::proof::header_probe;
 use binary_jolt_verifier::{
     admission::descriptor::DomainError,
     commitment::{BitsCommitmentScheme, BitsGeometry, BitsOpening, OpeningRequest, StaticOpening},
@@ -80,380 +76,27 @@ use binary_jolt_verifier::{
 };
 use jolt_field::F128;
 use jolt_kernels::{KernelContext, KernelError};
-use std::any::Any;
 use std::io::{Error as IoError, ErrorKind};
-use std::mem;
 use std::ops::Deref;
-use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
-use std::thread;
+use std::sync::Arc;
 use tracing::Span;
 
-struct WarmScopeEntry {
-    fault: Arc<WarmRequestFault>,
-    watchdog: Option<Arc<dyn WarmTeardownWatchdog>>,
-}
-
-static WARM_FAULT_ACTIVE: AtomicBool = AtomicBool::new(false);
-static ACTIVE_WARM_FAULT: Mutex<Option<WarmScopeEntry>> = Mutex::new(None);
-
-/// Request-scoped watchdog hook registered by the warm runner so lower crates
-/// can bound cancellation and cleanup joins without depending on recursion.
-pub trait WarmTeardownWatchdog: Send + Sync {
-    /// Latches a request-wide teardown deadline that stays armed until request
-    /// cleanup completes (`fault = true` selects the shorter fault/panic budget).
-    fn latch_request(&self, fault: bool);
-
-    /// Arms an independent normal teardown deadline for one blocking worker join,
-    /// separate from any persistent request deadline or other concurrent joins.
-    /// Passing the returned token to [`release_request_join`] disarms only this
-    /// join's entry.
-    fn latch_request_join(&self) -> Option<u64> {
-        self.latch_request(false);
-        None
-    }
-
-    /// Releases the independent normal teardown deadline identified by `token`,
-    /// leaving every other concurrent join and any persistent request or fault
-    /// deadline armed.
-    fn release_request_join(&self, _token: u64) {}
-
-    /// Enters a scoped teardown deadline that disarms when the returned token drops.
-    fn enter_scoped(&self, fault: bool) -> Box<dyn Any + Send>;
-}
-
-/// Guard for a normal-mode request latch installed around one warm worker join.
-/// Calling [`release`](Self::release) disarms only the deadline installed by
-/// this join, preserving any pre-existing or escalated request deadline.
-pub struct WarmJoinLatch {
-    watchdog: Arc<dyn WarmTeardownWatchdog>,
-    token: Option<u64>,
-}
-
-impl WarmJoinLatch {
-    pub fn release(mut self) {
-        if let Some(token) = self.token.take() {
-            self.watchdog.release_request_join(token);
-        }
-    }
-}
-
-impl Drop for WarmJoinLatch {
-    fn drop(&mut self) {
-        if thread::panicking() {
-            self.watchdog.latch_request(true);
-        }
-    }
-}
-
-/// Scoped warm teardown lease; dropping it disarms the lease and checks its deadline.
-pub struct WarmTeardownLease {
-    _token: Box<dyn Any + Send>,
-}
-
-/// Disposes of a secondary panic payload caught during cleanup or worker join
-/// without ever dropping an arbitrary payload during active unwinding.
-pub fn dispose_panic_payload(payload: Box<dyn Any + Send>) {
-    if thread::panicking() {
-        mem::forget(payload);
-        return;
-    }
-    if let Err(double_payload) = catch_unwind(AssertUnwindSafe(move || drop(payload))) {
-        mem::forget(double_payload);
-    }
-}
-
-/// Request-scoped teardown fault flag shared by warm-runner cleanup guards and
-/// Drop-only worker retirement paths.
-#[derive(Debug, Default)]
-pub struct WarmRequestFault {
-    faulted: AtomicBool,
-    first_error: Mutex<Option<String>>,
-}
-
-impl WarmRequestFault {
-    pub fn record(&self, message: impl Into<String>) {
-        self.faulted.store(true, Ordering::Release);
-        let mut slot = self
-            .first_error
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if slot.is_none() {
-            *slot = Some(message.into());
-        }
-    }
-
-    pub fn is_faulted(&self) -> bool {
-        self.faulted.load(Ordering::Acquire)
-    }
-
-    pub fn take_error(&self) -> Option<String> {
-        if !self.is_faulted() {
-            return None;
-        }
-        let mut slot = self
-            .first_error
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        Some(
-            slot.take()
-                .unwrap_or_else(|| "warm teardown fault".to_owned()),
-        )
-    }
-}
-
-/// Installs a [`WarmRequestFault`] for the duration of one warm request so any
-/// Drop-only worker join or CUDA teardown error reaches the request's fault flag.
-pub struct WarmFaultScope {
-    previous: Option<WarmScopeEntry>,
-}
-
-impl WarmFaultScope {
-    pub fn enter(flag: Arc<WarmRequestFault>) -> Self {
-        Self::enter_inner(flag, None)
-    }
-
-    pub fn enter_with_watchdog(
-        flag: Arc<WarmRequestFault>,
-        watchdog: Arc<dyn WarmTeardownWatchdog>,
-    ) -> Self {
-        Self::enter_inner(flag, Some(watchdog))
-    }
-
-    fn enter_inner(
-        fault: Arc<WarmRequestFault>,
-        watchdog: Option<Arc<dyn WarmTeardownWatchdog>>,
-    ) -> Self {
-        let mut slot = ACTIVE_WARM_FAULT
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let previous = slot.replace(WarmScopeEntry { fault, watchdog });
-        WARM_FAULT_ACTIVE.store(true, Ordering::Release);
-        Self { previous }
-    }
-}
-
-impl Drop for WarmFaultScope {
-    fn drop(&mut self) {
-        let mut slot = ACTIVE_WARM_FAULT
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        *slot = self.previous.take();
-        WARM_FAULT_ACTIVE.store(slot.is_some(), Ordering::Release);
-    }
-}
-
-/// Records a teardown or worker-retirement failure on the active warm request.
-/// Cold processes never enter a [`WarmFaultScope`], so this returns immediately
-/// on a single atomic load without locking.
-pub fn record_warm_teardown_fault(message: impl FnOnce() -> String) {
-    if !WARM_FAULT_ACTIVE.load(Ordering::Acquire) {
-        return;
-    }
-    let active = ACTIVE_WARM_FAULT
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .as_ref()
-        .map(|entry| Arc::clone(&entry.fault));
-    if let Some(flag) = active {
-        flag.record(message());
-    }
-}
-
-/// Latches a request-wide teardown watchdog deadline on the active warm request.
-/// Cold processes never enter a [`WarmFaultScope`], so this returns immediately
-/// on a single atomic load without locking.
-pub fn latch_warm_teardown(fault: bool) {
-    if !WARM_FAULT_ACTIVE.load(Ordering::Acquire) {
-        return;
-    }
-    let watchdog = ACTIVE_WARM_FAULT
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .as_ref()
-        .and_then(|entry| entry.watchdog.clone());
-    if let Some(watchdog) = watchdog {
-        watchdog.latch_request(fault);
-    }
-}
-
-/// Arms an independent normal teardown deadline around one warm worker join.
-/// Calling [`WarmJoinLatch::release`] on clean retirement releases only the
-/// deadline installed by this call.
-pub fn latch_warm_teardown_join() -> Option<WarmJoinLatch> {
-    if !WARM_FAULT_ACTIVE.load(Ordering::Acquire) {
-        return None;
-    }
-    let watchdog = ACTIVE_WARM_FAULT
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .as_ref()
-        .and_then(|entry| entry.watchdog.clone())?;
-    let token = watchdog.latch_request_join();
-    Some(WarmJoinLatch { watchdog, token })
-}
-
-/// Enters a scoped teardown watchdog lease on the active warm request.
-/// Cold processes never enter a [`WarmFaultScope`], so this returns `None`
-/// immediately on a single atomic load without locking.
-pub fn enter_warm_teardown_lease(fault: bool) -> Option<WarmTeardownLease> {
-    if !WARM_FAULT_ACTIVE.load(Ordering::Acquire) {
-        return None;
-    }
-    let watchdog = ACTIVE_WARM_FAULT
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .as_ref()
-        .and_then(|entry| entry.watchdog.clone());
-    watchdog.map(|watchdog| WarmTeardownLease {
-        _token: watchdog.enter_scoped(fault),
-    })
-}
-
-#[cfg(feature = "test-utils")]
-static PROGRAM_TABLES_PRIMED: AtomicBool = AtomicBool::new(false);
-
-/// Populates the Keccak schedule table over all legal shapes via the existing
-/// public `EventSchedule::shared` API, primes prover/arith/kernel math tables,
-/// and starts the deferred-drop worker once at runner setup.
-pub fn prime_program_tables() -> Result<(), &'static str> {
-    const KECCAK_GKR_DEPTH: usize = 12;
-    let all_layers = (1_u32 << KECCAK_GKR_DEPTH) - 1;
-    for log_instances in Shape::MIN_LOG_INSTANCES..=Shape::MAX_LOG_INSTANCES {
-        let shape = Shape::new(log_instances, KECCAK_GKR_DEPTH)
-            .map_err(|_| "failed to build Keccak schedule shape during setup")?;
-        for ticks in 0..=KECCAK_GKR_DEPTH {
-            let standalone = (1_u32 << (KECCAK_GKR_DEPTH - ticks)) - 1;
-            let ticked = all_layers & !standalone;
-            let schedule = EventSchedule::shared(shape, ticked)
-                .map_err(|_| "failed to prime Keccak event schedule during setup")?;
-            let _ = schedule.events();
-            let _ = schedule
-                .nonce_bits()
-                .map_err(|_| "failed to prime Keccak nonce widths during setup")?;
-        }
-    }
-    for opcode in MOpcode::ALL {
-        let _ = opcode.class();
-    }
-    let _ = ProductRoundInterpolation::new(1);
-    let _ = ProductRoundInterpolation::new(2);
-    execution::warm_deferred_drop_worker();
-    #[cfg(feature = "test-utils")]
-    PROGRAM_TABLES_PRIMED.store(true, Ordering::Release);
-    Ok(())
-}
-
-/// Whether `prime_program_tables` completed successfully at setup.
-#[cfg(feature = "test-utils")]
-pub fn program_tables_primed() -> bool {
-    PROGRAM_TABLES_PRIMED.load(Ordering::Acquire)
-}
-
-/// Flushes asynchronous deferred drops and clears process-wide and thread-local
-/// block-derived caches so no block state crosses a persistent runner boundary.
-/// Fails closed if any cleanup step does not succeed on every worker.
-pub fn clear_request_caches() -> Result<(), &'static str> {
-    let mut error = None;
-    if let Err(err) = execution::flush_deferred_drops() {
-        let _ = error.get_or_insert(err);
-    }
-    if let Err(err) = crate::optimized::routers::attached::clear_router_tile_caches() {
-        let _ = error.get_or_insert(err);
-    }
-    let clear_thread_locals = || -> Result<(), &'static str> {
-        #[cfg(feature = "test-utils")]
-        {
-            let _ = header_probe::observe(|| ());
-            let _ = header_probe::observe_class_projections(|| ());
-            HostClosingWork::reset();
-        }
-        batches::openings::shrink_openings_stack()
-    };
-    if let Err(err) = clear_thread_locals() {
-        let _ = error.get_or_insert(err);
-    }
-    for worker_result in rayon::broadcast(|_| clear_thread_locals()) {
-        if let Err(err) = worker_result {
-            let _ = error.get_or_insert(err);
-        }
-    }
-    match error {
-        None => Ok(()),
-        Some(err) => Err(err),
-    }
-}
-
-#[cfg(feature = "test-utils")]
-pub fn expand_table_caches_empty() -> bool {
-    crate::continuation::expand_table_caches_empty()
-}
-
-#[cfg(feature = "test-utils")]
-pub fn router_tile_caches_empty_all_threads() -> bool {
-    crate::optimized::routers::attached::router_tile_caches_empty()
-}
-
-#[cfg(feature = "test-utils")]
-pub fn seed_router_tile_caches_for_test() {
-    crate::optimized::routers::attached::seed_router_tile_caches_for_test();
-}
-
-#[cfg(feature = "test-utils")]
-pub fn defer_drop_for_test<T: Send + 'static>(value: T) {
-    execution::defer_drop_for_test(value);
-}
-
 /// Shared verifier preprocessing and scheme-specific prover setup for a single program.
-pub struct ProverPreprocessing<S: BitsCommitmentProver> {
-    verifier: VerifierPreprocessing<S>,
+pub struct ProverPreprocessing<S: BitsCommitmentDriver> {
+    verifier: VerifierPreprocessing<S::Scheme>,
     scheme: S::ProverSetup,
     statics: ProverStatic<S>,
-    #[cfg(feature = "test-utils")]
-    verifier_generation: u64,
 }
 
-impl<S: BitsCommitmentProver> Deref for ProverPreprocessing<S> {
-    type Target = VerifierPreprocessing<S>;
+impl<S: BitsCommitmentDriver> Deref for ProverPreprocessing<S> {
+    type Target = VerifierPreprocessing<S::Scheme>;
     fn deref(&self) -> &Self::Target {
         &self.verifier
     }
 }
-impl<S: BitsCommitmentProver> ProverPreprocessing<S> {
-    pub fn verifier(&self) -> &VerifierPreprocessing<S> {
+impl<S: BitsCommitmentDriver> ProverPreprocessing<S> {
+    pub fn verifier(&self) -> &VerifierPreprocessing<S::Scheme> {
         &self.verifier
-    }
-
-    /// Rebuilds the verifier view from the immutable committed key so per-request
-    /// census, shape, and port-plan caches start empty on the next request.
-    /// Fails closed when no committed key is bound.
-    pub fn reset_verifier_caches(&mut self) -> Result<(), DomainError>
-    where
-        S::VerifierSetup: Clone,
-    {
-        let key = self
-            .verifier
-            .key()
-            .cloned()
-            .ok_or(DomainError::NotAdmitted)?;
-        let verifier = VerifierPreprocessing::committed(
-            key,
-            self.verifier.scheme().clone(),
-            self.verifier.admission(),
-        );
-        let _row = verifier.registration()?;
-        self.verifier = verifier;
-        #[cfg(feature = "test-utils")]
-        {
-            self.verifier_generation += 1;
-        }
-        Ok(())
-    }
-
-    #[cfg(feature = "test-utils")]
-    pub fn verifier_generation(&self) -> u64 {
-        self.verifier_generation
     }
 
     /// Trace options for the parameter set bound by the selected registration.
@@ -478,9 +121,9 @@ impl<S: BitsCommitmentProver> ProverPreprocessing<S> {
 
     /// Deliberately pairs foreign verifier key material with this prover's static state.
     #[cfg(feature = "test-utils")]
-    pub fn with_foreign_key(self, foreign_key: Arc<ProgramKey<S>>) -> Self
+    pub fn with_foreign_key(self, foreign_key: Arc<ProgramKey<S::Scheme>>) -> Self
     where
-        S::VerifierSetup: Clone,
+        VerifierSetup<S>: Clone,
     {
         Self {
             verifier: VerifierPreprocessing::committed(
@@ -490,7 +133,6 @@ impl<S: BitsCommitmentProver> ProverPreprocessing<S> {
             ),
             scheme: self.scheme,
             statics: self.statics,
-            verifier_generation: 0,
         }
     }
 
@@ -500,7 +142,7 @@ impl<S: BitsCommitmentProver> ProverPreprocessing<S> {
 
     pub(crate) fn initial_ram_words<'a>(
         &'a self,
-        checked: &'a CheckedInputs<'_, S>,
+        checked: &'a CheckedInputs<'_, S::Scheme>,
     ) -> impl Iterator<Item = (u64, u64)> + 'a {
         checked
             .input_words()
@@ -510,7 +152,7 @@ impl<S: BitsCommitmentProver> ProverPreprocessing<S> {
     }
 
     /// Initial witness words: public inputs followed by the program image.
-    pub fn initial_ram(&self, checked: &CheckedInputs<'_, S>) -> Vec<(u64, u64)> {
+    pub fn initial_ram(&self, checked: &CheckedInputs<'_, S::Scheme>) -> Vec<(u64, u64)> {
         self.initial_ram_words(checked).collect()
     }
     pub fn bytecode(&self) -> &Bytecode {
@@ -524,7 +166,7 @@ impl<S: BitsCommitmentProver> ProverPreprocessing<S> {
 /// Proves the statement using the reference protocol transcript and the supplied kernel registries.
 /// Returns the first witness, batch
 /// or commitment error; output agreement is checked by the protocol.
-pub fn prove<S: BitsCommitmentProver>(
+pub fn prove<S: BitsCommitmentDriver>(
     preprocessing: &ProverPreprocessing<S>,
     statement: &Statement,
     witness: &BinaryJoltWitness,
@@ -540,20 +182,20 @@ pub fn prove<S: BitsCommitmentProver>(
 }
 
 /// Proves with per-proof trace options while reusing the program's static preprocessing.
-pub fn prove_with_parameters<S: BitsCommitmentProver>(
+pub fn prove_with_parameters<S: BitsCommitmentDriver>(
     preprocessing: &ProverPreprocessing<S>,
     statement: &Statement,
     witness: &BinaryJoltWitness,
     backend: &BinaryJoltBackend<F128>,
     parameters: &S::TraceParameters,
 ) -> Result<Vec<u8>, BinaryJoltProverError> {
-    prove_inner::<S, BinaryJoltTranscript>(
+    prove_inner::<S, BinaryJoltTranscript, _>(
         preprocessing,
         statement,
         witness,
         None,
         backend,
-        &CpuBackend,
+        (SinkBackend::default(), &mut ClearSends),
         parameters,
         SourcePreparation::Cpu,
         |_| {},
@@ -564,7 +206,7 @@ pub fn prove_with_parameters<S: BitsCommitmentProver>(
 /// Proves the checked statement using the witness's RAM exponent and final PC.
 /// Checks row count, layout and initial RAM before commitment; public outputs remain protocol obligations.
 #[cfg(any(test, feature = "test-utils"))]
-pub fn prove_with_transcript<S: BitsCommitmentProver, T: PreparedTranscript>(
+pub fn prove_with_transcript<S: BitsCommitmentDriver, T: PreparedTranscript>(
     preprocessing: &ProverPreprocessing<S>,
     statement: &Statement,
     witness: &BinaryJoltWitness,
@@ -576,7 +218,7 @@ pub fn prove_with_transcript<S: BitsCommitmentProver, T: PreparedTranscript>(
         witness,
         None,
         backend,
-        &CpuBackend,
+        (SinkBackend::default(), &mut ClearSends),
         &preprocessing.registered_parameters()?,
         SourcePreparation::Cpu,
         |_| {},
@@ -588,23 +230,47 @@ pub fn prove_with_transcript<S: BitsCommitmentProver, T: PreparedTranscript>(
 /// a public program has no `memory.image` or `static_open`. Each callback starts the named phase;
 /// `complete` ends the openings.
 #[cfg(any(test, feature = "test-utils"))]
-pub fn prove_observed<S: BitsCommitmentProver>(
+pub fn prove_observed<S: BitsCommitmentDriver>(
     preprocessing: &ProverPreprocessing<S>,
     statement: &Statement,
     witness: &BinaryJoltWitness,
     backend: &BinaryJoltBackend,
     observe: impl FnMut(&'static str),
 ) -> Result<Vec<u8>, BinaryJoltProverError> {
-    prove_inner::<S, BinaryJoltTranscript>(
+    prove_inner::<S, BinaryJoltTranscript, _>(
         preprocessing,
         statement,
         witness,
         None,
         backend,
-        &CpuBackend,
+        (SinkBackend::default(), &mut ClearSends),
         &preprocessing.registered_parameters()?,
         SourcePreparation::Cpu,
         observe,
+    )
+    .map(|(proof, _)| proof)
+}
+
+/// Proves on the CPU with every sent element passed through `sends`, which
+/// returns what the proof writes and the transcript binds.
+#[cfg(any(test, feature = "test-utils"))]
+pub fn prove_with_sends<S: BitsCommitmentProver, E: StageSink>(
+    preprocessing: &ProverPreprocessing<S>,
+    statement: &Statement,
+    witness: &BinaryJoltWitness,
+    backend: &BinaryJoltBackend,
+    sends: &mut E,
+) -> Result<Vec<u8>, BinaryJoltProverError> {
+    prove_inner::<S, BinaryJoltTranscript, E>(
+        preprocessing,
+        statement,
+        witness,
+        None,
+        backend,
+        (&SinkBackend::default(), sends),
+        &preprocessing.registered_parameters()?,
+        SourcePreparation::Cpu,
+        |_| {},
     )
     .map(|(proof, _)| proof)
 }
@@ -614,8 +280,8 @@ mod genesis;
 pub(crate) use entry::prove_cpu_owned;
 use entry::prove_inner;
 pub use entry::{
-    prove_admitted_in, prove_owned, prove_staged, prove_wide, prove_with_untrusted_advice,
-    prove_with_untrusted_advice_in,
+    prove_admitted_in, prove_owned, prove_staged, prove_wide, prove_with_front,
+    prove_with_untrusted_advice, prove_with_untrusted_advice_in,
 };
 pub(crate) use execution::bridged::prove_integer_admitted;
 #[cfg(feature = "test-utils")]
@@ -711,13 +377,13 @@ pub fn prove_resident_front<S: BitsCommitmentScheme, T: PreparedTranscript>(
     )
 }
 
-fn proof_preamble<S: BitsCommitmentProver, T: PreparedTranscript>(
-    checked: &CheckedInputs<'_, S>,
+fn proof_preamble<S: BitsCommitmentDriver, T: PreparedTranscript>(
+    checked: &CheckedInputs<'_, S::Scheme>,
     parameters: &S::TraceParameters,
 ) -> Result<T, BinaryJoltProverError> {
     tracing::info_span!("rv64i.preamble")
         .in_scope(|| {
-            binary_jolt_verifier::bitz::placement::commit_preamble::<S, T>(
+            binary_jolt_verifier::bitz::placement::commit_preamble::<S::Scheme, T>(
                 checked,
                 S::transcript_parameter_set(parameters),
             )
@@ -731,14 +397,14 @@ fn proof_preamble<S: BitsCommitmentProver, T: PreparedTranscript>(
     clippy::too_many_arguments,
     reason = "the admitted inputs of `prove_inner`, passed through unchanged"
 )]
-fn prove_typed<S: BitsCommitmentProver, T: PreparedTranscript, D: DigitWord>(
+fn prove_typed<S: BitsCommitmentDriver, T: PreparedTranscript, D: DigitWord, E: StageSink>(
     preprocessing: &ProverPreprocessing<S>,
-    checked: CheckedInputs<'_, S>,
+    checked: CheckedInputs<'_, S::Scheme>,
     log_K_ram: u8,
     trace: TraceRef<'_, D>,
     family: Option<FamilyWitness>,
     backend: &BinaryJoltBackend<F128, D>,
-    proving: &impl ProvingBackend,
+    (proving, sends): (impl DriverBackend<S, E>, &mut E),
     parameters: &S::TraceParameters,
     preparation: SourcePreparation,
     mut observe: impl FnMut(&'static str),
@@ -751,7 +417,7 @@ fn prove_typed<S: BitsCommitmentProver, T: PreparedTranscript, D: DigitWord>(
             trace,
             family.as_ref().map(|family| (family, None)),
             backend,
-            proving,
+            (proving, sends),
             parameters,
             execution,
             None,
@@ -764,14 +430,19 @@ fn prove_typed<S: BitsCommitmentProver, T: PreparedTranscript, D: DigitWord>(
     clippy::too_many_arguments,
     reason = "checked proof inputs and the owning execution"
 )]
-fn prove_in_execution<S: BitsCommitmentProver, T: PreparedTranscript, D: DigitWord>(
+fn prove_in_execution<
+    S: BitsCommitmentDriver,
+    T: PreparedTranscript,
+    D: DigitWord,
+    E: StageSink,
+>(
     preprocessing: &ProverPreprocessing<S>,
-    checked: CheckedInputs<'_, S>,
+    checked: CheckedInputs<'_, S::Scheme>,
     log_K_ram: u8,
     trace: TraceRef<'_, D>,
     admitted_family: Option<AdmittedFamily<'_>>,
     backend: &BinaryJoltBackend<F128, D>,
-    proving: &impl ProvingBackend,
+    (proving, sends): (impl DriverBackend<S, E>, &mut E),
     parameters: &S::TraceParameters,
     execution: &ProofExecution,
     transcript: Option<T>,
@@ -784,10 +455,10 @@ fn prove_in_execution<S: BitsCommitmentProver, T: PreparedTranscript, D: DigitWo
         trace,
         admitted_family,
         backend,
-        proving,
+        (proving, sends),
         parameters,
         execution,
-        transcript,
+        (transcript, None),
         (),
         observe,
     )
@@ -804,24 +475,36 @@ impl<B: ProvingBackend> Drop for ResidentBigintGuard<'_, B> {
     }
 }
 
+/// Writes the bytes of a proof before its stages and commits its trace rows on
+/// the transcript, returning those bytes and the trace state.
+type Front<'a, T, O> =
+    Box<dyn FnOnce(&Arc<[BitsRow]>, &mut T) -> Result<(Vec<u8>, O), BinaryJoltProverError> + 'a>;
+
 #[expect(
     clippy::too_many_arguments,
     reason = "checked proof inputs and the owning execution"
 )]
-fn prove_in_execution_with<S: BitsCommitmentProver, T: PreparedTranscript, D: DigitWord>(
+fn prove_in_execution_with<
+    S: BitsCommitmentDriver,
+    T: PreparedTranscript,
+    D: DigitWord,
+    E: StageSink,
+    B: DriverBackend<S, E>,
+>(
     preprocessing: &ProverPreprocessing<S>,
-    checked: CheckedInputs<'_, S>,
+    checked: CheckedInputs<'_, S::Scheme>,
     log_K_ram: u8,
     trace: TraceRef<'_, D>,
     admitted_family: Option<AdmittedFamily<'_>>,
     backend: &BinaryJoltBackend<F128, D>,
-    proving: &impl ProvingBackend,
+    (dispatch, sends): (B, &mut E),
     parameters: &S::TraceParameters,
     execution: &ProofExecution,
-    transcript: Option<T>,
+    (transcript, front): (Option<T>, Option<Front<'_, T, B::Oracle>>),
     advice: impl ProverAdvice,
     mut observe: impl FnMut(&'static str),
 ) -> Result<(Vec<u8>, T), BinaryJoltProverError> {
+    let proving = dispatch.backend();
     proving.check_configuration(checked.layout().configuration())?;
     if !checked.role().has_output()
         && !HaltSuccessor::ends_at(
@@ -946,35 +629,35 @@ fn prove_in_execution_with<S: BitsCommitmentProver, T: PreparedTranscript, D: Di
     } else {
         None
     };
-    let (bits_commitment, state) = tracing::info_span!("rv64i.commit").in_scope(|| {
+    let (start, state) = tracing::info_span!("rv64i.commit").in_scope(|| {
+        if let Some(front) = front {
+            let (bytes, state) = front(rows, &mut transcript)?;
+            return Ok((Start::Written(bytes), state));
+        }
         let replay = proving.prepare_batch_replay(&checked, scope, witness, rows)?;
         tracing::info_span!("commit.pcs")
             .in_scope(|| {
-                if let Some(handle) = replay {
-                    proving.commit_resident_trace(trace_commit(), handle, &mut transcript)
-                } else {
-                    let compact = trace.compact_ingress_inputs(rows);
-                    let rects = if family.is_some() {
-                        checked.families().placement().rects()
-                    } else {
-                        &[]
-                    };
-                    proving.ingress_and_commit_compact(
-                        &checked,
-                        trace_commit(),
+                dispatch.commit(
+                    &checked,
+                    trace_commit(),
+                    TraceSource {
                         rows,
-                        compact,
-                        rects,
-                        trace.try_reader(),
-                        &mut transcript,
-                        CommitExecution::Cpu,
-                    )
-                }
+                        trace,
+                        rects: if family.is_some() {
+                            checked.families().placement().rects()
+                        } else {
+                            &[]
+                        },
+                        replay,
+                    },
+                    &mut transcript,
+                )
             })
+            .map(|(bits, state)| (Start::Clear(bits), state))
             .map_err(|error| BinaryJoltProverError::Scheme(Box::new(error)))
     })?;
     let state = if checked.continuation().is_some() {
-        proving.defer_trace::<S>(state)
+        dispatch.defer(state)
     } else {
         state
     };
@@ -996,7 +679,7 @@ fn prove_in_execution_with<S: BitsCommitmentProver, T: PreparedTranscript, D: Di
         (
             log_K_ram,
             witness.final_pc,
-            bits_commitment,
+            start,
             witness.initial_ram,
             witness.final_ram.as_slice(),
         ),
@@ -1005,7 +688,8 @@ fn prove_in_execution_with<S: BitsCommitmentProver, T: PreparedTranscript, D: Di
         source_through_slots,
         (family, execution),
         advice,
-        proving,
+        dispatch,
+        sends,
     );
     observe("complete");
     tracing::info_span!("rv64i.kernels_finish").in_scope(|| kernels.finish());
@@ -1018,6 +702,7 @@ fn prove_in_execution_with<S: BitsCommitmentProver, T: PreparedTranscript, D: Di
 }
 
 mod batches;
+use batches::Start;
 #[cfg(feature = "test-utils")]
 pub mod wire_log;
 pub use batches::family_inputs::ResidentFamilyHandle;

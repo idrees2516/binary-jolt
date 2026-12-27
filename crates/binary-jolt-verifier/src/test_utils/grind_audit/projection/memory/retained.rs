@@ -12,6 +12,7 @@ use crate::error::ProofDecodeError;
 use crate::hosting::Hosting;
 use crate::stages::link::binary::BinaryRecordShape;
 use crate::stages::link::keccak_port::KeccakPortShape;
+use crate::stages::memory::bytecode::verify::Group;
 use crate::stages::memory::read::{RamPortFields, RamPortPlan};
 use crate::stages::reduce::ports::{PortGeometry, PortSchedule, TileTable};
 use crate::stages::router::cycles::ports::PortLinks;
@@ -48,8 +49,8 @@ impl RetainedMemory {
         let (ports, fields) = project_ports(trace, layout, &shapes, straddle)?;
         let mut hosting = Hosting::native();
         hosting.set_keccak_phases(shapes.iter());
-        hosting.place_keccak_members(shapes.iter())?;
-        hosting.place_binary_members(binary)?;
+        hosting.place_groups(Group::records(shapes.iter(), None, binary)?);
+        hosting.place_binary_products(binary);
         let occupancy = AddressOccupancy::for_retained(
             !binary.is_empty(),
             hosting.has_pair_reads(),

@@ -1,15 +1,19 @@
 import BinaryJoltQed.Spec.Program.Check
 import BinaryJoltQed.Spec.Proofs.PublicRows
-import BinaryJoltQed.Piop.Composition.Configured.Proofs.Statements
+import BinaryJoltQed.Spec.Proofs.Header.Decoded
+import BinaryJoltQed.Piop.Composition.Configured.Proofs.Base.Residuals
+import BinaryJoltQed.Piop.Composition.Configured.Proofs.Integer.DecodedRanks
+import BinaryJoltQed.Piop.Composition.Configured.Proofs.Integer.SparseSound
+import BinaryJoltQed.Piop.Composition.Configured.Proofs.Zicclsm.Parity
 
 /-!
-# From checked program bytes to the interactive guarantees
+# From checked program bytes to an admitted instance
 
 `program` builds a configured program from raw columns and a successful table check.
 `check_iff` relates the finite check to the three fields of `SourceProgram`.
 `passesEpochOne` checks the original statement against the epoch-1 digest.
-The interactive corollaries use `ofEpochOneCheck`, which recomputes the digest for
-the current model and preserves all other statement fields.
+`ofEpochOneCheck` recomputes the digest for the current model and preserves all other
+statement fields.
 -/
 
 namespace BinaryJoltQed.Spec.ProgramCheck
@@ -78,8 +82,7 @@ theorem configuredSource (h : checkTable cfg r text = true) :
 
 /-- Construct all the proof fields needed to submit a program for header admission.
 The digest remains untrusted until `checkEpochOneDigest` succeeds (`passesEpochOne` checks the
-table and the digest together). `checkDigest` is the earlier model comparison, which uses the
-epoch-5 domains for masks 1–3.
+table and the digest together). `checkDigest` makes the same comparison.
 `crates/binary-jolt-verifier/src/program.rs::PublicProgram::lower` -/
 def program (digest : Vector UInt8 32) (h : checkTable cfg r text = true) :
     ConfiguredProgram cfg :=
@@ -143,15 +146,15 @@ theorem checkDigest_iff (p : ConfiguredProgram cfg) :
     checkDigest p text = true ↔ p.DigestMatches (source text) := by
   simp only [checkDigest, ConfiguredProgram.DigestMatches, decide_eq_true_eq]
 
-/-- The epoch-1 comparison uses the configured v1 domain even while the old theorem
-statements refer to the earlier configured domain. -/
+/-- The epoch-1 comparison requires all 32 statement bytes to equal SHA3-256 of
+`epochOnePublic`. -/
 theorem checkEpochOneDigest_iff (p : ConfiguredProgram cfg) :
     checkEpochOneDigest p text = true ↔
       p.digest.toArray = (sha3Digest256 (epochOnePublic p text)).data := by
   simp only [checkEpochOneDigest, decide_eq_true_eq]
 
-/-- In the base configuration both comparisons use the same preimage. -/
-theorem base_digest (p : ConfiguredProgram .rv64i) :
+/-- Both comparisons use the same preimage, with the same domain tag. -/
+theorem checkEpochOneDigest_eq (p : ConfiguredProgram cfg) :
     checkEpochOneDigest p text = checkDigest p text := rfl
 
 private theorem inner_hash_eq {c d : Configuration} (x y : ByteArray)
@@ -247,8 +250,7 @@ def ofCheck (a : Admission shape) (text : Listing) (h : passes a text = true) : 
 def passesEpochOne (a : Admission shape) (text : Listing) : Bool :=
   checkEpochOne shape.logKBytecode a.result.base.statement.program text (ramImage a.result.base)
 
-/-- Acceptance requires the epoch-1 SHA3-256 digest of the listed program,
-independently of the digest domain in `Instance`. -/
+/-- Acceptance requires the epoch-1 SHA3-256 digest of the listed program. -/
 theorem passesEpochOne_iff (a : Admission shape) :
     passesEpochOne a text = true ↔
       a.result.base.logKBytecode = shape.logKBytecode ∧
@@ -266,7 +268,6 @@ def setDigest (s : ConfiguredStatement cfg) (digest : Vector UInt8 32) :=
 private def setBaseDigest (base : BaseAdmitted cfg) (digest : Vector UInt8 32) :=
   { base with statement := setDigest base.statement digest }
 
-set_option maxHeartbeats 1200000 in
 private theorem recheckBase {s : ConfiguredStatement cfg} {t ram : ℕ} {pc : UInt64}
     {base : BaseAdmitted cfg} (ok : admitBase s t ram pc = .ok base) (digest : Vector UInt8 32) :
     admitBase (setDigest s digest) t ram pc = .ok (setBaseDigest base digest) := by
@@ -359,7 +360,6 @@ theorem ofEpochOneCheck_statement (a : Admission shape) (h : passesEpochOne a te
 
 open private fence fenceBytes from BinaryJoltQed.Spec.Program.Check
 
-set_option maxHeartbeats 4000000 in
 private def maskThreeFence (digest : Vector UInt8 32) : ConfiguredProgram .rv64imZicclsm :=
   program (r := fence) (text := [(0x80000000, .fence)]) digest (by decide +kernel)
 
@@ -373,84 +373,3 @@ private def maskThreeFence (digest : Vector UInt8 32) : ConfiguredProgram .rv64i
   checkEpochOne 1 wire text fenceBytes && !checkEpochOne 1 old text fenceBytes
 
 end BinaryJoltQed.Spec.ProgramCheck
-
-namespace BinaryJoltQed.Piop.Composition
-
-open Interactive Interaction PFunctor.FreeM Spec Ledger
-open Spec.ProgramCheck
-
-variable {shape : Shape} (a : ProgramCheck.Admission shape) (text : Listing)
-
-/-- For mask 3, every honest witness for the checked program succeeds
-with zero completeness error under any stateful challenge oracle. -/
-theorem binaryJolt_complete_of_check (mask : shape.configuration.mask = 3)
-    (h : passesEpochOne a text = true)
-    (oracle : StatefulOracle unifSpec (challengeSpec oracleRoles (binaryJoltSpec shape mask))) :
-    (binaryJoltReduction shape mask).completeness oracle
-      {input | input.1.1 = ofEpochOneCheck a text h ∧ Nonempty (HonestProverInput input.1.1 input.2)}
-      Set.univ 0 := by
-  intro stmt wit honest
-  exact binaryJolt_complete shape mask oracle stmt wit honest.2
-
-/-- For mask 3, the verifier specialized to the checked instance extracts
-a halting Sail run under the published prime count bound. -/
-theorem binaryJolt_rbrKnowledgeSound_of_check (mask : shape.configuration.mask = 3)
-    (h : passesEpochOne a text = true) (primeCount : Integer.PublishedPrimeCountBound) :
-    let inst := ofEpochOneCheck a text h
-    letI := binaryJoltUniform shape mask
-    (binaryJoltVerifierAt shape mask inst).rbrKnowledgeSoundness
-      (fun _ => HaltingSailRun inst) (fun _ _ _ (_ : Unit) => True)
-      (binaryJoltNodeError shape mask) := by
-  intro inst
-  have sound := binaryJolt_rbrKnowledgeSound primeCount shape mask
-  unfold BinaryJoltRbrKnowledgeSoundAt at sound
-  exact Choreo.rbrKnowledgeSoundnessUsing_comap (binaryJolt shape mask)
-    (fun _ : Unit => inst) sound
-
-/-- For mask 3, every path at the checked instance has the original
-ledger bound. The challenge prices depend only on the admitted shape. -/
-theorem binaryJolt_pathError_le_of_check (mask : shape.configuration.mask = 3)
-    (_h : passesEpochOne a text = true) (path : Path (binaryJoltSpec shape mask)) :
-    ∑ node ∈ challengeNodesOn oracleRoles (binaryJoltSpec shape mask) path,
-      binaryJoltNodeError shape mask node ≤ binaryJoltError shape :=
-  binaryJolt_pathError_le shape mask path
-
-namespace Configured
-
-/-- For every configuration in scope, every honest witness for the checked program succeeds
-with zero completeness error under any stateful challenge oracle. -/
-theorem binaryJolt_complete_of_check (scope : shape.configuration.InScope = true)
-    (h : passesEpochOne a text = true)
-    (oracle : StatefulOracle unifSpec (challengeSpec oracleRoles (binaryJoltSpec shape scope))) :
-    (binaryJoltReduction shape scope).completeness oracle
-      {input | input.1.1 = ofEpochOneCheck a text h ∧ Nonempty (HonestProverInput input.1.1 input.2)}
-      Set.univ 0 := by
-  intro stmt wit honest
-  exact binaryJolt_complete shape scope oracle stmt wit honest.2
-
-/-- For every configuration in scope, the verifier specialized to the checked instance extracts
-a halting Sail run under the published prime count bound. -/
-theorem binaryJolt_rbrKnowledgeSound_of_check (scope : shape.configuration.InScope = true)
-    (h : passesEpochOne a text = true) (primeCount : Integer.PublishedPrimeCountBound) :
-    let inst := ofEpochOneCheck a text h
-    letI := binaryJoltUniform shape scope
-    (binaryJoltVerifierAt shape scope inst).rbrKnowledgeSoundness
-      (fun _ => HaltingSailRun inst) (fun _ _ _ (_ : Unit) => True)
-      (binaryJoltNodeError shape scope) := by
-  intro inst
-  have sound := binaryJolt_rbrKnowledgeSound primeCount shape scope
-  unfold BinaryJoltRbrKnowledgeSoundAt at sound
-  exact Choreo.rbrKnowledgeSoundnessUsing_comap (binaryJolt shape scope)
-    (fun _ : Unit => inst) sound
-
-/-- For every configuration in scope, every path at the checked instance has the original
-ledger bound. The challenge prices depend only on the admitted shape. -/
-theorem binaryJolt_pathError_le_of_check (scope : shape.configuration.InScope = true)
-    (_h : passesEpochOne a text = true) (path : Path (binaryJoltSpec shape scope)) :
-    ∑ node ∈ challengeNodesOn oracleRoles (binaryJoltSpec shape scope) path,
-      binaryJoltNodeError shape scope node ≤ binaryJoltError shape :=
-  binaryJolt_pathError_le shape scope path
-
-end Configured
-
-end BinaryJoltQed.Piop.Composition

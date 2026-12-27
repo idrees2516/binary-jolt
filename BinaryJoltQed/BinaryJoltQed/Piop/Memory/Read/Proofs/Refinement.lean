@@ -221,7 +221,7 @@ theorem memoryRead_decision_agreement : MemoryReadDecisionAgreement := by
   dsimp only
   simp only [List.all_eq_true, hDecision, hResult, replayOutput, reported, hVector]
   unfold run
-  simp only [FS.runReplay_bind, absorbMsg, FS.runReplay, absorbValues, pure, hPoint, hRegister,
+  simp only [FS.runReplay_bind, pure, hPoint, hRegister,
     hProtection, hFirst, hSecond, hThird, hCoefficients, hRounds, expected,
     WordEvaluation.segment_eq_wordsEval, Admitted.inputWords]
   split <;> rfl

@@ -1,6 +1,5 @@
 use super::*;
 use crate::grinding::{PhaseNonces, PhaseTable, VectorVerifier};
-use crate::stages::hosted::HostedMember;
 use crate::stages::link::keccak_port::tests::key::ZeroBodyKey;
 use crate::stages::memory::read::RamPortPlan;
 use crate::statement::tests::fixture_header;
@@ -11,7 +10,7 @@ use binary_jolt_arith::{Addon, Configuration, Layout, PortBytecode, PortFixture}
 use binary_jolt_isa::{KeccakCall, PortCall};
 use common::constants::RAM_START_ADDRESS;
 use jolt_field::One;
-use jolt_transcript::ScriptedTranscript;
+use jolt_transcript::{ClearDomain, ScriptedTranscript};
 
 fn draw_link(shape: &KeccakPortShape) -> KeccakPortLinkDraw {
     shape
@@ -115,6 +114,22 @@ fn keccak_port_link_outputs_put_flags_before_cycle_reads() {
     assert_eq!(shape.link_outputs(), expected);
 }
 
+// keep: (c) the early terminals define as many products at drawn values as the shape alone counts
+#[test]
+fn keccak_port_link_products_do_not_depend_on_the_draws() {
+    let shape = reference_shape();
+    let (draw, r_3) = (draw_link(&shape), draws(23, shape.cycle_layout().bits()));
+    let wire = shape.link_outputs();
+    let (sent, point) = (vec![(); wire.len()], draws(41, shape.record_bits()));
+    let mut tally = Tally(0);
+    for member in shape.link_members(&draw, &flag_link(&shape), &r_3).unwrap() {
+        let _: Sum<()> = member
+            .terminal_in((&wire, &sent), &point, &mut tally)
+            .unwrap();
+    }
+    assert_eq!((tally.0, shape.link_products().unwrap()), (8, 8));
+}
+
 // keep: (e) every flag and cycle read reaches the trace opening at the shared endpoint.
 #[test]
 fn keccak_port_outputs_are_authenticated_at_the_link_endpoint() {
@@ -123,16 +138,22 @@ fn keccak_port_outputs_are_authenticated_at_the_link_endpoint() {
     let draw = draw_link(&shape);
     let point = draws(41, shape.record_bits());
     let endpoints = (0..LINK_MEMBER_COUNT)
-        .map(|_| HostedEndpoint {
+        .map(|_| Endpoint {
             point: point.clone(),
-            coefficient: F128::one(),
-            scale: F128::one(),
-            residual: None,
+            weight: F128::one(),
+            residual: None::<F128>,
         })
         .collect::<Vec<_>>();
     let outputs = draws(43, shape.link_outputs().len());
     let claims = shape
-        .finish_link(&geometry, &r_3, &draw, &endpoints, &outputs)
+        .finish_link(
+            &geometry,
+            &r_3,
+            &draw,
+            &endpoints,
+            &outputs,
+            &mut ClearDomain,
+        )
         .unwrap();
     assert_eq!(claims.len(), outputs.len());
     assert_eq!(claims[0].value, outputs[0]);
@@ -336,15 +357,21 @@ fn keccak_port_early_link_rejects_counts_past_the_wire() {
 
     let draw = draw_link(&shape);
     let rounds = shape.record_bits();
-    let endpoint = |len: usize| HostedEndpoint {
+    let endpoint = |len: usize| Endpoint {
         point: draws(41, len),
-        coefficient: F128::one(),
-        scale: F128::one(),
-        residual: None,
+        weight: F128::one(),
+        residual: None::<F128>,
     };
     let outputs = draws(43, wire);
-    let finish = |endpoints: Vec<HostedEndpoint>| {
-        rejection(shape.finish_link(&geometry, &r_3, &draw, &endpoints, &outputs))
+    let finish = |endpoints: Vec<Endpoint<F128>>| {
+        rejection(shape.finish_link(
+            &geometry,
+            &r_3,
+            &draw,
+            &endpoints,
+            &outputs,
+            &mut ClearDomain,
+        ))
     };
     let five = |len| (0..5).map(|_| endpoint(len)).collect::<Vec<_>>();
     assert_eq!(finish(five(rounds)), "admitted");
@@ -386,11 +413,10 @@ fn keccak_port_link_geometry_admits_only_rectangles_of_their_exponents() {
     .map(|segment| shape.first_segment(segment).unwrap());
     let draw = draw_link(&shape);
     let point = draws(41, shape.record_bits());
-    let endpoint = |point: &[F128]| HostedEndpoint {
+    let endpoint = |point: &[F128]| Endpoint {
         point: point.to_vec(),
-        coefficient: F128::one(),
-        scale: F128::one(),
-        residual: None,
+        weight: F128::one(),
+        residual: None::<F128>,
     };
     let endpoints = [point.as_slice(); LINK_MEMBER_COUNT].map(endpoint);
     let outputs = draws(43, shape.link_outputs().len());
@@ -412,8 +438,15 @@ fn keccak_port_link_geometry_admits_only_rectangles_of_their_exponents() {
         match shape.link_geometry(&probe) {
             Ok(checked) => {
                 assert!(admitted, "{segment}: {log_columns} + {log_rows}");
-                let _early =
-                    (shape.finish_link(&checked, &r_3, &draw, &endpoints, &outputs)).unwrap();
+                let _early = (shape.finish_link(
+                    &checked,
+                    &r_3,
+                    &draw,
+                    &endpoints,
+                    &outputs,
+                    &mut ClearDomain,
+                ))
+                .unwrap();
             }
             Err(error) => assert_eq!(
                 (admitted, error),

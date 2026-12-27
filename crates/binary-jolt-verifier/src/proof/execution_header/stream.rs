@@ -13,6 +13,10 @@ use crate::{
     transcript::BinaryJoltVerifierTranscript,
     verifier::ByteAdmission,
 };
+#[cfg(any(test, feature = "shape-replay"))]
+use crate::{advice::ShapeAdvice, program::Program, public::bytecode::HaltSuccessor};
+#[cfg(any(test, feature = "shape-replay"))]
+use binary_jolt_arith::family::capacity::{Reservation, Reservations};
 
 type ResultOf<T> = Result<T, BinaryJoltVerifierError>;
 
@@ -22,9 +26,34 @@ struct Advice {
     identity: AdviceIdentity,
 }
 
+impl Advice {
+    /// The advice of a shape header, over the region of the capacity `A`.
+    #[cfg(any(test, feature = "shape-replay"))]
+    fn reserved(advice: ShapeAdvice, layout: &MemoryLayout) -> ResultOf<Self> {
+        if !chunk_index_in_horizon(0, advice.n_max) {
+            return Err(AdviceError::Encoding.into());
+        }
+        if advice.capacity != layout.max_untrusted_advice_size {
+            return Err(AdviceError::Region.into());
+        }
+        let region = AdviceRegion::new(layout, advice.capacity)?;
+        Ok(Self {
+            horizon: advice.n_max,
+            digest: advice.digest,
+            identity: AdviceIdentity::new(region, advice.commitment)?,
+        })
+    }
+
+    fn check_caps(&self, row: &RegistrationDescriptor, statement: &Statement) -> ResultOf<()> {
+        let length = self.identity.region().byte_length();
+        row.validate_statement_caps(statement, Some(length), Some(self.horizon))
+            .map_err(|_| AdviceError::Admission.into())
+    }
+}
+
 /// The inspected statement data does not authenticate the proof body.
-pub struct Header<'a, Budget = u64> {
-    native: NativeExecutionHeader,
+pub struct Header<'a, Budget = u64, E = RecordEntry> {
+    native: NativeExecutionHeader<E>,
     advice: Option<Advice>,
     offset: usize,
     body: &'a [u8],
@@ -32,7 +61,18 @@ pub struct Header<'a, Budget = u64> {
     parameter_set: u8,
 }
 
-impl<Budget> Header<'_, Budget> {
+impl<Budget, E> Header<'_, Budget, E> {
+    pub fn records(&self) -> &RecordEntries<E> {
+        &self.native.records
+    }
+
+    pub fn into_records(self) -> RecordEntries<E>
+    where
+        E: Clone,
+    {
+        Arc::unwrap_or_clone(self.native.records)
+    }
+
     pub fn log_T(&self) -> TraceExponent {
         self.native.log_T
     }
@@ -43,14 +83,6 @@ impl<Budget> Header<'_, Budget> {
 
     pub fn final_pc(&self) -> u64 {
         self.native.final_pc
-    }
-
-    pub fn records(&self) -> &RecordEntries {
-        &self.native.records
-    }
-
-    pub fn into_records(self) -> RecordEntries {
-        Arc::unwrap_or_clone(self.native.records)
     }
 
     pub fn exponents(&self) -> &[u8] {
@@ -84,7 +116,7 @@ pub(crate) struct ExecutionStream<'a, 'wire> {
     pub(crate) advice: Option<AdvisedExecutionBinding<'a>>,
 }
 
-impl<'a> Header<'a> {
+impl<'a, E> Header<'a, u64, E> {
     pub(crate) fn execution_stream(&self) -> ExecutionStream<'_, 'a> {
         ExecutionStream {
             stream: self.stream(),
@@ -100,9 +132,33 @@ impl<'a> Header<'a> {
     pub fn stream(&self) -> Stream<'a> {
         Stream::new(self.body, self.offset)
     }
+
+    /// This header over `body`, which must fit its bound.
+    #[cfg(any(test, feature = "shape-replay"))]
+    pub(crate) fn with_body(self, body: &[u8]) -> ResultOf<Header<'_, u64, E>> {
+        check_length(self.offset + body.len(), self.bound)?;
+        let Self {
+            native,
+            advice,
+            offset,
+            bound,
+            parameter_set,
+            ..
+        } = self;
+        Ok(Header {
+            native,
+            advice,
+            offset,
+            body,
+            bound,
+            parameter_set,
+        })
+    }
 }
 
-fn padded(bytes: &[u8], total: usize) -> ResultOf<&[u8]> {
+/// Requires the minimum zero fill that ends a `total`-byte proof's header,
+/// whose unread tail is `bytes`, at a multiple of eight. Returns the body.
+pub fn padded(bytes: &[u8], total: usize) -> ResultOf<&[u8]> {
     let at = total
         .checked_sub(bytes.len())
         .ok_or(ProofDecodeError::Length)?;
@@ -123,7 +179,8 @@ fn truncated(at: usize) -> BinaryJoltVerifierError {
     }
 }
 
-fn at_field(at: usize, error: ProofDecodeError) -> BinaryJoltVerifierError {
+/// Reports truncation at the start `at` of the field that failed.
+pub fn at_field(at: usize, error: ProofDecodeError) -> BinaryJoltVerifierError {
     if error == ProofDecodeError::Truncated {
         truncated(at)
     } else {
@@ -138,22 +195,38 @@ struct AdvicePrefix<'a> {
     encoded: &'a [u8],
 }
 
-fn read_advice<'a>(
-    payload: &'a [u8],
+/// Reads the advised execution's horizon `LE32(n_max)`, which must cover
+/// chunk `index`, and its 32-byte execution digest.
+pub fn read_advice_binding(
+    payload: &[u8],
     total: usize,
     index: u32,
-    layout: &MemoryLayout,
-) -> ResultOf<(AdvicePrefix<'a>, &'a [u8])> {
+) -> ResultOf<(u32, &[u8; 32], &[u8])> {
+    let cut = |rest: &[u8]| {
+        total
+            .checked_sub(rest.len())
+            .map_or(ProofDecodeError::Length.into(), truncated)
+    };
     let (horizon, payload) = payload
         .split_first_chunk::<4>()
-        .ok_or_else(|| truncated(total - payload.len()))?;
+        .ok_or_else(|| cut(payload))?;
     let horizon = u32::from_le_bytes(*horizon);
     if !chunk_index_in_horizon(index, horizon) {
         return Err(AdviceError::Encoding.into());
     }
     let (digest, payload) = payload
         .split_first_chunk::<32>()
-        .ok_or_else(|| truncated(total - payload.len()))?;
+        .ok_or_else(|| cut(payload))?;
+    Ok((horizon, digest, payload))
+}
+
+fn read_advice<'a>(
+    payload: &'a [u8],
+    total: usize,
+    index: u32,
+    layout: &MemoryLayout,
+) -> ResultOf<(AdvicePrefix<'a>, &'a [u8])> {
+    let (horizon, digest, payload) = read_advice_binding(payload, total, index)?;
     let (region, encoded, rest) = AdviceIdentity::read_header_fields(payload, layout, |offset| {
         truncated(total - payload.len() + offset)
     })?;
@@ -168,7 +241,9 @@ fn read_advice<'a>(
     ))
 }
 
-pub(super) fn format_error(total: usize, error: FormatError) -> BinaryJoltVerifierError {
+/// Reports a prefix error, with truncation at the start of the magic, epoch
+/// or kind field of a `total`-byte proof.
+pub fn format_error(total: usize, error: FormatError) -> BinaryJoltVerifierError {
     if error == FormatError::Truncated {
         truncated(match total {
             0..=3 => 0,
@@ -343,6 +418,70 @@ pub(crate) fn admit_request<'a, 's, S: BitsCommitmentScheme>(
         .admit(preprocessing, statement)
 }
 
+/// The admitted header of a Single proof that reserves `records` at `log_T` and `log_K_ram`,
+/// advised by `advice` if present, with an empty body. It reads no proof byte. Its final PC
+/// is the first halt of a public program, which every value that passes the public halt check
+/// would replace, or a committed program's entry. Its advice checks follow the order of
+/// `read_header`. It refuses a scoped node, because reservations do not establish live counts.
+#[cfg(any(test, feature = "shape-replay"))]
+pub fn shape_header<'s, S: BitsCommitmentScheme>(
+    preprocessing: &'s VerifierPreprocessing<S>,
+    statement: &'s Statement,
+    (log_T, log_K_ram): (TraceExponent, u8),
+    records: Reservations,
+    advice: Option<ShapeAdvice>,
+) -> ResultOf<(Header<'static, u64, Reservation>, CheckedInputs<'s, S>)> {
+    let advised = advice.is_some();
+    preprocessing.check_advice_profile(advised)?;
+    if statement.continuation.is_some() {
+        return Err(BinaryJoltVerifierError::ContinuationRequiresJoin);
+    }
+    let layout = &statement.device.memory_layout;
+    let advice = advice
+        .map(|advice| Advice::reserved(advice, layout))
+        .transpose()?;
+    let row = CheckedInputs::package_row(preprocessing, statement, advised, None, None)?
+        .ok_or(DomainError::NotAdmitted)?;
+    if let Some(advice) = &advice {
+        advice.check_caps(&row, statement)?;
+    }
+    if row.is_advised_single() && preprocessing.requires_scoped_node_counts() {
+        let check = "scoped node counts";
+        return Err(BinaryJoltVerifierError::HiddenValue { check });
+    }
+    crate::proof::check_trace_exponent(log_T, Some(&row))?;
+    if !crate::proof::ram_exponent_admitted(usize::from(log_K_ram)) {
+        return Err(ProofDecodeError::Dimensions.into());
+    }
+    let final_pc = halt_pc(preprocessing.program(), statement.device.panic)
+        .unwrap_or(preprocessing.program().metadata().entry_pc);
+    let header = RegisteredHeaderLayout::new(&row, log_T).declared(log_K_ram, records, final_pc)?;
+    let kind = expected_execution_kind(preprocessing);
+    let native = admit_fields(header, preprocessing, statement, &row, advised, kind, Ok)?;
+    let parameter_set =
+        u8::try_from(row.fields().parameter_set).map_err(|_| ProofDecodeError::Scheme)?;
+    let header = Header {
+        native,
+        advice,
+        offset: 0,
+        body: &[],
+        parameter_set,
+        bound: Pending { row, recipe: None },
+    };
+    header.admit(preprocessing, statement)
+}
+
+/// The first PC of a public program that holds the halt `panic` claims.
+#[cfg(any(test, feature = "shape-replay"))]
+fn halt_pc<S: BitsCommitmentScheme>(program: &Program<S>, panic: bool) -> Option<u64> {
+    let metadata = program.metadata();
+    let configuration = metadata.profile.configuration();
+    let rows = program.public()?.rows();
+    let halt = |row| HaltSuccessor::matches_encoded(configuration, panic, row);
+    let index = rows.iter().position(halt)?;
+    metadata.grid().text_pc(u64::try_from(index).ok()?)
+}
+
 // A flat join checks every public endpoint and the package profile before
 // preparing local plans. Only an admitted header can open a body stream.
 pub(crate) struct Pending {
@@ -381,12 +520,7 @@ pub(crate) fn read_header<'a, 's, S: BitsCommitmentScheme>(
         CheckedInputs::package_row(preprocessing, statement, advice.is_some(), common, None)?
             .ok_or(DomainError::NotAdmitted)?;
     if let Some(fields) = &advice {
-        row.validate_statement_caps(
-            statement,
-            Some(fields.identity.region().byte_length()),
-            Some(fields.horizon),
-        )
-        .map_err(|_| AdviceError::Admission)?;
+        fields.check_caps(&row, statement)?;
     }
     let at = bytes.len() - payload.len();
     let prefix = Prefix::read(kind, payload).map_err(|e| at_field(at, e))?;
@@ -448,12 +582,12 @@ pub(crate) fn read_header<'a, 's, S: BitsCommitmentScheme>(
     })
 }
 
-impl<'a> Header<'a, Pending> {
+impl<'a, E: HeaderEntry> Header<'a, Pending, E> {
     pub(crate) fn admit<'s, S: BitsCommitmentScheme>(
         self,
         preprocessing: &'s VerifierPreprocessing<S>,
         statement: &'s Statement,
-    ) -> ResultOf<(Header<'a>, CheckedInputs<'s, S>)> {
+    ) -> ResultOf<(Header<'a, u64, E>, CheckedInputs<'s, S>)> {
         let Header {
             native,
             advice,
@@ -495,7 +629,8 @@ impl<'a> Header<'a, Pending> {
     }
 }
 
-fn check_length(length: usize, bound: u64) -> ResultOf<()> {
+/// Refuses a proof of `length` bytes over its `bound` with the typed length error.
+pub fn check_length(length: usize, bound: u64) -> ResultOf<()> {
     if u64::try_from(length).is_ok_and(|length| length <= bound) {
         Ok(())
     } else {
@@ -520,17 +655,8 @@ impl<'s, S: BitsCommitmentScheme> CheckedInputs<'s, S> {
     ) -> ResultOf<Self> {
         let row = Self::package_row(preprocessing, statement, advised, None, Some(log_T))?
             .ok_or(DomainError::NotAdmitted)?;
-        let layout = RegisteredHeaderLayout::new(&row, log_T);
-        let (counts, capacities) = RegisteredHeaderLayout::classes(records.iter())?;
-        let header = RegisteredHeader {
-            log_T,
-            log_K_ram,
-            final_pc,
-            counts,
-            capacities,
-            exponents: layout.read_exponents(&Flags::from_records(&records)),
-            records,
-        };
+        let header =
+            RegisteredHeaderLayout::new(&row, log_T).declared(log_K_ram, records, final_pc)?;
         let kind = expected_execution_kind(preprocessing);
         let native = admit_fields(header, preprocessing, statement, &row, advised, kind, Ok)?;
         let checked = native.admit_stream(preprocessing, statement, &row, kind, advised, None)?;
@@ -538,7 +664,7 @@ impl<'s, S: BitsCommitmentScheme> CheckedInputs<'s, S> {
     }
 }
 
-impl NativeExecutionHeader {
+impl<E: HeaderEntry> NativeExecutionHeader<E> {
     fn bind_counts<'s, S: BitsCommitmentScheme>(
         &self,
         mut checked: CheckedInputs<'s, S>,
@@ -546,7 +672,7 @@ impl NativeExecutionHeader {
         if let Some(counts) = &self.counts {
             checked = checked.bind_shape_counts(counts, &self.capacities)?;
         }
-        checked.bind_records(Arc::clone(&self.records))?;
+        checked.bind_records(E::declarations(Arc::clone(&self.records)))?;
         Ok(checked)
     }
 
@@ -559,7 +685,11 @@ impl NativeExecutionHeader {
         advised: bool,
         recipe: Option<PinnedIntegerRecipe>,
     ) -> ResultOf<CheckedInputs<'s, S>> {
-        let Some(counts) = self.counts.as_ref() else {
+        let native = NativeRecords {
+            exponents: self.exponents.as_ref(),
+            entries: Some(E::entries(&self.records)?),
+        };
+        if !matches!(kind, ProofKind::Integer | ProofKind::Bigint) {
             if recipe.is_some() {
                 return Err(ProofDecodeError::ProofShape.into());
             }
@@ -568,10 +698,7 @@ impl NativeExecutionHeader {
                 statement,
                 self.log_T,
                 self.log_K_ram,
-                NativeRecords {
-                    exponents: self.exponents.as_ref(),
-                    entries: Some(&self.records),
-                },
+                native,
                 self.final_pc,
                 Some(row),
             )?;
@@ -582,26 +709,29 @@ impl NativeExecutionHeader {
                 families,
                 Some(row),
             );
-        };
-        if recipe.is_some() && !PinnedIntegerRecipe::supports_records(self.records.iter()) {
-            return Err(ProofDecodeError::ProofShape.into());
         }
+        let recipe = match (recipe, &self.counts) {
+            (Some(recipe), Some(counts))
+                if PinnedIntegerRecipe::supports_records(self.records.iter()) =>
+            {
+                Some((recipe, counts))
+            }
+            (Some(_), _) => return Err(ProofDecodeError::ProofShape.into()),
+            (None, _) => None,
+        };
         let integer = IntegerHeader {
             log_T: self.log_T,
             log_K_ram: self.log_K_ram,
-            native: NativeRecords {
-                exponents: self.exponents.as_ref(),
-                entries: Some(&self.records),
-            },
+            native,
             final_pc: self.final_pc,
             counts: &self.capacities.integer_counts,
         };
-        if let (ProofKind::Bigint, Some(pinned)) = (kind, recipe.as_ref()) {
+        if let (ProofKind::Bigint, Some((pinned, counts))) = (kind, &recipe) {
             pinned.check_bigint(statement, counts, &integer, row)?;
         }
         #[cfg(any(test, feature = "test-utils"))]
         crate::proof::header_probe::record_count_geometry();
-        if let Some(recipe) = recipe {
+        if let Some((recipe, counts)) = recipe {
             if kind == ProofKind::Integer {
                 return CheckedInputs::of_pinned_integer_header(
                     preprocessing,
@@ -696,9 +826,10 @@ fn budget<S: BitsCommitmentScheme>(
         ProofKind::Bigint => bigint::payload_bound(checked)?,
         ProofKind::Integer => IntegerProof::wire_bound(&checked.integer_context()?)?,
         ProofKind::RegisteredNative => 0,
-        ProofKind::Advised | ProofKind::StagedNative | ProofKind::Arithmetic => {
-            return Err(ProofDecodeError::ProofShape.into())
-        }
+        ProofKind::Advised
+        | ProofKind::StagedNative
+        | ProofKind::Arithmetic
+        | ProofKind::ZkExecution => return Err(ProofDecodeError::ProofShape.into()),
     };
     let native = native_wire_bound(
         u64::try_from(offset).map_err(|_| ProofDecodeError::Length)?,

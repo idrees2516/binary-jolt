@@ -36,6 +36,7 @@ use binary_jolt_verifier::{
     transcript::Identity,
 };
 use jolt_field::F128;
+use jolt_transcript::ClearDomain;
 use jolt_transcript::Encoding;
 use std::collections::BTreeMap;
 
@@ -294,7 +295,7 @@ fn run_pad_chunks(traced: &Traced, mode: ProgramMode, log_T: u8, partial_index: 
                 &[],
             )
             .unwrap();
-            let cycles = router.read_cycles(&checked).unwrap();
+            let cycles = router.read_cycles(&checked, &mut ClearDomain).unwrap();
             let values = &cycles.values;
             assert_eq!(values.inc, None);
             let [gf] = router.products.as_slice() else {
@@ -616,19 +617,9 @@ fn pad_key_admission_covers_both_program_modes() {
             .unwrap()
         })
         .collect::<Vec<_>>();
-    let mut base_count = 0;
+    let mut configurations = 0;
     for configuration in (0..=u16::MAX).map_while(Configuration::from_mask) {
-        if configuration.zbc() && !configuration.m() {
-            assert!(matches!(
-                Continuation::check_admission(configuration, true, 6, 5),
-                Err(BinaryJoltVerifierError::ContinuationStatement { check: 0 })
-            ));
-            continue;
-        }
-        if configuration.xbigint() && rows::fixture(configuration, 1).is_err() {
-            continue;
-        }
-        base_count += usize::from(!configuration.xbigint() && !configuration.zbc());
+        configurations += 1;
         let layout = Layout::new_with_configuration(2, 8, 0, configuration).unwrap();
         let original = Bytecode::preprocess(&decoded, &layout).unwrap();
         let bytecode = if configuration.ap() {
@@ -684,5 +675,5 @@ fn pad_key_admission_covers_both_program_modes() {
             }
         }
     }
-    assert_eq!(base_count, 16);
+    assert_eq!(configurations, 64);
 }

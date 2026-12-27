@@ -2,6 +2,10 @@ use super::*;
 use crate::device::ExpandedTrace;
 
 impl CudaSession<'_> {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the CPU fallback takes the session's sink"
+    )]
     pub(crate) fn prove_router_cycles<
         S: BitsCommitmentScheme,
         T: PreparedTranscript,
@@ -14,18 +18,10 @@ impl CudaSession<'_> {
         transcript: (&mut T, &mut VectorProver, &mut WireOutput),
         outer: &Outer,
         slots: &Slots,
+        _sends: &mut ClearSends,
     ) -> Result<(RouterCycleValues, Output), BinaryJoltProverError> {
         let _span = tracing::info_span!("rv64i.router.cycles").entered();
         let layouts = self.shape.router_layouts_for(checked.families());
-        if layouts.cycles.is_none()
-            && !self
-                .shape
-                .memory_layouts_for(checked.families())
-                .covers_hosted_ports(checked)
-        {
-            crate::capability::zicclsm_capability(checked.layout().configuration())
-                .map_err(crate::backend::device)?;
-        }
         let admission = tracing::info_span!("cuda.router_cycles.host_admission").entered();
         let duplex = transcript
             .0
@@ -38,16 +34,9 @@ impl CudaSession<'_> {
             Option<BinaryJoltProverError>,
             BinaryJoltProverError,
         > {
-            let members = kernels
-                .apply_state(TakeHosted(Host::Cycles))
-                .map_err(prover)?;
-            let resident = resident_port_links || has_resident_cycle(&members);
-            kernels
-                .apply_state(&mut RestoreHosted {
-                    batch: Host::Cycles,
-                    members,
-                })
-                .map_err(prover)?;
+            let queued = kernels.apply_state(TakeCycles);
+            let resident = resident_port_links || has_resident_cycle(queued.members());
+            kernels.apply_state(HostCycles(queued)).map_err(prover)?;
             if resident {
                 return Ok(Some(device(ScheduleError::Unsupported {
                     op_index: 0,
@@ -61,33 +50,39 @@ impl CudaSession<'_> {
             if let Some(error) = refuse_if_resident(kernels)? {
                 return Err(error);
             }
-            self.allow_host(BATCH)?;
-            return CpuBackend
-                .router_cycles_stream(checked, kernels, witness, transcript, outer, slots);
+            return Err(self.fail_device_stage(BATCH));
         };
         if !self.admits_router_trace(proof, &layout.origin)? {
             drop(admission);
             if let Some(error) = refuse_if_resident(kernels)? {
                 return Err(error);
             }
-            self.allow_host(BATCH)?;
-            return CpuBackend
-                .router_cycles_stream(checked, kernels, witness, transcript, outer, slots);
+            return Err(self.fail_device_stage(BATCH));
         }
         let upstream = verify::from_upstream(checked, outer, slots)?;
-        // Partial router sessions without product reservations retain their host gather.
-        if (layout.binary && self.shape.outer_products_for(checked.families()).is_none())
-            || upstream.batch.variant.sends_advice() != layout.terminals.advice
-            || (!checked.port_links().is_empty() && !all_resident_ports)
-        {
+        let queued = kernels.apply_state(TakeCycles);
+        let reads = queued.reads().cloned();
+        kernels.apply_state(HostCycles(queued)).map_err(prover)?;
+        if !PreparedRouterCycles::admits_reads(checked, reads.as_ref(), false)? {
+            return Err(device(shape_error()));
+        }
+        let shape = PreparedRouterCycles::shape(&upstream.batch, checked, reads.as_ref())?;
+        let plan = shape.plan(&upstream.batch, checked.log_T())?;
+        let Some(translation) = layout
+            .translate(&shape, &plan)
+            .map_err(device)?
+            .filter(|_| {
+                !(layout.binary && self.shape.outer_products_for(checked.families()).is_none())
+                    && upstream.batch.variant.sends_advice() == layout.terminals.advice
+                    && (checked.port_links().is_empty() || all_resident_ports)
+            })
+        else {
             drop(admission);
             if let Some(error) = refuse_if_resident(kernels)? {
                 return Err(error);
             }
-            self.allow_host(BATCH)?;
-            return CpuBackend
-                .router_cycles_stream(checked, kernels, witness, transcript, outer, slots);
-        }
+            return Err(self.fail_device_stage(BATCH));
+        };
         let straddle_records = checked.families().straddle_records();
         let has_crossings = straddle_records.iter().any(Option::is_some);
         let crossings = if has_crossings {
@@ -105,9 +100,7 @@ impl CudaSession<'_> {
                 if let Some(error) = refuse_if_resident(kernels)? {
                     return Err(error);
                 }
-                self.allow_host(BATCH)?;
-                return CpuBackend
-                    .router_cycles_stream(checked, kernels, witness, transcript, outer, slots);
+                return Err(self.fail_device_stage(BATCH));
             }
         } else {
             None
@@ -128,9 +121,13 @@ impl CudaSession<'_> {
             Some(witness),
         )?;
         crate::device::telemetry::phase(Phase::Drawn);
-        let members = kernels
-            .apply_state(TakeHosted(Host::Cycles))
-            .map_err(prover)?;
+        let queued = kernels.apply_state(TakeCycles);
+        if !queued.identities().iter().copied().eq(shape.members())
+            || queued.reads() != reads.as_ref()
+        {
+            return Err(device(shape_error()));
+        }
+        let members = queued.members();
         let mut projected_weights = self.take_projected_weights(proof);
         if projected_weights.is_none() && layouts.bridge_projection.is_some() {
             if let (Some(terms), Some(proj)) = (
@@ -162,12 +159,12 @@ impl CudaSession<'_> {
                 return Err(device(shape_error()));
             }
         }
-        let resident_members = has_resident_cycle(&members);
+        let resident_members = has_resident_cycle(members);
         let hosted = self.measure(CYCLES, || {
             let terms = kernels.session().device_cycle_terms();
             let links = kernels.session().device_cycle_links();
             let programs = layout.hosted_programs(
-                &members,
+                members,
                 terms,
                 links.as_ref(),
                 checked.log_T(),
@@ -204,7 +201,7 @@ impl CudaSession<'_> {
                                         self,
                                         port_layout,
                                         checked,
-                                        &members,
+                                        members,
                                         &prepared,
                                         r_bit,
                                         &resident_kinds,
@@ -227,12 +224,7 @@ impl CudaSession<'_> {
         let hosted = match hosted {
             Ok(Some(hosted)) => hosted,
             fallback => {
-                kernels
-                    .apply_state(&mut RestoreHosted {
-                        batch: Host::Cycles,
-                        members,
-                    })
-                    .map_err(prover)?;
+                kernels.apply_state(HostCycles(queued)).map_err(prover)?;
                 let _ = fallback?;
                 if resident_members || resident_port_links {
                     return Err(device(ScheduleError::Unsupported {
@@ -240,10 +232,10 @@ impl CudaSession<'_> {
                         op: "resident bigint cycle or port link requires device router.cycles",
                     }));
                 }
-                self.allow_host(BATCH)?;
-                return prepared.prove_host_stream(checked, kernels, transcript, out);
+                return Err(self.fail_device_stage(BATCH));
             }
         };
+        let (members, _) = queued.into_members();
         crate::device::telemetry::phase(Phase::Preparation);
         let output = self.measure(CYCLES, || {
             let attached_links = kernels
@@ -278,32 +270,35 @@ impl CudaSession<'_> {
                     &mut seed(),
                 )
                 .map_err(BinaryJoltVerifierError::from)?;
-            let claims = head
+            let mut claims = head
                 .members
                 .iter()
                 .map(|member| member.input_claim)
                 .chain(members.iter().map(|member| member.input_claim()))
                 .collect::<Vec<_>>();
+            translation.send_inputs(&mut claims).map_err(device)?;
             let schedule = layout.job.schedule();
             let mut values = values(schedule, &claims).map_err(device)?;
+            translation.derive(&mut values).map_err(device)?;
             let native_count = layout.terminals.openings().len();
-            let mut binding = prepared.layout(checked);
             let mut base = native_count;
             let mut limits = Vec::with_capacity(hosted.len());
-            for (i, producer) in hosted.iter().enumerate() {
+            let members_fields = translation.members();
+            if hosted.len() != members_fields.len() {
+                return Err(device(shape_error()));
+            }
+            for ((i, producer), &(fields, inc)) in hosted.iter().enumerate().zip(members_fields) {
+                if producer.wire_fields() != fields || producer.is_straddle_load() != inc {
+                    return Err(device(shape_error()));
+                }
                 let start = base;
                 base += producer.wire_fields();
-                // Check the GPU's extra Inc against native memory below.
-                if producer.is_straddle_load() {
-                    binding = binding.skip_outputs(base - 1..base);
-                }
                 limits.push(HostedCycleMember {
                     index: ROUTERS.len() + i,
                     openings: start..base,
                     producer,
                 });
             }
-            let claim_slots = cycle_slots(schedule, &binding, &mut values).map_err(device)?;
             let transcript = transcript.integer_prover_transcript();
             let start = EndState::capture(transcript)
                 .map_err(|kind| device(ScheduleError::Op { op_index: 0, kind }))?;
@@ -379,14 +374,15 @@ impl CudaSession<'_> {
                     .collect::<Result<Vec<_>, _>>()?;
                 Ok::<_, ScheduleError>((run, terminals, straddle_load_incs))
             };
-            let (run, terminals, straddle_load_incs) =
+            let (mut run, terminals, straddle_load_incs) =
                 self.with_read_preparation(checked, kernels, view, || {
                     self.with_router_trace(proof, execute)
                 })?;
+            translation.send_run(schedule, &mut run).map_err(device)?;
             let _replay = tracing::info_span!("cuda.router_cycles.host_replay").entered();
             let reduced =
                 finish_and_replay(schedule, transcript, &mut values, &run, out, |_, slot| {
-                    claim_slots[slot as usize] == ClaimBinding::Send
+                    translation.writes(slot as usize)
                 })
                 .map_err(device)?;
             let native = run
@@ -394,16 +390,19 @@ impl CudaSession<'_> {
                 .computed
                 .get(..native_count)
                 .ok_or_else(|| device(shape_error()))?;
-            let wire = layout.terminals.wire(native).map_err(device)?;
-            if straddle_load_incs.iter().any(|&inc| wire.inc != Some(inc)) {
+            let output = output_claims(&prepared.batch, native)?;
+            // The device-only Inc copies of straddle loads.
+            if straddle_load_incs
+                .iter()
+                .any(|&inc| output.memory.inc != Some(inc))
+            {
                 return Err(device(shape_error()));
             }
-            let output = verify::expand(&wire);
             let points = prepared
                 .batch
                 .derive_opening_points(&reduced.point, &prepared.points)
                 .map_err(BinaryJoltVerifierError::from)?;
-            for (router, index) in ROUTERS.into_iter().zip(layout.native_members) {
+            for (index, router) in ROUTERS.into_iter().enumerate() {
                 let draw = layout
                     .job
                     .plan()
@@ -447,12 +446,10 @@ impl CudaSession<'_> {
                 return Err(device(shape_error()));
             }
             crate::device::telemetry::phase(Phase::Publication);
-            let published =
-                PublishHosted::from_device(Host::Cycles, members, &reduced.point, terminals, None)
-                    .map_err(prover)?;
-            kernels.apply_state(published).map_err(prover)?;
+            let outcomes =
+                device_outcomes(members, &reduced.point, terminals, None).map_err(prover)?;
             drop(projected_weights);
-            prepared.finish_stream(checked, kernels, output, points)
+            prepared.finish_stream(checked, kernels, (output, points), (outcomes, reads))
         })?;
         self.record(CYCLES);
         Ok(output)

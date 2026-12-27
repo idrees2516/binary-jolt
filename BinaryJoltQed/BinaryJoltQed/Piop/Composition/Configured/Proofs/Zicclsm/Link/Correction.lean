@@ -125,7 +125,6 @@ private theorem product_initial (f : Fin 5 → Fin (2 ^ a.logT) → F128) :
   simp only [Cycles.cycleProduct, Cycles.restrictedCycleTable, Cycles.FixedCycleCoordinates.initial,
     CPoly.CMvPolynomial.eval_mul, initial_table, bridge_mle]
 
-set_option maxHeartbeats 600000 in
 theorem adjusted_eval
     (v : CycleValues advice (g.occupied .load) (g.occupied .store))
     (hv : v = routerValues n trace records x (g.occupied .load) advice (g.occupied .store) point d)

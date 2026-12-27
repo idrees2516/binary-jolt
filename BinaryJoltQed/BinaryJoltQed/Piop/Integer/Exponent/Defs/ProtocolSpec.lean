@@ -1,6 +1,6 @@
 import BinaryJoltQed.Piop.Integer.Defs.Composition
 import BinaryJoltQed.Piop.Integer.Exponent.Defs.Layer
-import BinaryJoltQed.Piop.Integer.Exponent.Defs.Sources
+import BinaryJoltQed.Piop.Integer.Exponent.Defs.SplitSources
 
 /-!
 # Message and challenge types of the exponent argument
@@ -107,27 +107,27 @@ abbrev combinationProtocolSpec : OracleProtocolSpec :=
 
 /-- One piece per source class in first-use order, then one per auxiliary table.
 `crates/binary-jolt-verifier/src/bitz/leaves/compile.rs::classes_for_tables` -/
-def pieceCount (sources : LeafSources) : ℕ :=
-  sources.classes.length + schedule.nonterminalCount
+def pieceCount (sources : SplitSources) : ℕ :=
+  sources.classCount + schedule.nonterminalCount
 
 /-- A single piece takes the target directly. Multiple pieces each need a value.
 `crates/binary-jolt-verifier/src/bitz/leaves.rs::split_arity` -/
-def splitArity (sources : LeafSources) : ℕ :=
+def splitArity (sources : SplitSources) : ℕ :=
   if 1 < pieceCount schedule sources then pieceCount schedule sources else 0
 
 /-- The split values on the wire.
 `crates/binary-jolt-verifier/src/bitz/leaves.rs::CompiledLeaves::bind` -/
-abbrev splitValuesProtocolSpec (sources : LeafSources) : OracleProtocolSpec :=
+abbrev splitValuesProtocolSpec (sources : SplitSources) : OracleProtocolSpec :=
   FreeM.append (fieldValuesProtocolSpec (splitArity schedule sources)) fun _ => OracleProtocolSpec.done
 
 /-- The moves after the layers: the leaf values, the equation coefficients and the splits. -/
-abbrev leafProtocolSpec (sources : LeafSources) : OracleProtocolSpec :=
+abbrev leafProtocolSpec (sources : SplitSources) : OracleProtocolSpec :=
   FreeM.append (leafValuesProtocolSpec schedule) fun _ =>
     FreeM.append (combinationProtocolSpec schedule) fun _ => splitValuesProtocolSpec schedule sources
 
 /-- **The exponent argument after the auxiliary oracle**: the terminal partials, $\kappa$, the
 asserted roots, $\sigma$, $J$ layers, then `leafProtocolSpec`. -/
-abbrev exponentArgumentProtocolSpec (sources : LeafSources) : OracleProtocolSpec :=
+abbrev exponentArgumentProtocolSpec (sources : SplitSources) : OracleProtocolSpec :=
   FreeM.append (terminalPartialsProtocolSpec schedule) fun _ =>
     FreeM.append (columnPointProtocolSpec schedule) fun _ =>
       FreeM.append (assertedRootsProtocolSpec schedule) fun _ =>
@@ -145,21 +145,21 @@ def payloadProtocolSpec : Bool → OracleProtocolSpec
   | true => auxiliaryProtocolSpec schedule.AuxiliaryPayload schedule.auxiliaryInterface
 
 /-- The exponent argument sends the optional payload before the first exponent challenge. -/
-abbrev exponentFrontProtocolSpec (sources : LeafSources) : OracleProtocolSpec :=
+abbrev exponentFrontProtocolSpec (sources : SplitSources) : OracleProtocolSpec :=
   FreeM.append (payloadProtocolSpec schedule schedule.hasAuxiliary) fun _ =>
     exponentArgumentProtocolSpec schedule sources
 
 /-- **The whole front with Rust's prime source**: the prime, the front modulo $q$, then the
 exponent argument. `crates/binary-jolt-verifier/src/bitz/front.rs::verify_arithmetic` -/
 abbrev fullBitzFrontProtocolSpec (source : PrimeSource) (system : IntegerSystem)
-    (schedule : ExponentSchedule system.logBits) (sources : LeafSources) :
+    (schedule : ExponentSchedule system.logBits) (sources : SplitSources) :
     OracleProtocolSpec :=
   FreeM.append (bitzFrontProtocolSpec source system) fun _ =>
     exponentFrontProtocolSpec schedule sources
 
 /-- **The whole front with the ideal sampler**. -/
 abbrev idealFullBitzFrontProtocolSpec (interval : SamplingInterval) (system : IntegerSystem)
-    (schedule : ExponentSchedule system.logBits) (sources : LeafSources) :
+    (schedule : ExponentSchedule system.logBits) (sources : SplitSources) :
     OracleProtocolSpec :=
   FreeM.append (idealBitzFrontProtocolSpec interval system) fun _ =>
     exponentFrontProtocolSpec schedule sources
@@ -193,14 +193,14 @@ noncomputable instance layerUniformChallenges (layer : ℕ) :
   @Choreo.HasUniformChallenges.append _ _ inferInstance fun _ => inferInstance
 
 /-- Every challenge after the layers is uniform. -/
-noncomputable instance leafUniformChallenges (sources : LeafSources) :
+noncomputable instance leafUniformChallenges (sources : SplitSources) :
     Choreo.HasUniformChallenges (leafProtocolSpec schedule sources) :=
   @Choreo.HasUniformChallenges.append _ _ inferInstance fun _ =>
     @Choreo.HasUniformChallenges.append _ _ inferInstance fun _ =>
       @Choreo.HasUniformChallenges.append _ _ inferInstance fun _ => inferInstance
 
 /-- Every challenge of the exponent argument after the auxiliary oracle is uniform. -/
-noncomputable instance exponentArgumentUniformChallenges (sources : LeafSources) :
+noncomputable instance exponentArgumentUniformChallenges (sources : SplitSources) :
     Choreo.HasUniformChallenges (exponentArgumentProtocolSpec schedule sources) :=
   @Choreo.HasUniformChallenges.append _ _ inferInstance fun _ =>
     @Choreo.HasUniformChallenges.append _ _ inferInstance fun _ =>
@@ -211,7 +211,7 @@ noncomputable instance exponentArgumentUniformChallenges (sources : LeafSources)
             (leafUniformChallenges schedule sources)
 
 /-- Every challenge of the exponent argument is uniform. -/
-noncomputable instance exponentFrontUniformChallenges (sources : LeafSources) :
+noncomputable instance exponentFrontUniformChallenges (sources : SplitSources) :
     Choreo.HasUniformChallenges (exponentFrontProtocolSpec schedule sources) :=
   @Choreo.HasUniformChallenges.append _ _ inferInstance fun _ =>
     exponentArgumentUniformChallenges schedule sources
@@ -219,7 +219,7 @@ noncomputable instance exponentFrontUniformChallenges (sources : LeafSources) :
 /-- Every challenge of the whole front with Rust's prime source is uniform. -/
 noncomputable instance fullBitzFrontUniformChallenges (source : PrimeSource)
     (system : IntegerSystem) (schedule : ExponentSchedule system.logBits)
-    (sources : LeafSources) :
+    (sources : SplitSources) :
     Choreo.HasUniformChallenges (fullBitzFrontProtocolSpec source system schedule sources) :=
   @Choreo.HasUniformChallenges.append _ _ (bitzFrontUniformChallenges source system) fun _ =>
     exponentFrontUniformChallenges schedule sources
@@ -227,7 +227,7 @@ noncomputable instance fullBitzFrontUniformChallenges (source : PrimeSource)
 /-- Every challenge of the whole front with the ideal sampler is uniform. -/
 noncomputable instance idealFullBitzFrontUniformChallenges (interval : SamplingInterval)
     (system : IntegerSystem) (schedule : ExponentSchedule system.logBits)
-    (sources : LeafSources) :
+    (sources : SplitSources) :
     Choreo.HasUniformChallenges
       (idealFullBitzFrontProtocolSpec interval system schedule sources) :=
   @Choreo.HasUniformChallenges.append _ _ (idealBitzFrontUniformChallenges interval system)
@@ -252,7 +252,7 @@ noncomputable def layerRoundError (layer : ℕ) :
 
 /-- The error of each challenge after the layers: $1/2^{128}$ for the equation coefficients, whose
 discrepancy is linear in them. -/
-noncomputable def leafRoundError (sources : LeafSources) :
+noncomputable def leafRoundError (sources : SplitSources) :
     ChallengeNode oracleRoles (leafProtocolSpec schedule sources) → ℝ≥0∞ :=
   combineDraw (m := fun _ => ℝ≥0∞) oracleRoles (leafValuesProtocolSpec schedule)
     (fun _ => FreeM.append (combinationProtocolSpec schedule) fun _ =>
@@ -267,7 +267,7 @@ noncomputable def leafRoundError (sources : LeafSources) :
 * each layer round: $4/2^{128}$, and each selector: $2/2^{128}$;
 * the equation coefficients: $1/2^{128}$.
 The auxiliary oracle, the partials, the roots, the leaf values and the splits draw nothing. -/
-noncomputable def exponentFrontRoundError (sources : LeafSources) :
+noncomputable def exponentFrontRoundError (sources : SplitSources) :
     ChallengeNode oracleRoles (exponentFrontProtocolSpec schedule sources) → ℝ≥0∞ :=
   combineDraw (m := fun _ => ℝ≥0∞) oracleRoles
     (payloadProtocolSpec schedule schedule.hasAuxiliary)
@@ -301,7 +301,7 @@ noncomputable def exponentFrontRoundError (sources : LeafSources) :
 /-- **The error of each challenge of the whole front with Rust's prime source**:
 `bitzFrontRoundError`, then `exponentFrontRoundError`. -/
 noncomputable def fullBitzFrontRoundError (source : PrimeSource) (system : IntegerSystem)
-    (schedule : ExponentSchedule system.logBits) (sources : LeafSources) :
+    (schedule : ExponentSchedule system.logBits) (sources : SplitSources) :
     ChallengeNode oracleRoles (fullBitzFrontProtocolSpec source system schedule sources) →
       ℝ≥0∞ :=
   combineDraw (m := fun _ => ℝ≥0∞) oracleRoles (bitzFrontProtocolSpec source system)
@@ -312,7 +312,7 @@ noncomputable def fullBitzFrontRoundError (source : PrimeSource) (system : Integ
 `idealBitzFrontRoundError`, then `exponentFrontRoundError`. -/
 noncomputable def idealFullBitzFrontRoundError (interval : SamplingInterval)
     (system : IntegerSystem) (schedule : ExponentSchedule system.logBits)
-    (sources : LeafSources) :
+    (sources : SplitSources) :
     ChallengeNode oracleRoles (idealFullBitzFrontProtocolSpec interval system schedule sources) →
       ℝ≥0∞ :=
   combineDraw (m := fun _ => ℝ≥0∞) oracleRoles (idealBitzFrontProtocolSpec interval system)

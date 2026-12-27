@@ -1,3 +1,4 @@
+use binary_jolt_transcript::event::ClearSends;
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use binary_jolt_arith::{records::ExecutionRecords, straddle::StraddleCycle, CycleFacts, Variant};
@@ -193,7 +194,7 @@ impl<S: BitsCommitmentProver> ChunkBuilder<'_, S> {
     }
 }
 
-impl<S: BitsCommitmentProver, B: ProvingBackend> ChunkProver<'_, S, B> {
+impl<S: BitsCommitmentProver, B: ProvingBackend<Sink = ClearSends>> ChunkProver<'_, S, B> {
     /// Validates a supplied execution with Zicclsm or memory calls.
     pub fn with_validated_trace(mut self, facts: &[CycleFacts]) -> Result<Self, ChunkingError> {
         self.builder = self.builder.with_validated_trace(facts)?;

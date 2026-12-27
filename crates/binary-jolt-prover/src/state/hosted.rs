@@ -6,6 +6,7 @@ use crate::plane::DigitWord;
 use crate::stages::hosted::device::{missing_completion, DeviceMemberTerminal, DevicePrefixExit};
 use crate::stages::hosted::gf::{Forms, TakeForms};
 use crate::stages::hosted::{HostedOutcome, HostedProver};
+use binary_jolt_verifier::stages::router::cycles::{CycleMember, GatherReads};
 use jolt_field::F128;
 use jolt_kernels::ApplyState;
 use jolt_sumcheck::SumcheckError;
@@ -35,7 +36,7 @@ macro_rules! host_queues {
         )+
 
         #[derive(Default)]
-        pub(super) struct HostQueues { product: Vec<Forms>, $($field: $name),+ }
+        pub(super) struct HostQueues { product: Vec<Forms>, cycles: CycleQueue, $($field: $name),+ }
 
         impl HostQueues {
             fn group(&mut self, group: MemberGroup) -> &mut Queue {
@@ -53,7 +54,8 @@ macro_rules! host_queues {
             }
 
             pub(super) fn has_pending(&self) -> bool {
-                !self.product.is_empty() $( $(|| !self.$field.$key.pending.is_empty())+ )+
+                !self.product.is_empty() || self.cycles.has_pending()
+                    $( $(|| !self.$field.$key.pending.is_empty())+ )+
             }
         }
     };
@@ -62,11 +64,12 @@ macro_rules! host_queues {
 host_queues! {
     /// Transcript order matches OuterHosts, sparse checks before auxiliary.
     Outer OuterQueue outer { Sparse => sparse, Auxiliary => auxiliary, Products => products },
-    /// PrefixExit uses integer, Xbigint and hash gathers in that order.
-    Slots SlotQueue slots { IntegerPrefix => integer, BigintPrefix => bigint, HashPrefix => hash, StraddlePrefix => straddle },
-    /// Transcript order matches CycleHosts, even when the gather arrives first.
-    Cycles CycleQueue cycles { PortLinks => ports, Gather => gather, Straddles => straddles },
-    /// Transcript order matches BytecodeHosts. M precedes binary and Xbigint precedes ports.
+    /// The groups of `SlotsShape`, in its gather order.
+    Slots SlotQueue slots {
+        IntegerPrefix => integer, ProductPrefix => products, BigintPrefix => bigint,
+        HashPrefix => hash, StraddlePrefix => straddle
+    },
+    /// Transcript order matches the bytecode `Shape`. M precedes binary and Xbigint precedes ports.
     Bytecode BytecodeQueue bytecode {
         Keccak => keccak, M => m, Binary => binary, Xbigint => xbigint, Ports => ports
     },
@@ -121,6 +124,21 @@ impl<D: DigitWord> ApplyState<HostMembers> for BinaryProofState<D> {
             .group(request.group)
             .pending
             .extend(request.members);
+    }
+}
+
+/// Each group's queued members of a host, in its group order, as the
+/// identity that the second field reads from a member.
+pub struct QueuedMembers<I>(pub Host, pub fn(&dyn HostedProver) -> I);
+
+impl<D: DigitWord, I> ApplyState<QueuedMembers<I>> for BinaryProofState<D> {
+    type Output = Vec<Vec<I>>;
+    fn apply_state(&mut self, QueuedMembers(batch, identity): QueuedMembers<I>) -> Self::Output {
+        let mut groups = Vec::new();
+        self.hosted.visit(batch, |queue| {
+            groups.push(queue.pending.iter().map(|m| identity(m.as_ref())).collect());
+        });
+        groups
     }
 }
 
@@ -184,39 +202,29 @@ impl PublishHosted {
     /// Rebuilds the original outcomes from a device batch before publishing them.
     pub fn from_device(
         batch: Host,
-        members: Vec<Box<dyn HostedProver>>,
+        members: Members,
         batch_point: &[F128],
         terminals: Vec<DeviceMemberTerminal>,
         exit: Option<&DevicePrefixExit<'_>>,
     ) -> Result<Self, SumcheckError<F128>> {
-        if members.len() != terminals.len() {
-            return Err(missing_completion("hosted batch terminal count"));
-        }
-        let outcomes = terminals
-            .into_iter()
-            .zip(members)
-            .map(|(terminal, member)| terminal.complete(member, batch_point, exit))
-            .collect::<Result<_, _>>()?;
+        let outcomes = device_outcomes(members, batch_point, terminals, exit)?;
         Ok(Self { batch, outcomes })
     }
 }
 
-/// Peel off the straddle part of the joined gather before M and Xbigint finish.
-pub(crate) struct TakeStraddleFields(pub usize);
-impl<D: DigitWord> ApplyState<TakeStraddleFields> for BinaryProofState<D> {
-    type Output = Option<Vec<F128>>;
-    fn apply_state(&mut self, request: TakeStraddleFields) -> Self::Output {
-        let outcomes = &mut self.hosted.group(MemberGroup::Gather).outcomes;
-        let [outcome] = outcomes.as_mut_slice() else {
-            return None;
-        };
-        let fields = &mut outcome.output_claims;
-        let tail = fields.split_off(fields.len().checked_sub(request.0)?);
-        if fields.is_empty() {
-            outcomes.clear();
-        }
-        Some(tail)
+/// Rebuilds the original outcomes of a device batch's members, in order.
+pub fn device_outcomes(
+    members: Members,
+    batch_point: &[F128],
+    terminals: Vec<DeviceMemberTerminal>,
+    exit: Option<&DevicePrefixExit<'_>>,
+) -> Result<Vec<HostedOutcome>, SumcheckError<F128>> {
+    if members.len() != terminals.len() {
+        return Err(missing_completion("hosted batch terminal count"));
     }
+    (terminals.into_iter().zip(members))
+        .map(|(terminal, member)| terminal.complete(member, batch_point, exit))
+        .collect()
 }
 
 pub struct TakeHostedOutcomes(pub MemberGroup);
@@ -225,5 +233,144 @@ impl<D: DigitWord> ApplyState<TakeHostedOutcomes> for BinaryProofState<D> {
     type Output = Vec<HostedOutcome>;
     fn apply_state(&mut self, TakeHostedOutcomes(group): TakeHostedOutcomes) -> Self::Output {
         std::mem::take(&mut self.hosted.group(group).outcomes)
+    }
+}
+
+/// The `router.cycles` members with their verifier identities. The gather
+/// may arrive before the links, so it waits in its own slot.
+#[derive(Default)]
+struct CycleQueue {
+    ports: Vec<(CycleMember, Box<dyn HostedProver>)>,
+    gather: Option<(GatherReads, Box<dyn HostedProver>)>,
+    straddles: Vec<(CycleMember, Box<dyn HostedProver>)>,
+    pieces: Option<Pieces>,
+}
+
+/// The gather's point and each source's piece until its consumer takes it.
+type Pieces = (Vec<F128>, [Option<Vec<F128>>; 3]);
+
+impl CycleQueue {
+    fn has_pending(&self) -> bool {
+        !self.ports.is_empty() || self.gather.is_some() || !self.straddles.is_empty()
+    }
+}
+
+/// `router.cycles` members in hosting order with their identities, and the
+/// joined gather's reads exactly when the gather is among them. Only the
+/// registration sites in this crate pair a member with its identity; callers
+/// elsewhere can read the pairs and restore the whole queue, not split it.
+pub struct CycleMembers {
+    identities: Vec<CycleMember>,
+    members: Members,
+    reads: Option<GatherReads>,
+}
+
+impl CycleMembers {
+    pub(crate) fn new(
+        entries: impl IntoIterator<Item = (CycleMember, Box<dyn HostedProver>)>,
+        reads: Option<GatherReads>,
+    ) -> Self {
+        let (identities, members) = entries.into_iter().unzip();
+        Self {
+            identities,
+            members,
+            reads,
+        }
+    }
+
+    pub fn identities(&self) -> &[CycleMember] {
+        &self.identities
+    }
+
+    pub fn members(&self) -> &[Box<dyn HostedProver>] {
+        &self.members
+    }
+
+    pub fn reads(&self) -> Option<&GatherReads> {
+        self.reads.as_ref()
+    }
+
+    /// The members and the gather's reads, after the caller checked the
+    /// identities. Nothing outside this crate can pair them again.
+    pub fn into_members(self) -> (Members, Option<GatherReads>) {
+        (self.members, self.reads)
+    }
+}
+
+/// Queues `router.cycles` members by identity; a fallback restores a taken batch with it.
+pub struct HostCycles(pub CycleMembers);
+
+impl<D: DigitWord> ApplyState<HostCycles> for BinaryProofState<D> {
+    type Output = Result<(), SumcheckError<F128>>;
+    fn apply_state(&mut self, HostCycles(mut queued): HostCycles) -> Self::Output {
+        let queue = &mut self.hosted.cycles;
+        for (identity, member) in queued.identities.into_iter().zip(queued.members) {
+            match identity {
+                CycleMember::Flag(_) | CycleMember::Class(_) => {
+                    queue.ports.push((identity, member));
+                }
+                CycleMember::Straddle(_) => queue.straddles.push((identity, member)),
+                CycleMember::Gather => match (queued.reads.take(), &queue.gather) {
+                    (Some(reads), None) => queue.gather = Some((reads, member)),
+                    _ => return Err(missing_completion("router cycle gather")),
+                },
+            }
+        }
+        match queued.reads {
+            Some(_) => Err(missing_completion("router cycle gather")),
+            None => Ok(()),
+        }
+    }
+}
+
+pub struct TakeCycles;
+
+impl<D: DigitWord> ApplyState<TakeCycles> for BinaryProofState<D> {
+    type Output = CycleMembers;
+    fn apply_state(&mut self, _: TakeCycles) -> Self::Output {
+        let queue = &mut self.hosted.cycles;
+        let (reads, gather) = queue.gather.take().unzip();
+        let gather = gather.map(|member| (CycleMember::Gather, member));
+        let ports = std::mem::take(&mut queue.ports).into_iter();
+        let members =
+            CycleMembers::new(ports.chain(gather).chain(queue.straddles.drain(..)), reads);
+        #[cfg(any(test, feature = "test-utils"))]
+        crate::stages::hosted::device::testing::observe(
+            false,
+            members.members.iter().map(Box::as_ref),
+        );
+        members
+    }
+}
+
+/// The joined gather's source in [`GatherReads::split`] order.
+#[derive(Clone, Copy)]
+pub(crate) enum GatherSource {
+    Integer,
+    Bigint,
+    Scalar,
+}
+
+/// Publishes the joined gather's point and its fields split by source.
+pub(crate) struct PublishGather {
+    pub point: Vec<F128>,
+    pub pieces: [Vec<F128>; 3],
+}
+
+impl<D: DigitWord> ApplyState<PublishGather> for BinaryProofState<D> {
+    type Output = ();
+    fn apply_state(&mut self, request: PublishGather) {
+        self.hosted.cycles.pieces = Some((request.point, request.pieces.map(Some)));
+    }
+}
+
+/// One source's piece of the gather's fields, with the gather's point.
+pub(crate) struct TakeGatherPiece(pub GatherSource);
+
+impl<D: DigitWord> ApplyState<TakeGatherPiece> for BinaryProofState<D> {
+    type Output = Option<(Vec<F128>, Vec<F128>)>;
+    fn apply_state(&mut self, TakeGatherPiece(source): TakeGatherPiece) -> Self::Output {
+        let (point, pieces) = self.hosted.cycles.pieces.as_mut()?;
+        Some((point.clone(), pieces[source as usize].take()?))
     }
 }

@@ -40,17 +40,15 @@ struct Packet {
 };
 static_assert(sizeof(Packet) == 896);
 
-enum class Source : U { Separate, Placed };
 struct Args : Packet {
-    Source source;
     bjc_records::PlacedM placed;
     U first, pointers;
 };
 
-// Placed rows have their own slab. Slot zero then holds the writer's
+// Placed rows have their own slab. Slot zero holds the writer's
 // device-resident point suffix, which changes on every graph replay.
 SPARSE_HD const F128* bound_point(const Args& a) {
-    return a.source == Source::Placed ? reinterpret_cast<const F128*>(a.p[0]) : a.point;
+    return reinterpret_cast<const F128*>(a.p[0]);
 }
 
 struct Row { U left, right, meta; };
@@ -68,15 +66,13 @@ SPARSE_HD U record_start(const Member& m) {
 SPARSE_HD Row raw(const Args& a, const Member& m, U index) {
     const U mask = ~U(0) >> (64 - m.width);
     const bool live = index < m.live;
-    const bool placed = live && a.source == Source::Placed;
     U cycle = 0;
-    if (placed && !a.placed.cycle(a.pointers, index, cycle)) return {};
-    const U* record = live && !placed ? reinterpret_cast<const U*>(a.p[0]) + 5 * index : a.dummy;
+    if (live && !a.placed.cycle(a.pointers, index, cycle)) return {};
     const auto word = [&](U i) {
-        return placed ? a.placed.word(i, a.first + index, cycle) : record[i];
+        return live ? a.placed.word(i, a.first + index, cycle) : a.dummy[i];
     };
-    const U flags = placed ? a.placed.native(cycle) : record[4];
-    const U position = placed ? a.placed.position(flags) : flags & 63;
+    const U flags = live ? a.placed.native(cycle) : a.dummy[4];
+    const U position = live ? a.placed.position(flags) : flags & 63;
     if (m.kind == 2) return {word(3) & mask, 0, position};
     const U divisor = word(1);
     const auto operand = [&](U code) { return (code & 3) == 1 ? divisor : word(code & 3); };
@@ -86,8 +82,8 @@ SPARSE_HD Row raw(const Args& a, const Member& m, U index) {
         return value & mask;
     };
     const U sign = (divisor >> (m.width - 1)) & 1;
-    const U differ = placed ? a.placed.flag(flags, 4) : (flags >> 10) & 1;
-    const U zero = placed ? a.placed.flag(flags, 2) : (flags >> 8) & 1;
+    const U differ = live ? a.placed.flag(flags, 4) : (flags >> 10) & 1;
+    const U zero = live ? a.placed.flag(flags, 2) : (flags >> 8) & 1;
     const U meta = position | (differ << 6) | (zero << 7) | (sign << 8);
     return {key(m.left), key(m.right), meta};
 }

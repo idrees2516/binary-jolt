@@ -138,7 +138,6 @@ private theorem word_format (p : RecordPlacement) {capacities : Fin Verifier.mCl
   · simp [h, mixed]
     split_ifs <;> omega
 
-set_option maxHeartbeats 600000 in
 -- CHECK: crates/binary-jolt-arith/src/integer/placement.rs::RecordPlacement::m_rects
 -- takes exactly the suffix after the two straddle families. `selected_packing` supplies the
 -- header and rectangles, and `selected_parameters` recovers the allocator's choices.

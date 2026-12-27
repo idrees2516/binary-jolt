@@ -7,3 +7,5 @@ pub mod image;
 pub mod value;
 #[rustfmt::skip]
 pub mod bytecode;
+#[rustfmt::skip]
+pub mod prefix;

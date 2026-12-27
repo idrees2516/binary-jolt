@@ -129,7 +129,6 @@ def endpointPlan (geometry : PortGeometry) (family : StraddleFamily) :
 
 /-- A read on a single record at a Boolean lane. For a load result or a store increment the
 bit maps select the committed old and source bits, including repeated sign bits.
-`crates/binary-jolt-verifier/src/stages/reduce/ports/straddle/words.rs::PortFamily::straddle_word_reads` at `9780f8d31a`,
 `crates/binary-jolt-verifier/src/stages/reduce/ports/reads.rs::PortReads::read` -/
 def PortRead.atLane (input : PortInput geometry) (parameters : FamilyParameters geometry family)
     (row : RecordRow family (geometry.shape family)) (lane : Fin 2)
@@ -205,7 +204,7 @@ variable {admitted : Admitted} {O : OracleBundle} {view : Cycles.TableView admit
 is the linear part evaluated with just that bit set. Thus a bit outside the field's segments
 has weight zero. Inside a segment the weight includes the record equality, the lane weight
 when present, and every word-bit weight that selects that bit.
-`crates/binary-jolt-verifier/src/stages/reduce/ports/batch/claims.rs::tensor_claims`,
+`crates/binary-jolt-verifier/src/stages/reduce/ports/batch/claims.rs::tensor_claims_with`,
 `crates/binary-jolt-verifier/src/stages/reduce/ports/batch/claims.rs::PortClaims::new` -/
 def portClaims (placement : PortPlacement geometry view) (input : PortInput geometry)
     (draws : ParameterDraws geometry)

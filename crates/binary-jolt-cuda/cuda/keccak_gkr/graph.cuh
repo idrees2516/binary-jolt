@@ -380,5 +380,4 @@ extern "C" int bjk_restore_duplex(uint64_t stream, uint64_t dst, uint64_t src) {
 }
 
 extern "C" void bjk_graph_destroy(Graph* graph) { delete graph; }
-#include "joint_fixture.cuh"
 #undef BJK_TRY

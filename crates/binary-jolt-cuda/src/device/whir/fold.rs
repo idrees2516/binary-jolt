@@ -205,7 +205,8 @@ impl FoldPlace {
 /// `κ̄_z` gather scale.
 fn params(log_rows: u32) -> Result<Vec<u64>, Failure> {
     let mut params = vec![0; 2 * AFFINE_PARAMS as usize];
-    let projection = Projection::<F128>::new(log_rows as usize).map_err(geometry)?;
+    let rows = 1usize.checked_shl(log_rows).ok_or_else(|| geometry(()))?;
+    let projection = Projection::<F128>::new(rows).map_err(geometry)?;
     for z in 1..=log_rows {
         let gather = projection.gather(1 << z).ok_or_else(|| geometry(()))?;
         params.extend(limbs(gather.scale));

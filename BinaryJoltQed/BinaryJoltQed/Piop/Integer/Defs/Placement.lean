@@ -92,7 +92,7 @@ def rankCycle (witness : plan.Witness) (rank : ℕ) : Option (Fin (2 ^ plan.logT
 
 /-- The bit of a native source at a Boolean cycle. A scalar is constant in the word-bit
 variables. The two position encodings read the same three-bit chunk of the native position.
-`crates/binary-jolt-verifier/src/bitz/bridge/claims.rs::SourceId::native_claim` -/
+`crates/binary-jolt-verifier/src/bitz/bridge/claims.rs::SourceId::native_value` -/
 def placedSource (witness : plan.Witness) (source : CycleSource)
     (bit : Fin (2 ^ Bridge.wordBits)) (cycle : Fin (2 ^ plan.logT)) : F128 :=
   let base := Protocol.laneBase (plan.native witness) plan.widths plan.pub cycle

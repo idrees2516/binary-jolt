@@ -73,7 +73,6 @@ private theorem core_eval_eq (batch : MemberBatch a B S) (lead : Fin batch.count
   conv_rhs => erw [Choreo.eval_bind, Choreo.eval_mapBundle]
   rfl
 
-set_option maxRecDepth 4096
 variable {oracles : ConfiguredOracles a} {phase : Option LinkPhase}
   (batch : NativeConfiguration a oracles Unit phase)
   (other : LinkedStatement Unit phase → Fin batch.batch.count → CycleMember a oracles.bundle)

@@ -29,14 +29,9 @@ section
 
 open LeanRV64D
 
-set_option linter.unusedVariables false
-set_option linter.unusedSimpArgs false
-
 open Sail Sail.ConcurrencyInterfaceV1 Sail.ConcurrencyInterfaceV1.PreSail LeanRV64D LeanRV64D.Functions
 open Std.Do
 open virtaddr MemoryAccessType mem_payload
-
-set_option autoImplicit true
 
 noncomputable section
 
@@ -201,14 +196,9 @@ section
 
 open LeanRV64D
 
-set_option linter.unusedVariables false
-set_option linter.unusedSimpArgs false
-
 open Sail Sail.ConcurrencyInterfaceV1 Sail.ConcurrencyInterfaceV1.PreSail LeanRV64D LeanRV64D.Functions
 open Std.Do
 open virtaddr MemoryAccessType mem_payload
-
-set_option autoImplicit true
 
 noncomputable section
 
@@ -332,14 +322,9 @@ section
 
 open LeanRV64D
 
-set_option linter.unusedVariables false
-set_option linter.unusedSimpArgs false
-
 open Sail Sail.ConcurrencyInterfaceV1 Sail.ConcurrencyInterfaceV1.PreSail LeanRV64D LeanRV64D.Functions
 open Std.Do
 open virtaddr MemoryAccessType mem_payload
-
-set_option autoImplicit true
 
 noncomputable section
 
@@ -370,8 +355,7 @@ theorem readBytes_8_eq_loaded_dword (addr : BitVec 64) (s : SailState)
              show (addr + 4).toNat = addr.toNat + 4 from by apply BitVec.toNat_add_of_lt; simp; omega,
              show (addr + 5).toNat = addr.toNat + 5 from by apply BitVec.toNat_add_of_lt; simp; omega,
              show (addr + 6).toNat = addr.toNat + 6 from by apply BitVec.toNat_add_of_lt; simp; omega,
-             show (addr + 7).toNat = addr.toNat + 7 from by apply BitVec.toNat_add_of_lt; simp; omega,
-             Option.getD]
+             show (addr + 7).toNat = addr.toNat + 7 from by apply BitVec.toNat_add_of_lt; simp; omega]
   rfl
 
 /-- For a present byte, `readBytes` returns the stored value with no metadata. -/

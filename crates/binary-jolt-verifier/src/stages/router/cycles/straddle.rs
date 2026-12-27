@@ -4,12 +4,10 @@
 #[expect(clippy::unwrap_used, reason = "fixed test values")]
 mod tests;
 
-use crate::claims::router_cycle::ports::{
-    evaluate_link, evaluate_slots, LinkOutput, LinkSource, LinkTerm,
-};
+use crate::claims::router_cycle::ports::{link_pairs, LinkOutput, LinkSource, LinkTerm};
+use crate::domain::{Pairs, StageDomain};
 use crate::grinding::{GroupKind, PhaseGroups};
 use crate::points::{visit_ram_address, WordLift};
-use crate::stages::hosted::HostedMember;
 use crate::stages::reduce::cycles::bits_reduction::BitsColumnClaim;
 use crate::stages::reduce::ports::{StraddleBound, StraddlePoints};
 use binary_jolt_arith::straddle::Family;
@@ -116,25 +114,37 @@ impl StraddleDraws {
 
 /// The hosted router cells. Shared trace words come from the native router.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StraddleValues {
-    pub cells: Option<[F128; 2]>,
-    pub families: [Option<StraddleFamilyValues>; 2],
+pub struct StraddleValues<V = F128> {
+    pub cells: Option<[V; 2]>,
+    pub families: [Option<StraddleFamilyValues<V>>; 2],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct StraddleFamilyValues {
-    pub count: F128,
-    pub link: F128,
-    pub weight: F128,
+pub struct StraddleFamilyValues<V = F128> {
+    pub count: V,
+    pub link: V,
+    pub weight: V,
 }
 
-impl StraddleValues {
-    pub fn members(
+impl<V: Clone> StraddleValues<V> {
+    pub fn bound(&self, family: Family) -> Option<StraddleBound<V>> {
+        let index = Family::ALL.iter().position(|&other| other == family)?;
+        let value = self.families.get(index)?.as_ref()?;
+        Some(StraddleBound {
+            weights: value.weight.clone(),
+            count: value.count.clone(),
+            link: value.link.clone(),
+        })
+    }
+
+    /// Each occupied family's terminal pairs over the domain, in
+    /// [`Family::ALL`] order; the first reads the shared code and address pair.
+    pub fn pairs<D: StageDomain<Value = V>>(
         &self,
+        domain: &D,
         draws: &StraddleDraws,
-        log_T: usize,
-    ) -> Result<Vec<StraddleCycleMember>, VerifierError> {
-        let populated = self.families.map(|value| value.is_some());
+    ) -> Result<Vec<Pairs<V>>, VerifierError> {
+        let populated = self.families.each_ref().map(Option::is_some);
         if !draws.links.iter().map(Option::is_some).eq(populated)
             || self.cells.is_some() != populated.contains(&true)
         {
@@ -142,48 +152,34 @@ impl StraddleValues {
                 "straddle router values disagree with the declared families",
             ));
         }
-        let mut members = Vec::new();
-        let mut cells = self.cells;
-        for (values, link) in self.families.into_iter().zip(&draws.links) {
-            let (Some(values), Some(link), Some([code, address])) = (values, link, self.cells)
+        let mut pairs = Vec::new();
+        for (values, link) in self.families.iter().zip(&draws.links) {
+            let (Some(values), Some(link), Some([code, address])) = (values, link, &self.cells)
             else {
                 continue;
             };
-            let source = |source| {
-                Some(match source {
-                    LinkSource::Code => code,
-                    LinkSource::Address => address,
-                    LinkSource::Register(_)
-                    | LinkSource::Inc
-                    | LinkSource::Advice
-                    | LinkSource::Imm => return None,
-                })
+            let source = |source| match source {
+                LinkSource::Code => Some(code.clone()),
+                LinkSource::Address => Some(address.clone()),
+                LinkSource::Register(_)
+                | LinkSource::Inc
+                | LinkSource::Advice
+                | LinkSource::Imm => None,
             };
-            let weights = [values.weight];
-            let outputs = evaluate_slots(
-                LinkDraws::output_slots(cells.take().is_some()),
-                &weights,
-                source,
-            )?;
-            let terminal = evaluate_link(&link.terms(), &weights, source)?;
-            members.push(StraddleCycleMember {
-                degrees: vec![2; log_T],
-                input: values.link,
-                outputs,
-                terminal,
-            });
+            let weights = std::slice::from_ref(&values.weight);
+            pairs.push(link_pairs(domain, &link.terms(), weights, source)?);
         }
-        Ok(members)
+        Ok(pairs)
     }
 
     pub(crate) fn column_claims(
         &self,
         layout: &Layout,
         r_bit: &[F128],
-    ) -> Result<Vec<BitsColumnClaim<F128>>, VerifierError> {
+    ) -> Result<Vec<BitsColumnClaim<F128, V>>, VerifierError> {
         let [pos, _] = layout.pos_ra();
         let mut claims = Vec::new();
-        if let Some([_, address]) = self.cells {
+        if let Some([_, address]) = &self.cells {
             let mut support = Vec::new();
             let lift = WordLift::new(r_bit).map_err(|_| error("invalid bit point"))?;
             visit_ram_address(pos, layout.ram_ra(), &lift, |column, weight| {
@@ -193,57 +189,9 @@ impl StraddleValues {
             .map_err(|_| error("invalid relative address layout"))?;
             claims.push(BitsColumnClaim {
                 support,
-                value: address,
+                value: address.clone(),
             });
         }
         Ok(claims)
-    }
-
-    pub fn bound(&self, family: Family) -> Option<StraddleBound> {
-        let index = Family::ALL.iter().position(|&other| other == family)?;
-        let value = self.families.get(index)?.as_ref()?;
-        Some(StraddleBound {
-            weights: value.weight,
-            count: value.count,
-            link: value.link,
-        })
-    }
-}
-
-/// One member of the batch, with its final claim from its outputs.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StraddleCycleMember {
-    degrees: Vec<usize>,
-    input: F128,
-    outputs: Vec<F128>,
-    terminal: F128,
-}
-
-impl HostedMember for StraddleCycleMember {
-    fn degrees(&self) -> &[usize] {
-        &self.degrees
-    }
-
-    fn input_claim(&self) -> F128 {
-        self.input
-    }
-
-    fn absorbs_outputs(&self) -> bool {
-        false
-    }
-
-    fn wire_outputs(&self) -> &[F128] {
-        &self.outputs
-    }
-
-    fn output_claims(&self) -> &[F128] {
-        &self.outputs
-    }
-
-    fn expected_final_claim(&self, point: &[F128]) -> Result<F128, VerifierError> {
-        if point.len() != self.degrees.len() {
-            return Err(error("an endpoint off the cycle cube"));
-        }
-        Ok(self.terminal)
     }
 }

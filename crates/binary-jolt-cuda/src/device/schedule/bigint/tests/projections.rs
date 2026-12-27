@@ -1,4 +1,7 @@
 use super::*;
+use crate::device::schedule::bytecode::projection::Piece;
+use binary_jolt_verifier::claims::router_cycle::ports::ClassLinkClaims;
+use jolt_transcript::ClearDomain;
 
 // keep: (c) C++17 device kernels, ResidentBridge, BigintRecordProjectionPlan (multi+singleton), and unified PortProjectionPlan match CPU oracles
 #[test]
@@ -74,6 +77,7 @@ fn device_prefix_cycle_ram_record_and_port_projections_match_cpu() {
     let mut t_prep = fresh_transcript(31);
     let mut v_prep = reg_vectors(placement);
     let reg = RegisteredBigint::register(
+        &ClearDomain,
         placement,
         &sample_native_endpoints(placement),
         (&mut t_prep, &mut v_prep),
@@ -209,18 +213,16 @@ fn device_prefix_cycle_ram_record_and_port_projections_match_cpu() {
         .expect("rec round out");
     let link_scratch = ClassLinkScratchLayout::declare(&mut shape, 1, 3, 11).expect("link scr");
 
-    let mul_rec_group = Group {
-        family: Family::BigintRecord { class: 0 },
-        degrees: vec![mul_red.degrees().to_vec()],
-        sender: 0,
-        fields: BigintRecordReduction::planned_read_count(mul_class),
+    let group = |class, reduction: &BigintRecordReduction, placement| {
+        let fields = BigintRecordReduction::planned_claim_count(placement);
+        Group::sending(
+            Family::BigintRecord { class },
+            vec![reduction.degrees().to_vec()],
+            fields,
+        )
     };
-    let inv_rec_group = Group {
-        family: Family::BigintRecord { class: 1 },
-        degrees: vec![inv_red.degrees().to_vec()],
-        sender: 0,
-        fields: BigintRecordReduction::planned_read_count(inv_class),
-    };
+    let mul_rec_group = group(0, &mul_red, mul_class);
+    let inv_rec_group = group(1, &inv_red, inv_class);
     let mul_rec_plan =
         BigintRecordProjectionPlan::declare(&mut shape, &mul_rec_group, 0, mul_class)
             .expect("mul rec plan");
@@ -408,8 +410,7 @@ fn device_prefix_cycle_ram_record_and_port_projections_match_cpu() {
             rd_pre_value: f(12),
             ..PortCells::default()
         };
-        let (outs, early_prod) =
-            verify_class_link_outputs(&link, &draw, f(13), cells).expect("link out");
+        let (outs, early_prod) = verify_class_link_outputs(&link, &draw, f(13), cells);
         total_link_fields += outs.len();
         let expected_inner = draw.inc * f(17)
             + link
@@ -543,7 +544,7 @@ fn device_prefix_cycle_ram_record_and_port_projections_match_cpu() {
             &finished.record_members[0..1],
         )
         .is_err());
-    // Multi-record class (rounds = 1): device round poly & outputs match verifier BigintRecordCheck.
+    // Multi-record class (rounds = 1): device round poly & outputs match the verifier terminal.
     let prepared_mul_rec = mul_rec_plan
         .prepare_for_test(
             &ctx,
@@ -589,26 +590,24 @@ fn device_prefix_cycle_ram_record_and_port_projections_match_cpu() {
         eval_at_ch0 += (raw * inv_coeff) * pow;
         pow *= ch0;
     }
-    let mul_check = mul_red.member(dev_outs.clone()).expect("mul check");
-    assert_eq!(
-        mul_check.expected_final_claim(&[ch0]).expect("final"),
-        eval_at_ch0
-    );
-    // Verify `with_checks` visits the real BigintRecordCheck.
-    let mut visited = 0usize;
-    prepared_mul_rec
-        .with_checks(&[&dev_outs], &mut |checks| {
-            visited = checks.len();
-            assert_eq!(
-                checks[0].expected_final_claim(&[ch0]).expect("v"),
-                eval_at_ch0
-            );
-            Ok(())
-        })
-        .expect("with checks");
-    assert_eq!(visited, 1);
+    let final_claim = |reduction: &BigintRecordReduction, outs: &[F128], point: &[F128]| {
+        reduction
+            .terminal(outs, &mut ClearDomain, point)
+            .expect("final")
+            .affine
+    };
+    assert_eq!(final_claim(&mul_red, &dev_outs, &[ch0]), eval_at_ch0);
+    // The projection hands the verifier the real BigintRecordReduction.
+    let piece = prepared_mul_rec.piece();
+    let reduction = if let Ok(Piece::Bigint(r)) = piece {
+        Some(r)
+    } else {
+        None
+    };
+    let reduction = reduction.expect("a bigint record piece");
+    assert_eq!(final_claim(reduction, &dev_outs, &[ch0]), eval_at_ch0);
 
-    // Singleton class (rounds = 0): zero rounds, terminal indicators match verifier BigintRecordCheck.
+    // Singleton class (rounds = 0): zero rounds, terminal indicators match the verifier terminal.
     let prepared_inv_rec = inv_rec_plan
         .prepare_for_test(
             &ctx,
@@ -635,10 +634,7 @@ fn device_prefix_cycle_ram_record_and_port_projections_match_cpu() {
             .outputs_from_indicators(&[], &inv_direct)
             .expect("inv terminal")
     );
-    let inv_check = inv_red.member(inv_outs.clone()).expect("inv check");
-    let _ = inv_check
-        .expected_final_claim(&[])
-        .expect("singleton check");
+    let _ = final_claim(&inv_red, &inv_outs, &[]);
 
     // Advice coverage + ResidentBridge zero host fallback.
     let z = F128::zero();
@@ -666,7 +662,6 @@ fn device_prefix_cycle_ram_record_and_port_projections_match_cpu() {
         branch: z,
         should_branch: z,
         exit: None,
-        common_inc_link: None,
         ports: PortLinkValues::default(),
         straddle: None,
     };
@@ -801,4 +796,17 @@ fn device_prefix_cycle_ram_record_and_port_projections_match_cpu() {
 
     let closed = close_bigint_claims(Vec::new(), &[], &[], Vec::new(), None, None).expect("close");
     assert!(closed.bigint.is_none());
+}
+
+/// Class-link wire outputs and the early product equation, through the
+/// verifier's `ClassLinkClaims::outputs` and `ClassLinkClaims::final_claim`.
+fn verify_class_link_outputs(
+    link: &ClassLink,
+    draw: &ClassLinkDraw,
+    w_c: F128,
+    cells: PortCells,
+) -> (Vec<F128>, F128) {
+    let claims = ClassLinkClaims { weight: w_c, cells };
+    let outputs = claims.outputs(link).expect("link outputs");
+    (outputs, claims.final_claim(link, draw).expect("link claim"))
 }

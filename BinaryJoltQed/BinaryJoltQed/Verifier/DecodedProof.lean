@@ -177,7 +177,7 @@ structure DecodedProof (configuration : Configuration) (dimensions : Dims)
   on the gathered route. Only when at least one port provider is occupied does it also send one
   shared memory target and one increment target per provider. The occupied Xbigint classes come
   before the occupied Keccak partitions
-  (`crates/binary-jolt-verifier/src/sumcheck/stream.rs::Channel::reduce_prefix`). An M-only
+  (`crates/binary-jolt-verifier/src/sumcheck/stream.rs::Channel::reduce_prefix_in`). An M-only
   gather has no port provider. `crates/binary-jolt-verifier/src/verifier/lanes.rs::CycleSession::port_prefix`
   splits the increments and joins the Xbigint and Keccak prefixes.
   `crates/binary-jolt-verifier/src/bitz/bridge/ports/prefix.rs::PortExit`,
@@ -228,8 +228,8 @@ structure DecodedProof (configuration : Configuration) (dimensions : Dims)
   /-- The program-table Sum-check reduces 15 claims on the base path to one address evaluation.
   A committed program also sends 256 program-column evaluations. Outside the base path this
   batch includes the record checks and memory-access evaluations in `ExtendedProgramTableBatch`.
-  `crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs::Inputs::reduce_stream`,
-  `crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs::Inputs::finish_stream` -/
+  `crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs::verify`,
+  `crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs::finish` -/
   memoryBytecode :
     CoreBatch configuration dimensions (Memory.Bytecode.Msg dimensions.logKBytecode)
       (ExtendedProgramTableBatch configuration familyExponents classCounts)

@@ -1,13 +1,4 @@
-//! Logical-bit sumcheck over the same resident records as the Fq zerocheck.
-
-#[cfg(all(test, feature = "test-utils"))]
-mod bigint;
-#[cfg_attr(
-    not(feature = "cuda"),
-    expect(dead_code, reason = "host planning uses the table declarations")
-)]
-pub(crate) mod folded;
-pub(crate) mod launch;
+//! Logical-bit sumcheck geometry over the resident records.
 
 use crate::bitz::compact::{CompactError, CompactLayout};
 use binary_jolt_kernels::round::query::QueryRectangle;
@@ -29,13 +20,8 @@ pub enum QueryCapabilityError {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct QueryGeometry {
-    classes: usize,
-    rectangles: usize,
-    log_slots: usize,
-    log_bits: usize,
+    #[cfg(any(feature = "cuda", all(test, feature = "test-utils")))]
     pub(crate) tiles: usize,
-    columns: usize,
-    max_width: usize,
     coordinates: usize,
     class_weights: usize,
     bank: usize,
@@ -110,13 +96,8 @@ impl QueryGeometry {
             0
         };
         Ok(Self {
-            classes,
-            rectangles,
-            log_slots,
-            log_bits,
+            #[cfg(any(feature = "cuda", all(test, feature = "test-utils")))]
             tiles: tiles as usize,
-            columns: columns as usize,
-            max_width: max_width as usize,
             coordinates: log_slots + 3 * layout.equation_slots(),
             class_weights: words(class_weights)?,
             bank: words(bank)?,

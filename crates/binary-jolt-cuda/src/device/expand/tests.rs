@@ -13,7 +13,7 @@ use binary_jolt_prover::commitment::{BitsCommitmentProver, CommitExecution, PcsD
 use binary_jolt_prover::error::BinaryJoltProverError;
 use binary_jolt_prover::plane::{BinaryJoltWitness, TraceRef, WitnessTraceRef};
 #[cfg(feature = "cuda")]
-use binary_jolt_prover::prover::{CpuBackend, ProvingBackend, TraceCommit, TraceRows};
+use binary_jolt_prover::prover::{ClearSends, CpuBackend, ProvingBackend, TraceCommit, TraceRows};
 use binary_jolt_prover::state::BinaryProofState;
 use binary_jolt_prover::test_programs::{asm, program_words_fixture_with_facts, Program, PROGRAMS};
 use binary_jolt_verifier::commitment::BitsGeometry;
@@ -26,7 +26,6 @@ use binary_jolt_verifier::whir::WhirBits;
 
 use super::host::{decode, Declined, MAX_CHUNKS};
 use super::*;
-use crate::continuation_plan::ExpansionCounts;
 use crate::device::{fits, whir, ArenaPlan, ExpandRefusal, Shape, DEVICE_BYTES};
 
 /// Byte-addressed arena memory, holding only the words written to it.
@@ -312,14 +311,14 @@ fn pending_expansion_owns_only_the_current_rows() {
     let inputs = StreamInputs::new(Arc::from(code), &TraceOrigin::new(witness.layout(), code));
     let rows = witness.bits();
     let before = (Arc::strong_count(rows), Arc::weak_count(rows));
-    inputs.start_prebuild(layout, &witness, 1, false);
+    inputs.start_prebuild(layout, &witness, 1);
     let job = inputs.take_pending(rows).unwrap();
     assert!(inputs.take_pending(rows).is_none());
     let built = job.finish().unwrap().unwrap();
     inputs.prebuild(layout, layout.upload_bytes(), &witness);
     assert_eq!(built.input, inputs.take_prepared(rows).unwrap().input);
     drop(built);
-    inputs.start_prebuild(layout, &witness, 1, false);
+    inputs.start_prebuild(layout, &witness, 1);
     assert!(inputs.take_pending(&Arc::from(rows.as_ref())).is_none());
     assert_eq!((Arc::strong_count(rows), Arc::weak_count(rows)), before);
 }
@@ -594,40 +593,6 @@ fn continuation_expands_store_heavy_cut() {
     let expanded = expand_on_model(&witness, rows, &truth, &shape).unwrap();
     assert!(expanded.input.tape.len() > expand.tape);
     assert_matches(&expanded, &truth, "store-heavy continuation");
-}
-
-// keep: (b) the scout's bounds hold at the expansion builder's tape and patch limits.
-#[test]
-fn native_rv64im_scout_expansion_bounds_cover_padding_seam() {
-    let configuration = Configuration::RV64I.with(Addon::M);
-    let witness = fixture(Program::ByteCopy, configuration, 10);
-    let mut truth = Truth::of(&witness);
-    let mut padding = truth.index.len() - 1;
-    while truth.index[padding - 1] == truth.index[padding] {
-        padding -= 1;
-    }
-    let families = FamilyDescriptor::new(witness.layout(), 10, &[], &[]).unwrap();
-    let bound = ExpansionCounts::native_rv64im_bound(&families, padding, false).unwrap();
-    // A padded continuation keeps the real NextPC in the last admitted row.
-    truth.words[padding - 1][4] ^= 1;
-    let capacity = ExpandCapacity {
-        tape: bound.tape_words,
-        patches: bound.patches,
-        ..ample(&witness)
-    };
-    let rows = witness.bits();
-    let shape = shape_for(&witness, capacity);
-    let expanded = expand_on_model(&witness, rows, &truth, &shape).unwrap();
-    assert_eq!(expanded.input.patch_count(), 1);
-    assert_matches(&expanded, &truth, "padded continuation boundary");
-    let insufficient = shape_for(
-        &witness,
-        ExpandCapacity {
-            patches: 0,
-            ..capacity
-        },
-    );
-    assert!(expand_on_model(&witness, rows, &truth, &insufficient).is_none());
 }
 
 // keep: (e) inputs larger than the declared capacity keep the CPU's words
@@ -981,6 +946,7 @@ struct RowsProbe(Cell<usize>);
 
 #[cfg(feature = "cuda")]
 impl ProvingBackend for RowsProbe {
+    type Sink = ClearSends;
     type Oracle<S: BitsCommitmentProver> = S::DispatchState;
     type Resident = ();
 
@@ -1012,7 +978,7 @@ fn proof_bytes(
     program: Program,
     configuration: Configuration,
     log_t: u8,
-    proving: &impl ProvingBackend,
+    proving: &impl ProvingBackend<Sink = ClearSends>,
 ) -> Result<Vec<u8>, BinaryJoltProverError> {
     use binary_jolt_prover::backend::BinaryJoltBackend;
     use binary_jolt_prover::prover::prove_owned;
@@ -1252,7 +1218,13 @@ fn commit_staged_expansion_inputs_stay_disjoint_and_release_leases() {
     )
     .unwrap()
     .with_hash_suite(preprocessing.hash_suite());
-    let shape = Shape::rv64i(&preprocessing, &families, &commit, ample(&witness), 64).unwrap();
+    let mut shape = Shape::new(
+        10,
+        u32::try_from(families.placement().committed_sheets()).unwrap(),
+        Vec::new(),
+    );
+    shape.commit(&commit).unwrap();
+    shape.expand(ample(&witness)).unwrap();
     let layout = shape.expand_layout().unwrap();
     assert!(layout.can_stage_at_commit());
 

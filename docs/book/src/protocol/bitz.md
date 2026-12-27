@@ -202,6 +202,28 @@ Every plan keeps the verifier's work, the grinding and the auxiliary table withi
 Because the plan depends only on capacities, a chunk with new live counts under the same
 capacities keeps the same plan ([Planners](../implementation/planners.md)).
 
+**The integer record law.** Admission bounds the declared capacities so that a plan exists. Each
+record class holds at most one record per cycle, and the M opcodes together reserve at most
+\\(2^{27}\\) records. With Xbigint, the declared capacities, after any prover rounding, must also
+satisfy at least one of these conditions, where \\(S\\) counts records, \\(L\\) counts logical bits, \\(W\\) counts
+bits with each record's width rounded up to a power of two, \\(z\\) sums each class's tile charge
+(the most dyadic tiles that any live count up to its capacity needs), and the subscripts \\(M\\)
+and \\(B\\) restrict a count to M or Xbigint records:
+
+1. \\(L \le 2^{32}\\);
+2. \\(L \le 2^{33}\\) and \\(z \le 350\\);
+3. \\(W \le 2^{35}\\) and \\(z \le 232\\);
+4. \\(S \le 2^{23}\\);
+5. \\(S_B = 0\\) and \\(S_M \le 2^{26}\\);
+6. \\(S_B = 0\\) and \\(L_M \le 2^{34}\\);
+7. \\(S_M = 0\\) and \\(L_B \le 2^{34}\\), which implies condition 3.
+
+Lowering capacities preserves the integer record law. Each capacity must still cover its live
+count. One joint law replaces separate caps per class, which would still admit
+oversized mixtures. For nonempty Xbigint records that fit the trace, the law guarantees a plan.
+Placement, the compiled geometry and device limits can still refuse a declaration that the law
+admits.
+
 ## Soundness
 
 A wrong M result breaks a condition of "Correctness from the checks", and each condition has a

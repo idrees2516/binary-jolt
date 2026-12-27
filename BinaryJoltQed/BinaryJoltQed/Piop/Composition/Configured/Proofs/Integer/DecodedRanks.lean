@@ -12,7 +12,7 @@ cells after the straddle rectangles on arbitrary sheets.
 namespace BinaryJoltQed.Piop.Composition.Configured
 
 open Integer Integer.Records Spec Protocol
-open private rank_lookup record_rank balanced_sum from
+open private rank_lookup record_rank from
   BinaryJoltQed.Piop.Integer.Records.Proofs.Bridge
 open private records_eq pointer_blocks from
   BinaryJoltQed.Piop.Composition.Configured.Proofs.Base.PackingRows
@@ -350,7 +350,7 @@ theorem LivePlan.read_cycle {rank : ℕ} (inside : rank < live.front.packing.pla
   have admitted : p.Admitted := live.placement_admitted
   have chunks := admitted.2.2.2.2.2.2.1.2.2.2.1
   rw [ite_eq_right (show p.ranks ≠ 0 from (Nat.zero_lt_of_lt inside).ne')] at chunks
-  have total : p.pointerWidths.sum = shape.logT := balanced_sum _ _ chunks.1
+  have total : p.pointerWidths.sum = shape.logT := Protocol.Layout.balancedWidths_sum _ _ chunks.1
   apply readDigits _ _ _ (by rw [total]; exact cycle.isLt)
   intro d mem
   obtain ⟨group, h, hd⟩ := List.mem_flatten.mp mem

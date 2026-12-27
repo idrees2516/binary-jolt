@@ -293,14 +293,16 @@ omit [CharP F 2] [Inhabited F] in
 private theorem mle_sheet_imm (lowest : BitVec 64) (j : Fin 64) :
     EvalContext.mleAt u (fun k => SheetReading.imm lowest (row k) j) =
       SheetReading.imm lowest (fun y => EvalContext.mleAt u (fun k => row k y)) j := by
-  simp only [SheetReading.imm, SheetReading.Configured.imm, SheetReading.flag, SheetReading.Configured.flag, mle_sheet_lane, mle_add, mle_scale,
+  simp only [SheetReading.imm, SheetReading.Configured.imm, SheetReading.Configured.flag,
+    mle_sheet_lane, mle_add, mle_scale,
     mle_sum, mle_ite, mle_zero]
 
 omit [CharP F 2] [Inhabited F] in
 private theorem mle_sheet_pcImm (base : BitVec 64) (j : Fin 64) :
     EvalContext.mleAt u (fun k => SheetReading.pcImm base (row k) j) =
       SheetReading.pcImm base (fun y => EvalContext.mleAt u (fun k => row k y)) j := by
-  simp only [SheetReading.pcImm, SheetReading.Configured.pcImm, SheetReading.valid, SheetReading.Configured.valid, mle_sheet_lane, mle_add, mle_scale,
+  simp only [SheetReading.pcImm, SheetReading.Configured.pcImm, SheetReading.Configured.valid,
+    mle_sheet_lane, mle_add, mle_scale,
     mle_sum, mle_ite]
 
 omit [CharP F 2] [Inhabited F] in
@@ -325,7 +327,8 @@ omit [CharP F 2] [Inhabited F] in
 private theorem mle_sheet_register (start : Nat) (j : Fin (2 ^ 5)) :
     EvalContext.mleAt u (fun k => SheetReading.register start (row k) j) =
       SheetReading.register start (fun y => EvalContext.mleAt u (fun k => row k y)) j := by
-  simp only [SheetReading.register, SheetReading.Configured.register, SheetReading.valid, SheetReading.Configured.valid, mle_sheet_lane, mle_add, mle_sum,
+  simp only [SheetReading.register, SheetReading.Configured.register,
+    SheetReading.Configured.valid, mle_sheet_lane, mle_add, mle_sum,
     mle_ite]
 
 omit [CharP F 2] [Inhabited F] in

@@ -16,7 +16,7 @@ pub(crate) fn grind_cursor_bound(range: Range<u64>, blocks: u32, batch: u32) -> 
     range.start + (range.end - range.start).next_multiple_of(span) + warps * span
 }
 
-#[cfg(any(test, feature = "cuda"))]
+#[cfg(test)]
 mod plan {
     use super::{grind_cursor_bound, Range, GRIND_BLOCKS};
     use crate::device::launch::blocks_for;
@@ -88,7 +88,7 @@ mod plan {
     }
 }
 
-#[cfg(any(test, feature = "cuda"))]
+#[cfg(test)]
 pub(super) use plan::GrindPlan;
 
 #[cfg(test)]

@@ -68,8 +68,6 @@ use crate::{
     plane::BinaryJoltWitness,
     prover::{advice::AdviceReplay, ProverPreprocessing, WitnessAdmission},
 };
-#[cfg(feature = "test-utils")]
-pub(crate) use expand::expand_table_caches_empty;
 use expand::{
     Chunk0StreamConfig, Chunk0StreamExpander, ExpandTableCache, Expansion, PendingPreExpandedChunk,
     STREAM_BATCH_SEGMENTS,
@@ -93,7 +91,6 @@ pub struct ScoutCutter<'a, S: BitsCommitmentProver> {
     panic: bool,
     initial_ram: Vec<(u64, u64)>,
     stream_chunk0: bool,
-    warm_teardown: bool,
     cancel: Option<Arc<AtomicBool>>,
     #[cfg(test)]
     probe_test_hook: Option<ProbeTestHook>,
@@ -320,7 +317,6 @@ impl<'a, S: BitsCommitmentProver> ChunkBuilder<'a, S> {
             panic: self.assembly.statement.device.panic,
             initial_ram: self.assembly.initial_ram,
             stream_chunk0: false,
-            warm_teardown: false,
             cancel: None,
             #[cfg(test)]
             probe_test_hook: None,
@@ -338,7 +334,6 @@ impl<'a, S: BitsCommitmentProver> ChunkBuilder<'a, S> {
             panic: self.assembly.statement.device.panic,
             initial_ram: self.assembly.initial_ram.clone(),
             stream_chunk0: false,
-            warm_teardown: false,
             cancel: None,
             #[cfg(test)]
             probe_test_hook: None,
@@ -379,13 +374,6 @@ impl<S: BitsCommitmentProver> ScoutCutter<'_, S> {
     #[must_use]
     pub fn with_cancel(mut self, cancel: Arc<AtomicBool>) -> Self {
         self.cancel = Some(cancel);
-        self
-    }
-
-    /// Enables warm-runner teardown leases and panic fault reporting on helper joins.
-    #[must_use]
-    pub fn with_warm_teardown(mut self) -> Self {
-        self.warm_teardown = true;
         self
     }
 
@@ -459,7 +447,6 @@ impl<S: BitsCommitmentProver> ScoutCutter<'_, S> {
                     verifier: S::probe_verifier(self.cutter.preprocessing.verifier()),
                     genesis: Box::new(self.cutter.statement.clone()),
                     log_T: self.cutter.log_T,
-                    warm_teardown: self.warm_teardown,
                 }))
             });
         if chunk0_expander.is_some() {
@@ -479,7 +466,6 @@ impl<S: BitsCommitmentProver> ScoutCutter<'_, S> {
             &plan.expander,
             self.cutter.preprocessing.shared_bytecode(),
             &self.cutter.statement.device.memory_layout,
-            self.warm_teardown,
             #[cfg(test)]
             self.probe_test_hook.as_ref(),
         );
@@ -1409,7 +1395,6 @@ struct ScoutProbePool {
     completed: u64,
     rejected: bool,
     worker_failed: bool,
-    warm_teardown: bool,
 }
 
 impl ScoutProbePool {
@@ -1418,7 +1403,6 @@ impl ScoutProbePool {
         expander: &FragmentExpander,
         bytecode: &StaticBytecode,
         io: &MemoryLayout,
-        warm_teardown: bool,
         #[cfg(test)] hook: Option<&ProbeTestHook>,
     ) -> Option<Self> {
         let threads = env::var("BINARY_JOLT_SCOUT_PROBE_THREADS")
@@ -1513,7 +1497,6 @@ impl ScoutProbePool {
             completed: 0,
             rejected: false,
             worker_failed: false,
-            warm_teardown,
         })
     }
 
@@ -1624,41 +1607,12 @@ impl ScoutProbePool {
     }
 
     fn shutdown(mut self) -> Result<(), ChunkingError> {
-        if !self.warm_teardown {
-            if let Some(payload) = self.stop_and_join() {
-                let message = panic_payload_message(&*payload);
-                return Err(BinaryJoltProverError::Scheme(
-                    format!("scout probe worker panicked: {message}").into(),
-                )
-                .into());
-            }
-            return Ok(());
-        }
-        if self.workers.is_empty() {
-            return Ok(());
-        }
-        let join_latch = crate::prover::latch_warm_teardown_join();
-        self.signal_stop();
-        let mut first_message: Option<String> = None;
-        for handle in self.workers.drain(..) {
-            if let Err(payload) = handle.join() {
-                crate::prover::latch_warm_teardown(true);
-                crate::prover::record_warm_teardown_fault(|| {
-                    "scout probe worker panicked".to_owned()
-                });
-                let _ = first_message
-                    .get_or_insert_with(|| panic_payload_message(&*payload).to_owned());
-                crate::prover::dispose_panic_payload(payload);
-            }
-        }
-        if let Some(message) = first_message {
+        if let Some(payload) = self.stop_and_join() {
+            let message = panic_payload_message(&*payload);
             return Err(BinaryJoltProverError::Scheme(
                 format!("scout probe worker panicked: {message}").into(),
             )
             .into());
-        }
-        if let Some(latch) = join_latch {
-            latch.release();
         }
         Ok(())
     }
@@ -1669,20 +1623,7 @@ impl Drop for ScoutProbePool {
         if self.workers.is_empty() {
             return;
         }
-        if !self.warm_teardown {
-            let _ = self.stop_and_join();
-            return;
-        }
-        let _lease = crate::prover::enter_warm_teardown_lease(thread::panicking());
-        self.signal_stop();
-        for handle in self.workers.drain(..) {
-            if let Err(payload) = handle.join() {
-                crate::prover::record_warm_teardown_fault(|| {
-                    "scout probe worker panicked".to_owned()
-                });
-                crate::prover::dispose_panic_payload(payload);
-            }
-        }
+        let _ = self.stop_and_join();
     }
 }
 
@@ -2413,23 +2354,7 @@ impl<'a, S: BitsCommitmentProver> ChunkAssembler<'a, S> {
                                 }
                             }
                         }));
-                        let join_latch = crate::prover::latch_warm_teardown_join();
-                        let main_outcome = match handle.join() {
-                            Ok(outcome) => {
-                                if let Some(latch) = join_latch {
-                                    latch.release();
-                                }
-                                outcome
-                            }
-                            Err(payload) => {
-                                crate::prover::latch_warm_teardown(true);
-                                crate::prover::record_warm_teardown_fault(|| {
-                                    "chunk-0 expansion worker panicked".to_owned()
-                                });
-                                crate::prover::dispose_panic_payload(payload);
-                                MainOutcome::WorkerPanicked
-                            }
-                        };
+                        let main_outcome = handle.join().unwrap_or(MainOutcome::WorkerPanicked);
                         Ok((main_outcome, commit_outcome))
                     })
                 };
@@ -2464,17 +2389,9 @@ impl<'a, S: BitsCommitmentProver> ChunkAssembler<'a, S> {
                         }
                     }
                 };
-                let commit_outcome = match commit_outcome {
-                    Ok(outcome) => outcome,
-                    Err(payload) => {
-                        crate::prover::latch_warm_teardown(true);
-                        crate::prover::record_warm_teardown_fault(|| {
-                            "snapshot commit worker panicked".to_owned()
-                        });
-                        crate::prover::dispose_panic_payload(payload);
-                        restore_initial_ram(self, main_outcome);
-                        return Err(snapshot_worker_panic());
-                    }
+                let Ok(commit_outcome) = commit_outcome else {
+                    restore_initial_ram(self, main_outcome);
+                    return Err(snapshot_worker_panic());
                 };
                 match main_outcome {
                     MainOutcome::WorkerPanicked => {
@@ -3127,7 +3044,6 @@ mod stream_finish_tests {
             verifier: None,
             genesis: Box::new(stmt.clone()),
             log_T: log_t,
-            warm_teardown: false,
         }));
         expander
             .push_batch(

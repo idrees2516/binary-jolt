@@ -106,7 +106,6 @@ impl RecordPieces {
                 span_count: count,
                 max_row_end,
                 segment_widths,
-                deferred: None,
             }),
             scales,
         })

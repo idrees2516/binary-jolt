@@ -31,7 +31,7 @@ in epoch 1 (see the [format caveat](../trust.md#the-main-caveats)).
    Both halves of a split store become visible in the next cycle.
 3. **Comparison.** `comparisonValue` combines the old words of a record using
    random weights for the ports and a random point over lanes and records.
-   See the [order of draws](../executable-layer/mask3-events.md#ram). The Rust
+   The [epoch-1 order of draws](epoch1-events.md#ram) has no comparison phase. The Rust
    verifier instead folds the virtual reads into one target
    (`crates/binary-jolt-verifier/src/stages/memory/read/ports.rs::RamMemoryRead`).
 4. **Reads.** The read check uses the same memory history for native and

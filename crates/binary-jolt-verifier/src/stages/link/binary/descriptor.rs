@@ -7,8 +7,9 @@ use crate::key::FamilyEntry;
 use crate::points::PointsError;
 use crate::stages::link::keccak_port::KeccakPortShape;
 use crate::stages::link::pointer::PointerError;
+use crate::statement::records::Entries;
 use crate::statement::{BinaryFamily, KeccakPortFamily};
-use binary_jolt_arith::family::capacity::{spans, RecordEntries};
+use binary_jolt_arith::family::capacity::spans;
 use binary_jolt_arith::family::planner::{Choice, Mode, PointerKind};
 use binary_jolt_arith::family::pointer::MAX_CHUNK_BITS;
 use binary_jolt_arith::family::segments::{segment_area, Placement, Site, MAX_LOG_ROWS};
@@ -671,7 +672,7 @@ pub(crate) fn choose(
     log_T: usize,
     families: &[FamilyEntry],
     exponents: &[u8],
-    entries: Option<&RecordEntries>,
+    entries: Option<Entries<'_>>,
 ) -> Result<BinaryPlacement, BinaryJoltVerifierError> {
     #[cfg(feature = "test-utils")]
     binary_jolt_arith::family::work::record_retained_layout_search();
@@ -687,7 +688,9 @@ pub(crate) fn choose(
         }
     }
     match entries {
-        Some(entries) => choices.choose(base, entries),
+        Some(Entries::Clear(entries)) => choices.choose(base, entries),
+        #[cfg(any(test, feature = "shape-replay"))]
+        Some(Entries::Reserved(entries)) => choices.choose(base, entries),
         None => choices.choose(base, &RetainedShape::present(families, exponents)),
     }
 }

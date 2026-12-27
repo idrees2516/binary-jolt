@@ -10,6 +10,11 @@ Every arithmetic transcript keeps the original sheets and may supply an
 arbitrary payload. Soundness of a statement about those sheets can therefore
 start at the outer batch. The last opening authenticates the pending partials
 of that same payload whenever the plan has more than one level.
+
+## Main results
+
+* `pending_of_answers`: correct answers of the last opening give the pending partials.
+* `front_proves`: soundness transfers through both prime samplers and both payload schedules.
 -/
 
 noncomputable section
@@ -131,7 +136,6 @@ end Prefix
 
 variable (live : LivePlan inst)
 
-set_option maxHeartbeats 650000 in
 private theorem arithmetic_proves
     (single : live.front.levels.nonterminalCount = 0 → (split : live.front.stage.Split) →
       SparseOutput Unit (live.front.stage.sparseShape split).drawCount → Batches (original shape))
@@ -167,8 +171,11 @@ private theorem arithmetic_proves
       exact sparse_run (bundle := s.extended) (d, payload) _ out.1 _
         (fun prologue => many nonterminal out.2 prologue payload)
 
-/-- The high coordinates in the opening are exactly the point used for the pending partials. -/
-private theorem pending_of_answers {logBits : ℕ} {levels : ExponentSchedule logBits}
+/-- Correct answers of the last opening make the pending partials hold on the payload. The
+opening reads the partial table at the coordinates of the pending point, from index seven on.
+The premise `answers` asks that each answer equals the pending partial at the same low index.
+The high coordinates in the opening are exactly the point used for the pending partials. -/
+theorem pending_of_answers {logBits : ℕ} {levels : ExponentSchedule logBits}
     {payload : levels.Payload} {pending : PendingAuxiliary levels}
     (answers : let coordinates := List.ofFn pending.columns ++ List.ofFn pending.rows
       ∀ low, (partialSlot levels).I.answer (partialTable levels payload)
@@ -182,7 +189,6 @@ private theorem pending_of_answers {logBits : ℕ} {levels : ExponentSchedule lo
   have h : actual.Holds payload := rfl
   exact funext fun low => (answers low).symm.trans (partial_answers h low)
 
-set_option maxHeartbeats 750000 in
 /-- Soundness transfers through both prime samplers and both auxiliary payload schedules. -/
 theorem front_proves (d : Witness shape)
     (outer : ∀ {bundle : OracleBundle} (read : bundle.Data → Witness shape)

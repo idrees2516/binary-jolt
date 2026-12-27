@@ -17,8 +17,9 @@ the integer protocol's class equations, defect bounds and prime tables.
 * `BitzPlan.toMLayout` gives the integer argument's planned layout, including the positions of
   the bits.
 * `BitzPlan.toExponentSchedule` recovers the schedule used for both pricing and verification.
-* `choosePrime` selects a fixed prime or the cheapest sampling interval for a row exponent.
-* `priceSchedule` applies the work, grinding and auxiliary symbol limits.
+* `BitzPlanner.choosePrime` selects a fixed prime or the cheapest sampling interval for a row
+  exponent.
+* `BitzPlanner.priceSchedule` applies the work, grinding and auxiliary symbol limits.
 * `selectedPlan` and `bitzPlanAdmitted` recompute the plan and check the header's choice.
 
 ## Main results
@@ -30,7 +31,7 @@ namespace BinaryJoltQed.Spec
 
 open Verifier Piop.Integer
 open Piop.Integer.Records (MOpcode MLayout Block Rectangle SharedTile liveBlocks p1Layout
-  optimalWidenMask slotSpansWith dyadicExponents rectangleLogSize)
+  optimalWidenMask slotSpansWith rectangleLogSize)
 
 /-- The M classes with a positive capacity, in catalogue order.
 `crates/binary-jolt-verifier/src/bitz/plan/mod.rs::present_classes` -/
@@ -119,13 +120,15 @@ def BitzPlan.toMLayout (plan : BitzPlan) (counts : Fin mClassCount → ℕ) : ML
   | .shared width =>
     ⟨byOpcode, liveBlocks byOpcode, plan.logSlots, plan.logBits, .shared width (mTiles counts), []⟩
 
+namespace BitzPlanner
+
 /-! ### The cost of the integer equations -/
 
 /-- The products of the weight polynomial for a rectangle of an M opcode. The three
 entries count the products for the whole width, the larger part and the smaller part.
 Multiplication classes always use their whole width.
 `crates/binary-jolt-verifier/src/bitz/piop/weight/plans.rs::PLANS` -/
-private def weightProducts (opcode : MOpcode) (logWidth : ℕ) : ℕ :=
+def weightProducts (opcode : MOpcode) (logWidth : ℕ) : ℕ :=
   let costs : Fin 13 → ℕ × ℕ × ℕ :=
     ![(5,5,0), (29,29,0), (22,22,0), (5,5,0), (39,28,2), (14,4,0), (43,30,8),
       (14,4,0), (5,5,0), (35,25,2), (13,4,0), (39,27,7), (13,4,0)]
@@ -135,19 +138,15 @@ private def weightProducts (opcode : MOpcode) (logWidth : ℕ) : ℕ :=
 
 /-- Each form with a nonzero constant takes one product in the block constant.
 `crates/binary-jolt-verifier/src/bitz/piop/claims.rs::constant_forms` -/
-private def constantForms (opcode : MOpcode) : ℕ :=
+def constantForms (opcode : MOpcode) : ℕ :=
   (opcode.integerClass.equations.map fun equation =>
     ([equation.left, equation.right, equation.output].filter fun form =>
       decide (form.constantTerm ≠ 0)).length).sum
 
-/-- The present opcodes of a layout and their planned counts, in catalogue order. -/
-private def layoutClasses (layout : MLayout) : List MOpcode :=
+/-- The present opcodes of a layout and their planned counts, in catalogue order.
+`crates/binary-jolt-verifier/src/bitz/plan/layout.rs::Present::all` -/
+def layoutClasses (layout : MLayout) : List MOpcode :=
   MOpcode.all.filter fun opcode => decide (layout.counts opcode ≠ 0)
-
-/-- The most set bits of a record count up to a capacity.
-`crates/binary-jolt-arith/src/family/capacity.rs::tile_charge` -/
-private def tileCharge (capacity : ℕ) : ℕ :=
-  max (dyadicExponents capacity).length (Nat.log 2 capacity)
 
 /-- The verifier products over the prime field. The P1 layout pays for every block and piece,
 for the weight plan of each piece once at its class's highest rank span, and for the highest
@@ -155,7 +154,7 @@ dyadic block of a word. The shared layout pays for the two walks of the tree of 
 live count up to the capacities can need, with a minimum reservation for each present class.
 `crates/binary-jolt-verifier/src/bitz/plan/frontend.rs::multiplications`,
 `crates/binary-jolt-verifier/src/bitz/plan/frontend.rs::shared_multiplications` -/
-private def frontProducts (layout : MLayout) : ℕ :=
+def frontProducts (layout : MLayout) : ℕ :=
   let slots := layout.logSlots
   let bits := layout.logBits
   let common := 3 * slots + 5 * layout.equationCount + 2 * bits
@@ -178,7 +177,7 @@ private def frontProducts (layout : MLayout) : ℕ :=
     let weights := (layout.blocks.map fun block =>
       let full := Nat.clog 2 block.opcode.integerClass.logicalBits
       weightProducts block.opcode full + (width - full) + constantForms block.opcode + 2).sum
-    let tiles := ((layoutClasses layout).map fun opcode => tileCharge (layout.counts opcode)).sum
+    let tiles := ((layoutClasses layout).map fun opcode => Planner.tileCharge (layout.counts opcode)).sum
     let edges := 2 * (tiles - 1) + (slots - 1)
     let walks := 2 * edges + 3 * slots + tiles
     common + 10 + weights + max walks ((4 + 2 * layout.blocks.length) * slots)
@@ -189,7 +188,7 @@ $\lceil \log_2 B \rceil$ record bits for its planned count $B$.
 `crates/binary-jolt-verifier/src/bitz/plan/late.rs::SparseDims::of`,
 `crates/binary-jolt-verifier/src/bitz/plan/late.rs::Placement::elements`,
 `crates/binary-jolt-verifier/src/bitz/plan/late.rs::Placement::rounds` -/
-private def sparseCost (layout : MLayout) : ℕ × ℕ :=
+def sparseCost (layout : MLayout) : ℕ × ℕ :=
   let comparisons := (layoutClasses layout).filter fun opcode =>
     opcode.integerClass.comparison.isSome
   let decoders := (layoutClasses layout).filter fun opcode => decide (opcode.shape = .rem)
@@ -208,7 +207,7 @@ private def sparseCost (layout : MLayout) : ℕ × ℕ :=
 /-- The loss and multiplicity of each challenge over the prime field. A second equation
 requires guard weights in the joint draw.
 `crates/binary-jolt-verifier/src/bitz/plan/prime.rs::FqSites::sites` -/
-private def primeSites (layout : MLayout) : List (ℕ × ℕ) :=
+def primeSites (layout : MLayout) : List (ℕ × ℕ) :=
   [(layout.logSlots + (if 1 < layout.equationCount then 1 else 0), 1),
    (2, layout.logSlots), (1, 1), (2, layout.logBits)]
 
@@ -230,14 +229,14 @@ private def grindCost (low high loss : ℕ) : ℕ :=
 /-- The projection difficulty for this interval uses the integer protocol's bound on
 the number of bad factors and its published prime-count floor.
 `crates/binary-jolt-verifier/src/bitz/plan/prime.rs::projection_grind` -/
-private def projectionBits (layout : MLayout) (rank : Fin 12) (choice : Fin 5) : ℕ :=
+def projectionBits (layout : MLayout) (rank : Fin 12) (choice : Fin 5) : ℕ :=
   projectionGrindBitsOf (primeFactorCap (modulusLowAt rank choice) layout.logBound)
     (publishedPrimeCountFloor rank choice)
 
 /-- The scaled expected grinding work, including projection when its difficulty is positive.
 A singleton interval gives the exact cost at a fixed prime.
 `crates/binary-jolt-verifier/src/bitz/plan/prime.rs::PrimeSource::choose` -/
-private def primeCost (layout : MLayout) (rank : Fin 12) (prime : BitzPrime) : ℕ :=
+def primeCost (layout : MLayout) (rank : Fin 12) (prime : BitzPrime) : ℕ :=
   let (low, high, projection) := match prime with
     | .fixed => (fixedPrimeAt rank, fixedPrimeAt rank + 1, 0)
     | .sampled choice =>
@@ -250,7 +249,7 @@ width. Otherwise minimize the expected work, breaking ties by the lower interval
 Then check the 22-bit limit on both projection and each active field challenge.
 `crates/binary-jolt-verifier/src/bitz/plan/prime.rs::PrimeSource::choose`,
 `crates/binary-jolt-verifier/src/bitz/plan/prime.rs::PrimeSource::admissible` -/
-private def choosePrime (layout : MLayout) (rank : Fin 12) : Option BitzPrime :=
+def choosePrime (layout : MLayout) (rank : Fin 12) : Option BitzPrime :=
   let prime : BitzPrime :=
     if layout.logBound < Nat.log 2 (fixedPrimeAt rank) then .fixed
     else
@@ -268,7 +267,7 @@ private def choosePrime (layout : MLayout) (rank : Fin 12) : Option BitzPrime :=
 These are the default charges in the `intervals` vectors of
 the BitZ planner vector file, ordered by rank and interval.
 `crates/binary-jolt-verifier/src/bitz/plan/sampler.rs::expected_charge` -/
-private def samplerCharge (rank : Fin 12) (prime : BitzPrime) : ℕ :=
+def samplerCharge (rank : Fin 12) (prime : BitzPrime) : ℕ :=
   let charges : Fin 12 → Fin 5 → ℕ :=
     ![![22452, 22482, 22396, 22412, 22326],
       ![22156, 22187, 22101, 22117, 22031],
@@ -295,7 +294,7 @@ exponent zero.
 `crates/binary-jolt-verifier/src/bitz/plan/schedule/frontier.rs::ROWS`,
 `crates/binary-jolt-verifier/src/bitz/plan/schedule/frontier.rs::INDICES`,
 `crates/binary-jolt-verifier/src/bitz/plan/schedule/frontier.rs::START` -/
-private def frontier : ℕ → List String
+def frontier : ℕ → List String
   | 1 =>
     ["1"]
   | 2 =>
@@ -457,7 +456,7 @@ private def frontier : ℕ → List String
 has at least one row bit. A nonterminal level needs eight row bits to shrink the next
 table and at least one column bit. An empty list fails the first row check.
 `crates/binary-jolt-verifier/src/bitz/plan/geometry.rs::checked_levels` -/
-private def checkedSchedule (logBits : ℕ) (rows : List ℕ) : Option (ExponentSchedule logBits) :=
+def checkedSchedule (logBits : ℕ) (rows : List ℕ) : Option (ExponentSchedule logBits) :=
   let terminal := rows.length - 1
   let logRows := fun level : ℕ => rows[level]?.getD 0
   let levelBitsCount := chainLogBits logBits logRows
@@ -474,6 +473,10 @@ private def checkedSchedule (logBits : ℕ) (rows : List ℕ) : Option (Exponent
     else none
   else none
 
+end BitzPlanner
+
+open BitzPlanner
+
 /-- The variable and row exponents of each level, in the order the verifier checks them.
 `crates/binary-jolt-verifier/src/bitz/plan/geometry.rs::Levels::chain` -/
 def exponentLevels {logBits : ℕ} (schedule : ExponentSchedule logBits) : List BitzLevel :=
@@ -488,24 +491,111 @@ def BitzPlan.toExponentSchedule (plan : BitzPlan) : Option (ExponentSchedule pla
   guard (exponentLevels schedule = plan.levels ∧ schedule.maxRowLog = plan.maxRows)
   return schedule
 
+/-- **A plan whose levels pass the level checks has an exponent schedule.** Write `rows k` for
+the row exponent of level `k`, zero past the last level, and `bits` for the chain's bit exponents
+from `plan.logBits`. The schedule is recovered when there is a level, every level has at least
+one row bit and at most `bits` row bits, every level before the last has at least
+`nonterminalRowLogMin` row bits and fewer than `bits`, every level has `bits` variables, and the
+largest row exponent is `plan.maxRows`.
+
+Read `plan.toExponentSchedule_isSome nonempty rows next vars maxRows`.
+`crates/binary-jolt-verifier/src/bitz/plan/geometry.rs::checked_levels` -/
+theorem BitzPlan.toExponentSchedule_isSome (plan : BitzPlan) (nonempty : plan.levels ≠ [])
+    (rows : ∀ i < plan.levels.length,
+      1 ≤ (plan.levels.map BitzLevel.rows)[i]?.getD 0 ∧
+        (plan.levels.map BitzLevel.rows)[i]?.getD 0 ≤
+          chainLogBits plan.logBits (fun k => (plan.levels.map BitzLevel.rows)[k]?.getD 0) i)
+    (next : ∀ i, i + 1 < plan.levels.length →
+      nonterminalRowLogMin ≤ (plan.levels.map BitzLevel.rows)[i]?.getD 0 ∧
+        (plan.levels.map BitzLevel.rows)[i]?.getD 0 <
+          chainLogBits plan.logBits (fun k => (plan.levels.map BitzLevel.rows)[k]?.getD 0) i)
+    (vars : ∀ i (h : i < plan.levels.length), plan.levels[i].vars =
+      chainLogBits plan.logBits (fun k => (plan.levels.map BitzLevel.rows)[k]?.getD 0) i)
+    (maxRows : (Finset.range plan.levels.length).sup
+      (fun k => (plan.levels.map BitzLevel.rows)[k]?.getD 0) = plan.maxRows) :
+    plan.toExponentSchedule.isSome = true := by
+  have length : (plan.levels.map BitzLevel.rows).length - 1 + 1 = plan.levels.length := by
+    have := List.length_pos_iff.mpr nonempty
+    simp only [List.length_map]
+    omega
+  unfold toExponentSchedule
+  simp only [checkedSchedule]
+  split
+  · split
+    · simp only [Option.bind_eq_bind, Option.bind_some, guard]
+      split
+      · rfl
+      · rename_i bad
+        refine absurd ⟨?_, ?_⟩ bad
+        · apply List.ext_getElem
+          · have := List.length_pos_iff.mpr nonempty
+            simp only [exponentLevels, ExponentSchedule.levelCount, List.length_map,
+              List.length_range]
+            omega
+          · intro i _ h
+            rw [show plan.levels[i] = ⟨plan.levels[i].vars, plan.levels[i].rows⟩ from rfl,
+              vars i h]
+            simp [exponentLevels, ExponentSchedule.logBits, h]
+        · simp only [ExponentSchedule.maxRowLog, ExponentSchedule.levelCount, length]
+          exact maxRows
+    · rename_i bad
+      refine absurd (fun level => ?_) bad
+      exact next level.val (by have := level.isLt; omega)
+  · rename_i bad
+    refine absurd (fun level => ?_) bad
+    exact rows level.val (by have := level.isLt; omega)
+
+namespace BitzPlanner
+
 /-- Decode each frontier entry as the row exponents of one checked schedule.
 `crates/binary-jolt-verifier/src/bitz/plan/geometry.rs::Levels::chain` -/
-private def levelChains (logBits : ℕ) : List (ExponentSchedule logBits) :=
+def levelChains (logBits : ℕ) : List (ExponentSchedule logBits) :=
   ((frontier logBits).flatMap (fun line => line.splitOn " ")).filterMap fun word =>
     let digits := word.toList.map fun digit =>
       if digit ≤ '9' then digit.toNat - '0'.toNat else digit.toNat - 'a'.toNat + 10
     checkedSchedule logBits digits
 
+end BitzPlanner
+
+/-- **The row exponents of one frontier word.** Each hexadecimal digit is the row exponent of one
+level, first level first. Rust stores the same digits in the top nibbles of a `u128`.
+
+Read `frontierWordRows word`. The digits `a`, `b` and `c` stand for 10, 11 and 12.
+
+`crates/binary-jolt-verifier/src/bitz/plan/schedule.rs::Rows::exponents` -/
+def frontierWordRows (word : String) : List ℕ :=
+  word.toList.map fun digit =>
+    if digit ≤ '9' then digit.toNat - '0'.toNat else digit.toNat - 'a'.toNat + 10
+
+/-- **The row chains of Rust's Default frontier for `2^logBits` bits.** They come in the table's
+order: by largest row exponent, then in Rust's order within each bucket.
+
+Read `frontierChains logBits`. It parses every word of the table `BitzPlanner.frontier`.
+
+`crates/binary-jolt-verifier/src/bitz/plan/schedule/frontier.rs::ROWS`,
+`crates/binary-jolt-verifier/src/bitz/plan/schedule/frontier.rs::START` -/
+def frontierChains (logBits : ℕ) : List (List ℕ) :=
+  ((frontier logBits).flatMap fun line => line.splitOn " ").map frontierWordRows
+
+/-- **The schedules the planner prices are the checked chains of `frontierChains`.** So
+`frontierChains` is the table that `selectedPlan` reads. -/
+theorem levelChains_eq_frontierChains (logBits : ℕ) :
+    levelChains logBits = (frontierChains logBits).filterMap (checkedSchedule logBits) := by
+  simp only [levelChains, frontierChains, List.filterMap_map]
+  rfl
+
+namespace BitzPlanner
+
 /-- Work in units of $1/25$. The four counts are binary-field products, prime-field
 products, exponentiations and permutations.
 `crates/binary-jolt-verifier/src/bitz/plan/version.rs::BitzVersion::DEFAULT` -/
-private def scaledWork (binaryProducts primeProducts powers permutations : ℕ) : ℕ :=
+def scaledWork (binaryProducts primeProducts powers permutations : ℕ) : ℕ :=
   25 * binaryProducts + 41 * primeProducts + 375 * powers + 765 * permutations
 
 /-- The scaled work at a level outside the shared exponent circuit. Only the first level
 uses a fresh power for every row. Later levels use seeds for groups of 128 rows.
 `crates/binary-jolt-verifier/src/bitz/plan/schedule.rs::counts` -/
-private def levelWork {logBits : ℕ} (schedule : ExponentSchedule logBits) (level : ℕ) : ℕ :=
+def levelWork {logBits : ℕ} (schedule : ExponentSchedule logBits) (level : ℕ) : ℕ :=
   let first := level == 0
   let terminal := level == schedule.terminal
   let rows := 2 ^ schedule.logRows level
@@ -519,7 +609,7 @@ private def levelWork {logBits : ℕ} (schedule : ExponentSchedule logBits) (lev
 
 /-- The argument's element counts and verifier work outside the prime sampler.
 `crates/binary-jolt-verifier/src/bitz/plan/schedule.rs::ScheduleRequest::select` -/
-private structure ScheduleCost where
+structure ScheduleCost where
   /-- Bytes of field elements before the auxiliary opening. -/
   plainBytes : ℕ
   /-- Verifier work, rounded up to whole units. -/
@@ -531,7 +621,7 @@ Combining equations squeezes a coefficient per equation and absorbs no additiona
 `crates/binary-jolt-verifier/src/bitz/leaves.rs::combination_transcript_bytes`,
 `crates/binary-jolt-verifier/src/bitz/plan/schedule.rs::batch_counts`,
 `crates/binary-jolt-verifier/src/bitz/plan/schedule.rs::ScheduleRequest::select` -/
-private def scheduleCost (layout : MLayout) (schedule : ExponentSchedule layout.logBits) :
+def scheduleCost (layout : MLayout) (schedule : ExponentSchedule layout.logBits) :
     ScheduleCost :=
   let slots := layout.logSlots
   let bits := layout.logBits
@@ -560,7 +650,7 @@ private def scheduleCost (layout : MLayout) (schedule : ExponentSchedule layout.
 The first partial table fixes the capacity, doubled when a second partial table follows.
 `crates/binary-jolt-verifier/src/bitz/plan/geometry.rs::aux_log_capacity`,
 `crates/binary-jolt-verifier/src/bitz/plan/aux.rs::choose_rate` -/
-private def auxiliaryCost : List BitzLevel → Option (Option ℕ × ℕ × ℕ)
+def auxiliaryCost : List BitzLevel → Option (Option ℕ × ℕ × ℕ)
   | [] => none
   | [_] => some (none, 0, 0)
   | _ :: second :: rest => do
@@ -570,6 +660,8 @@ private def auxiliaryCost : List BitzLevel → Option (Option ℕ × ℕ × ℕ)
     guard (symbols ≤ 2 ^ 30)
     return (some rate, price, symbols)
 
+end BitzPlanner
+
 /-- The largest row exponent the default version allows for a bit vector of $2^n$ bits: 9 up to
 $n = 22$, 10 up to 26, 11 up to 28 and 12 above, and never more than $n$.
 `crates/binary-jolt-verifier/src/bitz/plan/version.rs::BitzVersion::r_log_cap_for`,
@@ -577,9 +669,11 @@ $n = 22$, 10 up to 26, 11 up to 28 and 12 above, and never more than $n$.
 def rowLogCap (logBits : ℕ) : ℕ :=
   Planner.rowLogCap logBits
 
+namespace BitzPlanner
+
 /-- A candidate plan and the key the verifier minimizes in lexicographic order.
 `crates/binary-jolt-verifier/src/bitz/plan/schedule.rs::Score` -/
-private structure Candidate where
+structure Candidate where
   /-- Combined cost, expected bytes, work, expected grinding work, symbol bytes, level count and
   row exponents. -/
   score : List ℕ
@@ -592,7 +686,7 @@ work exceeds the budget. The combined cost adds to the expected bytes one byte p
 512 bytes per level and one byte per 65536 symbol bytes, in units of $2^{-128}$ bytes.
 `crates/binary-jolt-verifier/src/bitz/plan/schedule.rs::ScheduleRequest::select`,
 `crates/binary-jolt-verifier/src/bitz/plan/schedule.rs::cost` -/
-private def priceSchedule (kind : BitzLayout) (layout : MLayout)
+def priceSchedule (kind : BitzLayout) (layout : MLayout)
     (schedule : ExponentSchedule layout.logBits) : Option Candidate := do
   let levels := exponentLevels schedule
   let rows := levels.map BitzLevel.rows
@@ -616,10 +710,12 @@ private def priceSchedule (kind : BitzLayout) (layout : MLayout)
 to the version's limit of 36 variables. A terminal column alone costs three binary-field
 products, one prime-field product and one power, all included in the work check.
 `crates/binary-jolt-verifier/src/bitz/plan/schedule.rs::ScheduleRequest::plan` -/
-private def bestSchedule (kind : BitzLayout) (layout : MLayout) : Option BitzPlan :=
+def bestSchedule (kind : BitzLayout) (layout : MLayout) : Option BitzPlan :=
   let candidates := (levelChains layout.logBits).filterMap (priceSchedule kind layout)
   let ordered := candidates.mergeSort fun left right => compare left.score right.score != .gt
   ordered.head?.map Candidate.plan
+
+end BitzPlanner
 
 /-- The BitZ plan for the declared M capacities. The P1 layout reserves every rank span and
 packs the bit pieces under the default widen mask. A P1 vector above $2^{36}$ bits rejects the

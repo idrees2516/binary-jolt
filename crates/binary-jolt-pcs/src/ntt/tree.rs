@@ -1,12 +1,13 @@
 //! Fused NTT + cache-resident Merkle subtree building and streaming coset commit.
 
 use super::{CodeSymbol, Encoder, EncodingWindow, HASH_WINDOW_LOG};
+use crate::commit::CommitMessage;
 use crate::merkle::{MerkleBuilder, MerkleTree};
 use crate::parallel::{par_init_chunks_exact_reuse, SliceWriter, MAX_SUBTREE_LOG};
 use binary_jolt_verifier::whir::error::{checked_product, try_vec, WhirError, WhirPart};
 use binary_jolt_verifier::whir::field::{pack, OpeningField};
 use binary_jolt_verifier::whir::merkle::Digest;
-use jolt_field::{CanonicalBytes, F128};
+use jolt_field::{Zero, F128};
 use std::any::TypeId;
 use std::ops::Range;
 
@@ -19,37 +20,31 @@ impl<F: OpeningField> Encoder<'_, F> {
         builder: &mut MerkleBuilder,
         out: Vec<F>,
     ) -> Result<Vec<F>, WhirError> {
-        if message.len() != self.message_len {
+        if message.len() != self.transform_len() {
             return Err(WhirError::Shape {
                 part: WhirPart::FinalValues,
-                expected: self.message_len,
+                expected: self.transform_len(),
                 actual: message.len(),
             });
         }
-        let leaf_bytes = checked_product(WhirPart::Leaves, &[self.lanes, F::NUM_BYTES])?;
-        if leaf_bytes > 512 {
-            return Err(WhirError::Shape {
-                part: WhirPart::Leaves,
-                expected: 512,
-                actual: leaf_bytes,
-            });
-        }
-        let reuse = if out.capacity() >= self.code_len {
+        Self::check_leaf_width(self.lanes())?;
+        let reuse = if out.capacity() >= self.code_len() {
             Some(out)
         } else {
             drop(out);
             None
         };
         let skip_layers = builder.skip_layers();
-        if self.code_len <= F::SERIAL_ELEMENTS && skip_layers == 0 {
+        if self.code_len() <= F::SERIAL_ELEMENTS && skip_layers == 0 {
             return builder.fill_leaves(|leaves| self.encode_windows(message, Some(leaves), reuse));
         }
-        let local_layers = self.local_layers_for(self.lanes, self.c);
+        let local_layers = self.local_layers_for(self.lanes(), self.geometry.transform_log());
         if local_layers > MAX_SUBTREE_LOG + skip_layers && skip_layers == 0 {
             return builder.fill_leaves(|leaves| self.encode_windows(message, Some(leaves), reuse));
         }
-        let passes: Vec<Range<usize>> = Self::fused_passes(local_layers..self.c).collect();
-        let num_cosets = self.code_positions / self.message_positions;
+        let passes: Vec<Range<usize>> =
+            Self::fused_passes(local_layers..self.geometry.transform_log()).collect();
+        let num_cosets = self.geometry.cosets();
         let top = tracing::info_span!("ntt.top_layers").entered();
         let (mut data, rest) = match passes.split_first() {
             Some((first, rest)) if num_cosets <= 16 => {
@@ -62,14 +57,14 @@ impl<F: OpeningField> Encoder<'_, F> {
                 let mut data = self.replicate_slice(reuse, message)?;
                 let top = tracing::info_span!("ntt.top_layers").entered();
                 for pass in &passes {
-                    self.fused_layers(&mut data, self.lanes, pass.clone());
+                    self.fused_layers(&mut data, self.lanes(), pass.clone());
                 }
                 drop(top);
                 return self.finish_local_with_tree(data, local_layers, builder);
             }
         };
         for pass in rest {
-            self.fused_layers(&mut data, self.lanes, pass.clone());
+            self.fused_layers(&mut data, self.lanes(), pass.clone());
         }
         drop(top);
         self.finish_local_with_tree(data, local_layers, builder)
@@ -90,7 +85,7 @@ impl<F: OpeningField> Encoder<'_, F> {
             .min(MAX_SUBTREE_LOG + skip_layers);
         let top_subtree_log = subtree_log.saturating_sub(skip_layers);
         let subtree_positions = 1usize << subtree_log;
-        let subtree_count = self.code_positions >> subtree_log;
+        let subtree_count = self.code_positions() >> subtree_log;
         let low_delta = self.table.w_hat(0, 2);
         let suite = self.suite;
         #[cfg(feature = "test-utils")]
@@ -100,7 +95,7 @@ impl<F: OpeningField> Encoder<'_, F> {
             subtrees.fill_next_par_zip(
                 subtree_count,
                 &mut data,
-                subtree_positions * self.lanes,
+                subtree_positions * self.lanes(),
                 |window, chunk, outputs| {
                     #[cfg(feature = "test-utils")]
                     let _hash_work = hash_work.enter();
@@ -142,7 +137,7 @@ impl<F: OpeningField> Encoder<'_, F> {
         let mut bytes = if is_f128 {
             Vec::new()
         } else {
-            let bytes_len = checked_product(WhirPart::Leaves, &[16, self.lanes, F::NUM_BYTES])?;
+            let bytes_len = checked_product(WhirPart::Leaves, &[16, self.lanes(), F::NUM_BYTES])?;
             let mut bytes = try_vec(WhirPart::Leaves, bytes_len)?;
             bytes.resize(bytes_len, 0);
             bytes
@@ -152,25 +147,34 @@ impl<F: OpeningField> Encoder<'_, F> {
                 #[cfg(feature = "arch")]
                 if let Some(f128_data) = crate::arch::as_f128_slice(data) {
                     return crate::arch::hash_f128_leaves(
-                        self.suite, f128_data, self.lanes, leaf_out,
+                        self.suite,
+                        f128_data,
+                        self.lanes(),
+                        leaf_out,
                     );
                 }
-                MerkleTree::hash_canonical_into(self.suite, data, self.lanes, leaf_out, &mut bytes)
+                MerkleTree::hash_canonical_into(
+                    self.suite,
+                    data,
+                    self.lanes(),
+                    leaf_out,
+                    &mut bytes,
+                )
             })
         };
         if local_layers <= HASH_WINDOW_LOG {
-            for (local, block) in data.chunks_mut(window_positions * self.lanes).enumerate() {
+            for (local, block) in data.chunks_mut(window_positions * self.lanes()).enumerate() {
                 let base = base_pos + local * window_positions;
-                self.local_layers(block, self.lanes, base, local_layers, low_delta);
+                self.local_layers(block, self.lanes(), base, local_layers, low_delta);
             }
             if skip_layers == 0 {
                 complete(data, outputs)
             } else {
-                let full_positions = data.len() / self.lanes;
+                let full_positions = data.len() / self.lanes();
                 let batch_pos = (1usize << HASH_WINDOW_LOG).min(full_positions);
                 outputs.zip_chunks(
                     data,
-                    batch_pos * self.lanes,
+                    batch_pos * self.lanes(),
                     batch_pos >> skip_layers,
                     |_, chunk, out| complete(chunk, out),
                 )
@@ -178,7 +182,7 @@ impl<F: OpeningField> Encoder<'_, F> {
         } else {
             outputs.zip_chunks(
                 data,
-                window_positions * self.lanes,
+                window_positions * self.lanes(),
                 window_positions >> skip_layers,
                 |local, data, leaves| {
                     self.complete_local_layers(
@@ -187,7 +191,7 @@ impl<F: OpeningField> Encoder<'_, F> {
                             leaves,
                             base: base_pos + local * window_positions,
                         },
-                        self.lanes,
+                        self.lanes(),
                         local_layers,
                         skip_layers,
                         low_delta,
@@ -200,6 +204,87 @@ impl<F: OpeningField> Encoder<'_, F> {
 }
 
 impl Encoder<'_, F128> {
+    fn check_inputs(&self, message: CommitMessage<'_>, extras: &[F128]) -> Result<(), WhirError> {
+        Self::check_leaf_width(self.lanes())?;
+        let expected = self.geometry.extra_positions() * self.lanes();
+        if extras.len() != expected {
+            return Err(WhirError::Shape {
+                part: WhirPart::LaneValues,
+                expected,
+                actual: extras.len(),
+            });
+        }
+        match message {
+            CommitMessage::Packed(rows) => self.check_packed_prefix(rows),
+            CommitMessage::Native(values) if values.len() != self.message_len() => {
+                Err(WhirError::Shape {
+                    part: WhirPart::FinalValues,
+                    expected: self.message_len(),
+                    actual: values.len(),
+                })
+            }
+            CommitMessage::Native(_) => Ok(()),
+        }
+    }
+
+    pub(crate) fn encode_with_tree(
+        &self,
+        message: CommitMessage<'_>,
+        extras: &[F128],
+    ) -> Result<(Vec<F128>, MerkleBuilder), WhirError> {
+        self.check_inputs(message, extras)?;
+        let mut builder = MerkleBuilder::new(self.code_positions())?;
+        if self.message_len() == self.transform_len() {
+            let data = match message {
+                CommitMessage::Packed(rows) => self.encode_rows_with_tree(rows, &mut builder),
+                CommitMessage::Native(values) => {
+                    self.encode_extension_with_tree_into(values, &mut builder, Vec::new())
+                }
+            }?;
+            return Ok((data, builder));
+        }
+        let mut data = self.gather(message, extras)?;
+        builder.fill_leaves(|leaves| {
+            self.forward(
+                &mut data,
+                self.lanes(),
+                self.geometry.transform_log(),
+                Some(leaves),
+            )
+        })?;
+        Ok((data, builder))
+    }
+
+    /// The codeword of [`Self::encode_with_tree`] without its tree, for a
+    /// caller that hashes the leaves itself.
+    pub(crate) fn encode_padded(
+        &self,
+        message: CommitMessage<'_>,
+        extras: &[F128],
+    ) -> Result<Vec<F128>, WhirError> {
+        self.check_inputs(message, extras)?;
+        let mut data = self.gather(message, extras)?;
+        self.forward(&mut data, self.lanes(), self.geometry.transform_log(), None)?;
+        Ok(data)
+    }
+
+    /// Gathers directly into the codeword so padding needs no second buffer.
+    fn gather(&self, message: CommitMessage<'_>, extras: &[F128]) -> Result<Vec<F128>, WhirError> {
+        let prefix = self.message_len();
+        self.replicate(None, |index| {
+            if index >= prefix {
+                return extras
+                    .get(index - prefix)
+                    .copied()
+                    .unwrap_or_else(F128::zero);
+            }
+            match message {
+                CommitMessage::Packed(rows) => Self::packed_symbol(rows, index),
+                CommitMessage::Native(values) => values[index],
+            }
+        })
+    }
+
     /// Encodes packed rows into a full codeword while fusing leaf hashing and
     /// cache-resident Merkle subtree building into `builder`.
     pub(crate) fn encode_rows_with_tree(
@@ -208,28 +293,22 @@ impl Encoder<'_, F128> {
         builder: &mut MerkleBuilder,
     ) -> Result<Vec<F128>, WhirError> {
         self.check_packed_rows(rows)?;
-        let leaf_bytes = checked_product(WhirPart::Leaves, &[self.lanes, F128::NUM_BYTES])?;
-        if leaf_bytes > 512 {
-            return Err(WhirError::Shape {
-                part: WhirPart::Leaves,
-                expected: 512,
-                actual: leaf_bytes,
-            });
-        }
+        Self::check_leaf_width(self.lanes())?;
         let skip_layers = builder.skip_layers();
-        if self.code_len <= F128::SERIAL_ELEMENTS && skip_layers == 0 {
+        if self.code_len() <= F128::SERIAL_ELEMENTS && skip_layers == 0 {
             return builder.fill_leaves(|leaves| self.encode_rows_with_leaves(rows, leaves));
         }
-        let local_layers = self.local_layers_for(self.lanes, self.c);
+        let local_layers = self.local_layers_for(self.lanes(), self.geometry.transform_log());
         if local_layers > MAX_SUBTREE_LOG + skip_layers && skip_layers == 0 {
             return builder.fill_leaves(|leaves| self.encode_rows_with_leaves(rows, leaves));
         }
-        let passes: Vec<Range<usize>> = Self::fused_passes(local_layers..self.c).collect();
-        let num_cosets = self.code_positions / self.message_positions;
+        let passes: Vec<Range<usize>> =
+            Self::fused_passes(local_layers..self.geometry.transform_log()).collect();
+        let num_cosets = self.geometry.cosets();
         let top = tracing::info_span!("ntt.top_layers").entered();
         let (mut data, rest) = match passes.split_first() {
             Some((first, rest))
-                if num_cosets <= 4 && (self.lanes << first.start).is_multiple_of(2) =>
+                if num_cosets <= 4 && (self.lanes() << first.start).is_multiple_of(2) =>
             {
                 let data =
                     self.fused_first_pass_from_rows(rows, None, 0, num_cosets, first.clone())?;
@@ -240,14 +319,14 @@ impl Encoder<'_, F128> {
                 let mut data = self.replicate_rows(rows)?;
                 let top = tracing::info_span!("ntt.top_layers").entered();
                 for pass in &passes {
-                    self.fused_layers(&mut data, self.lanes, pass.clone());
+                    self.fused_layers(&mut data, self.lanes(), pass.clone());
                 }
                 drop(top);
                 return self.finish_local_with_tree(data, local_layers, builder);
             }
         };
         for pass in rest {
-            self.fused_layers(&mut data, self.lanes, pass.clone());
+            self.fused_layers(&mut data, self.lanes(), pass.clone());
         }
         drop(top);
         self.finish_local_with_tree(data, local_layers, builder)
@@ -262,48 +341,60 @@ impl Encoder<'_, F128> {
         builder: &mut MerkleBuilder,
     ) -> Result<(), WhirError> {
         self.check_packed_rows(rows)?;
-        let leaf_bytes = checked_product(WhirPart::Leaves, &[self.lanes, F128::NUM_BYTES])?;
-        if leaf_bytes > 512 {
-            return Err(WhirError::Shape {
-                part: WhirPart::Leaves,
-                expected: 512,
-                actual: leaf_bytes,
-            });
-        }
+        Self::check_leaf_width(self.lanes())?;
         let skip_layers = builder.skip_layers();
-        let num_cosets = self.code_positions / self.message_positions;
-        let local_layers = self.local_layers_for(self.lanes, self.c);
-        if self.code_len <= F128::SERIAL_ELEMENTS
+        let num_cosets = self.geometry.cosets();
+        let local_layers = self.local_layers_for(self.lanes(), self.geometry.transform_log());
+        if self.code_len() <= F128::SERIAL_ELEMENTS
             || num_cosets <= 1
             || local_layers > MAX_SUBTREE_LOG + skip_layers
-            || self.c < local_layers
+            || self.geometry.transform_log() < local_layers
             || skip_layers > local_layers
             || skip_layers > HASH_WINDOW_LOG
         {
             let _ = self.encode_rows_with_tree(rows, builder)?;
             return Ok(());
         }
-        let passes: Vec<Range<usize>> = Self::fused_passes(local_layers..self.c).collect();
+        let repeated = self.repeated_rows(rows);
+        let local_layers = repeated.as_ref().map_or(local_layers, |r| r.layers);
+        let passes: Vec<Range<usize>> =
+            Self::fused_passes(local_layers..self.geometry.transform_log()).collect();
         let subtree_log = local_layers
             .max(10)
-            .min(self.c)
+            .min(self.geometry.transform_log())
             .min(MAX_SUBTREE_LOG + skip_layers);
         let top_subtree_log = subtree_log - skip_layers;
         let subtree_positions = 1usize << subtree_log;
-        let coset_subtrees = self.message_positions >> subtree_log;
+        let coset_subtrees = self.geometry.transform_span() >> subtree_log;
         let window_positions = 1usize << local_layers;
         let low_delta = self.table.w_hat(0, 2);
         let suite = self.suite;
-        let chunk_elems = subtree_positions * self.lanes;
+        let chunk_elems = subtree_positions * self.lanes();
         #[cfg(feature = "test-utils")]
         let hash_work = binary_jolt_verifier::whir::work::capture();
 
         let mut coset_buf: Option<Vec<F128>> = None;
         builder.fill_subtrees(top_subtree_log, |subtrees| {
             for coset in 0..num_cosets {
-                let coset_base = coset << self.c;
-                let mut buf = match passes.split_first() {
-                    Some((first, rest)) if (self.lanes << first.start).is_multiple_of(2) => {
+                let coset_base = coset << self.geometry.transform_log();
+                let mut buf = match (&repeated, passes.split_first()) {
+                    (Some(repeated), _) => {
+                        let _top = tracing::info_span!("ntt.top_layers").entered();
+                        par_init_chunks_exact_reuse(
+                            WhirPart::Leaves,
+                            self.transform_len(),
+                            coset_buf.take(),
+                            window_positions * self.lanes(),
+                            1,
+                            |window, dst| {
+                                let base = coset_base + window * window_positions;
+                                dst.fill_pairs(repeated.head, self.window_packer(repeated, base))
+                            },
+                        )?
+                    }
+                    (None, Some((first, rest)))
+                        if (self.lanes() << first.start).is_multiple_of(2) =>
+                    {
                         let _top = tracing::info_span!("ntt.top_layers").entered();
                         let mut buf = self.fused_first_pass_from_rows(
                             rows,
@@ -313,7 +404,7 @@ impl Encoder<'_, F128> {
                             first.clone(),
                         )?;
                         for pass in rest {
-                            self.fused_layers_at(&mut buf, self.lanes, pass.clone(), coset_base);
+                            self.fused_layers_at(&mut buf, self.lanes(), pass.clone(), coset_base);
                         }
                         buf
                     }
@@ -324,7 +415,7 @@ impl Encoder<'_, F128> {
                             for pass in &passes {
                                 self.fused_layers_at(
                                     &mut buf,
-                                    self.lanes,
+                                    self.lanes(),
                                     pass.clone(),
                                     coset_base,
                                 );
@@ -374,8 +465,8 @@ impl Encoder<'_, F128> {
         reuse: Option<Vec<F128>>,
     ) -> Result<Vec<F128>, WhirError> {
         let _gather = tracing::info_span!("ntt.gather").entered();
-        let message_len = self.message_len;
-        let chunk = self.lanes.max(4096).min(message_len);
+        let message_len = self.transform_len();
+        let chunk = self.lanes().max(4096).min(message_len);
         par_init_chunks_exact_reuse(
             WhirPart::Leaves,
             message_len,

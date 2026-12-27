@@ -10,7 +10,7 @@ use crate::BinaryJoltProgram;
 
 use super::super::{
     CaptureAbi, CaptureBuild, Context, NativeMemory, NativeOutput, NativeStop, NativeStraddle,
-    Optimization, PrebuiltBinary, TranspileError, TranspiledProgram,
+    Optimization, TranspileError, TranspiledProgram,
 };
 use super::{NativeBaseLog, NativeBasePlan};
 use crate::source_trace::SourceExecution;
@@ -61,7 +61,7 @@ impl TranspiledProgram {
             mode,
             plan,
             protected_words,
-            binary.map(PrebuiltBinary::Bytes),
+            binary,
             Some(CaptureBuild {
                 abi: CaptureAbi::Base(plan),
                 optimization: Optimization::O0,

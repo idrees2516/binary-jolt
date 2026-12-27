@@ -129,7 +129,7 @@ structure LinkPhase where
 
 /-- The number of targets sent on the wire, one per present link. The cycle gather takes its
 residual from the preceding batch and sends no target.
-`crates/binary-jolt-verifier/src/bitz/bridge/gather.rs::CycleGather::new` -/
+`crates/binary-jolt-verifier/src/verifier/lanes.rs::Gather::reads` -/
 def LinkPhase.targetCount (phase : LinkPhase) : ℕ :=
   phase.gf.toNat + phase.cl.toNat + phase.portFlags + phase.portClasses +
     phase.straddleLoad.toNat + phase.straddleStore.toNat
@@ -137,12 +137,12 @@ def LinkPhase.targetCount (phase : LinkPhase) : ℕ :=
 /-- The link targets in wire order. The present binary links (field then carryless) come first,
 then the port flag families and classes in key order, then the occupied straddle families
 (load then store).
-`crates/binary-jolt-verifier/src/proof/router_cycle/stream.rs::CycleInputs::read` -/
+`crates/binary-jolt-verifier/src/verifier/lanes.rs::Cycles::inputs` -/
 abbrev LinkPhase.Targets (phase : LinkPhase) := Fin phase.targetCount → F128
 
 /-- The statement after the link phase keeps the earlier statement, including any pending
 gather claim, and adds the verifier's draws and the prover's link targets.
-`crates/binary-jolt-verifier/src/proof/router_cycle/stream.rs::CycleInputs::read` -/
+`crates/binary-jolt-verifier/src/verifier/lanes.rs::Cycles::inputs` -/
 structure LinkedInput (Stmt : Type) (phase : LinkPhase) where
   /-- The statement read from the record before this batch. -/
   statement : Stmt

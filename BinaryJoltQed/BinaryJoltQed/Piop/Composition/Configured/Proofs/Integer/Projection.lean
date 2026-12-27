@@ -111,7 +111,7 @@ private def row (shape : Spec.Shape) :
 `crates/binary-jolt-verifier/src/verifier/commitments.rs::commitment_geometry` -/
 def adviceSources : LeafSources where
   layout := live.front.stage.plan.layout
-  admitted := live.front.stage.plan.admitted
+  placed := live.front.stage.plan.admitted.placed
   bounded := live.front.stage.plan.bounded
   logRows := shape.logT + shape.placement.logSheets
   records bits := live.front.stage.plan.recordsOf fun sheet cycle => bits (row shape (sheet, cycle))

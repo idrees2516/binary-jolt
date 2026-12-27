@@ -129,7 +129,7 @@ it computes the closing evaluation with scalar leaf folds. For final code it com
 with `crates/binary-jolt-verifier/src/whir/code.rs::encode_by_definition`.
 
 Treat `sample/34`, `fold_leaf/wrong_lanes` and the failing `overflow` and `final_code` cases as
-Rust-only guards. `crates/binary-jolt-verifier/src/whir/code.rs::DomainTable::new` checks that
+Rust-only guards. `crates/binary-jolt-verifier/src/whir/code.rs::DomainTable::for_domain` checks that
 `c <= d <= 32` and receives no message. The `test-utils` encoder `encode_by_definition` checks the
 same dimensions and that the message has `2^c` entries per lane. The generator calls the encoder
 with one lane and only when `d` is at most 8, which covers the `short` case. For `d` at most 8, the

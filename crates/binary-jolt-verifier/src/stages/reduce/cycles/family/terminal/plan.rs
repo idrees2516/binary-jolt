@@ -163,13 +163,13 @@ impl EqValueTable {
         h
     }
 
-    fn find(
+    fn find<V>(
         &self,
         hash: u64,
         point: &[F128],
         restriction: &Restriction,
         equalities: &[Equality],
-        claims: &[TensorClaim],
+        claims: &[TensorClaim<V>],
     ) -> Option<usize> {
         if self.slots.is_empty() {
             return None;
@@ -313,13 +313,13 @@ impl Builder {
         }
     }
 
-    fn equality(
+    fn equality<V>(
         &mut self,
         source: WindowId,
         restriction: Restriction,
         shared: Option<RecordPoint<'_>>,
         span: usize,
-        claims: &[TensorClaim],
+        claims: &[TensorClaim<V>],
     ) -> usize {
         let next = self.plan.equalities.len();
         let (index, added) = if let Some(point) = shared {
@@ -367,7 +367,7 @@ impl Builder {
         index
     }
 
-    fn read(&mut self, source: ReadId, read: &TensorRead, log_t: usize, claims: &[TensorClaim]) {
+    fn read<V>(&mut self, source: ReadId, read: &TensorRead, log_t: usize, claims: &[TensorClaim<V>]) {
         if let Some((Window::PlacedEq(eq), prefix)) = read
             .windows
             .split_last()
@@ -611,8 +611,8 @@ fn indicator(read: &TensorRead) -> Option<Indicator<'_>> {
 )]
 impl TerminalPlan {
     #[inline(never)]
-    pub(crate) fn new(
-        claims: &[TensorClaim],
+    pub(crate) fn new<V>(
+        claims: &[TensorClaim<V>],
         log_t: usize,
         log_sheets: usize,
     ) -> Result<Self, BinaryJoltVerifierError> {
@@ -620,16 +620,16 @@ impl TerminalPlan {
     }
 
     #[inline(never)]
-    pub(crate) fn new_instance(
-        claims: &[TensorClaim],
+    pub(crate) fn new_instance<V>(
+        claims: &[TensorClaim<V>],
         log_t: usize,
         log_sheets: usize,
     ) -> Result<Self, BinaryJoltVerifierError> {
         Self::compile(claims, log_t, log_sheets, true)
     }
 
-    fn compile(
-        claims: &[TensorClaim],
+    fn compile<V>(
+        claims: &[TensorClaim<V>],
         log_t: usize,
         log_sheets: usize,
         allow_value_opt: bool,

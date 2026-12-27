@@ -10,7 +10,7 @@ pub(super) mod oracle;
 mod tests;
 
 use super::HostedRecordError;
-use crate::device::schedule::bytecode::projection::{Family, Group};
+use crate::device::schedule::bytecode::projection::{hosted_groups, Family, Group};
 use crate::device::schedule::bytecode::DEGREE;
 use binary_jolt_arith::family::segments::Rect;
 use binary_jolt_arith::ROW_WORDS;
@@ -146,7 +146,7 @@ impl Plan {
         fold_bytes: u64,
     ) -> Result<Option<Self>, HostedRecordError> {
         let descriptor = checked.families();
-        let mut groups = Group::for_statement(checked).map_err(|_| INVALID)?;
+        let mut groups = hosted_groups(checked).map_err(|_| INVALID)?;
         let native = vec![(usize::from(DEGREE), 2); descriptor.layout().log_K_bytecode()];
         let profiles: Vec<_> = groups
             .iter()

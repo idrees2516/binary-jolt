@@ -1,4 +1,5 @@
 use super::*;
+use binary_jolt_verifier::whir::code::Domain;
 
 impl Model {
     fn encode_codeword(
@@ -14,7 +15,7 @@ impl Model {
             code_log as usize,
         );
         assert_eq!(high as usize + 1, c);
-        let table = DomainTable::new(c, d).unwrap();
+        let table = DomainTable::for_domain(Domain::Clear, c, d).unwrap();
         let encoder = Encoder::new(&table, c, d, 1 << lanes_log).unwrap();
         let layers = encoder.layer_bases().unwrap();
         let expected: Vec<u64> = layers.iter().flatten().flat_map(|&v| limbs(v)).collect();

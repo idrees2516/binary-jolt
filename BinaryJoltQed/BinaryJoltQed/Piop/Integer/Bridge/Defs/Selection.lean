@@ -69,7 +69,7 @@ structure EmptyBatches (O : OracleBundle) where
 
 /-- Project the actual router output for the advice check. An absent advice cell reads
 as zero. Straddle counts belong to the Variant router and do not count as advice.
-`crates/binary-jolt-verifier/src/stages/router/cycles/verify.rs::check_advice_coverage` -/
+`crates/binary-jolt-verifier/src/stages/router/cycles/ports/coverage.rs::check_port_advice_coverage` -/
 def EmptyBatches.projectInput (batches : EmptyBatches O) (output : batches.native.batch.Out) :
     RecordPreparationInput 0 0 where
   pushed := Fin.elim0

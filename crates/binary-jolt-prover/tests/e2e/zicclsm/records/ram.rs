@@ -5,6 +5,7 @@
 
 use super::harness::Key;
 use super::scenario::Origin;
+use crate::memory_verify::{verify_read, verify_value};
 use crate::records::Bound;
 use binary_jolt_arith::{CycleFacts, LOG_SHEET_COLUMNS, SHEET_COLUMNS};
 use binary_jolt_kernels::column_pass::column_pass;
@@ -34,11 +35,9 @@ use binary_jolt_verifier::stages::memory::image::verify::{
     self as image_verify, Output as ImageOutput,
 };
 use binary_jolt_verifier::stages::memory::read::ports::{RamMemoryRead, RamPortFamily};
-use binary_jolt_verifier::stages::memory::read::verify::{
-    self as read_verify, Output as ReadOutput,
-};
+use binary_jolt_verifier::stages::memory::read::verify::Output as ReadOutput;
 use binary_jolt_verifier::stages::memory::value::verify::{
-    self as value_verify, Output as ValueOutput, SnapshotEvaluations,
+    Output as ValueOutput, SnapshotEvaluations,
 };
 use binary_jolt_verifier::stages::reduce::ports::{OldWord, PortGeometry, PortPoints, WordSource};
 use binary_jolt_verifier::stages::router::cycles::{
@@ -49,7 +48,6 @@ use binary_jolt_verifier::stages::router::slots::{
     verify::Output as RouterSlotsBatchOutput, RouterShortOutputClaims, RouterSlotsBatchOutputClaims,
 };
 use binary_jolt_verifier::statement::CheckedInputs;
-use binary_jolt_verifier::sumcheck::RoundEvidence;
 use binary_jolt_verifier::transcript::{recorded_fixture, RecordedTranscript};
 use jolt_field::{One, Zero, F128};
 use jolt_kernels::KernelContext;
@@ -325,7 +323,7 @@ impl Ram {
     pub fn verify(&self, checked: &CheckedInputs<'_, TransparentBits>) -> Result<Outputs, String> {
         let mut transcript = transcript();
         let mut vectors = VectorVerifier::planned(self.nonces.clone(), read_sites(checked));
-        let read = read_verify::verify(
+        let read = verify_read(
             checked,
             &self.read,
             &mut transcript,
@@ -341,17 +339,16 @@ impl Ram {
         if let Some(image) = &image {
             check_image_face(checked, image)?;
         }
-        let value = value_verify::verify_with_advice(
+        let value = verify_value(
             checked,
             &self.value.values,
-            RoundEvidence::Owned(&self.value.rounds),
+            &self.value.rounds,
             &mut transcript,
             &self.slots,
             &read,
             image.as_ref(),
             &SnapshotEvaluations::default(),
             Default::default(),
-            |_, _| None,
         )
         .map_err(|e| format!("memory.value: {e:?}"))?;
         Ok(Outputs {
@@ -588,11 +585,12 @@ fn upstream(
                 compare: F128::zero(),
                 branch: F128::zero(),
             },
-        },
+        }
+        .into(),
         memory: None,
     };
     let cycles = RouterCyclesBatchOutput {
-        claims,
+        claims: claims.into(),
         points,
         straddle: None,
         ports: Default::default(),

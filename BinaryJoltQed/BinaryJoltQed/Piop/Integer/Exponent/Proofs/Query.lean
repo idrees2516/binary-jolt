@@ -16,16 +16,15 @@ local notation "F" => ConcreteBF128Ghash
 open Interactive Interaction OracleComp Choreo
 open scoped ENNReal
 
-variable (s : LeafSources) (a : ExponentSchedule s.system.logBits)
-  (mode : Option (AdvicePlacement s))
+variable (s : SplitSources) (a : ExponentSchedule s.system.logBits) (mode : LeafMode s)
 local notation "D" => OracleBundle.Data (exponentOracles s a)
 local notation "V" => Fin (2 ^ a.columnLog a.terminal) → Word
 
 /-- Choose either the Boolean bit query or the physical product and parity language. -/
 def inputLanguage : Set (BitQuery s.system × s.bundle.Data) :=
   match mode with
-  | none => {i | (i.1, s.bitsOf i.2) ∈ bitQueryLanguage s.system}
-  | some placement => placement.queryLanguage a
+  | .boolean => {i | (i.1, s.bitsOf i.2) ∈ bitQueryLanguage s.system}
+  | .physical read => read.queryLanguage a
 
 /-- Successor tables are independent of the advice interpretation. -/
 theorem entries_bits (d : D) : PartialBits (entries s a mode d) (frontTables s a d) := by
@@ -51,14 +50,14 @@ theorem query_of_checks (z : BitQuery s.system) (d : D) (v : V)
     | succ l =>
       exact (checks_bits a z.point _ b v hq ha _ j hl (hb l)).mp (hc _ _ hl hj)
   cases mode with
-  | none =>
+  | boolean =>
     change z.value = multilinearAt z.point (s.system.bitTable z.prime
       (s.bitsOf (configuredData s a a.hasAuxiliary d)))
     rw [he, exact_value a z.point b v hq 0 (Nat.zero_le _) (fun j hj =>
-      (checks_bits a z.point (entries s a none d) b v hq ha 0 j (Nat.zero_le _)
+      (checks_bits a z.point (entries s a .boolean d) b v hq ha 0 j (Nat.zero_le _)
         (fun _ => rfl)).mp (hc _ _ (Nat.zero_le _) hj))]
     exact inputLevelValue_eq _ a _ z.point _
-  | some placement =>
+  | physical read =>
     refine ⟨fun j => word a b v 0 j, he, fun j => ?_⟩
     have h := hc 0 j (Nat.zero_le _) j.isLt
     exact ⟨h.1, (cast_parity _).symm.trans h.2⟩

@@ -477,7 +477,7 @@ fn record(position: u64, spec: &Spec) -> Value {
         b,
         points,
         entry_pc,
-        final_pc,
+        Some(final_pc),
         configuration,
         metadata.extent,
     )

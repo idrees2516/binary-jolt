@@ -52,7 +52,13 @@ abbrev coefficientPairProtocolSpec : OracleProtocolSpec :=
 /-- The prover's messages after the last round, with no challenge: the four native output values
 `rd_wa`, `store`, `inc`, `ram_ra` in wire order, then one value for each of the `portCount` port
 write tables. An RV64I proof has no ports, and the last message is then the empty vector.
-`crates/binary-jolt-verifier/src/stages/memory/value/verify.rs::verify_with_advice` -/
+Rust's batch plan also lists `Skip` events, for the two derived input claims and for two output
+fields between the sent values and the port writes
+(`crates/binary-jolt-verifier/src/stages/memory/value/verify.rs::Prepared::parts`). A `Skip`
+event reuses values bound elsewhere and neither writes nor binds anything
+(`crates/binary-jolt-transcript/src/event.rs::Action::Skip`), so it has no transcript effect and
+no Lean counterpart.
+`crates/binary-jolt-verifier/src/stages/memory/value/verify.rs::verify_stream` -/
 abbrev valuesProtocolSpec (portCount : ℕ) : OracleProtocolSpec :=
   OracleProtocolSpec.message F128 fun _ => OracleProtocolSpec.message F128 fun _ =>
     OracleProtocolSpec.message F128 fun _ => OracleProtocolSpec.message F128 fun _ =>
@@ -65,7 +71,7 @@ $t$ = `logCycles`, with `portCount` port write tables, in order:
 3. $t$ Sum-check rounds, each a compressed quartic round polynomial (`quarticCodec`) followed by a
    verifier challenge;
 4. the prover sends the output values (`valuesProtocolSpec`).
-`crates/binary-jolt-verifier/src/stages/memory/value/verify.rs::verify_with_advice` -/
+`crates/binary-jolt-verifier/src/stages/memory/value/verify.rs::verify_stream` -/
 abbrev valueEvaluationProtocolSpec (logCycles portCount : ℕ) : OracleProtocolSpec :=
   FreeM.append coefficientPairProtocolSpec fun _ =>
     FreeM.append coefficientPairProtocolSpec fun _ =>

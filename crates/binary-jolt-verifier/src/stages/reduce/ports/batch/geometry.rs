@@ -11,10 +11,12 @@ use super::late::{schedule_links, LinkShape};
 use super::links::FamilyLinks;
 use super::members::plan_members;
 use crate::bitz::piop::BigintCounts;
+use crate::error::BinaryJoltVerifierError;
 use crate::grinding::{PhaseGroups, PhaseSite};
 #[cfg(feature = "test-utils")]
 use crate::stages::hosted::HostSchedule;
 use crate::stages::link::pointer::PointerLayout;
+use crate::stages::link::record::RecordRelation;
 use crate::stages::memory::read::ports::{RamPortFields, RamPortPlan};
 use crate::stages::memory::read::verify::RamProtection;
 use crate::stages::reduce::cycles::family::RecordPieces;
@@ -22,6 +24,7 @@ use crate::stages::router::cycles::ports::PortLinks;
 use binary_jolt_arith::family::capacity::{spans, RecordEntries};
 use binary_jolt_arith::family::segments::Rect;
 use binary_jolt_arith::{Layout, MemoryFamily, SHEET_COLUMNS};
+use binary_jolt_isa::PortCall;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 
@@ -244,10 +247,32 @@ impl PortFamilyPlanKey {
             && self.link_cycle == link_cycle
             && self.lowering == family.lowering
             && self.link.as_ref() == link
-            && self.ram == family.ram
+            && self.matches_geometry(family)
+    }
+
+    fn matches_geometry(&self, family: &PortFamily) -> bool {
+        self.ram == family.ram
             && self.cycle == family.cycle
             && self.bases == family.bases
             && self.segments == family.segments
+    }
+
+    // Xbigint reads and endpoint fields depend on port geometry. Members
+    // carry the class selector, so only a full key match can reuse them.
+    fn matches_bigint_reads(&self, family: &PortFamily, link_cycle: bool) -> bool {
+        let ([cached], [current]) = (self.lowering.flavours(), family.lowering.flavours()) else {
+            return false;
+        };
+        let (PortCall::Bigint(left), PortCall::Bigint(right)) = (cached.call, current.call) else {
+            return false;
+        };
+        self.tile_class.is_some()
+            && matches!(family.selector, Selector::Tiles(_))
+            && self.link_cycle == link_cycle
+            && left.operation() == right.operation()
+            && cached.active == current.active
+            && cached.ports == current.ports
+            && self.matches_geometry(family)
     }
 
     fn from_family(
@@ -289,6 +314,7 @@ impl PortPlanCache {
         link_cycle: bool,
         link: Option<LinkShape>,
     ) -> Result<(Arc<FamilyPlan>, Arc<EndpointPlan>), PortError> {
+        let mut shared = None;
         if let Ok(entries) = self.0.lock() {
             if let Some((_, plan, endpoint)) = entries
                 .iter()
@@ -296,10 +322,21 @@ impl PortPlanCache {
             {
                 return Ok((Arc::clone(plan), Arc::clone(endpoint)));
             }
+            shared = entries
+                .iter()
+                .find(|(key, ..)| key.matches_bigint_reads(family, link_cycle))
+                .map(|(_, plan, endpoint)| (Arc::clone(&plan.reads), Arc::clone(endpoint)));
         }
-        let (plan, endpoint) = FamilyPlan::contribution(family, fields, link_cycle, link.clone())?;
+        let (plan, endpoint) = if let Some((reads, endpoint)) = shared {
+            let mut plan = FamilyPlan::new(family, fields, reads, link.clone())?;
+            plan.index_openings(&endpoint);
+            (plan, endpoint)
+        } else {
+            let (plan, endpoint) =
+                FamilyPlan::contribution(family, fields, link_cycle, link.clone())?;
+            (plan, Arc::new(endpoint))
+        };
         let plan = Arc::new(plan);
-        let endpoint = Arc::new(endpoint);
         if let Ok(mut entries) = self.0.lock() {
             if entries.len() < MAX_CACHED_PORT_PLANS
                 && !entries
@@ -341,13 +378,12 @@ impl FamilyPlan {
             reason = "test admissions compare first-use indices"
         )
     )]
-    pub(super) fn new(
+    fn new(
         family: &PortFamily,
         fields: RamPortFields,
-        linked: bool,
+        reads: Arc<ReadPlan>,
         link: Option<LinkShape>,
     ) -> Result<Self, PortError> {
-        let reads = Arc::new(ReadPlan::new(family, linked)?);
         let members = plan_members(family, &reads, fields)?;
         let mut link_members = Vec::new();
         if let Some(link) = &link {
@@ -358,7 +394,8 @@ impl FamilyPlan {
         }
         #[cfg(test)]
         {
-            let mut first_use = ReadPlan::new(family, linked)?;
+            let mut first_use = ReadPlan::new(family, reads.linked)?;
+            assert_eq!(*reads, first_use);
             first_use.legacy = true;
             assert_eq!(members, plan_members(family, &first_use, fields)?);
             if let Some(link) = &link {
@@ -384,7 +421,8 @@ impl FamilyPlan {
         link_cycle: bool,
         link: Option<LinkShape>,
     ) -> Result<(Self, EndpointPlan), PortError> {
-        let mut plan = Self::new(family, fields, link_cycle, link)?;
+        let reads = Arc::new(ReadPlan::new(family, link_cycle)?);
+        let mut plan = Self::new(family, fields, reads, link)?;
         let endpoint = family.grouped(&plan.reads)?;
         plan.index_openings(&endpoint);
         for form in endpoint.words() {
@@ -613,6 +651,25 @@ impl PortFamilies {
 
     pub(super) fn plans(&self) -> &[Arc<FamilyPlan>] {
         &self.plans
+    }
+
+    /// The products the port terminals define over an opaque domain, read
+    /// from the plans alone: the row's intermediate count for the ports.
+    pub fn auxiliary_products(&self) -> Result<usize, BinaryJoltVerifierError> {
+        let families = self.plans.iter();
+        let counts = families.map(|plan| {
+            MemberPlan::auxiliary_products(plan.members.iter().chain(&plan.link_members))
+        });
+        counts.sum()
+    }
+
+    /// Each family's member relations in member order: its planned members,
+    /// then its link members.
+    pub fn relations(&self) -> impl Iterator<Item = Vec<RecordRelation>> + '_ {
+        (self.plans.iter()).map(|plan| {
+            let members = plan.members.iter().chain(&plan.link_members);
+            members.map(|member| member.relation).collect()
+        })
     }
 
     pub fn schedule(&self) -> &PortSchedule {

@@ -11,7 +11,7 @@ use perfetto::Timeline;
 pub use process::{diff_opt, sample_proc, Metrics, ProcSnapshot, KIB};
 
 use binary_jolt_arith::FamilyKind;
-use serde::{Serialize, Serializer};
+use serde::Serialize;
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -245,95 +245,15 @@ pub struct Stage {
 }
 
 #[derive(Serialize)]
-struct WarmMetrics {
-    wall_ms: f64,
-    ri_instructions: Option<u64>,
-    ri_cycles: Option<u64>,
-    entry_phys_kib: Option<u64>,
-    exit_phys_kib: Option<u64>,
-    exit_resident_kib: Option<u64>,
-    phys_footprint_delta_bytes: Option<i64>,
-    rss_delta_bytes: Option<i64>,
-}
-
-impl From<Metrics> for WarmMetrics {
-    fn from(metrics: Metrics) -> Self {
-        Self {
-            wall_ms: metrics.wall_ms,
-            ri_instructions: metrics.ri_instructions,
-            ri_cycles: metrics.ri_cycles,
-            entry_phys_kib: metrics.entry_phys_kib,
-            exit_phys_kib: metrics.exit_phys_kib,
-            exit_resident_kib: metrics.exit_resident_kib,
-            phys_footprint_delta_bytes: metrics.phys_footprint_delta_bytes,
-            rss_delta_bytes: metrics.rss_delta_bytes,
-        }
-    }
-}
-
-#[derive(Serialize)]
-struct WarmSpanRecord<'a> {
-    id: usize,
-    parent_id: Option<usize>,
-    name: &'static str,
-    fields: &'a BTreeMap<&'static str, Value>,
-    enters: u64,
-    self_ms: f64,
-    #[serde(flatten)]
-    metrics: WarmMetrics,
-}
-
-#[derive(Serialize)]
-struct WarmStage {
-    id: usize,
-    name: &'static str,
-    #[serde(flatten)]
-    metrics: WarmMetrics,
-}
-
-#[derive(Serialize)]
-#[serde(rename = "Profile")]
-struct ProfileView<S, T> {
-    spans: S,
-    top_level_spans: T,
-    unaccounted_ms: f64,
-    overlap_ms: f64,
-    prove_ms: f64,
-}
-
 pub struct Profile {
     pub spans: Vec<SpanRecord>,
     pub top_level_spans: Vec<Stage>,
     pub unaccounted_ms: f64,
     /// Wall time with at least two active stages, counted once even for triple overlap.
     pub overlap_ms: f64,
+    #[serde(skip)]
     timeline: Timeline,
-    omit_lifetime_peak: bool,
     pub prove_ms: f64,
-}
-
-impl Serialize for Profile {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        if self.omit_lifetime_peak {
-            ProfileView {
-                spans: self.warm_spans(),
-                top_level_spans: self.warm_stages(),
-                unaccounted_ms: self.unaccounted_ms,
-                overlap_ms: self.overlap_ms,
-                prove_ms: self.prove_ms,
-            }
-            .serialize(serializer)
-        } else {
-            ProfileView {
-                spans: &self.spans,
-                top_level_spans: &self.top_level_spans,
-                unaccounted_ms: self.unaccounted_ms,
-                overlap_ms: self.overlap_ms,
-                prove_ms: self.prove_ms,
-            }
-            .serialize(serializer)
-        }
-    }
 }
 
 impl SpanProfiler {
@@ -355,13 +275,6 @@ impl SpanProfiler {
                 .with(profiler.clone()),
         )?;
         Ok(profiler)
-    }
-
-    /// Clears recorded spans and timeline samples before starting a new request
-    /// in a persistent runner.
-    pub fn reset(&self) {
-        let mut run = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        *run = Recording::default();
     }
 
     /// For a standalone proof, count the stages inside rv64i.prove. For a block,
@@ -449,76 +362,11 @@ impl SpanProfiler {
             unaccounted_ms: prove_ms - covered_ms,
             overlap_ms: overlap.as_secs_f64() * 1e3,
             timeline: run.timeline,
-            omit_lifetime_peak: false,
         }
     }
 }
 
 impl Profile {
-    fn warm_spans(&self) -> Vec<WarmSpanRecord<'_>> {
-        self.spans
-            .iter()
-            .map(|span| WarmSpanRecord {
-                id: span.id,
-                parent_id: span.parent_id,
-                name: span.name,
-                fields: &span.fields,
-                enters: span.enters,
-                self_ms: span.self_ms,
-                metrics: WarmMetrics::from(span.metrics),
-            })
-            .collect()
-    }
-
-    fn warm_stages(&self) -> Vec<WarmStage> {
-        self.top_level_spans
-            .iter()
-            .map(|stage| WarmStage {
-                id: stage.id,
-                name: stage.name,
-                metrics: WarmMetrics::from(stage.metrics),
-            })
-            .collect()
-    }
-
-    /// Serializes `self.spans`, omitting `max_phys_kib` only when
-    /// `take_process_lifetime_peak_kib` has marked this profile as warm.
-    pub fn spans_json(&self) -> Value {
-        if self.omit_lifetime_peak {
-            json!(self.warm_spans())
-        } else {
-            json!(self.spans)
-        }
-    }
-
-    fn top_level_spans_json(&self) -> Value {
-        if self.omit_lifetime_peak {
-            json!(self.warm_stages())
-        } else {
-            json!(self.top_level_spans)
-        }
-    }
-
-    /// Removes process-lifetime peak memory (`max_phys_kib`, derived from OS
-    /// `ru_maxrss`) from every per-span and top-level stage metric so a warm
-    /// request's per-request metrics cannot reflect an earlier request's high
-    /// water mark, returning the highest process-lifetime value observed.
-    pub fn take_process_lifetime_peak_kib(&mut self) -> Option<u64> {
-        self.omit_lifetime_peak = true;
-        let mut peak = None;
-        for span in &mut self.spans {
-            if let Some(kib) = span.metrics.max_phys_kib.take() {
-                peak = Some(peak.map_or(kib, |best: u64| best.max(kib)));
-            }
-        }
-        for stage in &mut self.top_level_spans {
-            if let Some(kib) = stage.metrics.max_phys_kib.take() {
-                peak = Some(peak.map_or(kib, |best: u64| best.max(kib)));
-            }
-        }
-        peak
-    }
-
     /// Extend a benchmark's existing JSON summary.
     pub fn add_to(&self, summary: &mut Value) -> Result<(), String> {
         if !(self.prove_ms > 0.0 && self.unaccounted_ms.abs() / self.prove_ms <= 0.05) {
@@ -528,8 +376,8 @@ impl Profile {
             ));
         }
         summary["span_process_counters"] = json!("inclusive, shared across concurrent spans");
-        summary["spans"] = self.spans_json();
-        summary["top_level_spans"] = self.top_level_spans_json();
+        summary["spans"] = json!(self.spans);
+        summary["top_level_spans"] = json!(self.top_level_spans);
         summary["prove_ms"] = json!(self.prove_ms);
         summary["unaccounted_ms"] = json!(self.unaccounted_ms);
         summary["overlap_ms"] = json!(self.overlap_ms);

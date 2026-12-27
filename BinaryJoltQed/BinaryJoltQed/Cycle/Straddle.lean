@@ -226,7 +226,7 @@ cycle's XOR increment is `Inc`.
 
 Records that agree with the same cycle have the same kind, offset, base word and old words, and
 store records also the same source, so they have equal results and equal increments.
-`crates/binary-jolt-verifier/src/stages/router/cycles/straddle.rs::StraddleValues::members` -/
+`crates/binary-jolt-verifier/src/stages/router/cycles/straddle.rs::StraddleValues::pairs` -/
 structure Agrees (config : Configuration) (state : State memorySize) (row : BytecodeRow)
     (base : BaseWords) (parts : SourceParts) (record : StraddleRecord) : Prop where
   /-- The record's kind is the access kind of the row. -/

@@ -4,11 +4,11 @@ use crate::error::BinaryJoltProverError;
 use crate::optimized::address::BytecodeReadAddressPrepare;
 use crate::plane::{BinaryJoltPlane, DigitWord};
 use crate::prover::backend::MemoryBytecodeInputs;
-use crate::recorder::{ClaimRecorder, StreamRecorder};
+use crate::recorder::{ClaimRecorder, StepRecorder, Steps, StreamRecorder};
 use crate::stages::StageProver;
-use crate::state::Host;
+use crate::state::{Host, QueuedMembers};
 use crate::state::BinaryProofState;
-use binary_jolt_arith::SHEET_COLUMNS;
+use binary_jolt_transcript::event::Sends;
 use binary_jolt_transcript::schedule::Output as Wire;
 use binary_jolt_verifier::error::BinaryJoltVerifierError;
 use binary_jolt_verifier::stages::memory::bytecode::{
@@ -38,7 +38,7 @@ binary_jolt_verifier::memory_bytecode_batch_sumchecks_members!(impl_binary_stage
 use binary_jolt_verifier::commitment::{BitsCommitmentScheme, Face};
 use binary_jolt_verifier::proof::{BatchProof, BytecodeAddressValues, StaticColumns};
 use binary_jolt_verifier::stages::memory::bytecode::verify::{
-    self, BigintLaneClaims, Inputs, Output,
+    self, BigintLaneClaims, Group, Inputs, Member, Output,
 };
 use binary_jolt_verifier::stages::memory::read::Output as MemoryReadBatchOutput;
 use binary_jolt_verifier::stages::memory::value::Output as MemoryValueBatchOutput;
@@ -48,7 +48,8 @@ use binary_jolt_verifier::statement::CheckedInputs;
 use binary_jolt_verifier::transcript::static_columns;
 use binary_jolt_verifier::transcript::PreparedTranscript;
 use jolt_sumcheck::{SequentialRounds, SumcheckRecorder};
-use jolt_transcript::FieldTranscript;
+use jolt_transcript::{ClearDomain, FieldTranscript};
+use jolt_verifier::VerifierError;
 
 /// Proves batch `memory.bytecode` from verified earlier outputs at low-variable-first points.
 /// Checked entry and final PCs enter the same member construction used by the verifier.
@@ -79,14 +80,16 @@ pub fn prove<
         router_cycles,
         memory_read,
         memory_value,
+        &Group::for_checked(checked).map_err(BinaryJoltVerifierError::from)?,
         |_, _| Ok(()),
     )
 }
 
 /// Proves this batch with `host` run after the native coefficient challenges and
 /// before the input claims, where the RV64M families draw their record
-/// coefficient vector and queue their `RecordCheck` members. The members'
-/// outcomes are published under `memory.bytecode`.
+/// coefficient vector and queue their `RecordCheck` members, which must match
+/// the public `groups`. The members' outcomes are published under
+/// `memory.bytecode`.
 #[expect(
     clippy::too_many_arguments,
     reason = "the driver receives its context, four upstream outputs and the host hook"
@@ -109,6 +112,7 @@ pub fn prove_hosting<
     router_cycles: &RouterCyclesBatchOutput,
     memory_read: &MemoryReadBatchOutput,
     memory_value: &MemoryValueBatchOutput,
+    groups: &[Group],
     host: impl FnOnce(
         &mut T,
         &mut KernelContext<
@@ -129,6 +133,7 @@ pub fn prove_hosting<
         memory_read,
         memory_value,
         None,
+        groups,
         host,
     )
 }
@@ -157,6 +162,7 @@ pub fn prove_hosting_with_bigint<
     memory_read: &MemoryReadBatchOutput,
     memory_value: &MemoryValueBatchOutput,
     bigint_lanes: Option<BigintLaneClaims>,
+    groups: &[Group],
     host: impl FnOnce(
         &mut T,
         &mut KernelContext<
@@ -181,18 +187,14 @@ pub fn prove_hosting_with_bigint<
         kernels,
         transcript,
         inputs,
-        |transcript, kernels, committed| {
+        (groups, &mut None),
+        |transcript, kernels, steps| {
             host(transcript, kernels)?;
-            let recorder = ClaimRecorder::derived_inputs();
-            Ok(if committed {
-                recorder
-            } else {
-                recorder.skip_outputs(1..1 + SHEET_COLUMNS)
-            })
+            Ok(ClaimRecorder::new(std::mem::take(steps)))
         },
     )?;
     let values = BytecodeAddressValues {
-        address_claim: output.claims.bytecode_read_address.address_claim,
+        address_claim: output.claims.address_claim,
         columns: output
             .face_claim()
             .map(|face| StaticColumns(face.columns.to_vec())),
@@ -202,7 +204,13 @@ pub fn prove_hosting_with_bigint<
 
 /// The hosted prelude sends record addresses after their protected draws.
 /// The verifier derives public columns from the program and the address point.
-pub fn prove_stream<B: ?Sized, D: DigitWord, S: BitsCommitmentScheme, T: PreparedTranscript>(
+pub fn prove_stream<
+    B: ?Sized,
+    D: DigitWord,
+    S: BitsCommitmentScheme,
+    T: PreparedTranscript,
+    E: Sends<F128>,
+>(
     checked: &CheckedInputs<'_, S>,
     kernels: &mut KernelContext<'_, F128, B, BinaryJoltPlane, BinaryProofState<D>>,
     (transcript, wire): (&mut T, &mut Wire),
@@ -211,7 +219,9 @@ pub fn prove_stream<B: ?Sized, D: DigitWord, S: BitsCommitmentScheme, T: Prepare
         &mut T,
         &mut KernelContext<'_, F128, B, BinaryJoltPlane, BinaryProofState<D>>,
         &mut Wire,
+        &mut E,
     ) -> Result<(), BinaryJoltProverError>,
+    sends: &mut E,
 ) -> Result<Output, BinaryJoltProverError>
 where
     MemoryBytecodeBatchSumchecks<F128>: StageProver<F128, B, BinaryProofState<D>>,
@@ -229,49 +239,76 @@ where
         kernels,
         transcript,
         inputs,
-        move |transcript, kernels, committed| {
-            host(transcript, kernels, wire)?;
-            let recorder = StreamRecorder::new(wire, "memory.bytecode").derived_inputs();
-            Ok(if committed {
-                recorder
-            } else {
-                recorder.skip_outputs(1..1 + SHEET_COLUMNS)
-            })
+        (&Group::for_checked(checked).map_err(BinaryJoltVerifierError::from)?, &mut None),
+        move |transcript, kernels, steps| {
+            host(transcript, kernels, wire, &mut *sends)?;
+            Ok(StreamRecorder::new(wire, steps, sends))
         },
     )?;
     Ok(output)
 }
 
+const STAGE: &str = "memory.bytecode";
+
+/// The batch's steps, read from the verifier's plan for the public groups.
+pub fn steps<S: BitsCommitmentScheme>(
+    checked: &CheckedInputs<'_, S>,
+    inputs: &Inputs,
+    challenges: &MemoryBytecodeBatchChallenges<F128>,
+    groups: &[Group],
+) -> Result<Steps, BinaryJoltProverError> {
+    Ok(Steps::new(STAGE, verify::events(checked, inputs, challenges, groups)?))
+}
+
+/// Whether `queued`, the queued members' identities, are the members of
+/// `groups` in order.
+pub fn queued_match(groups: &[Group], queued: impl IntoIterator<Item = Option<Member>>) -> bool {
+    let public = groups.iter().flat_map(Group::members);
+    queued.into_iter().eq(public.map(Some))
+}
+
+/// Runs the batch on its [`steps`]. `host` queues the members, which must
+/// match `groups` in order before the batch absorbs anything.
 fn run<
+    's,
     B: ?Sized,
     D: DigitWord,
     S: BitsCommitmentScheme,
     T: PreparedTranscript,
-    R: SumcheckRecorder<F128>,
+    R: SumcheckRecorder<F128> + StepRecorder,
 >(
     checked: &CheckedInputs<'_, S>,
     kernels: &mut KernelContext<'_, F128, B, BinaryJoltPlane, BinaryProofState<D>>,
     transcript: &mut T,
-    Inputs {
-        batch,
-        claims,
-        points,
-    }: Inputs,
+    inputs: Inputs,
+    (groups, steps): (&[Group], &'s mut Option<Steps>),
     host: impl FnOnce(
         &mut T,
         &mut KernelContext<'_, F128, B, BinaryJoltPlane, BinaryProofState<D>>,
-        bool,
+        &'s mut Steps,
     ) -> Result<R, BinaryJoltProverError>,
 ) -> Result<(R::Proof, Output), BinaryJoltProverError>
 where
     MemoryBytecodeBatchSumchecks<F128>: StageProver<F128, B, BinaryProofState<D>>,
 {
-    verify::check_public_halt(checked, &batch)?;
-    let challenges = batch
-        .draw_challenges(transcript)
-        .map_err(BinaryJoltVerifierError::from)?;
+    let Inputs { batch, .. } = &inputs;
+    let challenges = verify::draw_host_challenges(checked, batch, transcript)?;
     let committed = checked.preprocessing().key().is_some();
-    let recorder = host(transcript, kernels, committed)?;
+    let plan = self::steps(checked, &inputs, &challenges, groups)?;
+    let recorder = host(transcript, kernels, steps.insert(plan))?;
+    let queued = kernels.apply_state(QueuedMembers(Host::Bytecode, |member| member.bytecode_member()));
+    if !queued_match(groups, queued.into_iter().flatten()) {
+        return Err(BinaryJoltVerifierError::from(VerifierError::StageClaimSumcheckFailed {
+            stage: STAGE.to_owned(),
+            reason: "the queued members do not match the public groups".to_owned(),
+        })
+        .into());
+    }
+    let Inputs {
+        batch,
+        claims,
+        points,
+    } = inputs;
     let self_checks = kernels.session().prover_self_checks();
     // The ordinary driver keeps grinding on the host. Its hosted recorder
     // collects the ready certificate members in one device call.
@@ -290,10 +327,10 @@ where
         .transpose()
         .map_err(BinaryJoltVerifierError::from)?;
     let output = verify::finish(
+        &ClearDomain,
         checked,
         &batch,
-        proved.output_claims,
-        proved.output_points,
+        (proved.output_claims.bytecode_read_address, proved.output_points),
         &challenges,
         column_point,
     )?;
@@ -301,3 +338,19 @@ where
 }
 
 binary_jolt_verifier::memory_bytecode_batch_sumchecks_members!(delegate_kernels stage=memory_bytecode,);
+
+#[cfg(test)]
+mod tests {
+    use super::queued_match;
+    use binary_jolt_verifier::stages::memory::bytecode::verify::{Family, Group, Member};
+
+    // keep: (e) the prover refuses one extra zero-round member queued after the public groups
+    #[test]
+    fn queued_match_refuses_an_extra_zero_round_member() {
+        let groups = [Group::sending(Family::Port { id: 0 }, vec![vec![2, 2]], 1)];
+        let public = || groups[0].members().map(Some);
+        assert!(queued_match(&groups, public()));
+        let extra = Member { family: Family::Port { id: 0 }, relation: None, degrees: Vec::new() };
+        assert!(!queued_match(&groups, public().chain([Some(extra)])));
+    }
+}

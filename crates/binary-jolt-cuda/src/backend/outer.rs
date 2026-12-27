@@ -9,9 +9,7 @@ pub(crate) mod sparse;
 use std::sync::Arc;
 
 use binary_jolt_arith::bytecode::BytecodeRow;
-use binary_jolt_arith::rows::LaneValues as LaneWords;
 use binary_jolt_arith::Layout;
-use binary_jolt_kernels::outer::lane_rows::{LaneSplit, LaneSplitError};
 use binary_jolt_prover::error::BinaryJoltProverError;
 use binary_jolt_prover::recorder::ClaimRecorder;
 use binary_jolt_prover::stages::hosted::{HostedOutcome, HostedProver, HostedRecorder};
@@ -25,6 +23,8 @@ use binary_jolt_verifier::stages::spartan::lane::{
     Output, SpartanLaneBatchChallenges, SpartanLaneBatchInputClaims, SpartanLaneBatchOutputPoints,
     SpartanLaneBatchSumchecks, SpartanOuterOutputClaims, LANE_ROW_VARIABLES,
 };
+use binary_jolt_verifier::stages::wire::Plan;
+use binary_jolt_verifier::verifier::outer_plan;
 use jolt_field::{One, Zero, F128};
 use jolt_poly::CompressedPoly;
 use jolt_sumcheck::{CompressedSumcheckProof, SumcheckError};
@@ -32,7 +32,6 @@ use jolt_transcript::{protocol_tag, ProverState};
 use thiserror::Error;
 
 use self::hosted::Layout as HostedLayout;
-pub(crate) use self::hosted::ResidentOuterAdapter;
 use self::resident::{Buffers, Descriptor};
 use self::sparse::{JointBatch, SparseWriter};
 use crate::device::schedule::outer::{
@@ -81,7 +80,6 @@ impl ResidentOuterLayout {
 }
 
 pub(super) struct ResidentOuter<'a> {
-    pub(super) required: bool,
     pub(super) stream: Option<&'a StreamInputs>,
     pub(super) trace: &'a ExpandedTrace,
     pub(super) planned: &'a ResidentOuterLayout,
@@ -355,11 +353,9 @@ impl OuterLayout {
     }
 
     /// Proves batch `spartan.outer` after its draws on `ctx`, advancing
-    /// `transcript` past the batch. `lane(cycle)` reads the lane of each of
-    /// `cycles` cycles; the regular cycles' words go straight into the pinned
-    /// upload slots while the copy engine sends the slot before. Returns `None`
-    /// without touching the transcript when this layout does not hold the
-    /// batch or its lanes.
+    /// `transcript` past the batch. Returns `None` without touching the
+    /// transcript when this layout does not hold the batch or its resident
+    /// lanes.
     #[expect(
         clippy::too_many_arguments,
         reason = "the resident lane and hosted members share one transcript"
@@ -369,12 +365,10 @@ impl OuterLayout {
         ctx: &ProofContext,
         batch: &SpartanLaneBatchSumchecks<F128>,
         challenges: &SpartanLaneBatchChallenges<F128>,
-        (cycles, lane): (
-            usize,
-            impl Fn(usize) -> Result<LaneWords, BinaryJoltProverError> + Sync,
-        ),
+        plan: &Plan,
+        cycles: usize,
         transcript: &mut ProverState<LaneKeccak>,
-        resident: Option<ResidentOuter<'_>>,
+        resident: ResidentOuter<'_>,
         members: &mut Vec<Box<dyn HostedProver>>,
         sparse: Option<SparseWriter<'_>>,
         products: Option<&JointBatch>,
@@ -383,7 +377,15 @@ impl OuterLayout {
         let tau = batch.spartan_outer.tau();
         let held = {
             let _span = tracing::info_span!("cuda.outer.schedule").entered();
-            self.holds(batch, challenges, cycles)?
+            let joint = sparse.as_ref().map(SparseWriter::joint).or(products);
+            let hosted = (joint.and_then(JointBatch::windows)).or_else(|| {
+                members
+                    .iter()
+                    .map(|member| window(member.as_ref()))
+                    .collect()
+            });
+            hosted.is_some_and(|hosted| translate(batch, plan, &hosted))
+                && self.holds(batch, challenges, cycles)?
         };
         let eq_span = tracing::info_span!("cuda.outer.eq_prep").entered();
         let (Some((eq, windows)), Some((row_eq, window)), true) = (
@@ -397,70 +399,17 @@ impl OuterLayout {
         let [tau_id, eq_id, scratch_id, words_id, flags_id, patch_id, row_eq_id] = self.inputs;
         let [_, word_fields, flag_fields, _] =
             row_fields(self.log_t, 0).ok_or(OuterError::Relation)?;
-        let required = sparse.is_some() || resident.as_ref().is_some_and(|input| input.required);
-        let patches = resident
-            .map(|resident| {
-                // Crossing counts in the suffix are uncertified and bind the full cycle log.
-                let full_cycles = required
-                    || resident.layout.configuration().zicclsm()
-                    || resident.crossings.is_some();
-                let suffix = resident.trace.constant_suffix().filter(|_| !full_cycles);
-                let active = suffix.map_or(Ok::<_, OuterError>(cycles), |first| {
-                    let values = lane(first).map_err(|error| OuterError::Lane(Box::new(error)))?;
-                    let zero = [&values.a, &values.b, &values.c]
-                        .into_iter()
-                        .flatten()
-                        .all(|&word| word == 0);
-                    Ok(if zero { first } else { cycles })
-                })?;
-                // The resident producer uses the third word per cycle for its scan.
-                let words = ctx.reserve(words_id, word_fields)?;
-                let patches = resident.prepare(
-                    ctx,
-                    active,
-                    &words,
-                    [flags_id, patch_id],
-                    (flag_fields, self.patches.min(active)),
-                )?;
-                Ok::<_, OuterError>(patches.map(|(patches, prefix)| (words, patches, prefix)))
-            })
-            .transpose()?
-            .flatten();
-        let used_resident = patches.is_some();
-        let (words, patches, active) = if let Some(prepared) = patches {
-            prepared
-        } else {
-            if required {
-                return Ok(None);
-            }
-            let _span = tracing::info_span!("cuda.outer.split").entered();
-            let words = ctx.reserve(words_id, word_fields)?;
-            let mut flags = vec![0_u8; cycles];
-            let mut irregular = Vec::new();
-            // The lane words `[A, B′, C″]` of a cycle, two to a field low first,
-            // are the bytes of the words in cycle order, so each slot takes the
-            // split's output as it is.
-            ctx.stage_with(&words, cycles, |first, slot: &mut [[u64; 3]]| {
-                let flags =
-                    (flags.get_mut(first..first + slot.len())).ok_or(OuterError::Relation)?;
-                let rows =
-                    LaneSplit::split_into(first, slot, flags, &lane).map_err(
-                        |error| match error {
-                            LaneSplitError::Range { .. } => OuterError::Relation,
-                            LaneSplitError::Lane(error) => OuterError::Lane(Box::new(error)),
-                        },
-                    )?;
-                irregular.extend(rows);
-                Ok::<_, OuterError>(())
-            })?;
-            if irregular.len() > self.patches {
-                return Ok(None);
-            }
-            (
-                words,
-                RowPatches::upload(ctx, [flags_id, patch_id], &flags, &irregular)?,
-                cycles,
-            )
+        // The resident producer uses the third word per cycle for its scan.
+        let words = ctx.reserve(words_id, word_fields)?;
+        let Some((patches, active)) = resident.prepare(
+            ctx,
+            cycles,
+            &words,
+            [flags_id, patch_id],
+            (flag_fields, self.patches.min(cycles)),
+        )?
+        else {
+            return Ok(None);
         };
         let upload_span = tracing::info_span!("cuda.outer.upload").entered();
         let upload = |id, values: &[F128]| DeviceTable::from_host(ctx, id, values);
@@ -495,7 +444,7 @@ impl OuterLayout {
             return joint
                 .prove(
                     ctx,
-                    (&producer, used_resident),
+                    &producer,
                     sparse,
                     std::mem::take(members),
                     batch,
@@ -514,9 +463,9 @@ impl OuterLayout {
                     &producer,
                     batch,
                     challenges,
+                    plan,
                     transcript,
                     std::mem::take(members),
-                    used_resident,
                     out,
                 )
                 .map(Some);
@@ -534,15 +483,37 @@ impl OuterLayout {
             Some(DeviceOuterProof {
                 proof,
                 outcomes: Vec::new(),
-                used_resident,
             })
         })
     }
 }
 
+/// Whether `plan` is the one a route replays for `hosted`, each member's
+/// degrees and output width in member order. The routes mark every input
+/// derived and send every output.
+pub(super) fn translate(
+    batch: &SpartanLaneBatchSumchecks<F128>,
+    plan: &Plan,
+    hosted: &[(Vec<usize>, usize)],
+) -> bool {
+    let device = outer_plan(
+        batch,
+        hosted.iter().map(|(degrees, width)| (&degrees[..], *width)),
+    );
+    device.is_ok_and(|device| device == *plan)
+}
+
+/// A queued member's degrees and output width, lowered or not.
+fn window(member: &dyn HostedProver) -> Option<(Vec<usize>, usize)> {
+    let width = match member.outer_member() {
+        Some(member) => member.window().1,
+        None => member.outer_product().map(|_| 4)?,
+    };
+    Some((member.degrees().to_vec(), width))
+}
+
 pub(super) struct DeviceOuterProof {
     pub(super) proof: (BatchProof<LaneValues>, Output),
-    pub(super) used_resident: bool,
     pub(super) outcomes: Vec<HostedOutcome>,
 }
 
@@ -643,7 +614,7 @@ fn finish_and_replay(
         values: values.clone(),
     };
     let output = Output {
-        claims: expand(&values),
+        claims: expand(&values).into(),
         points: SpartanLaneBatchOutputPoints {
             spartan_outer: SpartanOuterOutputClaims {
                 az: point.clone(),

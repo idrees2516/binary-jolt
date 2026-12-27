@@ -5,6 +5,8 @@ import BinaryJoltQed.Spec.Defs.Domain
 /-!
 # Placement of the committed records
 
+This file models epoch 5. `Spec/Defs/Placement/Epoch1.lean` models epoch 1.
+
 The verifier chooses balanced native addresses, places the straddle tables and then, for
 reserved M capacities, selects the addresses again together with the record pointer.
 

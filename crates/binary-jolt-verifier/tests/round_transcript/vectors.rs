@@ -8,7 +8,10 @@
 use binary_jolt_transcript::sumcheck::BinaryDegreeSchedule;
 use binary_jolt_transcript::{inspect_verifier_lane, LaneInspection, StockKeccakInspection};
 use binary_jolt_verifier::{
-    stages::hosted::{verify_standalone, HostedMember},
+    domain::Sum,
+    error::BinaryJoltVerifierError,
+    stages::engine::{Hosted, HostedOnly},
+    stages::hosted::HostSchedule,
     sumcheck::{degree_schedule, validate_ordinary},
     transcript::{BinaryJoltTranscript, BinaryJoltVerifierTranscript},
 };
@@ -18,7 +21,7 @@ use jolt_sumcheck::{
     round_pow_bits, verify_single, BooleanHypercube, CompressedSumcheckProof, DegreeSchedule,
     SingleFormat, SingleInstance, SingleSumcheckProof, SumcheckError, SumcheckVerifier,
 };
-use jolt_transcript::FieldTranscript;
+use jolt_transcript::{ClearDomain, FieldTranscript};
 use jolt_verifier::VerifierError;
 use spongefish::SessionId;
 
@@ -367,23 +370,22 @@ fn factored_round_rejects_wrong_form_rho_shape_and_nonce() {
     );
 }
 
-struct TerminalMember {
-    expected: F128,
-    outputs: [F128; 1],
-}
+struct TerminalMember(F128);
 
-impl HostedMember for TerminalMember {
+impl Hosted<ClearDomain, F128, Vec<F128>> for TerminalMember {
     fn degrees(&self) -> &[usize] {
         &[2]
     }
-    fn input_claim(&self) -> F128 {
-        f(29)
+    fn input(&self, &claim: &F128, _: &mut ClearDomain) -> Result<F128, BinaryJoltVerifierError> {
+        Ok(claim)
     }
-    fn output_claims(&self) -> &[F128] {
-        &self.outputs
-    }
-    fn expected_final_claim(&self, _: &[F128]) -> Result<F128, VerifierError> {
-        Ok(self.expected)
+    fn terminal(
+        &self,
+        _: &Vec<F128>,
+        _: &[F128],
+        _: &mut ClearDomain,
+    ) -> Result<Option<Sum<F128>>, BinaryJoltVerifierError> {
+        Ok(Some(Sum::new(self.0)))
     }
 }
 
@@ -402,29 +404,26 @@ fn ordinary_final_relation_rejects_changed_terminal_claim() {
         round_polynomials: vec![CompressedPoly::new(stored)],
         pow_nonces: vec![nonce],
     };
-    let schedule = degree_schedule(&[2]).unwrap();
-    let mut member = TerminalMember {
-        expected: expected + f(1),
-        outputs: [f(0x987)],
+    let schedule = HostSchedule::standalone(&[&[2]]).unwrap().into_schedule();
+    let verify = |expected, transcript: &mut _| {
+        let member = TerminalMember(expected);
+        let batch = HostedOnly::new("round-vector", &schedule, vec![(&member as _, f(29), 1)]);
+        batch.verify(transcript, &proof, vec![f(0x987)])
     };
     let mut transcript = native();
-    assert!(verify_standalone(
-        "round-vector",
-        &[&member],
-        &schedule,
-        &proof,
-        &mut transcript
-    )
-    .is_err());
+    assert!(matches!(
+        verify(expected + f(1), &mut transcript),
+        Err(BinaryJoltVerifierError::Verifier(VerifierError::StageClaimSumcheckFailed { stage, reason }))
+            if stage == "round-vector"
+                && reason == "the reduced claim disagrees with the native and hosted outputs"
+    ));
     assert_eq!(
         inspect_verifier_lane(&transcript),
         reference.inspect(),
         "terminal failure absorbs no output claims"
     );
-    member.expected = expected;
     let mut accepted = native();
-    let _ =
-        verify_standalone("round-vector", &[&member], &schedule, &proof, &mut accepted).unwrap();
+    let _ = verify(expected, &mut accepted).unwrap();
     reference.absorb(0x987u128.to_le_bytes().to_vec());
     assert_eq!(inspect_verifier_lane(&accepted), reference.inspect());
     let successor: F128 = accepted.challenge().unwrap();

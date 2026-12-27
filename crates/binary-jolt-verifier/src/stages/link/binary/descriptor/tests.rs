@@ -3,6 +3,7 @@ use crate::key::FamilyEntry;
 use crate::statement::FamilyDescriptor;
 use binary_jolt_arith::{Addon, Configuration, Layout};
 use jolt_field::{One, Zero, F128};
+use jolt_transcript::ClearDomain;
 
 /// The record's canonical groups, one dense column vector per group.
 fn encode(shape: &BinaryRecordShape, cycle: u64, words: &[u64]) -> Vec<Vec<F128>> {
@@ -144,7 +145,14 @@ fn planned_binary_maps_bind_nonboolean_affine_reads_in_both_modes() {
                 })
                 .collect::<Vec<F128>>();
             let claims = shape
-                .read_claims(placement.rects(), &endpoint, reads.clone(), &outputs, false)
+                .read_claims(
+                    &ClearDomain,
+                    placement.rects(),
+                    &endpoint,
+                    reads.clone(),
+                    &outputs,
+                    false,
+                )
                 .unwrap();
             for claim in claims {
                 claim.check(placement.log_rows()).unwrap();
@@ -214,7 +222,14 @@ fn large_compact_binary_reads_preserve_both_table_halves_and_cross_block_targets
             .map(|read| read.evaluate(&logical[read.group]).unwrap())
             .collect::<Vec<_>>();
         let claims = shape
-            .read_claims(placement.rects(), &endpoint, reads.clone(), &outputs, false)
+            .read_claims(
+                &ClearDomain,
+                placement.rects(),
+                &endpoint,
+                reads.clone(),
+                &outputs,
+                false,
+            )
             .unwrap();
         let (zero, _) = pointer_reads(
             &shape,
@@ -223,7 +238,14 @@ fn large_compact_binary_reads_preserve_both_table_halves_and_cross_block_targets
         )
         .unwrap();
         let zero_claims = shape
-            .read_claims(placement.rects(), &endpoint, zero, &outputs, false)
+            .read_claims(
+                &ClearDomain,
+                placement.rects(),
+                &endpoint,
+                zero,
+                &outputs,
+                false,
+            )
             .unwrap();
         let dimensions = (24, placement.log_committed_sheets());
         assert!(FamilyMember::same_terminal_plan(&claims, &zero_claims, dimensions).unwrap());
@@ -272,8 +294,15 @@ fn large_compact_binary_reads_preserve_both_table_halves_and_cross_block_targets
             let class = RecordType::CarrylessMultiply(2);
             let records =
                 RecordEntries::new([RecordEntry::new(class, 1, Some(1)).unwrap()]).unwrap();
-            let h =
-                packed_claim(&shape, placement.rects(), &endpoint, F128::zero(), &records).unwrap();
+            let h = packed_claim(
+                &mut ClearDomain,
+                &shape,
+                placement.rects(),
+                &endpoint,
+                F128::zero(),
+                &records,
+            )
+            .unwrap();
             h.check(placement.log_rows()).unwrap();
             for column in 0..8192 {
                 let (x, y) = placement.rects()[0].cell(column);

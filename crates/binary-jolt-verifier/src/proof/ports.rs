@@ -45,13 +45,14 @@ pub struct ValuePortValues {
 
 impl ReadPortValues {
     #[cfg(any(test, feature = "test-utils"))]
-    pub(crate) fn fits(&self, fields: RamPortFields) -> bool {
+    pub fn fits(&self, fields: RamPortFields) -> bool {
         self.ra.len() == fields.ra() && self.wa.len() == fields.read_writers
     }
 }
 
 impl ValuePortValues {
-    pub(crate) fn fits(&self, fields: RamPortFields) -> bool {
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn fits(&self, fields: RamPortFields) -> bool {
         self.wa.len() == fields.value_writers
     }
 }

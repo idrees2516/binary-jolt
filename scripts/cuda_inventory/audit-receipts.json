@@ -1,8 +1,0 @@
-{
-  "bounded-cuda": [
-    [
-      "binary-jolt-cuda",
-      "backend::router::tests::device_normal_and_diagnostic_proofs_match_in_both_suites"
-    ]
-  ]
-}

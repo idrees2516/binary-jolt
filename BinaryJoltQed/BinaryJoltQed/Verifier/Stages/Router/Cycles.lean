@@ -25,26 +25,26 @@ wire bytes, outside this module, produces it; this module reads no bytes.
 `stages/router/cycles/verify.rs::draw_links` consumes no challenge on this path, because with no
 link group it calls `stages/router/cycles/mod.rs::RouterCyclesBatchSumchecks::draw_challenges`,
 which finds no binary link, and the five routers draw no challenge. Then
-`stages/hosted.rs::reduce_stream` runs the batch driver
-(`crates/binary-jolt-verifier/src/proof.rs::batch_geometry`,
-`crates/binary-jolt-verifier/src/stages/hosted.rs::begin` and
-`crates/binary-jolt-verifier/src/stages/hosted.rs::HostedRounds::check_terminal`):
+`crates/binary-jolt-verifier/src/stages/engine.rs::verify` runs the batch driver
+(`crates/binary-jolt-verifier/src/proof.rs::batch_prelude`,
+`crates/binary-jolt-verifier/src/stages/engine.rs::Instance::new` and
+`crates/binary-jolt-verifier/src/stages/engine.rs::verify`):
 1. read no round before the batching draws. Rust reads and checks each round and its nonce only when the round runs
-   (`crates/binary-jolt-verifier/src/sumcheck/stream.rs::Channel::reduce_rounds`,
+   (`crates/binary-jolt-verifier/src/sumcheck/stream.rs::Channel::reduce_rounds_in`,
    `crates/binary-jolt-verifier/src/sumcheck/stream.rs::Channel::reduce_window`), because
-   `crates/binary-jolt-verifier/src/stages/hosted.rs::reduce_stream` passes `begin` no round evidence. The five input
+   the stream evidence of `crates/binary-jolt-verifier/src/stages/engine.rs::verify` admits no round before the draws. The five input
    claims are the slot folds, which `router.slots` already absorbed, so the stage absorbs none
-   (`crates/binary-jolt-verifier/src/stages/hosted.rs::begin`);
+   (`crates/binary-jolt-verifier/src/stages/engine.rs::verify`);
 2. draw the five batching coefficients $\beta_k$, one per member
-   (`crates/binary-jolt-verifier/src/stages/hosted.rs::begin` draws them);
+   (`crates/binary-jolt-verifier/src/stages/engine.rs::verify` draws them);
 3. run the $t$ compressed rounds of degree 5 from $\sum_k \beta_k \mathrm{fold}_k$
    (`Sumcheck.rounds`);
 4. compare the reduced claim with $\sum_k \beta_k \mathrm{out}_k$ (`expected`); every member
    spans the batch, so every scale is 1. A mismatch is
    `TerminalMismatch { batch: "router.cycles" }`, here `outputMismatch 3`;
 5. absorb the 18 values, one message each, in wire order, which is also their absorb order
-   (`crates/binary-jolt-verifier/src/stages/hosted.rs::append_outputs`, over
-   `stages/router/cycles/mod.rs::RouterCyclesBatchSumchecks::opening_values`).
+   (`crates/binary-jolt-verifier/src/stages/mod.rs::append_output_values`, over
+   `stages/router/cycles/shape.rs::CyclesShape::sent`).
 
 The routers draw no challenge and the stage absorbs no tag.
 

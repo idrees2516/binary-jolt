@@ -43,6 +43,7 @@ impl Suffix {
         first: bool,
         rest: &[Vec<Self>],
         pricing: &Pricing,
+        one_column: bool,
     ) -> Result<Vec<Self>, PlanError> {
         let r_top = r_max.min(n);
         let continued = |r: u8| Level::continuation(n, r).map(|next| rest.get(usize::from(next)));
@@ -56,7 +57,9 @@ impl Suffix {
         }
         let mut options = Vec::with_capacity(capacity);
         for r in 1..=r_top {
-            options.push(Self::single(Level::new(n, r, true), first, pricing)?);
+            if !one_column || r == n {
+                options.push(Self::single(Level::new(n, r, true), first, pricing)?);
+            }
             if let Some(tails) = continued(r) {
                 let head = Head::new(Level::new(n, r, false), first, pricing)?;
                 for tail in tails.ok_or(PlanError::Overflow)? {
@@ -226,12 +229,17 @@ struct Sweep {
 }
 
 #[cfg(any(test, feature = "fixture-generation"))]
-fn suffixes(n: u8, r_max: u8, pricing: &Pricing) -> Result<Vec<Vec<Suffix>>, PlanError> {
+fn suffixes(
+    n: u8,
+    r_max: u8,
+    pricing: &Pricing,
+    one_column: bool,
+) -> Result<Vec<Vec<Suffix>>, PlanError> {
     // rest[k] holds suffixes starting with a partial table of 2^k bits.
     let mut rest = Vec::with_capacity(usize::from(n));
     if r_max >= 8 {
         for k in 0..n {
-            let options = Suffix::options(k, r_max, false, &rest, pricing)?;
+            let options = Suffix::options(k, r_max, false, &rest, pricing, one_column)?;
             rest.push(frontier(options, |suffix| {
                 (
                     suffix.group(false),
@@ -252,8 +260,9 @@ fn candidates_with_suffixes(
     rest: &[Vec<Suffix>],
     pricing: &Pricing,
     version: &BitzVersion,
+    one_column: bool,
 ) -> Result<Vec<Tail>, PlanError> {
-    let complete = Suffix::options(n, r_max, true, rest, pricing)?
+    let complete = Suffix::options(n, r_max, true, rest, pricing, one_column)?
         .into_iter()
         .filter(|tail| tail.max_r == r_max)
         .map(|tail| Ok((tail.group(true), tail.price(pricing, version)?)))
@@ -266,14 +275,21 @@ fn candidates_with_suffixes(
     .collect())
 }
 
+/// The unpruned bucket, with `one_column` restricting every terminal level to one column:
+/// the zero-knowledge stop rule of `specs/zk-bitz.md`, step 2, applied before pruning.
 #[cfg(test)]
-pub(super) fn candidates(n: u8, r_max: u8, version: &BitzVersion) -> Result<Vec<Tail>, PlanError> {
+pub(super) fn candidates(
+    n: u8,
+    r_max: u8,
+    version: &BitzVersion,
+    one_column: bool,
+) -> Result<Vec<Tail>, PlanError> {
     if !schedule_geometry_supported(n, r_max) {
         return Err(PlanError::Overflow);
     }
     let pricing = Pricing::new(&version.weights)?;
-    let rest = suffixes(n, r_max, &pricing)?;
-    candidates_with_suffixes(n, r_max, &rest, &pricing, version)
+    let rest = suffixes(n, r_max, &pricing, one_column)?;
+    candidates_with_suffixes(n, r_max, &rest, &pricing, version, one_column)
 }
 
 #[cfg(any(test, feature = "fixture-generation"))]
@@ -362,7 +378,9 @@ impl ScheduleRequest {
         &self,
         version: &BitzVersion,
     ) -> Result<Option<Schedule>, PlanError> {
-        self.select(version, None, |n, r_max, _| candidates(n, r_max, version))
+        self.select(version, None, |n, r_max, _| {
+            candidates(n, r_max, version, false)
+        })
     }
 }
 
@@ -373,8 +391,8 @@ fn frontier_bucket(
     version: &BitzVersion,
     pricing: &Pricing,
 ) -> Result<Vec<Tail>, PlanError> {
-    let rest = suffixes(n, r_max, pricing)?;
-    let candidates = candidates_with_suffixes(n, r_max, &rest, pricing, version)?;
+    let rest = suffixes(n, r_max, pricing, false)?;
+    let candidates = candidates_with_suffixes(n, r_max, &rest, pricing, version, false)?;
     prune_bucket(n, candidates, false, version, pricing)
 }
 
@@ -388,13 +406,13 @@ pub fn vector_frontiers(mut version: BitzVersion, r: u8) -> Result<Vec<Vec<Level
         return Err(PlanError::ScheduleGeometry);
     }
     let pricing = Pricing::new(&version.weights)?;
-    let rest = suffixes(version.log_n_max, r, &pricing)?;
+    let rest = suffixes(version.log_n_max, r, &pricing, false)?;
     (r..=version.log_n_max)
         .map(|n| {
             if r > version.r_log_cap_for(n) {
                 return Ok(Vec::new());
             }
-            let tails = candidates_with_suffixes(n, r, &rest, &pricing, &version)?;
+            let tails = candidates_with_suffixes(n, r, &rest, &pricing, &version, false)?;
             prune_bucket(n, tails, true, &version, &pricing)?
                 .into_iter()
                 .map(|tail| Levels::chain(n, &tail.rows.exponents().collect::<Vec<_>>(), &version))
@@ -607,7 +625,8 @@ mod tests {
         all
     }
 
-    // keep: (c) Prefix pruning preserves the winner of exhaustive legal chains.
+    // keep: (c) Prefix pruning preserves the winner of exhaustive legal chains, also with one
+    // terminal column.
     #[test]
     fn prefix_pruning_matches_exhaustive_chains() {
         let default = BitzVersion::DEFAULT;
@@ -666,6 +685,17 @@ mod tests {
                 expected,
                 "{log_N}, {version:?}"
             );
+            let one_column = request.select(&version, None, |n, r_max, _| {
+                let all = exhaustive_candidates(n, r_max, &version).into_iter();
+                Ok(all.filter(move |tail| tail.terminal_column_log(n) == Ok(0)))
+            });
+            assert_eq!(
+                request.select(&version, None, |n, r_max, _| {
+                    candidates(n, r_max, &version, true)
+                }),
+                one_column,
+                "one column {log_N}, {version:?}"
+            );
             if version == missing {
                 assert_eq!(
                     expected,
@@ -705,7 +735,7 @@ mod tests {
                 .unwrap()
         };
         let expected = select(exhaustive_candidates(11, 9, &free));
-        let actual = select(candidates(11, 9, &free).unwrap());
+        let actual = select(candidates(11, 9, &free, false).unwrap());
         assert!(expected
             .levels
             .as_slice()
@@ -726,7 +756,7 @@ mod tests {
         for r_max in 1..=n.min(version.r_log_cap_for(n)) {
             let _ = unpruned
                 .entry((n, r_max))
-                .or_insert_with(|| candidates(n, r_max, version).unwrap());
+                .or_insert_with(|| candidates(n, r_max, version, false).unwrap());
             let _ = pruned
                 .entry((n, r_max))
                 .or_insert_with(|| frontier_bucket(n, r_max, version, &pricing).unwrap());

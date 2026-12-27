@@ -165,7 +165,7 @@ pub fn prove_bigint_fixture(
     transcript: &mut BinaryJoltTranscript,
 ) -> Result<IntegerRun, BinaryJoltProverError> {
     use super::front::error;
-    use crate::prover::backend::CpuBackend;
+    use crate::prover::backend::{ClearSends, CpuBackend};
 
     let logical = PackedLogical::new_bigint(layout, witness, rows).map_err(error)?;
     let source =
@@ -176,7 +176,7 @@ pub fn prove_bigint_fixture(
         rows,
         witness,
         &CpuBackend,
-        (transcript, None),
+        (transcript, (None, &mut ClearSends)),
         None,
     )
 }

@@ -46,7 +46,7 @@ def quinticRoundTranscript {n : ℕ} (messages : Vector (CompressedRound 5) n)
 `draws`: the five batching coefficients as one draw, the compressed rounds paired with the round
 challenges (`quinticRoundTranscript`), and the 18 values. The round nonces belong to grinding and
 have no counterpart in the protocol.
-`crates/binary-jolt-verifier/src/stages/router/cycles/verify.rs::verify_drawn` -/
+`crates/binary-jolt-verifier/src/verifier/lanes.rs::RouterSession::cycle_batch` -/
 def routerCyclesTranscript {logCycles : ℕ} (message : Msg logCycles) (draws : Draws logCycles) :
     OracleTranscript (routerCyclesProtocolSpec logCycles) :=
   Generic.Transcript.append (Batching.combineClaimsProtocolSpec (Fin 5 → F128))

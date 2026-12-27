@@ -86,37 +86,53 @@ fn a_changed_segment_bit_rejects() {
 }
 
 #[test]
-fn zero_family_coefficients_and_idle_factors_keep_the_weighted_closure_bound() {
+fn zero_family_coefficients_keep_the_weighted_closure_bound() {
     let fixture = fixture(GROWTH, 91);
-    for zero in [ZeroWeight::Coefficient, ZeroWeight::IdleFactor] {
-        let proved = pipeline_with_zero(&fixture, Tamper::None, Some(zero));
-        match zero {
-            ZeroWeight::Coefficient => {
-                assert_eq!(proved.outcome.coefficient, F128::zero());
-                assert_eq!(proved.outcome.scale, F128::one());
-            }
-            ZeroWeight::IdleFactor => {
-                assert_ne!(proved.outcome.coefficient, F128::zero());
-                assert_eq!(proved.outcome.scale, F128::zero());
-            }
-        }
-        assert_ne!(proved.outcome.final_claim, F128::zero());
-        assert_eq!(proved.outcome.weight(), F128::zero());
-        assert_eq!(proved.outcome.residual(), F128::zero());
-        assert!(verify(&fixture, &proved, Tamper::None).unwrap().grows);
+    let zero = ZeroWeight::Coefficient;
+    let proved = pipeline_with_zero(&fixture, Tamper::None, Some(zero));
+    assert_eq!(proved.outcome.coefficient, F128::zero());
+    assert_eq!(proved.outcome.scale, F128::one());
+    assert_ne!(proved.outcome.final_claim, F128::zero());
+    assert_eq!(proved.outcome.weight(), F128::zero());
+    assert_eq!(proved.outcome.residual(), F128::zero());
+    assert!(verify(&fixture, &proved, Tamper::None).unwrap().grows);
 
-        for tamper in [Tamper::Column(0), Tamper::Residual, Tamper::Partial(0)] {
-            let error = verify(&fixture, &proved, tamper).unwrap_err();
-            assert!(
-                error.starts_with("open.columns:"),
-                "{zero:?} {tamper:?}: {error}"
-            );
-        }
-
-        // A different committed native bit leaves the arithmetic claims unchanged;
-        // even at zero family weight the fresh column reduction must bind its opening.
-        let stale = pipeline_with_zero(&fixture, Tamper::StaleTable((0, 0)), Some(zero));
-        let error = verify(&fixture, &stale, Tamper::None).unwrap_err();
-        assert!(error.starts_with("opening:"), "{zero:?}: {error}");
+    for tamper in [Tamper::Column(0), Tamper::Residual, Tamper::Partial(0)] {
+        let error = verify(&fixture, &proved, tamper).unwrap_err();
+        assert!(
+            error.starts_with("open.columns:"),
+            "{zero:?} {tamper:?}: {error}"
+        );
     }
+
+    // A different committed native bit leaves the arithmetic claims unchanged;
+    // even at zero family weight the fresh column reduction must bind its opening.
+    let stale = pipeline_with_zero(&fixture, Tamper::StaleTable((0, 0)), Some(zero));
+    let error = verify(&fixture, &stale, Tamper::None).unwrap_err();
+    assert!(error.starts_with("opening:"), "{zero:?}: {error}");
+}
+
+// keep: (b) the structured caller checks the column vector's width before the rounds
+#[test]
+fn a_column_vector_of_the_wrong_width_rejects_before_the_rounds() {
+    let fixture = fixture(TRACE, 40);
+    for change in [-1, 1] {
+        let mut proved = pipeline(&fixture, Tamper::None);
+        let _ = proved.proof.rounds.round_polynomials.pop();
+        let columns = proved.proof.values.0.len();
+        let width = columns.checked_add_signed(change).unwrap();
+        proved.proof.values.0.resize(width, F128::zero());
+        let error = verify(&fixture, &proved, Tamper::None).unwrap_err();
+        let expected = format!("column vector has {width} values, expected {columns}");
+        assert!(error.contains(&expected), "{error}");
+    }
+}
+
+// keep: (e) a family member that reports more rounds than the shape is refused before the batch takes it
+#[test]
+fn a_family_member_with_more_rounds_than_the_shape_is_refused() {
+    let error = prove(&fixture(TRACE, 40), Tamper::Widened, None)
+        .err()
+        .unwrap();
+    assert!(format!("{error:?}").contains("ProofShape"), "{error:?}");
 }

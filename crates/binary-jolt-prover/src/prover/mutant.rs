@@ -3,7 +3,7 @@
 
 use super::{
     prove_inner, BinaryJoltBackend, BinaryJoltProverError, BinaryJoltWitness, BitsCommitmentProver,
-    CpuBackend, ProverPreprocessing, SourcePreparation,
+    ClearSends, CpuBackend, ProverPreprocessing, SourcePreparation,
 };
 use binary_jolt_verifier::{
     error::BinaryJoltVerifierError,
@@ -160,13 +160,13 @@ pub fn prove_mutant_recorded<S: BitsCommitmentProver>(
     use std::panic::{catch_unwind, AssertUnwindSafe};
     let (at, original) = change.target(reference)?;
     let run = || {
-        prove_inner::<S, RecordedTranscript>(
+        prove_inner::<S, RecordedTranscript, _>(
             preprocessing,
             statement,
             witness,
             None,
             &BinaryJoltBackend::optimized(),
-            &CpuBackend,
+            (&CpuBackend, &mut ClearSends),
             parameters,
             SourcePreparation::Cpu,
             |_| {},

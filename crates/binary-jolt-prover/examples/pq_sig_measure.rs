@@ -170,9 +170,7 @@ struct Prepared {
 type RowConstructor = fn(Configuration) -> StdResult<RegistrationDescriptor, DomainError>;
 
 /// Advice rows in the order the driver tries them, each with whether an uncertified continuation profile passes to the
-/// next row. For mask 19 the continuation-advice benchmark row admits traces through log T 28, but release admission
-/// refuses it because no continuation profile is certified for that mask, and the advice fixture row is certified
-/// through log T 24. Mask 63 has only the production block row.
+/// next row.
 const ADVICE_ROWS: [(&str, RowConstructor, bool); 3] = [
     (
         "continuation_advice_benchmark",

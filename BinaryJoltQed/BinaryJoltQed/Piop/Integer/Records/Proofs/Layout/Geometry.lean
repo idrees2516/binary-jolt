@@ -5,6 +5,7 @@ import BinaryJoltQed.Piop.Integer.Records.Defs.Layout
 
 In both layouts, every live record occurs in the slot table and the rectangles of each block
 cover its logical columns exactly once. A P1 block holds one rank span of its class.
+The lemmas assume only a placed layout (`MLayout.Placed`), not the bit-exponent check.
 -/
 
 namespace BinaryJoltQed.Piop.Integer.Records.LayoutProof
@@ -129,6 +130,13 @@ private theorem dyadic_ranges (n : ℕ) :
   simpa [cut, Nat.div_eq_of_lt (Nat.lt_log2_self (n := n)), dyadicExponents] using
     cover (n.log2 + 1)
 
+/-- **The dyadic ranges of $n$ list $0, \ldots, n - 1$ in order.** Each set bit $j$ of $n$, from
+high to low, contributes the $2^j$ numbers from its start. -/
+theorem flatMap_dyadicExponents_eq_range (n : ℕ) :
+    (dyadicExponents n).flatMap (fun j =>
+      (List.range (2 ^ j)).map (dyadicStart n j + ·)) = List.range n :=
+  dyadic_ranges n
+
 /-- The local records of a tile do not depend on its global offset. -/
 private def tileRecords (tile : SharedTile) : List (MOpcode × ℕ) :=
   (List.range (2 ^ tile.logSize)).map fun i => (tile.opcode, tile.localStart + i)
@@ -246,15 +254,15 @@ private theorem slot_packing (caps : MOpcode → ℕ) (mask : ℕ) :
   have hs : sorted.Pairwise (fun a b => b.2.2 ≤ a.2.2) := by
     unfold sorted
     refine (List.pairwise_mergeSort ?_ ?_ _).imp ?_
-    · intros; simp only [decide_eq_true_eq, ← inj.eq_iff] at *; omega
-    · intros; simp only [Bool.or_eq_true, decide_eq_true_eq, ← inj.eq_iff]; omega
-    · intro a b h; simp only [decide_eq_true_eq] at h; omega
+    · intros; simp only [rankBefore, decide_eq_true_eq, ← inj.eq_iff] at *; omega
+    · intros; simp only [rankBefore, Bool.or_eq_true, decide_eq_true_eq, ← inj.eq_iff]; omega
+    · intro a b h; simp only [rankBefore, decide_eq_true_eq] at h; omega
   have ho : ordered.Pairwise (fun a b => b.logArea ≤ a.logArea) := by
     unfold ordered
     refine (List.pairwise_mergeSort ?_ ?_ _).imp ?_
-    · intros; simp only [decide_eq_true_eq, ← inj.eq_iff] at *; omega
-    · intros; simp only [Bool.or_eq_true, decide_eq_true_eq, ← inj.eq_iff]; omega
-    · intro a b h; simp only [decide_eq_true_eq] at h; omega
+    · intros; simp only [pieceBefore, decide_eq_true_eq, ← inj.eq_iff] at *; omega
+    · intros; simp only [pieceBefore, Bool.or_eq_true, decide_eq_true_eq, ← inj.eq_iff]; omega
+    · intro a b h; simp only [pieceBefore, decide_eq_true_eq] at h; omega
   refine ⟨prefix_pack sorted (fun a => a.2.2)
     (fun a n => ⟨a.1, a.2.1, a.2.2, n⟩) SlotSpan.slotBase SlotSpan.logHeight hs
       (fun _ _ => rfl) (fun _ _ => rfl), prefix_pack ordered BitPiece.logArea
@@ -287,7 +295,7 @@ declared capacities that bound the live counts.
 `crates/binary-jolt-arith/src/family/capacity/slots.rs::SlotSpans::new`,
 `crates/binary-jolt-verifier/src/bitz/plan/layout.rs::Layout::place` -/
 theorem per_geometry {l : MLayout} {rs : List Rectangle}
-    (hp : l.placement = .perClass rs) (ha : l.Admitted) :
+    (hp : l.placement = .perClass rs) (ha : l.Placed) :
     (∃ capacities : MOpcode → ℕ, (∀ op, l.counts op ≤ capacities op) ∧
       ∃ widenMask, l = p1Layout capacities l.counts widenMask) ∧
     Packed l.blocks Block.offset Block.logCapacity (2 ^ l.logSlots) ∧
@@ -295,7 +303,7 @@ theorem per_geometry {l : MLayout} {rs : List Rectangle}
     ∀ r ∈ rs, r.block < l.blocks.length := by
   have selected := ha.2.2
   rw [hp] at selected
-  obtain ⟨mask, _, eq⟩ := selected
+  obtain ⟨mask, eq⟩ := selected
   refine ⟨⟨l.capacities, ha.live_le, mask, eq⟩, ?_⟩
   generalize l.capacities = caps at eq
   generalize l.counts = counts at eq
@@ -373,7 +381,7 @@ theorem tile_intervals (counts : MOpcode → ℕ) :
 /-- Shared admission supplies the common width and an aligned tile packing.
 `crates/binary-jolt-verifier/src/bitz/piop/layout.rs::IntegerLayout::from_shared` -/
 theorem shared_geometry {l : MLayout} {w : ℕ} {ts : List SharedTile}
-    (hp : l.placement = .shared w ts) (ha : l.Admitted) :
+    (hp : l.placement = .shared w ts) (ha : l.Placed) :
     l.blocks = l.classBlocks ∧ ts = canonicalTiles l.counts ∧
     Packed ts SharedTile.offset SharedTile.logSize (2 ^ l.logSlots) ∧
     w = Nat.clog 2 ((l.blocks.map fun b => b.opcode.integerClass.logicalBits).foldr max 0) ∧
@@ -390,25 +398,22 @@ theorem class_keys (l : MLayout) : (l.classBlocks.map Block.opcode).Nodup := by
 
 /-- The class scan and the span scan visit the same opcodes. Only the span scan can repeat one.
 `crates/binary-jolt-verifier/src/bitz/piop/layout.rs::IntegerLayout::packed` -/
-theorem class_opcodes {l : MLayout} (ha : l.Admitted) (op : MOpcode) :
+theorem class_opcodes {l : MLayout} (ha : l.Placed) (op : MOpcode) :
     op ∈ l.blocks.map Block.opcode ↔ op ∈ l.classBlocks.map Block.opcode := by
   have h := ha.2.2
   cases hp : l.placement with
   | shared w ts => rw [(shared_geometry hp ha).1]
   | perClass rs =>
     rw [hp] at h
-    obtain ⟨mask, _, same⟩ := h
+    obtain ⟨mask, same⟩ := h
     let caps := l.capacities
     let ranks := MOpcode.all.flatMap fun opcode =>
       (dyadicRanges (caps opcode)).map fun (first, log) => (opcode, first, log)
-    let le := fun (left right : MOpcode × ℕ × ℕ) =>
-      decide (right.2.2 < left.2.2 ∨ right.2.2 = left.2.2 ∧
-        (left.1.index < right.1.index ∨ left.1 = right.1 ∧ left.2.1 ≤ right.2.1))
     have order : (l.blocks.map Block.opcode).Perm (ranks.map Prod.fst) := by
       conv_lhs => rw [same]
       simp only [p1Layout, slotSpansWith, List.map_map, Function.comp_def]
-      refine List.Perm.trans ?_ ((List.mergeSort_perm ranks le).map Prod.fst)
-      conv_rhs => rw [← List.zipIdx_map_fst 0 (ranks.mergeSort le), List.map_map]
+      refine List.Perm.trans ?_ ((List.mergeSort_perm ranks rankBefore).map Prod.fst)
+      conv_rhs => rw [← List.zipIdx_map_fst 0 (ranks.mergeSort rankBefore), List.map_map]
       exact List.Perm.refl _
     rw [order.mem_iff]
     have nonempty : (∃ range, range ∈ dyadicRanges (caps op)) ↔ caps op ≠ 0 := by
@@ -445,7 +450,7 @@ theorem tile_mem (counts : MOpcode → ℕ) (op : MOpcode) (i : ℕ) :
 /-- Every tile belongs to a present class.
 `crates/binary-jolt-verifier/src/bitz/piop/layout.rs::IntegerLayout::from_shared` -/
 theorem tile_block {l : MLayout} {ts : List SharedTile}
-    (ha : l.Admitted) (hb : l.blocks = l.classBlocks) (ht : ts = canonicalTiles l.counts)
+    (ha : l.Placed) (hb : l.blocks = l.classBlocks) (ht : ts = canonicalTiles l.counts)
     {t : SharedTile} (mem : t ∈ ts) : t.opcode ∈ l.blocks.map Block.opcode := by
   subst ts
   have h := (tile_mem l.counts t.opcode t.localStart).mp
@@ -478,7 +483,7 @@ theorem stride_le {l : MLayout} {w : ℕ}
 /-- The global slot search finds a block at any of its local indices.
 `crates/binary-jolt-verifier/src/bitz/piop/layout.rs::IntegerLayout::packed` -/
 theorem block_index {l : MLayout} {rs : List Rectangle} (hp : l.placement = .perClass rs)
-    (ha : l.Admitted) {i : ℕ} {b : Block} (get : l.blocks[i]? = some b)
+    (ha : l.Placed) {i : ℕ} {b : Block} (get : l.blocks[i]? = some b)
     {j : ℕ} (hj : j < 2 ^ b.logCapacity) :
     (l.blocks.findIdx? fun x => decide (x.offset ≤ b.offset + j ∧
       b.offset + j < x.offset + 2 ^ x.logCapacity)) = some i := by
@@ -499,7 +504,7 @@ theorem block_index {l : MLayout} {rs : List Rectangle} (hp : l.placement = .per
 including padding.
 `crates/binary-jolt-verifier/src/bitz/piop/layout.rs::IntegerLayout::from_bigint_plan` -/
 theorem slot_block {l : MLayout} {rs : List Rectangle} (hp : l.placement = .perClass rs)
-    (ha : l.Admitted) {i : ℕ} {b : Block} (get : l.blocks[i]? = some b)
+    (ha : l.Placed) {i : ℕ} {b : Block} (get : l.blocks[i]? = some b)
     {j : ℕ} (hj : j < 2 ^ b.logCapacity) :
     l.slotRecord (b.offset + j) = some (b.opcode, l.rankStarts.getD i 0 + j) := by
   simp only [MLayout.slotRecord, hp, block_index hp ha get hj, get, Option.bind_some,
@@ -507,7 +512,7 @@ theorem slot_block {l : MLayout} {rs : List Rectangle} (hp : l.placement = .perC
 
 /-- A slot of a shared tile reads its local record. -/
 theorem slot_tile {l : MLayout} {w : ℕ} {ts : List SharedTile}
-    (hp : l.placement = .shared w ts) (ha : l.Admitted)
+    (hp : l.placement = .shared w ts) (ha : l.Placed)
     {t : SharedTile} (ht : t ∈ ts) {j : ℕ} (hj : j < 2 ^ t.logSize) :
     l.slotRecord (t.offset + j) = some (t.opcode, t.localStart + j) := by
   obtain ⟨_, _, pack, _⟩ := shared_geometry hp ha
@@ -520,14 +525,14 @@ theorem slot_tile {l : MLayout} {w : ℕ} {ts : List SharedTile}
 /-- P1 orders spans by decreasing height. The heights for one opcode are precisely the
 set bits of its reserved capacity.
 `crates/binary-jolt-arith/src/family/capacity/slots.rs::SlotSpans::with_widen_mask` -/
-theorem span_heights {l : MLayout} (ha : l.Admitted) {rs : List Rectangle}
+theorem span_heights {l : MLayout} (ha : l.Placed) {rs : List Rectangle}
     (hp : l.placement = .perClass rs) (op : MOpcode) :
     l.blocks.Pairwise (fun a b => b.logCapacity ≤ a.logCapacity) ∧
     (((l.blocks.filter fun b => b.opcode == op).map Block.logCapacity).Perm
       (dyadicExponents (l.capacities op))) := by
   have h := ha.2.2
   rw [hp] at h
-  obtain ⟨mask, _, same⟩ := h
+  obtain ⟨mask, same⟩ := h
   let group := fun a : MOpcode =>
     (dyadicRanges (l.capacities a)).map fun (first, log) => (a, first, log)
   let ranks := MOpcode.all.flatMap group
@@ -595,7 +600,7 @@ theorem span_heights {l : MLayout} (ha : l.Admitted) {rs : List Rectangle}
 
 /-- Each class occupies exactly its reserved number of slots across the P1 spans.
 `crates/binary-jolt-arith/src/family/capacity/slots.rs::SlotSpans::with_widen_mask` -/
-theorem span_total {l : MLayout} (ha : l.Admitted) {rs : List Rectangle}
+theorem span_total {l : MLayout} (ha : l.Placed) {rs : List Rectangle}
     (hp : l.placement = .perClass rs) (op : MOpcode) :
     ((l.blocks.filter fun a => a.opcode == op).map fun a => 2 ^ a.logCapacity).sum =
       l.capacities op := by
@@ -629,7 +634,7 @@ private theorem find_span (op : MOpcode) (bs : List Block) (j : ℕ)
 
 /-- Every live record occurs in the slot cube.
 `crates/binary-jolt-verifier/src/bitz/piop/layout.rs::IntegerLayout::packed` -/
-theorem live_slot {l : MLayout} (ha : l.Admitted) {op : MOpcode} {j : ℕ}
+theorem live_slot {l : MLayout} (ha : l.Placed) {op : MOpcode} {j : ℕ}
     (hj : j < l.counts op) :
     ∃ s < 2 ^ l.logSlots, l.slotRecord s = some (op, j) := by
   cases hp : l.placement with
@@ -650,7 +655,7 @@ theorem live_slot {l : MLayout} (ha : l.Admitted) {op : MOpcode} {j : ℕ}
 
 /-- Every occupied slot has a class represented in the block list.
 `crates/binary-jolt-verifier/src/bitz/piop/layout.rs::IntegerLayout::packed` -/
-theorem slot_class {l : MLayout} (ha : l.Admitted) {s i : ℕ} {op : MOpcode}
+theorem slot_class {l : MLayout} (ha : l.Placed) {s i : ℕ} {op : MOpcode}
     (hs : l.slotRecord s = some (op, i)) : op ∈ l.blocks.map Block.opcode := by
   unfold MLayout.slotRecord at hs
   cases hp : l.placement with
@@ -667,7 +672,7 @@ theorem slot_class {l : MLayout} (ha : l.Admitted) {s i : ℕ} {op : MOpcode}
     exact tile_block ha hb ht (List.mem_of_find?_eq_some find)
 
 /-- Each occupied slot has enough equation slots and a large enough residual bound. -/
-theorem class_limits {l : MLayout} (ha : l.Admitted) {s i : ℕ} {op : MOpcode}
+theorem class_limits {l : MLayout} (ha : l.Placed) {s i : ℕ} {op : MOpcode}
     (hs : l.slotRecord s = some (op, i)) :
     op.integerClass.equations.length ≤ l.equationCount ∧ defectBits op ≤ l.logBound := by
   obtain ⟨b, hb, rfl⟩ := List.mem_map.mp (slot_class ha hs)
@@ -831,7 +836,7 @@ private theorem span_parts (caps : MOpcode → ℕ) (mask : ℕ) (i : ℕ) (a : 
 `crates/binary-jolt-arith/src/family/capacity/slots.rs::SlotSpans::with_widen_mask`,
 `crates/binary-jolt-verifier/src/bitz/plan/layout.rs::Layout::place` -/
 theorem local_parts {l : MLayout} {rs : List Rectangle} (hp : l.placement = .perClass rs)
-    (ha : l.Admitted) {i : ℕ} {b : Block} (get : l.blocks[i]? = some b) :
+    (ha : l.Placed) {i : ℕ} {b : Block} (get : l.blocks[i]? = some b) :
     ∃ split, partsOf i rs = classParts b.opcode.integerClass.logicalBits split := by
   obtain ⟨⟨caps, _, mask, eq⟩, _⟩ := per_geometry hp ha
   generalize l.counts = counts at eq
@@ -850,7 +855,7 @@ namespace BinaryJoltQed.Piop.Integer.Records.LayoutProof
 /-- Filtered rectangles cover each column exactly once, possibly with a padded suffix.
 `crates/binary-jolt-arith/src/family/capacity/slots.rs::SlotSpans::with_widen_mask` -/
 theorem rectangle_columns {l : MLayout} {rs : List Rectangle}
-    (hp : l.placement = .perClass rs) (ha : l.Admitted) {i : ℕ} {b : Block}
+    (hp : l.placement = .perClass rs) (ha : l.Placed) {i : ℕ} {b : Block}
     (get : l.blocks[i]? = some b) :
     ∃ n ≥ b.opcode.integerClass.logicalBits,
       (((rs.filter fun r => decide (r.block = i))).flatMap fun r =>
@@ -895,7 +900,7 @@ theorem first_block {l : MLayout} {op : MOpcode} (mem : op ∈ l.blocks.map Bloc
 /-- The first span alone covers all logical columns, including those read by later spans.
 `crates/binary-jolt-verifier/src/bitz/leaves/compile/sizes.rs::original_sizes` -/
 theorem first_rectangle {l : MLayout} {rs : List Rectangle} (hp : l.placement = .perClass rs)
-    (ha : l.Admitted) {op : MOpcode} {i : ℕ} (mem : op ∈ l.blocks.map Block.opcode)
+    (ha : l.Placed) {op : MOpcode} {i : ℕ} (mem : op ∈ l.blocks.map Block.opcode)
     (hi : i < op.integerClass.logicalBits) :
     ∃ r ∈ rs, l.rankStarts.getD r.block 0 = 0 ∧ ∃ b, l.blocks[r.block]? = some b ∧
       b.opcode = op ∧ r.firstBit ≤ i ∧ i < r.firstBit + 2 ^ r.logWidth := by

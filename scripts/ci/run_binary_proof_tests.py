@@ -1,5 +1,6 @@
 """Run one fast proof suite and record the outcome of each manifest selection."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -12,7 +13,14 @@ from epoch_stale import (
     REPO_ROOT, STALE_LIST, ProofSelection, TestIdentity, discover, filter_selection,
     normalize_features, proof_selections, validated_rows,
 )
-from proof_test_results import report_results
+from proof_test_results import TestCase, report_results
+
+# The frozen clear compatibility baseline of specs/zk-formats.md. The wire suite checks the
+# table's hash before nextest and requires a passing result for the test, whatever discovery found.
+BASELINE_SUITE = "wire"
+BASELINE_TABLE = "crates/binary-jolt-prover/tests/proof_golden/compatibility.golden"
+BASELINE_SHA256 = "7abb29d860b35e111a5387cd5da9fd736a32c31dc3c513f12ed86761c0c355b4"
+BASELINE_TEST = ("binary-jolt-prover::proof_golden", "compatibility::registered_bytes")
 
 
 def cargo_args(selection: ProofSelection) -> list[str]:
@@ -34,8 +42,27 @@ def build_all() -> int:
     return 0
 
 
+def baseline_table_matches(summary: TextIO) -> bool:
+    try:
+        digest = hashlib.sha256((REPO_ROOT / BASELINE_TABLE).read_bytes()).hexdigest()
+    except OSError as error:
+        digest = f"unreadable ({error})"
+    if digest != BASELINE_SHA256:
+        print(f"The frozen table `{BASELINE_TABLE}` has SHA-256 {digest}, expected {BASELINE_SHA256}.\n",
+              file=summary)
+    return digest == BASELINE_SHA256
+
+
+def baseline_passed(outcomes: list[dict[TestCase, str]], summary: TextIO) -> bool:
+    if any(outcome.get(BASELINE_TEST) == "passed" for outcome in outcomes):
+        return True
+    print(f"No passing JUnit result for `{' / '.join(BASELINE_TEST)}`.\n", file=summary)
+    return False
+
+
 def run_selection(selection: ProofSelection, rows: dict[TestIdentity, dict] | None,
-                  directory: Path, index: int, receipts: TextIO, summary: TextIO) -> bool:
+                  directory: Path, index: int, receipts: TextIO,
+                  summary: TextIO) -> tuple[bool, dict[TestCase, str]]:
     args = cargo_args(selection)
     original = selection.filter
     expression = original
@@ -66,7 +93,7 @@ def run_selection(selection: ProofSelection, rows: dict[TestIdentity, dict] | No
     no_tests = "pass" if expression == "none()" else "fail"
     print(f"Original: {original}\nRunning:  {expression}", flush=True)
     exit_code = None
-    evidence = False
+    evidence, outcomes = False, {}
     try:
         report.unlink(missing_ok=True)
         raw_junit.unlink(missing_ok=True)
@@ -76,14 +103,14 @@ def run_selection(selection: ProofSelection, rows: dict[TestIdentity, dict] | No
         print(f"Nextest `{expression}` {outcome}.\n", file=summary)
         if raw_junit.exists():
             shutil.move(raw_junit, report)
-        evidence = report_results(report, expected, summary)
+        evidence, outcomes = report_results(report, expected, summary)
     except OSError as error:
         print(f"Could not execute or collect results for `{expression}`: {error}\n", file=summary)
     receipt = {"selection": selection._asdict(), "nextest_exit": exit_code, "executed_filter": expression,
                "junit": report.name if report.exists() else None,
                "excluded": [[*identity, binary_id] for identity, binary_id in matches.items()]}
     print(json.dumps(receipt), file=receipts, flush=True)
-    return valid and exit_code == 0 and evidence
+    return valid and exit_code == 0 and evidence, outcomes
 
 
 def main(suite: str) -> int:
@@ -97,6 +124,10 @@ def main(suite: str) -> int:
         (directory / "receipts.jsonl").open("w", encoding="utf-8") as receipts,
         Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8", buffering=1) as summary,
     ):
+        if suite == BASELINE_SUITE:
+            os.environ.pop("UPDATE_REGISTERED_GOLDEN", None)
+            if not baseline_table_matches(summary):
+                return 1
         try:
             if "BASE_REF" in os.environ or os.environ.get("CI"):
                 base_ref = os.environ["BASE_REF"]
@@ -113,9 +144,13 @@ def main(suite: str) -> int:
             print(f"Stale-list validation failed. This suite runs the original selections. {error}\n", file=summary)
             rows = None
             passed = False
+        outcomes = []
         for index, selection in enumerate(selections, 1):
-            if not run_selection(selection, rows, directory, index, receipts, summary):
-                passed = False
+            ok, outcome = run_selection(selection, rows, directory, index, receipts, summary)
+            passed = passed and ok
+            outcomes.append(outcome)
+        if suite == BASELINE_SUITE and not baseline_passed(outcomes, summary):
+            passed = False
     return int(not passed)
 
 

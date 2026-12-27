@@ -23,7 +23,7 @@ private theorem block_capacity {b : Block} (hb : b ∈ s.layout.classBlocks) :
     b.records = s.layout.counts b.opcode ∧
       s.layout.counts b.opcode ≤ 2 ^ b.logCapacity := by
   obtain ⟨op, _, rfl⟩ := List.mem_map.mp hb
-  exact ⟨rfl, (s.admitted.live_le op).trans (Nat.le_pow_clog (by decide) _)⟩
+  exact ⟨rfl, (s.placed.live_le op).trans (Nat.le_pow_clog (by decide) _)⟩
 
 /-- Only remainder views use decoded coordinates. -/
 private theorem decoder_shape {op : MOpcode} {part : DecoderPart} {i : ℕ}
@@ -46,7 +46,7 @@ private theorem decoder_class (p : PieceClass) (hm : p ∈ s.classes) (part : De
     SparseShape.hasDecoder p.opcode ∧ ∃ b ∈ s.layout.classBlocks, b.opcode = p.opcode := by
   have owner (b : Block) (hb : b ∈ s.layout.blocks) :
       ∃ a ∈ s.layout.classBlocks, a.opcode = b.opcode :=
-    List.mem_map.mp ((LayoutProof.class_opcodes s.admitted b.opcode).mp
+    List.mem_map.mp ((LayoutProof.class_opcodes s.placed b.opcode).mp
       (List.mem_map_of_mem (f := Block.opcode) hb))
   rcases p with ⟨op, src⟩
   change src = _ at he

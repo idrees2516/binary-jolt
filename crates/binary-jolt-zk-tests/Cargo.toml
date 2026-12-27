@@ -1,0 +1,28 @@
+[package]
+name = "binary-jolt-zk-tests"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Integration tests of the Binary Jolt zero-knowledge crates over traced guests"
+publish = false
+
+[package.metadata.cargo-machete]
+# tests/differential.rs includes the prover's guest fixtures by `#[path]`;
+# cargo-machete does not follow those includes.
+ignored = ["binary-jolt-isa", "common", "num-bigint", "tracer"]
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+binary-jolt-arith.workspace = true
+binary-jolt-isa.workspace = true
+binary-jolt-prover = { workspace = true, features = ["test-programs"] }
+binary-jolt-trace = { workspace = true, features = ["emulator"] }
+binary-jolt-verifier = { workspace = true, features = ["test-utils"] }
+binary-jolt-zk-common = { path = "../binary-jolt-zk-common" }
+binary-jolt-zk-prover = { path = "../binary-jolt-zk-prover" }
+binary-jolt-zk-verifier = { path = "../binary-jolt-zk-verifier" }
+common.workspace = true
+num-bigint = { workspace = true, features = ["std"] }
+tracer = { workspace = true, features = ["std", "test-utils"] }

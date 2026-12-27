@@ -12,7 +12,6 @@ use binary_jolt_prover::stages::hosted::device::{
 use binary_jolt_prover::stages::hosted::HostedProver;
 use binary_jolt_verifier::bitz::bridge::ports::PortView;
 use binary_jolt_verifier::points::equality_table;
-use binary_jolt_verifier::stages::link::record::RecordRelation;
 use binary_jolt_verifier::stages::reduce::ports::{
     Functional, Pointer, PortFamily, PortReads, Selector, WordSource,
 };
@@ -436,14 +435,13 @@ impl CompactPortFamilyImage {
     pub fn lower(
         queued: &[Box<dyn HostedProver>],
         group: &Group,
-        expected_relations: &[RecordRelation],
         expected_family: &PortFamily,
         live: usize,
     ) -> Result<Self, HostedRecordError> {
         let invalid = || HostedRecordError::Shape("compact port family lowering mismatch");
         if queued.is_empty()
             || queued.len() != group.degrees.len()
-            || queued.len() != expected_relations.len()
+            || queued.len() != group.relations.len()
             || queued.len() > COMPACT_MAX_FUSED_MEMBERS
             || group.sender != 0
         {
@@ -456,7 +454,7 @@ impl CompactPortFamilyImage {
         for (i, ((member, degrees), &expected_rel)) in queued
             .iter()
             .zip(&group.degrees)
-            .zip(expected_relations)
+            .zip(&group.relations)
             .enumerate()
         {
             if member.serial_group() != Some(group_key) || member.degrees() != degrees.as_slice() {
@@ -467,7 +465,7 @@ impl CompactPortFamilyImage {
             let Some(HostedDeviceSpec::PortCarrier(carrier)) = member.device_spec() else {
                 return Err(HostedRecordError::Unsupported);
             };
-            if carrier.relation != expected_rel {
+            if Some(carrier.relation) != expected_rel {
                 return Err(HostedRecordError::Shape(
                     "port member relation order disagrees with plan",
                 ));

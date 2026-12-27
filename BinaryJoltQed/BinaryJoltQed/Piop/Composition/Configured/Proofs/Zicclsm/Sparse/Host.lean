@@ -7,6 +7,12 @@ At fixed committed data the comparison and decoder members can be replaced
 by the terminal polynomials evaluated on the physical columns. The verifier
 uses the same member shapes and final claims. The optional last member still
 opens the original auxiliary payload.
+
+## Main results
+
+* `auxiliary_output_eq`: the auxiliary member reports its true output at the tail point.
+* `members`: the mixed host has an interpretation on the actual commitment.
+* `unrouted`: only sources without a gather index contribute an advice tensor.
 -/
 
 noncomputable section
@@ -158,6 +164,22 @@ private theorem last {s : NativeShape} (output : HostOutput s batch.shapes)
   have same : i = j := Fin.ext (by omega)
   subst j
   exact ok.mp (reports.2 pending found)
+
+/-- The auxiliary member reports its true output at the tail point. Here the member `i` lies past
+the sparse blocks. It is therefore the auxiliary member. The premise `holds` asks that the
+columns satisfy every native and advice endpoint. The premise `opening` asks that a pending
+opening holds on the payload. Together they are the reports of the host. -/
+theorem auxiliary_output_eq {s : NativeShape} (output : HostOutput s batch.shapes)
+    (holds : ∀ c ∈ (stage.endpoints (nativeShape := s) split (stage.sparseShape split) draws
+      batch output).native ++ (stage.endpoints (nativeShape := s) split
+        (stage.sparseShape split) draws batch output).advice, cols.Holds c)
+    (opening : ∀ pending, stage.pendingOpening (nativeShape := s) split batch output =
+      some pending → pending.Holds data.2)
+    (i : Fin batch.shapes.length)
+    (hi : ¬i.val < (sparseBlocks (stage.sparseShape split)).length) :
+    output.2.2.2.1 i = (batch.members i).outputs data
+      (tailPoint (batch.shapes.get i).windowLength output.1) :=
+  last stage split data draws batch represents cols output ⟨holds, opening⟩ i hi
 
 
 private theorem terminal (i : Fin batch.shapes.length) :

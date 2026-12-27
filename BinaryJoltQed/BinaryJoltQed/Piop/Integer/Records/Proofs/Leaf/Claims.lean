@@ -181,7 +181,7 @@ private theorem sum_split {n : ℕ} (cs : List (LogicalClaim n)) (pos : Fin (2 ^
 theorem logical {slot col i : ℕ} {op : MOpcode} (hs : slot < 2 ^ p.layout.logSlots)
     (get : p.layout.slotRecord slot = some (op, i)) (hc : col < op.integerClass.logicalBits) :
     p.logicalWeight t.claims slot col = t.slotWeight slot col := by
-  obtain ⟨x, hx, hpos⟩ := position_exists ha.1 hs get hc
+  obtain ⟨x, hx, hpos⟩ := position_exists ha.1.placed hs get hc
   rw [SparsePlan.logicalWeight, LeafTranscript.slotWeight, hpos]
   simp only [hx, ↓reduceDIte]
   refine (sum_split (bound t) ⟨x, hx⟩).trans ?_
@@ -321,13 +321,13 @@ theorem primary {s i col pos : ℕ} {op : MOpcode} {src : LeafSource}
       rw [head]
       rfl
     · intro j ne
-      exact ite_eq_right fun h => ne (position_injective ha.1 h hp).2
+      exact ite_eq_right fun h => ne (position_injective ha.1.placed h hp).2
   · intro j ne
     split
     · rfl
     · apply List.flatMap_eq_nil_iff.mpr
       intro k _
-      exact ite_eq_right fun h => ne (position_injective ha.1 h hp).1
+      exact ite_eq_right fun h => ne (position_injective ha.1.placed h hp).1
 
 omit ha in
 /-- The ordinal in a successful lookup is the index of the unique class. -/
@@ -359,7 +359,7 @@ theorem decoder_coefficient {d : DecoderSource} (hd : d ∈ p.shape.decoderPiece
       · next read =>
           have hcol := Finset.mem_range.mp hc
           have single := ((read_facts _ _ hcol).2.2 _ read).2.1 (by cases d.part <;> rfl)
-          obtain ⟨x, hx, hpos⟩ := position_exists ha.1 (Finset.mem_range.mp hs) get hcol
+          obtain ⟨x, hx, hpos⟩ := position_exists ha.1.placed (Finset.mem_range.mp hs) get hcol
           have h := primary ha (Finset.mem_range.mp hs) get hcol hpos hx
             (src := .decoder d.part) (by rw [single.1]; rfl)
           rw [idx_get (p := p) (decoder_get p.layout hd)] at h

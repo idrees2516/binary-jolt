@@ -9,8 +9,9 @@ use crate::stages::hosted::device::{
     NativeCyclesSpec, ResidentBigintCycleSpec, ResidentJoinPosition,
 };
 use crate::stages::hosted::HostedProver;
-use crate::state::{BinaryProofState, HostMembers, MemberGroup};
+use crate::state::{BinaryProofState, CycleMembers, HostCycles};
 use binary_jolt_verifier::bitz::bridge::gather::CYCLE_DEGREE;
+use binary_jolt_verifier::stages::router::cycles::{CycleMember, GatherReads};
 use jolt_field::{Field, F128};
 use jolt_kernels::KernelContext;
 use jolt_poly::UnivariatePoly;
@@ -41,11 +42,16 @@ struct CycleOutput {
 pub(crate) struct CycleRegistration {
     terms: RegisterCycleTerms,
     member: NativeCycles,
+    reads: GatherReads,
 }
 
 impl CycleRegistration {
-    pub(super) fn new(terms: RegisterCycleTerms, member: NativeCycles) -> Self {
-        Self { terms, member }
+    pub(super) fn new(terms: RegisterCycleTerms, member: NativeCycles, reads: GatherReads) -> Self {
+        Self {
+            terms,
+            member,
+            reads,
+        }
     }
 
     pub(crate) fn join(mut self, other: Self) -> Result<Self, BinaryJoltProverError> {
@@ -64,6 +70,7 @@ impl CycleRegistration {
         }
         self.member.joined.push((left_reads, right));
         self.member.input += other.member.input;
+        self.reads = self.reads.join(other.reads);
         Ok(self)
     }
 
@@ -85,16 +92,12 @@ impl CycleRegistration {
             .apply_state(self.terms)
             .map_err(SumcheckError::backend)
             .map_err(ProverError::from)?;
-        kernels.apply_state(HostMembers {
-            group: MemberGroup::Gather,
-            members: vec![Box::new(self.member)],
-        });
-        Ok(())
+        queue_gather(kernels, self.reads, Box::new(self.member))
     }
 
     pub(crate) fn queue_joined_resident<B: ?Sized, D: DigitWord>(
         mut self,
-        resident: Box<dyn HostedProver>,
+        resident: (GatherReads, Box<dyn HostedProver>),
         scalar: Option<Self>,
         kernels: &mut KernelContext<'_, F128, B, BinaryJoltPlane, BinaryProofState<D>>,
     ) -> Result<(), BinaryJoltProverError> {
@@ -112,7 +115,7 @@ impl CycleRegistration {
 
     pub(crate) fn queue_after_resident<B: ?Sized, D: DigitWord>(
         self,
-        resident: Box<dyn HostedProver>,
+        resident: (GatherReads, Box<dyn HostedProver>),
         kernels: &mut KernelContext<'_, F128, B, BinaryJoltPlane, BinaryProofState<D>>,
     ) -> Result<(), BinaryJoltProverError> {
         if !self.member.joined.is_empty() || !self.terms.reads.order.is_empty() {
@@ -123,7 +126,7 @@ impl CycleRegistration {
 
     fn queue_resident<B: ?Sized, D: DigitWord>(
         self,
-        resident: Box<dyn HostedProver>,
+        (bigint, resident): (GatherReads, Box<dyn HostedProver>),
         position: ResidentJoinPosition,
         kernels: &mut KernelContext<'_, F128, B, BinaryJoltPlane, BinaryProofState<D>>,
     ) -> Result<(), BinaryJoltProverError> {
@@ -138,17 +141,25 @@ impl CycleRegistration {
             .apply_state(self.terms)
             .map_err(SumcheckError::backend)
             .map_err(ProverError::from)?;
-        kernels.apply_state(HostMembers {
-            group: MemberGroup::Gather,
-            members: vec![Box::new(JoinedResidentCycles {
-                native: self.member,
-                resident,
-                resident_spec,
-                position,
-            })],
-        });
-        Ok(())
+        let joined = JoinedResidentCycles {
+            native: self.member,
+            resident,
+            resident_spec,
+            position,
+        };
+        queue_gather(kernels, self.reads.join(bigint), Box::new(joined))
     }
+}
+
+/// Queues the joined gather with its read widths.
+pub(crate) fn queue_gather<B: ?Sized, D: DigitWord>(
+    kernels: &mut KernelContext<'_, F128, B, BinaryJoltPlane, BinaryProofState<D>>,
+    reads: GatherReads,
+    member: Box<dyn HostedProver>,
+) -> Result<(), BinaryJoltProverError> {
+    let queued = CycleMembers::new([(CycleMember::Gather, member)], Some(reads));
+    let queued = kernels.apply_state(HostCycles(queued));
+    queued.map_err(|error| BinaryJoltProverError::Prover(error.into()))
 }
 
 struct JoinedResidentCycles {
@@ -527,8 +538,8 @@ impl CycleOutput {
 mod device_tests {
     use super::*;
     use crate::bitz::bridge::sources::{projection::cycle::EndpointPlan, Pointers};
-    use crate::prover::backend::{DeviceMemberTerminal, PublishHosted};
-    use crate::state::Host;
+    use crate::prover::backend::DeviceMemberTerminal;
+    use crate::state::device_outcomes;
     use jolt_field::One;
     use jolt_poly::{PointRef, TensorEqTable};
     use std::error::Error;
@@ -576,8 +587,7 @@ mod device_tests {
             .flat_map(|(start, weights)| read.cycles().iter().skip(start).zip(weights))
             .map(|(&cycle, &weight)| equality.evaluate_index(cycle) * weight)
             .sum();
-        let request = PublishHosted::from_device(
-            Host::Cycles,
+        let outcomes = device_outcomes(
             vec![Box::new(member)],
             &point,
             vec![DeviceMemberTerminal {
@@ -596,7 +606,7 @@ mod device_tests {
             .map_err(|e| failure(e.to_string()))?;
         assert_eq!(actual.reads, expected.reads);
         assert_eq!(actual.coverage, expected.coverage);
-        let [outcome] = request.outcomes.as_slice() else {
+        let [outcome] = outcomes.as_slice() else {
             return Err("expected a native cycle outcome".into());
         };
         assert_eq!(outcome.output_claims, expected.reads);
@@ -691,7 +701,10 @@ mod device_tests {
                 cache.clone(),
                 Vec::new(),
             );
-            Ok((CycleRegistration::new(terms, member), cache))
+            Ok((
+                CycleRegistration::new(terms, member, GatherReads::default()),
+                cache,
+            ))
         }
 
         // M + scalar without Xbigint emits NativeCycles with one read split.

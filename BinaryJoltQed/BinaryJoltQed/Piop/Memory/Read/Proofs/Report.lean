@@ -124,8 +124,14 @@ theorem report_point (config : ReadConfig)
     exact fixed.property.symm
   · rw [List.getElem_ofFn, List.getD_eq_getElem _ _ hi]
 
-/-- Zero errors on both scripts give zero error on their composition. -/
-private theorem bind_zero {I J O : OracleBundle} {X Y : Type} {p q : OracleProtocolSpec}
+/-- **Two certificates with zero error compose with zero error.** If neither script has a
+priced bad draw, their composition has none either.
+
+How to read it: `Certificate.bind` composes two certificates with the combined error. Here
+both errors are the zero function, and the combined error is the zero function again. The
+honest prover's messages and the end-of-step checks are used in proofs of the reports, where
+no challenge is drawn. -/
+theorem Certificate.bind_zero {I J O : OracleBundle} {X Y : Type} {p q : OracleProtocolSpec}
     [Choreo.HasUniformChallenges p] [Choreo.HasUniformChallenges q]
     {d : I.Data} {e : O.Data} {m : J.Data} {P : Prop} {Q : X → Prop} {R : Y → Prop}
     {s : Choreo .oracle (.base I) J Unit Unit Y p}
@@ -141,8 +147,19 @@ private theorem bind_zero {I J O : OracleBundle} {X Y : Type} {p q : OracleProto
   rw [← errors]
   exact h.bind hk
 
-/-- Each endpoint message must be true for the reported vector to equal its honest value. -/
-private theorem sendValues_certificate (oracle : OracleBundle) (data : oracle.Data) (count : ℕ)
+/-- **Sending values draws nothing and adds no error.** The protocol `sendValues` receives
+`count` field elements and makes no check. Its output predicate says that the prior fact `P`
+still holds and that the received vector equals `values data`. The error is zero.
+
+The equality has two roles. For the honest prover it is a guarantee: its messages are exactly
+`values data`. In the soundness part it is a premise at each leaf. The zero bound covers only
+runs whose received vector is honest. The Lean script `sendValues` never compares a received
+value with its oracle value. The batch's one terminal test is the scalar check `s = t`
+(`readCheck_iff`). It comes after the messages and is not part of this certificate.
+
+How to read it: a message cannot make a false `P` true, which is why the error is zero. `P` is
+carried so a caller can chain the report's earlier facts. -/
+theorem sendValues_certificate (oracle : OracleBundle) (data : oracle.Data) (count : ℕ)
     (values : oracle.Data → Fin count → F128) (P : Prop) :
     letI := messagesUniformChallenges count
     Certificate (sendValues oracle count values ()) data data P
@@ -156,7 +173,7 @@ private theorem sendValues_certificate (oracle : OracleBundle) (data : oracle.Da
     let _ := messagesUniformChallenges count
     refine Certificate.send (values data 0) rfl ?_
     intro first
-    refine bind_zero (ih (fun d i => values d i.succ) (P ∧ first = values data 0)) ?_
+    refine Certificate.bind_zero (ih (fun d i => values d i.succ) (P ∧ first = values data 0)) ?_
     intro tail
     refine Certificate.finish rfl ?_
     erw [Choreo.VerifierComp.eval_pure]
@@ -171,8 +188,10 @@ private theorem report_eq (P : Prop) (v : ReadValues) (a b c d e f g : F128) :
   cases v
   simp only [Stages.Memory.Read.Values.mk.injEq, and_assoc]
 
-/-- The sole terminal check holds precisely when the claimed and computed values agree. -/
-private theorem check_iff (s t : F128) :
+/-- **The read batch's only terminal check passes exactly when the claim equals the
+expected value.** The check list holds the single test `s = t`, named "memory read".
+`crates/binary-jolt-verifier/src/stages/memory/read/verify.rs::verify_stream` -/
+theorem readCheck_iff (s t : F128) :
     (∀ c ∈ [(⟨"memory read", decide (s = t)⟩ : Choreo.VerifierCheck)], c.holds = true) ↔ s = t :=
   ⟨fun h => of_decide_eq_true (h _ List.mem_cons_self),
     fun h c hc => by
@@ -219,7 +238,7 @@ theorem nativeReport_certificate (config : ReadConfig) (oracle : OracleBundle)
       check.holds = true) ∧
     actual = portTrueValues config hooks (bitsOf data) data claims.p γp aRam r₄ ∧
       M (List.ofFn (Fin.append aRam r₄))
-  rw [check_iff, portTrueValues_empty, report_point]
+  rw [readCheck_iff, portTrueValues_empty, report_point]
   constructor
   · rintro ⟨⟨hs, _, hm⟩, hv⟩
     exact ⟨((congrArg total hv).trans hs).symm, hv, hm⟩
@@ -260,7 +279,7 @@ theorem portReport_certificate (config : ReadConfig) (oracle : OracleBundle)
     Certificate.send v.ramRa rfl fun e =>
     Certificate.send v.ramVal rfl fun f =>
     Certificate.send v.ramFinal rfl fun g => ?_
-  refine bind_zero (Certificate.mapped _
+  refine Certificate.bind_zero (Certificate.mapped _
     (sendValues_certificate oracle data (endpointCount plan) ports _)) ?_
   intro endpoints
   refine Certificate.finish rfl ?_
@@ -280,7 +299,7 @@ theorem portReport_certificate (config : ReadConfig) (oracle : OracleBundle)
       check.holds = true) ∧
     PortOutputHolds config bitsOf hooks ⟨claims.p, aRam, r₄, γp, actual⟩ ⟨draws, endpoints⟩ data ∧
       M (List.ofFn (Fin.append aRam r₄))
-  rw [check_iff, report_point]
+  rw [readCheck_iff, report_point]
   constructor
   · rintro ⟨⟨⟨hs, ⟨ha, ht⟩, hm⟩, hv⟩, he⟩
     exact ⟨((congrArg₂ total hv he).trans hs).symm, ⟨ha, hv, rfl, ht, he⟩, hm⟩

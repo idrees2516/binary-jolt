@@ -181,9 +181,8 @@ impl<F: JoltField> ConcreteSumcheck<F> for RamReadChecking<F> {
         _challenges: &RamReadCheckingChallenges<F>,
     ) -> Result<F, VerifierError> {
         match id {
-            DerivedId::RamReadChecking(ReadCheckingDerived::PortTargets) => {
-                Ok(self.ports.targets())
-            }
+            DerivedId::RamReadChecking(ReadCheckingDerived::PortTargets) => (self.ports.targets())
+                .ok_or(VerifierError::MissingStageClaimDerived { id: (*id).into() }),
             _ => Err(VerifierError::MissingStageClaimDerived { id: (*id).into() }),
         }
     }

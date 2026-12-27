@@ -78,7 +78,7 @@ private theorem unpad {n count : ℕ} (x : Fin n → SparseField) (fit : count �
     apply Finset.sum_subset (Finset.range_mono fit)
     intro i _ outside
     rw [pad i (not_lt.mp (mt Finset.mem_range.mpr outside)), CharTwo.add_self_eq_zero, mul_zero]
-  simp only [mul_add, Finset.sum_add_distrib, ← Finset.sum_mul, LayoutProof.sum_cubeWeight,
+  simp only [mul_add, Finset.sum_add_distrib, ← Finset.sum_mul, sum_cubeWeight_eq_one,
     one_mul] at restrict
   rw [add_mul, one_mul, ← add_assoc, ← restrict, add_assoc, CharTwo.add_self_eq_zero, add_zero]
 

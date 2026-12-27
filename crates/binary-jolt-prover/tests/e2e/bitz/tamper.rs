@@ -31,6 +31,7 @@ use binary_jolt_verifier::{
     whir::{error::WhirError, WhirBits},
 };
 use jolt_field::F128;
+use jolt_transcript::ClearDomain;
 use jolt_verifier::VerifierError;
 use rayon::ThreadPoolBuilder;
 
@@ -363,7 +364,7 @@ fn compiled(
     let compiled = modulus
         .with_lease(|fq| {
             let query = transcript
-                .integer_query_stream(&fq, layout, &mut stream)
+                .integer_query_stream(&fq, layout, &mut stream, &mut ClearDomain)
                 .unwrap();
             let tensor = leaves::query_tensor(&fq, layout, &query).unwrap();
             let source = AuxSource::new(&plan.schedule.levels, plan.schedule.aux.as_ref()).unwrap();

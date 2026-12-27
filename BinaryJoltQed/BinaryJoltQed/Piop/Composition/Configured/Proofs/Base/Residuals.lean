@@ -15,12 +15,11 @@ noncomputable section
 namespace BinaryJoltQed.Piop.Composition.Configured.BaseResiduals
 
 open Interactive Interaction Memory Read Reduce.Ports Verifier.Transcript Router
-open private checked_value carry_fixed from
+open private checked_value from
   BinaryJoltQed.Piop.Composition.Configured.Proofs.Zicclsm.Tail
 open private port_protection from BinaryJoltQed.Piop.Composition.Configured.Proofs.Zicclsm.Read
 open private projected_read_point from BinaryJoltQed.Piop.Composition.Proofs.Honest.Memory
 open private word_bit_slice from BinaryJoltQed.Piop.Composition.Proofs.Honest.ReadInput
-open private Read.sound_of_certificates from BinaryJoltQed.Piop.Memory.Read.Proofs.Security
 
 variable {s : Spec.Shape} {B : OracleBundle} {a : Verifier.Admitted}
   {g : PortGeometry} {plan : PortPlan} {v : Reduce.Cycles.TableView a B}
@@ -78,7 +77,7 @@ theorem full_read (c : ReadConfig) (b : B.Data → ReadBits c) (h : PortHooks c 
       rest).Proves s d (ConfiguredInputHolds c b h r.toInput 0 d ∧ P) := by
   let input := projectConfiguredInput plan id (fun _ _ => 0) r
   have cert := fun x data => configured_certificate c B b data (fun _ => P) plan h x
-    (carry_fixed P)
+    (CarriesThroughRounds.const P)
   have sound : (Choreo.oracleVerifier (configuredProtocol c B b plan h)).rbrSoundnessUsing
       {x | x ∈ configuredInputLanguage c B b plan h ∧ P}
       {y | y ∈ configuredOutputLanguage c B b plan h ∧ P}

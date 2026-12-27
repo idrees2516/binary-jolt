@@ -642,8 +642,33 @@ private theorem registerHistory {logT : ℕ} {cfg : Configuration} {widths : Lay
     · rw [ite_eq_right (fun eq => e (ofNat_reg_inj eq)), read]
       simp [e]
 
--- Comparing the extracted state with the routed lane unfolds both register and RAM histories.
-set_option maxHeartbeats 500000 in
+/-- The record history changes only the RAM read word of a lane. -/
+private theorem laneBase_nextPc {T : ℕ} (records : List StraddleRecord)
+    (B : Fin T → Fin 256 → Bool) (widths : Layout.ChunkWidths)
+    (pub : PublicRows (logKRam widths) (logKBytecode widths)) (j : Fin T) :
+    (Constraints.Run.laneBase records B widths pub j).nextPc =
+      (Protocol.laneBase B widths pub j).nextPc := by
+  simp only [Constraints.Run.laneBase]
+
+/-- The destination write of a lane adds the increment word unless the row stores. -/
+private theorem laneWrite {logT : ℕ} {cfg : Configuration} {widths : Layout.ChunkWidths}
+    {B : Fin (2 ^ logT) → Fin 256 → Bool}
+    {pub : PublicRows (logKRam widths) (logKBytecode widths)} {j : Fin (2 ^ logT)}
+    (records : List StraddleRecord)
+    (store : Protocol.Tables.store widths (boolTable B) pub j =
+      ofBool (stores (Constraints.Run.laneRow cfg B widths pub j))) :
+    (Constraints.Run.laneBase records B widths pub j).rdWriteValue =
+      (Constraints.Run.laneBase records B widths pub j).rdPreValue ^^^
+        (if stores (Constraints.Run.laneRow cfg B widths pub j) then 0
+          else (laneParts B widths j).inc) := by
+  change wordOf (fun i => Protocol.Tables.rdPre widths (boolTable B) pub i j +
+      (1 + Protocol.Tables.store widths (boolTable B) pub j) *
+        Protocol.Tables.incTable (boolTable B) i j) =
+    wordOf (fun i => Protocol.Tables.rdPre widths (boolTable B) pub i j) ^^^ _
+  rw [wordOf_add, wordOf_mul, store, Run.Sound.incWord (widths := widths)]
+  cases stores (Constraints.Run.laneRow cfg B widths pub j) <;>
+    simp [ofBool, CharTwo.add_self_eq_zero]
+
 /-- Combine the selected row, the register history and the absence of a crossing at this cycle. -/
 private theorem stepAtM (base : BaseIdentities inst sheets) (records : StraddleIdentities inst sheets)
     (integer : IntegerIdentities inst sheets) (j : Fin (2 ^ shape.logT))
@@ -723,21 +748,21 @@ private theorem stepAtM (base : BaseIdentities inst sheets) (records : StraddleI
   obtain ⟨e₁, e₂, e₃⟩ := regs
   unfold StepsAt extractedTrace Constraints.Run.extract traceBits
   rw [Run.Sound.boolOf_embed, Fin.val_succ, stateAt, dite_eq_left j.isLt]
-  exact integerStep valid.programAligned hf mul lower lane (integerAt j) (by
+  have listed' : (inst.source (Constraints.Run.laneBase rs B widths pub j).nextPc).isSome := by
+    rw [laneBase_nextPc]
+    exact listed
+  exact integerStep (cfg := cfg) (prog := inst.source) (w := machineWindow inst) (σ := σ) (i := i)
+    (row := Constraints.Run.laneRow cfg B widths pub j)
+    (base := Constraints.Run.laneBase rs B widths pub j) (parts := laneParts B widths j)
+    (records := rs) (j := j.val)
+    valid.programAligned hf mul lower lane (integerAt j) (by
     rw [e₁, setWidth_ofNat_reg, read]
     exact congrArg wordOf (funext fun i => (reads i).1)) (by
     rw [e₂, setWidth_ofNat_reg, read]
     exact congrArg wordOf (funext fun i => (reads i).2.1)) (by
     rw [e₃, setWidth_ofNat_reg, read]
-    exact congrArg wordOf (funext fun i => (reads i).2.2)) (by
-    change wordOf (fun i => Protocol.Tables.rdPre widths (boolTable B) pub i j +
-        (1 + Protocol.Tables.store widths (boolTable B) pub j) *
-          Protocol.Tables.incTable (boolTable B) i j) =
-      wordOf (fun i => Protocol.Tables.rdPre widths (boolTable B) pub i j) ^^^ _
-    rw [wordOf_add, wordOf_mul, store, Run.Sound.incWord (widths := widths)]
-    cases stores (Constraints.Run.laneRow cfg B widths pub j) <;>
-      simp [ofBool, CharTwo.add_self_eq_zero, widths])
-    (laneParts_ramIndex_lt B widths j) (laneParts_pos_lt B widths j) listed empty
+    exact congrArg wordOf (funext fun i => (reads i).2.2)) (laneWrite rs store)
+    (laneParts_ramIndex_lt B widths j) (laneParts_pos_lt B widths j) listed' empty
 
 end Extraction
 

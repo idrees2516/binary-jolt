@@ -82,8 +82,9 @@ private theorem track_scheduled (p : O.Data → MvPolynomial (Fin slotCount ⊕ 
   exact track_history (p d) (deg d) prior x.2 k n total _
     (by rw [Hosted.degreeLeftOf, dite_eq_left hk]; exact hd _) hn
 
-/-- Ignored coefficient draws preserve the current state. -/
-private theorem track_challenge {A C : Type} [SampleableType C] {q : OracleProtocolSpec}
+/-- **Ignored coefficient draws preserve the current state.** If every child of a challenge
+tracks the state, the challenge tracks it at no added error. -/
+theorem track_challenge {A C : Type} [SampleableType C] {q : OracleProtocolSpec}
     [Choreo.HasUniformChallenges q] {k : C → Choreo .oracle (.base O) O Unit Unit A q}
     {data : O.Data} {state : Prop} {post : A → O.Data → Prop}
     {err : Errors (OracleProtocolSpec.challenge C q)}

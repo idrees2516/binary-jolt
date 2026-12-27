@@ -12,10 +12,13 @@ mod production;
 mod route;
 mod soundness;
 pub use soundness::{Certificate, RecordBound, SOUNDNESS_CERTIFICATE};
+mod component_map;
 pub mod rows;
 mod versions;
 
 use crate::bitz::piop::BIGINT_CLASSES;
+#[cfg(any(test, feature = "test-utils"))]
+pub use component_map::ComponentMapError;
 pub use route::Route;
 
 pub use codec::DescriptorDigest;
@@ -28,6 +31,9 @@ pub use policy::{AdmittedDescriptor, CataloguePolicy, ContinuationPolicy, Descri
 #[cfg(feature = "test-utils")]
 pub use production::minimum_cycles;
 pub use production::StatementCaps;
+pub use versions::check_integer_record_law;
+#[cfg(test)]
+pub(crate) use versions::xbigint_union_branches;
 use versions::ADDONS;
 
 use super::bounds::{
@@ -44,6 +50,7 @@ use binary_jolt_arith::family::capacity::RecordType;
 use binary_jolt_arith::integer::bigint::BigintClass;
 use binary_jolt_arith::integer::MOpcode;
 use binary_jolt_arith::keccak::KeccakPartition;
+use binary_jolt_arith::layout::MAX_LOG_K_RAM;
 use binary_jolt_arith::straddle::Family;
 use binary_jolt_arith::{Configuration, MAX_CHUNKS, MAX_EXECUTION_CHUNK_BITS};
 use std::sync::Arc;
@@ -280,7 +287,8 @@ pub const fn exponent_mask(minimum: u8, maximum: u8) -> u64 {
     (u64::MAX >> (63 - maximum)) & (u64::MAX << minimum)
 }
 
-pub(crate) fn contains(mask: u64, bits: usize) -> bool {
+/// Whether exponent `bits` is in `mask`.
+pub fn contains(mask: u64, bits: usize) -> bool {
     u32::try_from(bits)
         .ok()
         .and_then(|shift| 1_u64.checked_shl(shift))
@@ -364,10 +372,30 @@ fn certified_trace_set(id: u16) -> bool {
     u8::try_from(id).is_ok_and(|id| crate::whir::params::ParameterSet::trace(id).is_ok())
 }
 
+/// What the rows of a ZkWhir set prove.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ZkProfile {
+    Single,
+    FlatStateHash,
+    FlatStateTables,
+    LastNode,
+}
+
+include!("zk_generated.rs");
+
+/// Recognizes exactly the listed (backend, set) pairs: WHIR's baseline and registered
+/// sets, the TransparentBits baseline and the ZkWhir sets. Registered trace sets beyond
+/// the default ride the same certified ledger, so every `SetRole::Trace` id is admitted.
 fn supported_set(fields: &DescriptorFields) -> bool {
-    fields.parameter_set == 1
-        || (fields.commitment_backend == 1
-            && (fields.parameter_set == REGISTERED_SET || certified_trace_set(fields.parameter_set)))
+    let Ok(set) = u8::try_from(fields.parameter_set) else {
+        return false;
+    };
+    match fields.commitment_backend {
+        1 => set == 1 || set == DEFAULT_SET_ID || certified_trace_set(u16::from(set)),
+        2 => set == 1,
+        ZK_BACKEND => ZK_SETS.iter().any(|&(id, _)| id == set),
+        _ => false,
+    }
 }
 
 impl RegistrationDescriptor {
@@ -394,8 +422,9 @@ impl RegistrationDescriptor {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn from_fields_unchecked(fields: DescriptorFields) -> Self {
+    /// A row whose fields skip the parameter checks, for tests of rows that no policy admits.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn from_fields_unchecked(fields: DescriptorFields) -> Self {
         let route = fields.classify_route();
         let digest = fields.digest();
         Self::with_route(fields, route, digest)
@@ -424,7 +453,7 @@ impl RegistrationDescriptor {
             return Err(DomainError::Unknown("hash suite"));
         }
         match fields.commitment_backend {
-            1 => {}
+            1 | ZK_BACKEND => {}
             #[cfg(any(test, feature = "test-utils"))]
             2 => {}
             _ => return Err(DomainError::Unknown("commitment backend")),
@@ -448,7 +477,10 @@ impl RegistrationDescriptor {
             (
                 "RAM",
                 sizes.ram_bits,
-                exponent_mask(fields.configuration.min_log_ram() as u8, 32),
+                exponent_mask(
+                    fields.configuration.min_log_ram() as u8,
+                    MAX_LOG_K_RAM as u8,
+                ),
             ),
             (
                 "bytecode",

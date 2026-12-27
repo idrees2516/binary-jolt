@@ -27,13 +27,13 @@ namespace BinaryJoltQed.Piop.Integer.Bridge
 open Interactive Verifier Verifier.Transcript Router.Cycles
 
 /-- The occupied links, loads first.
-`crates/binary-jolt-verifier/src/stages/router/cycles/straddle.rs::StraddleValues::members` -/
+`crates/binary-jolt-verifier/src/stages/router/cycles/straddle.rs::StraddleValues::pairs` -/
 def straddleFamilies (load store : Bool) : List Straddle.Family :=
   (if load then [.load] else []) ++ (if store then [.store] else [])
 
 /-- The extra opening message of the straddle members. Each family reports one
 weight. Only the first reports the shared cells. Counts are native Variant openings.
-`crates/binary-jolt-verifier/src/proof/router_cycle/stream.rs::CycleOutputs::read_straddle` -/
+`crates/binary-jolt-verifier/src/stages/router/cycles/shape.rs::read_straddle` -/
 structure StraddleOpening (load store : Bool) where
   /-- The kind code and address, present when at least one family is occupied. -/
   cells : (load || store) = true → Straddle.RouterCells
@@ -48,7 +48,7 @@ def StraddleOpening.shared (opening : StraddleOpening load store) : Straddle.Rou
 
 /-- Assemble a family's opening values. Only a load uses the increment, and neither
 family sends a separate copy of the old destination word.
-`crates/binary-jolt-verifier/src/stages/router/cycles/straddle.rs::StraddleValues::members` -/
+`crates/binary-jolt-verifier/src/stages/router/cycles/straddle.rs::StraddleValues::pairs` -/
 def StraddleOpening.linkValues (opening : StraddleOpening load store)
     (values : CycleValues advicePresent load store)
     (index : Fin (straddleFamilies load store).length) : Straddle.LinkOpenings :=
@@ -58,7 +58,7 @@ def StraddleOpening.linkValues (opening : StraddleOpening load store)
 
 /-- The first occupied family supplies the shared code and address. Each family
 supplies one weight. The verifier reads the increment from the native Memory opening.
-`crates/binary-jolt-verifier/src/stages/router/cycles/straddle.rs::StraddleCycleMember::wire_outputs` -/
+`crates/binary-jolt-verifier/src/stages/router/cycles/straddle.rs::LinkDraws::output_slots` -/
 def StraddleOpening.wireOutputs (opening : StraddleOpening load store) : List F128 :=
   (if present : (load || store) = true then
     [(opening.cells present).code, (opening.cells present).address] else []) ++

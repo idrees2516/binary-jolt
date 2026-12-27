@@ -18,6 +18,8 @@ pub mod header_probe {
         static COUNT_GEOMETRY: Cell<usize> = const { Cell::new(0) };
         static SCHEME: Cell<usize> = const { Cell::new(0) };
         static CLASS_HEADERS: Cell<usize> = const { Cell::new(0) };
+        #[cfg(test)]
+        static RECONSTRUCTIONS: Cell<usize> = const { Cell::new(0) };
     }
 
     /// Entries on this thread to count-dependent geometry and to the scheme decoder.
@@ -25,16 +27,22 @@ pub mod header_probe {
     pub struct Entries {
         pub count_geometry: usize,
         pub scheme: usize,
+        #[cfg(test)]
+        pub reconstructions: usize,
     }
 
     /// Runs `run` and returns the boundary entries it made on this thread.
     pub fn observe<T>(run: impl FnOnce() -> T) -> (T, Entries) {
         COUNT_GEOMETRY.set(0);
         SCHEME.set(0);
+        #[cfg(test)]
+        RECONSTRUCTIONS.set(0);
         let result = run();
         let entries = Entries {
             count_geometry: COUNT_GEOMETRY.get(),
             scheme: SCHEME.get(),
+            #[cfg(test)]
+            reconstructions: RECONSTRUCTIONS.get(),
         };
         (result, entries)
     }
@@ -52,6 +60,11 @@ pub mod header_probe {
 
     pub(super) fn record_class_header() {
         CLASS_HEADERS.with(|calls| calls.set(calls.get() + 1));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_reconstruction() {
+        RECONSTRUCTIONS.with(|calls| calls.set(calls.get() + 1));
     }
 
     pub(crate) fn record_scheme_read() {
@@ -93,11 +106,12 @@ pub(crate) use execution_header::{
     admit, admit_request, check_kind, read_header, staged_stream, ExecutionStream, StreamAdmission,
 };
 pub use execution_header::{
-    advised_single_header, check_registered_execution_prefix_for, inspect, write_header,
-    write_staged_header, Header,
+    admit_declarations, advised_single_header, at_field, check_registered_execution_prefix_for,
+    format_error, inspect, padded, read_advice_binding, write_header, write_staged_header, Header,
 };
+#[cfg(any(test, feature = "shape-replay"))]
+pub use execution_header::{check_length, shape_header};
 use keccak_wire::KeccakWire;
-pub(crate) use router_cycle::CycleInputs;
 pub use router_cycle::{LinkPresence, RouterCycleValues};
 pub(crate) use schedule::geometry_for_role;
 pub use schedule::{geometry, geometry_for_layout, Schedule};
@@ -215,10 +229,8 @@ struct Cursor<'a> {
 }
 impl<'a> Cursor<'a> {
     pub(super) fn ram_exponent(&mut self) -> Result<u8, ProofDecodeError> {
-        let log_K_ram = *self.take(1)?.first().ok_or(ProofDecodeError::Truncated)?;
-        if !ram_exponent_admitted(usize::from(log_K_ram)) {
-            return Err(ProofDecodeError::Dimensions);
-        }
+        let (log_K_ram, rest) = read_ram_exponent(self.bytes)?;
+        self.bytes = rest;
         Ok(log_K_ram)
     }
 
@@ -338,67 +350,28 @@ pub fn read_trace_exponent<'a>(
     Ok((log_T, body))
 }
 
+/// Reads the RAM byte after the trace exponent.
+pub fn read_ram_exponent(bytes: &[u8]) -> Result<(u8, &[u8]), ProofDecodeError> {
+    let (&log_K_ram, rest) = bytes.split_first().ok_or(ProofDecodeError::Truncated)?;
+    if !ram_exponent_admitted(usize::from(log_K_ram)) {
+        return Err(ProofDecodeError::Dimensions);
+    }
+    Ok((log_K_ram, rest))
+}
+
 fn ram_exponent_admitted(log_K_ram: usize) -> bool {
     (MIN_LOG_K_RAM..=MAX_LOG_K_RAM).contains(&log_K_ram)
 }
 
 // The derive callback supplies member order to the concrete and dimension-only schedules.
 // An optional member joins the schedule when the instance holds it, or, from
-// dimensions alone, when the layout admits it.
-macro_rules! batch_geometry {
+// dimensions alone, when the layout admits it. A batch on the engine expands only this.
+macro_rules! batch_prelude {
     (@member $self:ident . $member:ident required) => {
         Some(&$self.$member)
     };
     (@member $self:ident . $member:ident optional) => {
         $self.$member.as_ref()
-    };
-    (@input_claim required $self:ident . $member:ident, $inputs:ident, $challenges:ident, $label:literal) => {
-        Some($self.$member.input_claim(&$inputs.$member, &$challenges.$member)?)
-    };
-    (@input_claim optional $self:ident . $member:ident, $inputs:ident, $challenges:ident, $label:literal) => {
-        match ($self.$member.as_ref(), $inputs.$member.as_ref(), $challenges.$member.as_ref()) {
-            (Some(member), Some(inputs), Some(challenges)) => Some(member.input_claim(inputs, challenges)?),
-            (None, _, _) => None,
-            (Some(_), _, _) => {
-                return Err(::jolt_verifier::VerifierError::StageClaimSumcheckFailed {
-                    stage: $label.to_owned(),
-                    reason: "a present member is missing its input claims or challenges".to_owned(),
-                }
-                .into())
-            }
-        }
-    };
-    (@expected_output required $self:ident . $member:ident, $input_points:ident, $output_values:ident,
-     $output_points:ident, $challenges:ident, $label:literal) => {
-        Some($self.$member.expected_output(
-            &$input_points.$member,
-            &$output_values.$member,
-            &$output_points.$member,
-            &$challenges.$member,
-        )?)
-    };
-    (@expected_output optional $self:ident . $member:ident, $input_points:ident, $output_values:ident,
-     $output_points:ident, $challenges:ident, $label:literal) => {
-        match (
-            $self.$member.as_ref(),
-            $input_points.$member.as_ref(),
-            $output_values.$member.as_ref(),
-            $output_points.$member.as_ref(),
-            $challenges.$member.as_ref(),
-        ) {
-            (Some(member), Some(input_points), Some(output_values), Some(output_points), Some(challenges)) => {
-                Some(member.expected_output(input_points, output_values, output_points, challenges)?)
-            }
-            (None, _, _, _, _) => None,
-            (Some(_), _, _, _, _) => {
-                return Err(::jolt_verifier::VerifierError::StageClaimSumcheckFailed {
-                    stage: $label.to_owned(),
-                    reason: "a present member is missing a claim, point or challenge for its final claim"
-                        .to_owned(),
-                }
-                .into())
-            }
-        }
     };
     (batch = $batch:ident, label = $label:literal,
      aggregates = {
@@ -416,14 +389,14 @@ macro_rules! batch_geometry {
                 use ::jolt_verifier::stages::relations::ConcreteSumcheck as _;
                 let mut windows = Vec::new();
                 $(
-                    if let Some(member) = $crate::proof::batch_geometry!(@member self.$member $presence) {
+                    if let Some(member) = $crate::proof::batch_prelude!(@member self.$member $presence) {
                         windows.push((member.rounds(), member.degree()));
                     }
                 )+
                 $crate::proof::native_prelude($label, &windows, |max_num_vars| {
                     let mut offsets = Vec::new();
                     $(
-                        if let Some(member) = $crate::proof::batch_geometry!(@member self.$member $presence) {
+                        if let Some(member) = $crate::proof::batch_prelude!(@member self.$member $presence) {
                             offsets.push(member.instance_point_offset(max_num_vars)?);
                         }
                     )+
@@ -462,158 +435,36 @@ macro_rules! batch_geometry {
                 })
             }
         }
-
-        impl $batch<::jolt_field::F128> {
-            /// Verifies the batch with `members` hosted in tail windows;
-            /// with no member it is the native batch alone.
-            /// `native_outputs` are the native output claims to absorb, in absorb order; the
-            /// hosted output claims follow them. Returns the native output points and each
-            /// hosted member's endpoint. A member that defers its final claim gets the
-            /// residual on its endpoint. The caller must discharge it.
-            /// A false terminal equation fails as
-            /// [`BinaryJoltVerifierError::TerminalMismatch`](crate::error::BinaryJoltVerifierError::TerminalMismatch)
-            /// under the batch's label; any other failure is a wrapped `VerifierError`.
-            #[expect(clippy::too_many_arguments, reason = "the native aggregates plus the hosted members")]
-            pub fn verify_hosted<T: ::jolt_transcript::FieldTranscript<::jolt_field::F128>>(
-                &self,
-                inputs: &$input_claims<::jolt_field::F128>,
-                input_points: &$input_points<::jolt_field::F128>,
-                challenges: &$challenges<::jolt_field::F128>,
-                output_values: &$output_claims<::jolt_field::F128>,
-                proof: &::jolt_sumcheck::CompressedSumcheckProof<::jolt_field::F128>,
-                members: &[&dyn $crate::stages::hosted::HostedMember],
-                transcript: &mut T,
-                native_outputs: &[::jolt_field::F128],
-            ) -> Result<
-                ($output_points<::jolt_field::F128>, Vec<$crate::stages::hosted::HostedEndpoint>),
-                $crate::error::BinaryJoltVerifierError,
-            > {
-                self.verify_hosted_with_rounds(
-                    inputs,
-                    input_points,
-                    challenges,
-                    output_values,
-                    $crate::sumcheck::RoundEvidence::Owned(proof),
-                    members,
-                    transcript,
-                    native_outputs,
-                )
-            }
-
-            #[expect(clippy::too_many_arguments, reason = "the native aggregates plus the hosted members")]
-            pub(crate) fn verify_hosted_with_rounds<'v, T: ::jolt_transcript::FieldTranscript<::jolt_field::F128>>(
-                &self,
-                inputs: &$input_claims<::jolt_field::F128>,
-                input_points: &$input_points<::jolt_field::F128>,
-                challenges: &$challenges<::jolt_field::F128>,
-                output_values: &'v $output_claims<::jolt_field::F128>,
-                evidence: $crate::sumcheck::RoundEvidence<'_>,
-                members: &[&dyn $crate::stages::hosted::HostedMember],
-                transcript: &mut T,
-                native_outputs: &'v [::jolt_field::F128],
-            ) -> Result<
-                ($output_points<::jolt_field::F128>, Vec<$crate::stages::hosted::HostedEndpoint>),
-                $crate::error::BinaryJoltVerifierError,
-            > {
-                self.verify_hosted_deriving_with_rounds(
-                    inputs,
-                    input_points,
-                    challenges,
-                    |_| Ok(output_values),
-                    evidence,
-                    members,
-                    transcript,
-                    |_| ::std::borrow::Cow::Borrowed(native_outputs),
-                )
-            }
-
-            /// The batch driver. In order: admits the rounds against the enlarged
-            /// schedule, absorbs the native then hosted input claims, draws one
-            /// coefficient per member, reduces the rounds, derives the native
-            /// output claims at their points, checks the terminal equation and
-            /// absorbs the outputs by `hosted::append_outputs`. `native_outputs`
-            /// borrows the values to absorb when the caller holds them and owns
-            /// them only when it assembles them from the derived claims.
-            #[expect(clippy::too_many_arguments, reason = "the native aggregates plus the hosted members")]
-            pub(crate) fn verify_hosted_deriving_with_rounds<'v, T: ::jolt_transcript::FieldTranscript<::jolt_field::F128>>(
-                &self,
-                inputs: &$input_claims<::jolt_field::F128>,
-                input_points: &$input_points<::jolt_field::F128>,
-                challenges: &$challenges<::jolt_field::F128>,
-                output_values: impl FnOnce(
-                    &$output_points<::jolt_field::F128>,
-                ) -> Result<&'v $output_claims<::jolt_field::F128>, ::jolt_verifier::VerifierError>,
-                evidence: $crate::sumcheck::RoundEvidence<'_>,
-                members: &[&dyn $crate::stages::hosted::HostedMember],
-                transcript: &mut T,
-                native_outputs: impl FnOnce(
-                    &'v $output_claims<::jolt_field::F128>,
-                ) -> ::std::borrow::Cow<'v, [::jolt_field::F128]>,
-            ) -> Result<
-                ($output_points<::jolt_field::F128>, Vec<$crate::stages::hosted::HostedEndpoint>),
-                $crate::error::BinaryJoltVerifierError,
-            > {
-                let native = self.geometry()?;
-                let native_claims = self.native_claims(inputs, challenges)?;
-                let rounds = $crate::stages::hosted::reduce(
-                    $label, &native, &native_claims, members, evidence, transcript,
-                )?;
-                let output_points = self.derive_opening_points(rounds.native_point(), input_points)?;
-                let output_values = output_values(&output_points)?;
-                let endpoints = self.check_outputs(input_points, output_values, &output_points, challenges, &rounds, members)?;
-                $crate::stages::hosted::append_outputs(
-                    transcript, &native_outputs(output_values), members,
-                );
-                Ok((output_points, endpoints))
-            }
-
-            pub(crate) fn native_claims(
-                &self, inputs: &$input_claims<::jolt_field::F128>,
-                challenges: &$challenges<::jolt_field::F128>,
-            ) -> Result<Vec<::jolt_field::F128>, $crate::error::BinaryJoltVerifierError> {
-                use ::jolt_verifier::stages::relations::ConcreteSumcheck as _;
-                let mut native_claims = Vec::new();
-                $(
-                    if let Some(claim) = $crate::proof::batch_geometry!(
-                        @input_claim $presence self.$member, inputs, challenges, $label
-                    ) {
-                        native_claims.push(claim);
-                    }
-                )+
-                Ok(native_claims)
-            }
-
-            pub(crate) fn check_outputs(
-                &self,
-                input_points: &$input_points<::jolt_field::F128>,
-                output_values: &$output_claims<::jolt_field::F128>,
-                output_points: &$output_points<::jolt_field::F128>,
-                challenges: &$challenges<::jolt_field::F128>,
-                rounds: &$crate::stages::hosted::HostedRounds,
-                members: &[&dyn $crate::stages::hosted::HostedMember],
-            ) -> Result<Vec<$crate::stages::hosted::HostedEndpoint>, $crate::error::BinaryJoltVerifierError> {
-                use ::jolt_verifier::stages::relations::ConcreteSumcheck as _;
-                record!(openings(output_values, output_points));
-                self.validate_aliases(output_values)?;
-                let mut native_terms = Vec::new();
-                $(
-                    if let Some(term) = $crate::proof::batch_geometry!(
-                        @expected_output $presence self.$member, input_points, output_values,
-                        output_points, challenges, $label
-                    ) {
-                        record!(scalar("claim.output", term));
-                        native_terms.push(term);
-                    }
-                )+
-                let endpoints = rounds
-                    .check_terminal($label, &native_terms, members)
-                    .map_err(|error| error.into_batch_error($label))?;
-                Ok(endpoints)
-            }
-        }
     };
 }
-pub(crate) use batch_geometry;
+pub(crate) use batch_prelude;
+
+// The prelude and the native input claims of a batch on the engine.
+macro_rules! native_geometry {
+    (batch = $batch:ident, label = $label:literal,
+     aggregates = {
+        input_claims = $input_claims:ident,
+        input_points = $input_points:ident,
+        output_claims = $output_claims:ident,
+        output_points = $output_points:ident,
+        challenges = $challenges:ident,
+     },
+     shape = $shape:ident, members = [ $({name: $member:ident, relation: $relation:ident, presence: $presence:ident},)+ ]) => {
+        $crate::proof::batch_prelude! {
+            batch = $batch, label = $label,
+            aggregates = {
+                input_claims = $input_claims,
+                input_points = $input_points,
+                output_claims = $output_claims,
+                output_points = $output_points,
+                challenges = $challenges,
+            },
+            shape = $shape, members = [ $({name: $member, relation: $relation, presence: $presence},)+ ]
+        }
+
+    };
+}
+pub(crate) use native_geometry;
 
 #[cfg(test)]
 #[expect(

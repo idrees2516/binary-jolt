@@ -1,7 +1,10 @@
 //! Trusted derivation of immutable program keys and their shared static tables, and
 //! the prover's rows for a public program.
 
-use crate::commitment::BitsCommitmentProver;
+use crate::commitment::{
+    driver::{BitsCommitmentDriver, SchemeError, StaticKey},
+    BitsCommitmentProver,
+};
 use crate::plane::{DigitWord, TraceRef};
 use crate::state::BinaryProofState;
 use binary_jolt_arith::bytecode::ImageBytecodeError;
@@ -45,7 +48,7 @@ pub struct ProgramSource<'a> {
 /// Proofs borrow the rows, retained scheme state and witness bytecode. A committed
 /// program's rows are the whole static table and its scheme state is present; a public
 /// program's rows are its encoded bytecode and it has no scheme state.
-pub struct ProverStatic<S: BitsCommitmentProver> {
+pub struct ProverStatic<S: BitsCommitmentDriver> {
     pub rows: Arc<Vec<BitsRow>>,
     pub state: Option<S::StaticProverState>,
     pub bytecode: StaticBytecode,
@@ -159,12 +162,12 @@ impl ImageRows {
     }
 }
 
-impl<S: BitsCommitmentProver> ProverStatic<S> {
+impl<S: BitsCommitmentDriver> ProverStatic<S> {
     /// Shares a public program's encoded bytecode rows; nothing is committed.
     pub(crate) fn public(
         program: &PublicProgram,
         bytecode: Arc<Bytecode>,
-    ) -> Result<Self, ProgramKeyError<S::Error>> {
+    ) -> Result<Self, ProgramKeyError<SchemeError<S>>> {
         let mut image = Vec::new();
         image
             .try_reserve_exact(program.image().len())
@@ -183,7 +186,7 @@ impl<S: BitsCommitmentProver> ProverStatic<S> {
         image: Arc<Vec<(u64, u64)>>,
         rows: Arc<Vec<BitsRow>>,
         state: S::StaticProverState,
-    ) -> Result<Self, ProgramKeyError<S::Error>> {
+    ) -> Result<Self, ProgramKeyError<SchemeError<S>>> {
         Ok(Self {
             rows,
             state: Some(state),
@@ -207,13 +210,13 @@ impl<S: BitsCommitmentProver> ProverStatic<S> {
         setup: &S::ProverSetup,
         bytecode: Arc<Bytecode>,
         image: Vec<(u64, u64)>,
-        key: &ProgramKey<S>,
+        key: &ProgramKey<S::Scheme>,
         descriptor: DescriptorDigest,
         admission: &Admission,
         entry_pc: u64,
-    ) -> Result<Self, ProgramKeyError<S::Error>>
+    ) -> Result<Self, ProgramKeyError<SchemeError<S>>>
     where
-        S::StaticKey: PartialEq,
+        StaticKey<S>: PartialEq,
     {
         let ProgramDescription {
             metadata,
@@ -312,7 +315,7 @@ impl<E> From<BytecodeError> for ProgramKeyError<E> {
     }
 }
 
-type DerivedProgram<S> = (ProgramKey<S>, ProverStatic<S>);
+type DerivedProgram<S, D = S> = (ProgramKey<S>, ProverStatic<D>);
 
 /// Raw instructions and image words cannot establish ELF section permissions or overlap.
 pub(crate) fn check_raw_source<E>(row: &RegistrationDescriptor) -> Result<(), KeyError<E>> {
@@ -334,6 +337,15 @@ pub fn derive_program_key<S: BitsCommitmentProver>(
     program: &ProgramSource<'_>,
     admission: &Admission,
 ) -> Result<DerivedProgram<S>, ProgramKeyError<S::Error>> {
+    derive_program_key_with_driver::<S>(setup, program, admission)
+}
+
+/// Derives the verifier scheme's key and the driver's reusable proving state.
+pub fn derive_program_key_with_driver<S: BitsCommitmentDriver>(
+    setup: &S::ProverSetup,
+    program: &ProgramSource<'_>,
+    admission: &Admission,
+) -> Result<DerivedProgram<S::Scheme, S>, ProgramKeyError<SchemeError<S>>> {
     let row = admission.selected_row();
     check_raw_source(row)?;
     let bytecode = Arc::new(Bytecode::preprocess(program.instructions, program.layout)?);
@@ -352,14 +364,14 @@ pub fn derive_program_key<S: BitsCommitmentProver>(
     )
 }
 
-pub(crate) fn derive_from_bytecode_descriptor<S: BitsCommitmentProver>(
+pub(crate) fn derive_from_bytecode_descriptor<S: BitsCommitmentDriver>(
     setup: &S::ProverSetup,
     bytecode: Arc<Bytecode>,
     image: impl Into<Arc<Vec<(u64, u64)>>>,
     digest: DescriptorDigest,
     admission: &Admission,
     entry_pc: u64,
-) -> Result<DerivedProgram<S>, ProgramKeyError<S::Error>> {
+) -> Result<DerivedProgram<S::Scheme, S>, ProgramKeyError<SchemeError<S>>> {
     let image = image.into();
     let (key, rows, state) =
         commit_program::<S>(setup, &bytecode, &image, digest, admission, entry_pc)?;
@@ -367,37 +379,37 @@ pub(crate) fn derive_from_bytecode_descriptor<S: BitsCommitmentProver>(
 }
 
 type CommittedProgram<S> = (
-    ProgramKey<S>,
+    ProgramKey<<S as BitsCommitmentDriver>::Scheme>,
     Arc<Vec<BitsRow>>,
-    <S as BitsCommitmentProver>::StaticProverState,
+    <S as BitsCommitmentDriver>::StaticProverState,
 );
 
 /// Encodes and commits the configured static table, including memory-family sheets.
-fn commit_program<S: BitsCommitmentProver>(
+fn commit_program<S: BitsCommitmentDriver>(
     setup: &S::ProverSetup,
     bytecode: &Bytecode,
     image: &[(u64, u64)],
     digest: DescriptorDigest,
     admission: &Admission,
     entry_pc: u64,
-) -> Result<CommittedProgram<S>, ProgramKeyError<S::Error>> {
+) -> Result<CommittedProgram<S>, ProgramKeyError<SchemeError<S>>> {
     let description = describe(bytecode, image, entry_pc)?;
     commit_described::<S>(setup, bytecode, image, description, digest, admission)
 }
 
-fn commit_described<S: BitsCommitmentProver>(
+fn commit_described<S: BitsCommitmentDriver>(
     setup: &S::ProverSetup,
     bytecode: &Bytecode,
     image: &[(u64, u64)],
     description: ProgramDescription,
     digest: DescriptorDigest,
     admission: &Admission,
-) -> Result<CommittedProgram<S>, ProgramKeyError<S::Error>> {
+) -> Result<CommittedProgram<S>, ProgramKeyError<SchemeError<S>>> {
     let ProgramDescription {
         metadata,
         program_digest,
     } = description;
-    ProgramKey::<S>::check_descriptor_context(digest, &metadata, admission)?;
+    ProgramKey::<S::Scheme>::check_descriptor_context(digest, &metadata, admission)?;
     let suite = admission.selected_row().hash_suite();
     let transcript = static_transcript_descriptor(digest, &program_digest, &metadata, admission)
         .map_err(|error| ProgramKeyError::Key(error.with_scheme()))?;
@@ -417,20 +429,20 @@ fn commit_described<S: BitsCommitmentProver>(
     Ok((key, rows, state))
 }
 
-struct StaticCommit<S: BitsCommitmentProver> {
-    static_key: S::StaticKey,
+struct StaticCommit<S: BitsCommitmentDriver> {
+    static_key: StaticKey<S>,
     rows: Arc<Vec<BitsRow>>,
     state: S::StaticProverState,
 }
 
-fn commit_static_rows<S: BitsCommitmentProver>(
+fn commit_static_rows<S: BitsCommitmentDriver>(
     setup: &S::ProverSetup,
     suite: HashSuite,
     bytecode: &Bytecode,
     image: &[(u64, u64)],
     metadata: &ProgramMetadata,
     mut transcript: BinaryJoltTranscript,
-) -> Result<StaticCommit<S>, ProgramKeyError<S::Error>> {
+) -> Result<StaticCommit<S>, ProgramKeyError<SchemeError<S>>> {
     let rows = fill_static_rows(metadata.geometry, metadata.image_start, image, |rows| {
         encode_bytecode(bytecode, rows)
     })?;

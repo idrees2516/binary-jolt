@@ -1,13 +1,21 @@
 //! In-process verifier data generators and the independent Python vector renderer.
 
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Result as IoResult};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use crate::{check, johnson_tables, parameter_sets, parse_manifest, JOHNSON_COMMAND};
+use crate::levels::{Level, Witness};
+use crate::phases::entry_phases;
+use crate::report::group_digits;
+use crate::row::RowId;
+use crate::search::rates;
+use crate::zk_records::{records_text, zk_records};
+use crate::{check, check_zk, johnson_tables, parse_manifest, Candidates, JOHNSON_COMMAND};
 use binary_jolt_verifier::public::routes::lane_routes_fresh;
+use serde_json::Value;
 
 use super::stage::{Mode, Outcome};
 use super::CatalogueError;
@@ -20,6 +28,10 @@ pub const VECTOR_TABLES: &str = "crates/binary-jolt-verifier/src/bitz/plan/table
 pub const VECTORS: &str =
     "crates/binary-jolt-verifier/tests/vectors/binary_jolt_bitz_planner_vectors.json";
 pub const LANE_ROUTES: &str = "crates/binary-jolt-verifier/src/public/routes/lane_routes.bin";
+pub const ZK_MANIFEST: &str = "crates/binary-jolt-planner/data/zk-johnson-schedules.json";
+pub const ZK_RECORDS: &str = "crates/binary-jolt-planner/data/zk-schedule-records.json";
+pub const ZK_SCHEDULE: &str =
+    "crates/binary-jolt-verifier/src/admission/descriptor/zk_schedule_generated.rs";
 
 /// A generator's outcome and the repository paths of the assets it owns.
 pub struct Generated {
@@ -40,7 +52,7 @@ pub fn whir(root: &Path, mode: Mode) -> Result<Generated, CatalogueError> {
     let text = fs::read_to_string(root.join(WHIR_MANIFEST))
         .map_err(|error| generator(owner, format!("{WHIR_MANIFEST}: {error}")))?;
     let manifest =
-        parse_manifest(&text, &parameter_sets()).map_err(|error| generator(owner, error))?;
+        parse_manifest(&text, &Candidates::legacy()).map_err(|error| generator(owner, error))?;
     let certified = check(&manifest).map_err(|error| generator(owner, error))?;
     let tables = johnson_tables(&certified).map_err(|error| generator(owner, error))?;
     let mut assets = vec![WHIR_MANIFEST.to_owned()];
@@ -74,6 +86,152 @@ pub fn whir(root: &Path, mode: Mode) -> Result<Generated, CatalogueError> {
         )),
         assets,
     })
+}
+
+/// Certifies the zero-knowledge manifest, then compares or writes its schedule records and
+/// the verifier's component map of them: the set it schedules, each private trace row, and
+/// the component ID and the projection of the schedule record of each commitment site of
+/// each row.
+pub fn zk_schedule(root: &Path, mode: Mode) -> Result<Generated, CatalogueError> {
+    let owner = "gen_whir_schedules --zk";
+    let text = fs::read_to_string(root.join(ZK_MANIFEST))
+        .map_err(|error| generator(owner, format!("{ZK_MANIFEST}: {error}")))?;
+    let candidates = Candidates::zk();
+    let manifest = parse_manifest(&text, &candidates).map_err(|error| generator(owner, error))?;
+    let certified = check_zk(&manifest).map_err(|error| generator(owner, error))?;
+    let records = zk_records(&certified).map_err(|error| generator(owner, error))?;
+    let written = source(root, mode, ZK_RECORDS, records_text(&records))?;
+    let mut records = records.into_iter();
+    let set = candidates
+        .zk_set()
+        .ok_or_else(|| generator(owner, "no zero-knowledge set"))?;
+    let pairs: BTreeSet<_> = certified
+        .rows()
+        .iter()
+        .map(|(row, _)| rates(row.id))
+        .collect();
+    let pairs: Vec<_> = pairs.into_iter().collect();
+    let &[(rate, shrink)] = pairs.as_slice() else {
+        return Err(generator(owner, "private rows with different rates"));
+    };
+    let (mut rows, mut sites) = (Vec::new(), Vec::new());
+    for (row, _) in certified.rows() {
+        let RowId::Private { t, carry } = row.id else {
+            return Err(generator(owner, format!("{} is not a private row", row.id)));
+        };
+        rows.push(format!(
+            "    ZkTraceRow {{ log_T: {t}, mu: {}, carry: {}, levels: {}, closing_g: &{:?} }},\n",
+            row.mu(),
+            grouped(carry),
+            row.levels.len(),
+            row.closing_g,
+        ));
+        for (index, body) in row.levels.iter().enumerate() {
+            let previous = index.checked_sub(1).and_then(|p| row.levels.get(p));
+            let (phases, _) = entry_phases(&body.level, index, previous.map(|b| b.level.q), row.id);
+            let entry: Vec<u32> = phases.iter().map(|phase| phase.bits).collect();
+            let stored = records
+                .next()
+                .ok_or_else(|| generator(owner, "a site without a record"))?;
+            sites.push(format!(
+                "    ZkSite {{ log_T: {t}, level: {index}, component: {set}, record: {} }},\n",
+                record(&body.level, &entry, &stored)
+            ));
+        }
+    }
+    let text = format!(
+        "// Generated by `gen_verifier_data`, with `{ZK_RECORDS}`, from `{ZK_MANIFEST}`\n\
+         // after `check_zk` certifies it. Rewrite both with `gen_verifier_data --write`.\n\n\
+         /// The ZkWhir Single set with a certified private trace schedule.\n\
+         const ZK_SCHEDULED_SET: u8 = {set};\n\n\
+         /// The set's starting rate exponent and its domain shrink at each transition.\n\
+         const ZK_RATES: (u32, u32) = ({rate}, {shrink});\n\n\
+         /// The set's private trace rows.\n\
+         const ZK_TRACE_ROWS: &[ZkTraceRow] = &[\n{}];\n\n\
+         /// Each commitment site of those rows, level 0 the trace commitment and each later\n\
+         /// level a transition, with its component ID and schedule record.\n\
+         const ZK_TRACE_SITES: &[ZkSite] = &[\n{}];\n",
+        rows.concat(),
+        sites.concat(),
+    );
+    let mut generated = source(root, mode, ZK_SCHEDULE, text)?;
+    generated.assets.extend(written.assets);
+    Ok(generated)
+}
+
+/// A level's schedule record as a `ZkLevel` literal, with the grinding bits of its entry
+/// phases in event order and the identity, entry, neighbours, suites and versions of its
+/// stored record.
+fn record(level: &Level, entry: &[u32], stored: &Value) -> String {
+    let id = |id: &Value| {
+        format!(
+            "ZkRecordId {{ set: {}, log_T: {}, level: {} }}",
+            id["set"], id["t"], id["level"]
+        )
+    };
+    let neighbour = |list: &str| optional(stored[list].get(0).map(id));
+    let shape = match stored["entry"].get("rate") {
+        Some(rate) => format!("ZkEntry::Rate({rate})"),
+        None => format!("ZkEntry::Shrink({})", stored["entry"]["shrink"]),
+    };
+    let suites = stored["suites"].as_array().into_iter().flatten();
+    let suites: Vec<String> = suites.map(Value::to_string).collect();
+    let witness = |(m, d, b): Witness| format!("({}, {}, {})", grouped(m), grouped(d), grouped(b));
+    let mca: Vec<_> = level.mca.iter().copied().map(witness).collect();
+    let lanes = level.lanes.as_ref().map(|lanes| {
+        let base = lanes
+            .base
+            .map(|(bits, w)| format!("({bits}, {})", witness(w)));
+        format!(
+            "ZkLanes {{ carry: {}, a_used: {}, m: {}, p: {}, b: {}, r: {}, len: {}, last: {}, \
+             base: {} }}",
+            grouped(lanes.carry),
+            grouped(lanes.a_used),
+            grouped(lanes.m),
+            grouped(lanes.p),
+            grouped(lanes.b),
+            grouped(lanes.r),
+            grouped(lanes.len),
+            lanes.last,
+            optional(base),
+        )
+    });
+    format!(
+        "ZkLevel {{ id: {}, entry: {shape}, predecessor: {}, successor: {}, suites: &[{}], \
+         placement: {}, schedule: {}, kind: LevelKind::{:?}, k: {}, c: {}, d: {}, a0: {}, \
+         ge: &{entry:?}, gq: {}, q: {}, all: {}, gf: &{:?}, mca: &[{}], lanes: {} }}",
+        id(&stored["id"]),
+        neighbour("predecessors"),
+        neighbour("successors"),
+        suites.join(", "),
+        stored["placement_rule_version"],
+        stored["schedule_version"],
+        level.kind,
+        level.k,
+        level.c,
+        level.d,
+        optional(level.a0.map(grouped)),
+        level.gq,
+        grouped(level.q),
+        level.all,
+        level.gf,
+        mca.join(", "),
+        optional(lanes),
+    )
+}
+
+fn optional(value: Option<String>) -> String {
+    value.map_or_else(|| "None".to_owned(), |value| format!("Some({value})"))
+}
+
+/// A decimal literal with `_` between groups of three digits above five digits.
+fn grouped(value: u64) -> String {
+    let digits = value.to_string();
+    if digits.len() <= 5 {
+        digits
+    } else {
+        group_digits(&digits, '_')
+    }
 }
 
 /// The variables that make a verifier generator test write its tracked asset. A

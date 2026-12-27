@@ -21,6 +21,7 @@ use binary_jolt_verifier::grinding::GrindBits;
 use binary_jolt_verifier::native_nonce;
 use binary_jolt_verifier::points::eq_index;
 use binary_jolt_verifier::transcript::PreparedTranscript;
+use binary_jolt_verifier::whir::base::BaseClose;
 use binary_jolt_verifier::whir::challenge::append_elements;
 use binary_jolt_verifier::whir::error::{WhirError, WhirPart, WhirPhase};
 use binary_jolt_verifier::whir::merkle::Leaves;
@@ -282,11 +283,14 @@ fn reject_wire_field_classes(fixture: &Fixture) {
             assert!(verify(&proof).is_err(), "level {level} root");
         }
         let (WhirLevelMessage::Intermediate { values, .. }
-        | WhirLevelMessage::Final { values, .. }) = &sent.message;
+        | WhirLevelMessage::Final { values, .. }
+        | WhirLevelMessage::Base(BaseClose { masked: values, .. })) = &sent.message;
         for index in 0..values.len() {
             let mut proof = honest.clone();
             let (WhirLevelMessage::Intermediate { values, .. }
-            | WhirLevelMessage::Final { values, .. }) = &mut proof.levels[level].message;
+            | WhirLevelMessage::Final { values, .. }
+            | WhirLevelMessage::Base(BaseClose { masked: values, .. })) =
+                &mut proof.levels[level].message;
             values[index] = changed(values[index]);
             assert!(verify(&proof).is_err(), "level {level} value {index}");
         }
@@ -364,6 +368,7 @@ fn reject_wire_field_classes(fixture: &Fixture) {
             + match &level.message {
                 WhirLevelMessage::Intermediate { values, .. } => 32 + 16 * values.len(),
                 WhirLevelMessage::Final { values, .. } => 16 * values.len(),
+                WhirLevelMessage::Base(_) => panic!("clear fixtures send no base close"),
             }
             + nonce_len(level.nonce);
         for count_offset in [
@@ -704,6 +709,7 @@ fn opening_nonce_faults_have_exact_variants_and_wire_bounds() {
         offset += match &fixture.proof.levels[index].message {
             WhirLevelMessage::Intermediate { values, .. } => 32 + 16 * values.len(),
             WhirLevelMessage::Final { values, .. } => 16 * values.len(),
+            WhirLevelMessage::Base(_) => panic!("clear fixtures send no base close"),
         };
         let bits = level.grind_bits.unwrap();
         sites.push((WhirPhase::Positions, index, 0, bits, offset));

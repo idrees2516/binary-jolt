@@ -21,14 +21,22 @@ pub use bytecode_read_cycle::{
 pub use chunk_mirror::{
     ChunkMirror, ChunkMirrorChallenges, ChunkMirrorInputClaims, ChunkMirrorOutputClaims,
 };
-use jolt_field::{JoltField, F128};
-use jolt_transcript::{ChallengeCodec, FieldTranscript};
+use jolt_field::JoltField;
+use jolt_transcript::{ChallengeCodec, ClaimDomain, FieldTranscript};
 use jolt_verifier::stages::relations::{ConcreteSumcheck, SumcheckBatch};
 use jolt_verifier::VerifierError;
 pub use ram_ra_product::{
     RamRaProduct, RamRaProductChallenges, RamRaProductInputClaims, RamRaProductOutputClaims,
 };
-use std::borrow::Cow;
+
+/// The batch's output cells over any value domain: the column vector and its
+/// projections.
+pub struct Projected<V> {
+    pub bytecode_read_cycle: BytecodeReadCycleOutputClaims<V>,
+    pub ram_ra_product: RamRaProductOutputClaims<V>,
+    pub bits_reduction: BitsReductionOutputClaims<V>,
+    pub chunk_mirror: ChunkMirrorOutputClaims<V>,
+}
 
 /// Generated terminal member order, with cycle variables bound low first in every member.
 #[derive(SumcheckBatch)]
@@ -105,34 +113,34 @@ impl<F: JoltField> ReduceCyclesBatchSumchecks<F> {
             chunk_mirror,
         })
     }
-    /// Reconstruct both chunk vectors from the layout-width committed column evaluations.
-    pub fn expand(&self, columns: &[F]) -> Result<ReduceCyclesBatchOutputClaims<F>, VerifierError> {
-        self.expand_columns(Cow::Borrowed(columns))
+    /// Checks that the transmitted column vector has `width` values.
+    pub fn check_width(&self, width: usize) -> Result<(), VerifierError> {
+        let columns = self.bits_reduction.columns();
+        if width == columns {
+            return Ok(());
+        }
+        Err(VerifierError::StageClaimSumcheckFailed {
+            stage: "reduce.cycles".to_owned(),
+            reason: format!("column vector has {width} values, expected {columns}"),
+        })
     }
 
-    fn expand_columns(
+    /// The members' outputs as projections of the transmitted column vector:
+    /// the chunk reads, then the mirror's remaining chunks and flips.
+    pub fn project<D: ClaimDomain<F>>(
         &self,
-        columns: Cow<'_, [F]>,
-    ) -> Result<ReduceCyclesBatchOutputClaims<F>, VerifierError> {
-        if columns.len() != self.bits_reduction.columns() {
-            return Err(VerifierError::StageClaimSumcheckFailed {
-                stage: "reduce.cycles".to_owned(),
-                reason: format!(
-                    "column vector has {} values, expected {}",
-                    columns.len(),
-                    self.bits_reduction.columns()
-                ),
-            });
-        }
+        domain: &D,
+        columns: Vec<D::Value>,
+    ) -> Result<Projected<D::Value>, VerifierError> {
+        self.check_width(columns.len())?;
         let bytecode_read_cycle = self
             .bytecode_read_cycle
-            .project(&columns)
+            .project(domain, &columns)
             .map_err(BytecodeReadCycle::<F>::term_error)?;
         let ram_ra_product = self
             .ram_ra_product
-            .project(&columns)
+            .project(domain, &columns)
             .map_err(RamRaProduct::<F>::term_error)?;
-        // `A_c` of the bytecode and RAM chunks are the members' own chunk reads.
         let known = self
             .bytecode_read_cycle
             .chunks()
@@ -144,17 +152,16 @@ impl<F: JoltField> ReduceCyclesBatchSumchecks<F> {
                     .iter()
                     .chain(&ram_ra_product.chunks),
             )
-            .filter_map(|((chunk, _), &value)| chunk.needs_mirror().then_some(value));
+            .filter(|((chunk, _), _)| chunk.needs_mirror())
+            .map(|(_, value)| value.clone());
         let chunk_mirror = self
             .chunk_mirror
-            .project_with(&columns, known)
+            .project_with(domain, &columns, known)
             .map_err(ChunkMirror::<F>::term_error)?;
-        Ok(ReduceCyclesBatchOutputClaims {
+        Ok(Projected {
             bytecode_read_cycle,
             ram_ra_product,
-            bits_reduction: BitsReductionOutputClaims {
-                columns: columns.into_owned(),
-            },
+            bits_reduction: BitsReductionOutputClaims { columns },
             chunk_mirror,
         })
     }
@@ -163,16 +170,6 @@ impl<F: JoltField> ReduceCyclesBatchSumchecks<F> {
     }
 }
 
-impl ReduceCyclesBatchSumchecks<F128> {
-    /// Absorbs the batch's output claims by the canonical rule.
-    pub fn append_output_claims<T: FieldTranscript<F128>>(
-        &self,
-        transcript: &mut T,
-        claims: &ReduceCyclesBatchOutputClaims<F128>,
-    ) {
-        crate::stages::append_output_values(transcript, &claims.bits_reduction.columns);
-    }
-}
 
-use crate::proof::batch_geometry;
-reduce_cycles_batch_sumchecks_members!(batch_geometry);
+use crate::proof::batch_prelude;
+reduce_cycles_batch_sumchecks_members!(batch_prelude);

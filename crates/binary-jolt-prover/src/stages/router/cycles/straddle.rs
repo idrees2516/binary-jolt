@@ -12,13 +12,14 @@ use binary_jolt_verifier::error::{BinaryJoltVerifierError, ProofDecodeError};
 use binary_jolt_verifier::stages::router::cycles::straddle::{
     StraddleDraws, StraddleFamilyValues, StraddleValues,
 };
+use binary_jolt_verifier::stages::router::cycles::CycleMember;
 use binary_jolt_verifier::statement::CheckedInputs;
 use jolt_field::{Zero, F128};
 use std::sync::Arc;
 
 type Prepared = (
     (StraddleDraws, [Option<StraddleFamilyValues>; 2]),
-    Vec<Box<dyn HostedProver>>,
+    Vec<(CycleMember, Box<dyn HostedProver>)>,
 );
 
 pub(super) fn shape() -> BinaryJoltProverError {
@@ -71,7 +72,7 @@ pub(super) fn prepare(
     order: &[Vec<usize>; 2],
     draws: StraddleDraws,
 ) -> Result<Prepared, BinaryJoltProverError> {
-    let mut members: Vec<Box<dyn HostedProver>> = Vec::new();
+    let mut members: Vec<(CycleMember, Box<dyn HostedProver>)> = Vec::new();
     let mut families = [None, None];
     for ((family, ranks), ((rows, link), values)) in Family::ALL
         .into_iter()
@@ -97,7 +98,7 @@ pub(super) fn prepare(
             link: member.input_claim(),
             weight: F128::zero(),
         });
-        members.push(Box::new(member));
+        members.push((CycleMember::Straddle(family), Box::new(member)));
     }
     Ok(((draws, families), members))
 }

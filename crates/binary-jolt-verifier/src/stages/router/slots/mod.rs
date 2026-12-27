@@ -38,5 +38,5 @@ impl<F: JoltField> RouterSlotsBatchSumchecks<F> {
     }
 }
 
-use crate::proof::batch_geometry;
-router_slots_batch_sumchecks_members!(batch_geometry);
+use crate::proof::batch_prelude;
+router_slots_batch_sumchecks_members!(batch_prelude);

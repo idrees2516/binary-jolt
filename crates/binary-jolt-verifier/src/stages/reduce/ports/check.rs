@@ -1,14 +1,12 @@
-//! A port member as a hosted sum-check member: the verifier evaluates its
-//! public columns at the endpoint and takes its committed reads from the proof.
+//! A port member at the batch endpoint: the verifier evaluates its public
+//! columns there and takes its committed reads from the proof.
 
 use super::family::{Functional, PortError, Selector};
 use super::members::{PortColumn, PortMember};
 use crate::bitz::bridge::ports::PortView;
 use crate::bitz::bridge::weights::{prefix_mass, Omega};
 use crate::points;
-use crate::stages::hosted::HostedMember;
 use jolt_field::F128;
-use jolt_verifier::VerifierError;
 use std::cell::OnceCell;
 
 /// The pushed weight `ω_{P,π}` of a virtual view at an endpoint `(ℓ, g)`.
@@ -22,71 +20,35 @@ impl<F: Fn(usize, PortView, &[F128]) -> Result<F128, PortError>> PushedWeight fo
     }
 }
 
-/// A port member with its claimed sum and opened reads.
-pub struct PortCheck<'a> {
-    member: &'a PortMember,
-    degrees: Vec<usize>,
-    input: F128,
-    outputs: &'a [F128],
-    pushed: Box<dyn PushedWeight + 'a>,
-}
-
-impl<'a> PortCheck<'a> {
-    /// `outputs` are the values of [`PortMember::opened`], in order.
-    pub fn new(
-        member: &'a PortMember,
-        input: F128,
-        outputs: &'a [F128],
-        pushed: Box<dyn PushedWeight + 'a>,
-    ) -> Result<Self, PortError> {
-        if outputs.len() != member.opened().count() {
-            return Err(PortError::Geometry("one output claim per committed read"));
-        }
-        Ok(Self {
-            degrees: member.check.degrees(),
-            member,
-            input,
-            outputs,
-            pushed,
-        })
+/// A port member's terminal at `point` from its opened values `outputs`, in
+/// [`PortMember::opened`] order.
+pub fn port_terminal(
+    member: &PortMember,
+    outputs: &[F128],
+    pushed: &dyn PushedWeight,
+    point: &[F128],
+) -> Result<F128, PortError> {
+    if outputs.len() != member.opened().count() {
+        return Err(PortError::Geometry("one output claim per committed read"));
     }
-
-    /// `member`'s terminal at `point` from its opened values `outputs`, in
-    /// [`PortMember::opened`] order.
-    pub fn terminal(
-        member: &PortMember,
-        outputs: &[F128],
-        pushed: &dyn PushedWeight,
-        point: &[F128],
-    ) -> Result<F128, PortError> {
-        let mut outputs = outputs.iter().copied();
-        let read = |_| {
-            outputs
-                .next()
-                .ok_or(PortError::Geometry("missing output claim"))
-        };
-        Self::terminal_with(member, read, pushed, point)
-    }
-
-    pub(super) fn terminal_with(
-        member: &PortMember,
-        read: impl FnMut(Functional) -> Result<F128, PortError>,
-        pushed: &dyn PushedWeight,
-        point: &[F128],
-    ) -> Result<F128, PortError> {
-        let ends = MemberEnds {
-            slots: member.check.geometry().slots(),
-            selector: &member.selector,
-            trace: member
-                .trace
-                .as_ref()
-                .map(|(omega, bits)| (omega, bits.as_slice())),
-            member: &member.point,
-            point,
-        };
-        let values = ends.column_values(&member.columns, read, pushed, (&OnceCell::new(), None))?;
-        Ok(member.check.evaluate(&values)?)
-    }
+    let mut outputs = outputs.iter().copied();
+    let read = |_| {
+        outputs
+            .next()
+            .ok_or(PortError::Geometry("missing output claim"))
+    };
+    let ends = MemberEnds {
+        slots: member.check.geometry().slots(),
+        selector: &member.selector,
+        trace: member
+            .trace
+            .as_ref()
+            .map(|(omega, bits)| (omega, bits.as_slice())),
+        member: &member.point,
+        point,
+    };
+    let values = ends.column_values(&member.columns, read, pushed, (&OnceCell::new(), None))?;
+    Ok(member.check.evaluate(&values)?)
 }
 
 /// Where a member's columns are evaluated: its lane count, its family's
@@ -154,28 +116,5 @@ impl MemberEnds<'_> {
             out.push(value);
         }
         Ok(out)
-    }
-}
-
-impl HostedMember for PortCheck<'_> {
-    fn degrees(&self) -> &[usize] {
-        &self.degrees
-    }
-
-    fn input_claim(&self) -> F128 {
-        self.input
-    }
-
-    fn output_claims(&self) -> &[F128] {
-        self.outputs
-    }
-
-    fn expected_final_claim(&self, point: &[F128]) -> Result<F128, VerifierError> {
-        Ok(Self::terminal(
-            self.member,
-            self.outputs,
-            self.pushed.as_ref(),
-            point,
-        )?)
     }
 }

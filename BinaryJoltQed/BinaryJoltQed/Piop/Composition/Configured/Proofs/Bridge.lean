@@ -25,7 +25,6 @@ variable {shape : Spec.Shape} {inst : Spec.Instance shape} {bundle : OracleBundl
   (live : LivePlan inst) (read : bundle.Data → Witness shape)
 
 -- CHECK: crates/binary-jolt-verifier/src/verifier/commitments/stream.rs::register_integer
-set_option maxHeartbeats 800000 in
 /-- The chosen rectangles give a view on the original projection of the bundle.
 The verifier registers the sources of all reserved classes and reads their witness bits.
 `crates/binary-jolt-verifier/src/verifier/commitments/stream.rs::register_integer` -/
@@ -61,7 +60,6 @@ theorem bridge_endpoints :
   dsimp only [bridge]
   exact (Composition.sourceOrder live.valid.admitted).property.2
 
-set_option maxHeartbeats 2000000 in
 -- keep: (b) The two-slot MULHU rectangle precedes the one-slot MUL rectangle.
 example :
     let mul : MOpcode := .inl .mul

@@ -96,11 +96,12 @@ pub fn groups(desc: &FamilyDescriptor) -> Vec<Group> {
     shapes(desc)
         .unwrap()
         .into_iter()
-        .map(|s| Group {
-            family: Family::Binary { kind: s.kind() },
-            sender: 0,
-            fields: s.record_outputs(),
-            degrees: s.degrees().unwrap(),
+        .map(|s| {
+            Group::sending(
+                Family::Binary { kind: s.kind() },
+                s.degrees().unwrap(),
+                s.record_outputs(),
+            )
         })
         .collect()
 }

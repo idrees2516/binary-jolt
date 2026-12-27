@@ -22,12 +22,11 @@ degree 2 (`grinding.rs::phase_bits`, `proof/stream.rs::Stream::round`), then the
 
 `decode` reads them with the shared reader `readStage` of `Batch.lean`.
 
-**Program.** `run` follows `bitz/bridge/slots/stream.rs::verify_stream` and
-`bitz/bridge/slots/stream.rs::verify_inputs` with no gather:
-1. draw the lane coefficients $c_A$, then $c_B$, the batch's own challenges
-   (`bitz/bridge/slots/stream.rs::verify_inputs`);
-2. draw the batching coefficient β, and no gather weight since public `RV64I` has no gather
-   (`bitz/bridge/slots.rs::draw_mix`), without absorbing the derived input claim
+**Program.** `run` follows `bitz/bridge/slots/stream.rs::verify_stream` with no gather:
+1. draw the lane coefficients $c_A$, then $c_B$, the batch's own challenges;
+2. draw the batching coefficient β, and no gather weight: public `RV64I` has no gather, and zero
+   gathers select the ordinary rounds of `stages/engine.rs::verify`. It does not absorb the
+   derived input claim
    $c_{\mathrm{in}} = c_A \cdot az + c_B \cdot bz + cz + \mathrm{ControlOne}$
    (`stages/router/slots/lane.rs::derive_input_term`);
 3. run the 17 compressed rounds from $\beta \cdot c_{\mathrm{in}}$ (`Sumcheck.rounds`);
@@ -49,8 +48,8 @@ of $r$, then its selector slots (`public/routes.rs::restriction_for`).
 **Differences from Rust.** Rust's `from_upstream` checks the point dimensions and the route
 tensors' domain before the transcript; here they are type facts. Rust's round reader
 (`sumcheck/stream.rs::Channel::reduce_window`, through
-`crates/binary-jolt-verifier/src/sumcheck/stream.rs::Channel::reduce_rounds`) and the
-`validate_output_claims` call in `bitz/bridge/slots/stream.rs::verify_inputs` check the round and
+`crates/binary-jolt-verifier/src/sumcheck/stream.rs::Channel::reduce_rounds_in`) and the
+`validate_output_claims` call in `bitz/bridge/slots/stream.rs::verify_stream` check the round and
 fold shapes at run time; here they are in the type of `Msg`. `decode` reads the whole stage,
 with the nonce range checks of `NonceSchedule.ofList`, before `run` starts; Rust reads and checks each round and its nonce as the round runs. Rust builds
 the route tensors of the layout (`RouteTensors`) and sums them; here `Weights.weight` sums the

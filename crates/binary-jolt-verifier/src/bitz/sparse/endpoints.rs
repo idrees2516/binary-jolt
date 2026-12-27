@@ -9,6 +9,7 @@ use crate::bitz::bridge::weights::{prefix_mass, Omega, OmegaTensor, TableBits};
 use crate::bitz::leaves::{
     AdviceEndpoint, AdviceKind, PositionDigitEndpoint, PrimitiveEndpoint, SparseEndpoints,
 };
+use crate::domain::StageDomain;
 use crate::points::{eq_index, equality_table};
 
 fn weight(record: &[F128], table: Vec<F128>, bits: TableBits) -> Result<Omega, SparseError> {
@@ -63,13 +64,13 @@ fn word_value(record: Record, word: RecordWord) -> u64 {
     }
 }
 
-fn word(
-    block: MemberBlock,
+fn word<D: StageDomain>(
+    (domain, block): (&D, MemberBlock),
     source: RecordWord,
     record: &[F128],
     table: Vec<F128>,
-    padded: F128,
-    out: &mut SparseEndpoints,
+    padded: &D::Value,
+    out: &mut SparseEndpoints<D::Value>,
 ) -> Result<(), SparseError> {
     let opcode = block.opcode;
     let dummy = word_value(opcode.dummy(), source);
@@ -79,10 +80,8 @@ fn word(
         .filter(|(b, _)| (dummy >> b) & 1 != 0)
         .map(|(_, v)| *v)
         .sum::<F128>();
-    let value = padded
-        + (F128::one()
-            + prefix_mass(record, block.records as usize).map_err(|_| SparseError::Weight)?)
-            * dummy_value;
+    let mass = prefix_mass(record, block.records as usize).map_err(|_| SparseError::Weight)?;
+    let value = domain.add(padded, &domain.constant((F128::one() + mass) * dummy_value));
     let omega = if source == RecordWord::Advice {
         live_weight(block, record, table)?
     } else {
@@ -107,13 +106,13 @@ fn word(
     Ok(())
 }
 
-fn key(
-    block: MemberBlock,
+fn key<D: StageDomain>(
+    (domain, block): (&D, MemberBlock),
     key: Key,
     bit: &[F128],
     record: &[F128],
-    value: F128,
-    out: &mut SparseEndpoints,
+    value: &D::Value,
+    out: &mut SparseEndpoints<D::Value>,
 ) -> Result<(), SparseError> {
     let width = block.opcode.width().bits() as usize;
     let mut table = equality_table(bit).map_err(|_| SparseError::Shape)?;
@@ -133,23 +132,22 @@ fn key(
             word
         }
     };
-    word(block, source, record, table, value, out)
+    word((domain, block), source, record, table, value, out)
 }
 
-fn scalar(
-    block: MemberBlock,
+fn scalar<D: StageDomain>(
+    (domain, block): (&D, MemberBlock),
     source: SourceId,
     record: &[F128],
-    padded: F128,
+    padded: &D::Value,
     dummy: bool,
-    out: &mut SparseEndpoints,
+    out: &mut SparseEndpoints<D::Value>,
 ) -> Result<(), SparseError> {
     let value = if dummy {
-        padded
-            + F128::one()
-            + prefix_mass(record, block.records as usize).map_err(|_| SparseError::Weight)?
+        let mass = prefix_mass(record, block.records as usize).map_err(|_| SparseError::Weight)?;
+        domain.add(padded, &domain.constant(F128::one() + mass))
     } else {
-        padded
+        padded.clone()
     };
     out.native.push(PrimitiveEndpoint {
         opcode: block.opcode,
@@ -162,12 +160,12 @@ fn scalar(
     Ok(())
 }
 
-fn positions(
-    block: MemberBlock,
+fn positions<D: StageDomain>(
+    (domain, block): (&D, MemberBlock),
     position: &[F128],
     record: &[F128],
-    values: [F128; 2],
-    out: &mut SparseEndpoints,
+    values: [&D::Value; 2],
+    out: &mut SparseEndpoints<D::Value>,
 ) -> Result<(), SparseError> {
     let suffix = F128::one()
         + prefix_mass(record, block.records as usize).map_err(|_| SparseError::Weight)?;
@@ -177,53 +175,51 @@ fn positions(
             digit: Below::new(digit).ok_or(SparseError::Shape)?,
             record_point: record.to_vec(),
             digit_point: *point,
-            value: value + suffix * eq_index(point, 0).map_err(|_| SparseError::Shape)?,
+            value: domain.add(
+                value,
+                &domain.constant(suffix * eq_index(point, 0).map_err(|_| SparseError::Shape)?),
+            ),
         });
     }
     Ok(())
 }
 
-pub(super) fn register(
-    member: &SparseMember,
+pub(super) fn register<D: StageDomain>(
+    (domain, member): (&D, &SparseMember<D::Value>),
     bit: &[F128],
     position: &[F128],
     record: &[F128],
-    values: &EndpointValues,
-    out: &mut SparseEndpoints,
+    values: &EndpointValues<D::Value>,
+    out: &mut SparseEndpoints<D::Value>,
 ) -> Result<(), SparseError> {
     let block = member.shape.block;
     let opcode = block.opcode;
+    let at = (domain, block);
     match &member.kind {
         MemberKind::Comparison(relation) => {
-            let [l, r, rk, d0, d1, k, z, sign] =
-                values.comparison_values(relation.comparison.target)?;
-            key(block, relation.comparison.left, bit, record, l, out)?;
-            key(block, relation.comparison.right, bit, record, r, out)?;
-            key(block, relation.comparison.right, position, record, rk, out)?;
+            let (comparison, signed) = values.comparison_values(relation.comparison.target)?;
+            let [l, r, rk, d0, d1, k, z] = comparison;
+            key(at, relation.comparison.left, bit, record, l, out)?;
+            key(at, relation.comparison.right, bit, record, r, out)?;
+            key(at, relation.comparison.right, position, record, rk, out)?;
+            let dummy = opcode.dummy();
+            scalar(at, SourceId::KeysDiffer, record, k, dummy.keys_differ, out)?;
             scalar(
-                block,
-                SourceId::KeysDiffer,
-                record,
-                k,
-                opcode.dummy().keys_differ,
-                out,
-            )?;
-            scalar(
-                block,
+                at,
                 SourceId::ShouldBranch,
                 record,
                 z,
-                opcode.dummy().zero_divisor,
+                dummy.zero_divisor,
                 out,
             )?;
-            if matches!(values, EndpointValues::SignedComparison(_)) {
+            if let Some(sign) = signed {
                 let mut table = vec![F128::zero(); 64];
                 *table
                     .get_mut(opcode.width().sign_bit() as usize)
                     .ok_or(SparseError::Shape)? = F128::one();
-                word(block, RecordWord::Rs2, record, table, sign, out)?;
+                word(at, RecordWord::Rs2, record, table, sign, out)?;
             }
-            positions(block, position, record, [d0, d1], out)?;
+            positions(at, position, record, [d0, d1], out)?;
         }
         MemberKind::Decoder(_) => {
             let EndpointValues::Decoder([value, d0, d1]) = values else {
@@ -238,20 +234,21 @@ pub(super) fn register(
             out.advice.push(AdviceEndpoint {
                 kind: AdviceKind::M(opcode),
                 omega,
-                value: *value,
+                value: value.clone(),
             });
-            positions(block, position, record, [*d0, *d1], out)?;
+            positions(at, position, record, [d0, d1], out)?;
         }
     }
     Ok(())
 }
 
-pub(super) fn sign_extension(
-    opcode: MOpcode,
-    sign: u32,
+/// The public zero claim on `rd`'s bits above `sign`, with `zero` its value.
+pub(super) fn sign_extension<V>(
+    (opcode, sign): (MOpcode, u32),
     record: &[F128],
     bit: &[F128],
-) -> Result<PrimitiveEndpoint, SparseError> {
+    zero: V,
+) -> Result<PrimitiveEndpoint<V>, SparseError> {
     let mut table = equality_table(bit).map_err(|_| SparseError::Shape)?;
     let upper = table.iter().skip(sign as usize + 1).copied().sum::<F128>();
     for v in table.iter_mut().take(sign as usize) {
@@ -263,7 +260,7 @@ pub(super) fn sign_extension(
         claim: VirtualBitClaim {
             source: SourceId::RdOut,
             omega: weight(record, table, TableBits::Word)?,
-            value: F128::zero(),
+            value: zero,
         },
     })
 }

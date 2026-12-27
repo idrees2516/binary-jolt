@@ -911,7 +911,7 @@ fn compact_fixture(
             log_k,
             points,
             base,
-            base,
+            Some(base),
             configuration,
             bytecode.extent(),
         )
@@ -925,6 +925,19 @@ fn compact_fixture(
         },
     };
     (bytecode, batch, claims, challenges)
+}
+
+// keep: (b) a job built outside a backend route skips its input claim, as the schedule does
+#[test]
+fn a_direct_job_skips_its_input_claim() {
+    let (bytecode, batch, claims, challenges) = compact_fixture(14);
+    let cycles = vec![0; 1 << batch.bytecode_read_address.public_points().r_3.len()];
+    let job = BytecodeJob::new(&batch, &claims, &challenges, &bytecode, &cycles).unwrap();
+    let schedule = BytecodeSchedule::new(&batch, &claims, &challenges).unwrap();
+    assert_eq!(
+        job.values().derived_ranges(),
+        schedule.values().unwrap().derived_ranges()
+    );
 }
 
 // keep: (b) record occupancy changes the claims and LUTs, while compact rows keep their lease.

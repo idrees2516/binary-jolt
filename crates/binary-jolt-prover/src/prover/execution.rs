@@ -48,12 +48,11 @@ impl ProofExecution {
         self.coverage.as_ref()
     }
 
-    pub(super) fn prove_integer<T: PreparedTranscript>(
+    pub(super) fn prove_integer<T: PreparedTranscript, B: ProvingBackend>(
         checked: &CheckedInputs<'_, impl BitsCommitmentScheme>,
         slot: &IntegerSlot,
-        proving: &impl ProvingBackend,
-        transcript: &mut T,
-        wire: &mut Wire,
+        proving: &B,
+        (transcript, wire, sends): (&mut T, &mut Wire, &mut B::Sink),
         #[cfg(not(target_os = "zkvm"))] chains: ChainInput<'_, '_>,
     ) -> Result<IntegerRun, BinaryJoltProverError> {
         let prepared = checked.prepared_integer()?;
@@ -65,25 +64,24 @@ impl ProofExecution {
                 prepared.plan(),
                 prepared.auxiliary(),
                 proving,
-                (transcript, Some(wire)),
+                (transcript, Some((wire, sends))),
                 chains,
             )
         }
         #[cfg(target_os = "zkvm")]
         {
-            let run =
-                proving.prove_bitz_stream(checked, BitzInput::Prepared(slot), transcript, wire)?;
+            let input = BitzInput::Prepared(slot);
+            let run = proving.prove_bitz_stream(checked, input, transcript, wire, sends)?;
             run.validate_front(prepared.plan(), prepared.auxiliary())?;
             Ok(run)
         }
     }
 
-    pub(super) fn prove_bigint<T: PreparedTranscript>(
+    pub(super) fn prove_bigint<T: PreparedTranscript, B: ProvingBackend>(
         checked: &CheckedInputs<'_, impl BitsCommitmentScheme>,
         records: &BigintRecords,
-        proving: &impl ProvingBackend,
-        transcript: &mut T,
-        wire: &mut Wire,
+        proving: &B,
+        (transcript, wire, sends): (&mut T, &mut Wire, &mut B::Sink),
         #[cfg(not(target_os = "zkvm"))] chains: ChainInput<'_, '_>,
     ) -> Result<IntegerRun, BinaryJoltProverError> {
         #[cfg(not(target_os = "zkvm"))]
@@ -94,7 +92,7 @@ impl ProofExecution {
                 checked.bigint_plan(),
                 checked.bigint_auxiliary(),
                 proving,
-                (transcript, Some(wire)),
+                (transcript, Some((wire, sends))),
                 chains,
             )
         }
@@ -104,7 +102,7 @@ impl ProofExecution {
                 rows: &records.rows,
                 witness: &records.witness,
             };
-            let run = proving.prove_bitz_stream(checked, input, transcript, wire)?;
+            let run = proving.prove_bitz_stream(checked, input, transcript, wire, sends)?;
             run.validate_front(checked.bigint_plan(), checked.bigint_auxiliary())?;
             Ok(run)
         }
@@ -114,12 +112,16 @@ impl ProofExecution {
     /// Routes a device-resident [`ResidentRowHandle`] through `proving.prove_bitz`,
     /// refuses any host fallback, and enforces [`IntegerRun::validate_front`].
     #[cfg(not(target_os = "zkvm"))]
-    pub(crate) fn prove_resident_front<S: BitsCommitmentScheme, T: PreparedTranscript>(
+    pub(crate) fn prove_resident_front<
+        S: BitsCommitmentScheme,
+        T: PreparedTranscript,
+        B: ProvingBackend,
+    >(
         checked: &CheckedInputs<'_, S>,
         handle: &ResidentRowHandle,
         plan: Option<&BitzPlan>,
         auxiliary: Option<&AuxSource>,
-        proving: &impl ProvingBackend,
+        proving: &B,
         transcript: &mut T,
         chains: ChainInput<'_, '_>,
     ) -> Result<IntegerRun, BinaryJoltProverError> {
@@ -129,7 +131,7 @@ impl ProofExecution {
             plan,
             auxiliary,
             proving,
-            (transcript, None),
+            (transcript, None::<(&mut Wire, &mut B::Sink)>),
             chains,
         )?;
         if !run.is_resident() {
@@ -155,13 +157,13 @@ impl ProofExecution {
     /// shared ticks and routes every shared or resident request through
     /// `proving.prove_bitz` with [`BitzInput::Shared`].
     #[cfg(not(target_os = "zkvm"))]
-    fn prove_front<S: BitsCommitmentScheme, T: PreparedTranscript>(
+    fn prove_front<S: BitsCommitmentScheme, T: PreparedTranscript, B: ProvingBackend>(
         checked: &CheckedInputs<'_, S>,
         request: JointRequest<'_>,
         plan: Option<&BitzPlan>,
         auxiliary: Option<&AuxSource>,
-        proving: &impl ProvingBackend,
-        (transcript, wire): (&mut T, Option<&mut Wire>),
+        proving: &B,
+        (transcript, wire): (&mut T, Option<(&mut Wire, &mut B::Sink)>),
         chains: ChainInput<'_, '_>,
     ) -> Result<IntegerRun, BinaryJoltProverError> {
         let admitted_shared = if plan.is_some() {
@@ -195,7 +197,9 @@ impl ProofExecution {
             (source, Some(chain)) => BitzInput::Shared(SharedBitzAdapter::new(source, Some(chain))),
         };
         let run = match wire {
-            Some(wire) => proving.prove_bitz_stream(checked, input, transcript, wire)?,
+            Some((wire, sends)) => {
+                proving.prove_bitz_stream(checked, input, transcript, wire, sends)?
+            }
             None => proving.prove_bitz(checked, input, transcript)?,
         };
         run.validate_front_with_chains(plan, auxiliary, admitted_shared)?;
@@ -226,51 +230,29 @@ pub(super) fn drop_fresh_admission(fresh: Option<WitnessAdmission>) {
 }
 
 #[cfg(not(any(target_os = "zkvm", feature = "continuation-heap")))]
-use std::sync::{
-    mpsc::{SyncSender, TrySendError},
-    Arc, Condvar, Mutex, OnceLock, PoisonError,
-};
+use std::sync::{mpsc::SyncSender, OnceLock};
 #[cfg(not(any(target_os = "zkvm", feature = "continuation-heap")))]
-enum DeferredWork {
-    Drop(Box<dyn Send + 'static>),
-    Flush(Arc<(Mutex<bool>, Condvar)>),
-}
-#[cfg(not(any(target_os = "zkvm", feature = "continuation-heap")))]
-static DROPPER: OnceLock<Option<SyncSender<DeferredWork>>> = OnceLock::new();
+static DROPPER: OnceLock<Option<SyncSender<Box<dyn Send + 'static>>>> = OnceLock::new();
 
 #[cfg(not(any(target_os = "zkvm", feature = "continuation-heap")))]
-fn init_deferred_drop_worker() -> Option<&'static SyncSender<DeferredWork>> {
+fn init_deferred_drop_worker() -> Option<&'static SyncSender<Box<dyn Send + 'static>>> {
     use std::sync::mpsc;
     use std::thread::Builder;
 
     DROPPER
         .get_or_init(|| {
-            let (tx, rx) = mpsc::sync_channel::<DeferredWork>(1);
+            let (tx, rx) = mpsc::sync_channel::<Box<dyn Send + 'static>>(1);
             Builder::new()
                 .name("prover-deferred-drop".to_owned())
                 .spawn(move || {
-                    while let Ok(item) = rx.recv() {
-                        match item {
-                            DeferredWork::Drop(value) => drop(value),
-                            DeferredWork::Flush(barrier) => {
-                                let (lock, cvar) = &*barrier;
-                                *lock.lock().unwrap_or_else(PoisonError::into_inner) = true;
-                                cvar.notify_all();
-                            }
-                        }
+                    while let Ok(value) = rx.recv() {
+                        drop(value);
                     }
                 })
                 .ok()
                 .map(|_| tx)
         })
         .as_ref()
-}
-
-/// Starts the background drop worker during program setup so it is never
-/// spawned lazily on the first block request.
-pub(crate) fn warm_deferred_drop_worker() {
-    #[cfg(not(any(target_os = "zkvm", feature = "continuation-heap")))]
-    let _ = init_deferred_drop_worker();
 }
 
 /// Hands a large host buffer off to a single bounded background drop worker
@@ -284,70 +266,13 @@ pub(super) fn defer_drop<T: Send + 'static>(value: T) {
     {
         let sender = init_deferred_drop_worker();
         if let Some(tx) = sender {
-            if let Err(err) = tx.send(DeferredWork::Drop(Box::new(value))) {
+            if let Err(err) = tx.send(Box::new(value)) {
                 drop(err.0);
             }
         } else {
             drop(value);
         }
     }
-}
-
-/// Waits up to a bounded deadline until every buffer already queued on
-/// `prover-deferred-drop` has been dropped and explicitly acknowledged by the
-/// worker. Fails closed if the worker stopped or did not acknowledge in time.
-pub(crate) fn flush_deferred_drops() -> Result<(), &'static str> {
-    #[cfg(not(any(target_os = "zkvm", feature = "continuation-heap")))]
-    if let Some(Some(tx)) = DROPPER.get() {
-        use std::thread;
-        use std::time::{Duration, Instant};
-
-        let timeout = if thread::panicking() {
-            Duration::from_secs(2)
-        } else {
-            Duration::from_secs(15)
-        };
-        let deadline = Instant::now() + timeout;
-        let state = Arc::new((Mutex::new(false), Condvar::new()));
-        let mut message = DeferredWork::Flush(Arc::clone(&state));
-        loop {
-            match tx.try_send(message) {
-                Ok(()) => break,
-                Err(TrySendError::Disconnected(_)) => {
-                    return Err("prover-deferred-drop worker stopped unexpectedly");
-                }
-                Err(TrySendError::Full(unsent)) => {
-                    message = unsent;
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    if remaining.is_zero() {
-                        return Err("prover-deferred-drop flush send timed out");
-                    }
-                    thread::sleep(remaining.min(Duration::from_millis(1)));
-                }
-            }
-        }
-        let (lock, cvar) = &*state;
-        let mut done = lock.lock().unwrap_or_else(PoisonError::into_inner);
-        while !*done {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err("prover-deferred-drop flush timed out");
-            }
-            let (guard, waited) = cvar
-                .wait_timeout(done, remaining)
-                .unwrap_or_else(PoisonError::into_inner);
-            done = guard;
-            if waited.timed_out() && !*done {
-                return Err("prover-deferred-drop flush timed out");
-            }
-        }
-    }
-    Ok(())
-}
-
-#[cfg(feature = "test-utils")]
-pub(crate) fn defer_drop_for_test<T: Send + 'static>(value: T) {
-    defer_drop(value);
 }
 
 #[cfg(test)]

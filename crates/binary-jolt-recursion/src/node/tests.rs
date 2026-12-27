@@ -1,6 +1,6 @@
-use super::ends_with_success;
 #[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
-use super::{GuestImage, HostNode, NodeKind};
+use super::HostNode;
+use super::{ends_with_success, GuestImage, NodeKind};
 use crate::{
     block_stream::tests::Child,
     node_rows::{host_row_cap, node_exponent, NodeRowsError},
@@ -102,8 +102,7 @@ fn synthetic_host_node(salt: i32) -> HostNode {
     .prepared
 }
 
-#[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
-pub(super) fn synthetic_image(salt: i32, copy_receipt: bool) -> GuestImage {
+pub(crate) fn synthetic_image(salt: i32, copy_receipt: bool) -> GuestImage {
     use crate::{
         memory::{NODE_ADVICE_BYTES, UNION_PUBLIC_BYTES},
         provenance::sha256,

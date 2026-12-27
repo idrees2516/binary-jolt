@@ -13,9 +13,10 @@ The legacy transfers.bin lacks the JEF1 header required by this jeth ELF.
 The light suite uses verified flat continuations because the block can exceed 2^26 rows.
 
 Emits machine-readable JSON plus a compact terminal scorecard table and a
-phase and intrinsic live-state RSS breakdown. The eth suite needs --eth-elf and
---eth-manifest. The eth-light suite needs --eth-elf and --eth-light-dir.
-The nullstar reference columns need --nullstar-dir.
+phase and intrinsic live-state RSS breakdown. The eth suite needs --eth-elf,
+--eth-manifest, and --eth-scout-dir. The eth-light suite needs --eth-elf,
+--eth-light-dir, and --eth-light-scout-dir. The nullstar reference columns
+need --nullstar-dir.
 """
 
 from __future__ import annotations
@@ -83,12 +84,12 @@ QUICK_WORKLOADS: list[dict[str, Any]] = [
     {"id": "trace-threshold-mul", "suite_ref": "nullstar", "driver_workload": "trace-threshold-mul", "iters": 1_024, "config": "rv64im"},
 ]
 
-# leanVM M4 Max reference bars (README of leanVM 0d52495: 1,300 leanXMSS, 500 leanSPHINCS). The pq-sig guests must
+# leanVM M4 Max reference bars (README of leanVM 652b0d5: 1,300 leanXMSS, 500 leanSPHINCS). The pq-sig guests must
 # implement the same revision, which `build.sh` records in the artifact manifest.
-LEANVM_REV = "0d5249571e9b7fccd02e2b7a3f610b036095c65b"
+LEANVM_REV = "652b0d5b70044988073c5ebb1ae542adae741809"
 LEANVM_REF_SIGS_PER_S = {
-    "leanXMSS": 1_754.4,
-    "leanSPHINCS": 389.2,
+    "leanXMSS": 1_743.0,
+    "leanSPHINCS": 403.9,
 }
 
 
@@ -371,6 +372,8 @@ def probe_suite_readiness(args: argparse.Namespace) -> dict[str, Any]:
                     eth_blocks_ready.append(int(c["block"]))
         except (OSError, KeyError, ValueError):
             pass
+    eth_light_scout = Path(args.eth_light_scout_dir) if args.eth_light_scout_dir else None
+    eth_scout = Path(args.eth_scout_dir) if args.eth_scout_dir else None
     nullstar_dir = args.nullstar_dir
     pq_dir = REPO_ROOT / "crates" / "binary-jolt-prover" / "benches" / "guests" / "pq-sig"
     return {
@@ -378,6 +381,7 @@ def probe_suite_readiness(args: argparse.Namespace) -> dict[str, Any]:
             "elf": str(eth_elf) if eth_elf else None,
             "block": ETH_LIGHT_BLOCK,
             "directory": str(args.eth_light_dir) if args.eth_light_dir else None,
+            "scout_dir": str(eth_light_scout) if eth_light_scout and eth_light_scout.is_dir() else None,
             "inputs_available": args.eth_light_dir is not None and all(
                 (args.eth_light_dir / name).is_file() for name in ("input.bin", "expected.bin")
             ),
@@ -385,6 +389,7 @@ def probe_suite_readiness(args: argparse.Namespace) -> dict[str, Any]:
         "eth": {
             "elf": str(eth_elf) if eth_elf else None,
             "manifest": str(manifest) if manifest is not None and manifest.is_file() else None,
+            "scout_dir": str(eth_scout) if eth_scout and eth_scout.is_dir() else None,
             "blocks_available": sorted(eth_blocks_ready),
         },
         "nullstar": {
@@ -536,6 +541,13 @@ def run_suite_eth(
 ) -> list[dict[str, Any]]:
     eth_elf = find_eth_elf(args.eth_elf)
     light = suite == "eth-light"
+    raw_scout_dir = args.eth_light_scout_dir if light else args.eth_scout_dir
+    scout_dir = Path(raw_scout_dir) if raw_scout_dir is not None else None
+    scout_flag = "--eth-light-scout-dir" if light else "--eth-scout-dir"
+    if scout_dir is None or not scout_dir.is_dir():
+        raise FileNotFoundError(
+            f"{suite} requires a prebuilt native scout directory ({scout_dir}); pass {scout_flag}."
+        )
     if light:
         if not 1 <= args.eth_log_t <= 26:
             raise ValueError("eth-light requires --eth-log-t between 1 and 26")
@@ -579,6 +591,7 @@ def run_suite_eth(
             )
             cmd = [
                 str(prove_block_bin), "--flat", "--log-t", str(args.eth_log_t),
+                "--native-scout", str(scout_dir.resolve()),
                 "--perfetto", str(trace_path(trace_dir, f"block-{block}", threads, t)),
                 *(["--release"] if light else []),
                 str(eth_elf.resolve()),
@@ -1024,6 +1037,18 @@ def parse_args() -> argparse.Namespace:
         help=f"Directory containing input.bin and expected.bin for mainnet block {ETH_LIGHT_BLOCK}.",
     )
     p.add_argument("--eth-manifest", default=None, help="Path to block inputs.json manifest.")
+    p.add_argument(
+        "--eth-scout-dir",
+        type=Path,
+        default=None,
+        help="Prebuilt native scout directory for the eth suite.",
+    )
+    p.add_argument(
+        "--eth-light-scout-dir",
+        type=Path,
+        default=None,
+        help="Prebuilt native scout directory for the eth-light (--release) suite.",
+    )
     p.add_argument(
         "--nullstar-dir",
         type=Path,

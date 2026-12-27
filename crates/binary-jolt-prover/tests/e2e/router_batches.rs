@@ -1,8 +1,10 @@
 //! Independent machine and cube oracles for the two router batches.
 use super::routes::{bit, fetched, lane_claims, point, selector, source};
 use crate::support::{self, narrow};
-use binary_jolt_prover::recorder::ClaimRecorder;
+use binary_jolt_prover::recorder::{ClaimRecorder, Steps};
 use binary_jolt_transcript::ScriptedLaneInspection;
+use binary_jolt_verifier::error::{BinaryJoltVerifierError, ProofDecodeError};
+use binary_jolt_verifier::stages::router::cycles::ports::PortLinks;
 
 use binary_jolt_arith::Layout;
 use binary_jolt_prover::plane::BinaryJoltPlane;
@@ -13,6 +15,7 @@ use binary_jolt_prover::stages::{
     router::slots::{RouterSlotsBatchKernels, RouterSlotsBatchSumchecks},
 };
 use binary_jolt_prover::state::BinaryProofState;
+use binary_jolt_verifier::bitz::bridge::slots::{Slots, SlotsShape};
 use binary_jolt_verifier::claims::{
     router_cycle::{
         RouterCycleBranchInputClaims, RouterCycleCompareInputClaims, RouterCycleMemoryInputClaims,
@@ -22,27 +25,31 @@ use binary_jolt_verifier::claims::{
 };
 use binary_jolt_verifier::ids::Router;
 use binary_jolt_verifier::points::{eq_index, to_high_to_low};
-use binary_jolt_verifier::proof::BatchProof;
+use binary_jolt_verifier::proof::stream::Stream;
+use binary_jolt_verifier::proof::LinkPresence;
 use binary_jolt_verifier::public::routes::{RouteTensors, ROUTERS};
+use binary_jolt_verifier::stages::engine::{self, Decoded, Evidence, Instance};
 use binary_jolt_verifier::stages::router::cycles::verify::Inputs as CycleInputs;
-use binary_jolt_verifier::stages::router::cycles::verify::{
-    expand as expand_cycle, values as cycle_values,
-};
-use binary_jolt_verifier::stages::router::slots::verify::Inputs as ShortInputs;
+use binary_jolt_verifier::stages::router::cycles::{ports::PortLinkDraws, read_links, CyclesShape};
+use binary_jolt_verifier::stages::router::slots as router_slots;
 use binary_jolt_verifier::stages::spartan::lane::LANE_ROW_VARIABLES;
 use binary_jolt_verifier::stages::{
-    router::cycles as router_cycles, router::slots as router_slots,
-};
-use binary_jolt_verifier::stages::{
     router::cycles::RouterCyclesBatchInputClaims,
-    router::slots::{RouterSlotsBatchInputClaims, RouterSlotsBatchInputPoints},
+    router::slots::{
+        RouterSlotsBatchInputClaims, RouterSlotsBatchInputPoints, RouterSlotsBatchOutputClaims,
+    },
 };
+use binary_jolt_verifier::statement::FamilyDescriptor;
+use binary_jolt_verifier::verifier::verify_cycles;
 use jolt_kernels::KernelContext;
 use jolt_poly::Polynomial;
-use jolt_sumcheck::SequentialRounds;
+use jolt_sumcheck::{BatchPrelude, DegreeSchedule, SequentialRounds};
+use jolt_transcript::{ClearDomain, FieldTranscript};
 
-use binary_jolt_verifier::transcript::recorded_fixture;
+use binary_jolt_verifier::transcript::{recorded_fixture, RecordedTranscript};
+use jolt_sumcheck::CompressedSumcheckProof;
 use jolt_verifier::stages::relations::ConcreteSumcheck;
+use jolt_verifier::VerifierError;
 use rand::{rngs::StdRng, SeedableRng};
 use std::sync::Arc;
 
@@ -161,7 +168,97 @@ fn terminal_selector(witness: &BinaryJoltWitness, router: Router, x: &[F128], r3
         }
     }
 }
-fn prove_router_batches(witness: &BinaryJoltWitness) {
+/// Replays a native structured `router.slots` proof on the engine.
+pub(crate) fn replay_slots(
+    batch: &RouterSlotsBatchSumchecks<F128>,
+    inputs: &RouterSlotsBatchInputClaims<F128>,
+    (claims, rounds): (
+        &RouterSlotsBatchOutputClaims<F128>,
+        &CompressedSumcheckProof<F128>,
+    ),
+    transcript: &mut RecordedTranscript,
+) -> Result<router_slots::Output, BinaryJoltVerifierError> {
+    let v = router_slots::verify::values(&claims.clone().into());
+    let fields = vec![v.variant, v.shift, v.memory, v.compare, v.branch];
+    let geometry = batch.geometry()?;
+    let mut evidence = Decoded::admitted("router.slots", transcript, rounds, fields, &geometry)?;
+    let challenges = batch.draw_challenges(evidence.transcript())?;
+    let slots = Slots {
+        batch,
+        inputs: inputs.router_short.clone(),
+        challenges: challenges.router_short,
+        shape: &SlotsShape::default(),
+        gathers: &[],
+    };
+    let checked = engine::verify(Instance::new(&slots)?, &mut evidence, &mut ClearDomain)?;
+    let claims = RouterSlotsBatchOutputClaims {
+        router_short: checked.outputs,
+    };
+    Ok(router_slots::Output::new(claims, checked.points).unwrap())
+}
+
+/// The fields as the proof stream carries them.
+fn encode(fields: &[F128]) -> Vec<u8> {
+    fields
+        .iter()
+        .flat_map(|field| field.to_raw().to_le_bytes())
+        .collect()
+}
+
+/// Rounds from a structured proof and sent fields from a byte stream, so
+/// that a cut fails at the read that runs out.
+struct Streamed<'p, T>(Decoded<'p, T>, Stream<'p>);
+
+impl<T: FieldTranscript<F128>> Evidence<ClearDomain> for Streamed<'_, T> {
+    type Transcript = T;
+
+    fn transcript(&mut self) -> &mut T {
+        self.0.transcript()
+    }
+
+    fn fields(
+        &mut self,
+        width: usize,
+        fields: &mut Vec<F128>,
+    ) -> Result<(), BinaryJoltVerifierError> {
+        fields.extend(self.1.vector(width)?);
+        Ok(())
+    }
+
+    fn admit(&self, batch: &BatchPrelude<F128>) -> Result<(), BinaryJoltVerifierError> {
+        self.0.admit(batch)
+    }
+
+    fn bind_inputs(&mut self, fields: &[F128]) {
+        self.0.bind_inputs(fields);
+    }
+
+    fn draw(&mut self, stage: &str) -> Result<F128, BinaryJoltVerifierError> {
+        self.0.draw(stage)
+    }
+
+    fn mismatch(&self, batch: BinaryJoltVerifierError) -> BinaryJoltVerifierError {
+        self.0.mismatch(batch)
+    }
+
+    fn rounds(
+        &mut self,
+        stage: &'static str,
+        schedule: &DegreeSchedule,
+        claim: F128,
+        domain: &mut ClearDomain,
+    ) -> Result<(Vec<F128>, F128), BinaryJoltVerifierError> {
+        self.0.rounds(stage, schedule, claim, domain)
+    }
+
+    fn exhausted(&self) -> Result<(), BinaryJoltVerifierError> {
+        self.0.exhausted()
+    }
+}
+
+/// Returns whether the cycle tamper, cut and alias cases ran, which need a
+/// shift in the trace.
+fn prove_router_batches(witness: &BinaryJoltWitness) -> bool {
     let mut rng = StdRng::seed_from_u64(0x033a_033b);
     let rho_1 = point(&mut rng, LANE_ROW_VARIABLES);
     let r1 = point(&mut rng, witness.bits().len().ilog2() as usize);
@@ -182,7 +279,6 @@ fn prove_router_batches(witness: &BinaryJoltWitness) {
     };
     let mut prover = recorded_fixture(b"rv64i-router-batches");
     let mut verifier = recorded_fixture(b"rv64i-router-batches");
-    let mut stage_transcript = recorded_fixture(b"rv64i-router-batches");
     let challenges = short.draw_challenges(&mut prover).unwrap();
     let proof = short
         .prove(
@@ -195,26 +291,22 @@ fn prove_router_batches(witness: &BinaryJoltWitness) {
             &inputs,
             &input_points,
             &challenges,
-            ClaimRecorder::derived_inputs(),
+            ClaimRecorder::new(Steps::skip_inputs("router.slots", 1)),
             &mut prover,
         )
         .unwrap();
-    let twin = short.draw_challenges(&mut verifier).unwrap();
-    let (outputs, _) = short
-        .verify_hosted(
-            &inputs,
-            &input_points,
-            &twin,
-            &proof.output_claims,
-            &proof.recorded.proof,
-            &[],
-            &mut verifier,
-            &[],
-        )
-        .unwrap();
-    short.append_output_claims(&mut verifier, &proof.output_claims);
+    let wire = (&proof.output_claims, &proof.recorded.proof);
+    let output = replay_slots(&short, &inputs, wire, &mut verifier).unwrap();
     assert_eq!(prover.state(), verifier.state());
-    assert_eq!(outputs, proof.output_points);
+    let mut tampered = proof.output_claims.clone();
+    tampered.router_short.shift += F128::one();
+    let mut fresh = recorded_fixture(b"rv64i-router-batches");
+    assert!(matches!(
+        replay_slots(&short, &inputs, (&tampered, wire.1), &mut fresh),
+        Err(BinaryJoltVerifierError::TerminalMismatch {
+            batch: "router.slots"
+        })
+    ));
     let mut x = vec![F128::zero(); 17];
     let p = &proof.output_points.router_short;
     let values = &proof.output_claims.router_short;
@@ -236,30 +328,7 @@ fn prove_router_batches(witness: &BinaryJoltWitness) {
     {
         x[slot] = value;
     }
-    {
-        let wire = BatchProof {
-            rounds: proof.recorded.proof.clone(),
-            values: router_slots::verify::values(&proof.output_claims),
-        };
-        let output = router_slots::verify::verify_converted(
-            &wire,
-            &mut stage_transcript,
-            ShortInputs {
-                batch: RouterSlotsBatchSumchecks::new(
-                    rho_1.clone(),
-                    r1.clone(),
-                    Arc::clone(&routes),
-                    witness.layout(),
-                )
-                .unwrap(),
-                claims: inputs.clone(),
-                points: input_points.clone(),
-            },
-        )
-        .unwrap();
-        assert_eq!(output.x, x);
-        assert_eq!(stage_transcript.state(), prover.state());
-    }
+    assert_eq!(output.x, x);
     for (router, restricted) in ROUTERS
         .into_iter()
         .zip([&p.variant, &p.shift, &p.memory, &p.compare, &p.branch])
@@ -275,7 +344,9 @@ fn prove_router_batches(witness: &BinaryJoltWitness) {
         values.compare,
         values.branch,
     ];
-    if (0..witness.bits().len()).any(|j| fetched(witness, j).variant.unwrap().shift().is_some()) {
+    let shifts =
+        (0..witness.bits().len()).any(|j| fetched(witness, j).variant.unwrap().shift().is_some());
+    if shifts {
         for (router, fold) in ROUTERS.into_iter().zip(folds) {
             assert!(!fold.is_zero(), "nonzero synthetic {router:?} fold");
         }
@@ -321,7 +392,6 @@ fn prove_router_batches(witness: &BinaryJoltWitness) {
 
     let short_proof = proof;
     let short_inputs = inputs;
-    let short_input_points = input_points;
     let cycle = RouterCyclesBatchSumchecks::new(witness.layout(), r1.clone(), x.clone()).unwrap();
     let inputs = RouterCyclesBatchInputClaims {
         variant: RouterCycleVariantInputClaims { fold: folds[0] },
@@ -332,6 +402,9 @@ fn prove_router_batches(witness: &BinaryJoltWitness) {
     };
     let input_points = cycle.input_points().unwrap();
     let challenges = cycle.draw_challenges(&mut prover).unwrap();
+    let families = FamilyDescriptor::new(witness.layout(), r1.len(), &[], &[]).unwrap();
+    let (links, configuration) = (PortLinks::default(), witness.layout().configuration());
+    let shape = || CyclesShape::new(&cycle, &families, &links, configuration, None).unwrap();
     let proof = cycle
         .prove(
             &mut KernelContext::<_, _, BinaryJoltPlane, _>::with_plane(
@@ -343,45 +416,49 @@ fn prove_router_batches(witness: &BinaryJoltWitness) {
             &inputs,
             &input_points,
             &challenges,
-            ClaimRecorder::derived_inputs(),
+            ClaimRecorder::new(Steps::new(
+                "router.cycles",
+                shape().plan(&cycle, r1.len()).unwrap().events(),
+            )),
             &mut prover,
         )
         .unwrap();
-    let twin = cycle.draw_challenges(&mut verifier).unwrap();
-    let (points, _) = cycle
-        .verify_hosted(
-            &inputs,
-            &input_points,
-            &twin,
-            &proof.output_claims,
-            &proof.recorded.proof,
-            &[],
-            &mut verifier,
-            &[],
-        )
-        .unwrap();
-    cycle.append_output_claims(&mut verifier, &proof.output_claims);
+    let presence = LinkPresence::of_families(&families);
+    // Structured fields come whole in `Ok`; a cut comes as the stream's bytes.
+    let verify = |transcript: &mut _, originals, rounds, fields: Result<Vec<F128>, &[u8]>| {
+        let sent = shape().sent(originals);
+        let link_shape = (&links, presence, shape().exit);
+        let (values, _) = read_links(&mut sent.iter(), link_shape, (&[], [None, None]))?;
+        let batch = RouterCyclesBatchSumchecks::new(witness.layout(), r1.clone(), x.clone());
+        let (claims, points) = (inputs.clone(), input_points.clone());
+        let upstream = (
+            CycleInputs {
+                batch: batch.unwrap(),
+                claims,
+                points,
+            },
+            shape(),
+            (originals, &values),
+        );
+        let draw = |t: &mut _| Ok((cycle.draw_challenges(t)?, PortLinkDraws::default(), None));
+        let at = (&families, &x[..6]);
+        match fields {
+            Ok(fields) => {
+                let mut evidence = Decoded::hosted("router.cycles", transcript, rounds, fields);
+                verify_cycles(upstream, draw, at, &mut evidence, &mut ClearDomain)
+            }
+            Err(bytes) => {
+                let decoded = Decoded::hosted("router.cycles", transcript, rounds, Vec::new());
+                let mut evidence = Streamed(decoded, Stream::new(bytes, 0));
+                verify_cycles(upstream, draw, at, &mut evidence, &mut ClearDomain)
+            }
+        }
+    };
+    let (rounds, claims) = (&proof.recorded.proof, &proof.output_claims);
+    let sent = shape().sent(claims);
+    let (points, _) = verify(&mut verifier, claims, rounds, Ok(sent.clone())).unwrap();
     assert_eq!(prover.state(), verifier.state());
     assert_eq!(points, proof.output_points);
-    {
-        let wire = BatchProof {
-            rounds: proof.recorded.proof.clone(),
-            values: router_cycles::verify::values(&proof.output_claims, &inputs),
-        };
-        let output = router_cycles::verify::verify_converted(
-            &wire,
-            &mut stage_transcript,
-            CycleInputs {
-                batch: RouterCyclesBatchSumchecks::new(witness.layout(), r1.clone(), x.clone())
-                    .unwrap(),
-                claims: inputs.clone(),
-                points: input_points.clone(),
-            },
-        )
-        .unwrap();
-        assert_eq!(output.points, points);
-        assert_eq!(stage_transcript.state(), prover.state());
-    }
     let r3 = &points.branch.branch;
     let expected_word: Vec<_> = x[..6].iter().chain(r3).copied().collect();
     for actual in [
@@ -532,64 +609,65 @@ fn prove_router_batches(witness: &BinaryJoltWitness) {
             .collect();
         assert_eq!(value, evaluate(table, r3), "wire claim {claim}");
     }
-    if (0..witness.bits().len()).any(|j| fetched(witness, j).variant.unwrap().shift().is_some()) {
-        for changed in 0..18 {
+    if shifts {
+        let replayed = || {
             let mut transcript = recorded_fixture(b"rv64i-router-batches");
-            let short_challenges = short.draw_challenges(&mut transcript).unwrap();
-            let _ = short
-                .verify_hosted(
-                    &short_inputs,
-                    &short_input_points,
-                    &short_challenges,
-                    &short_proof.output_claims,
-                    &short_proof.recorded.proof,
-                    &[],
-                    &mut transcript,
-                    &[],
-                )
-                .unwrap();
-            short.append_output_claims(&mut transcript, &short_proof.output_claims);
-            let challenges = cycle.draw_challenges(&mut transcript).unwrap();
-            let mut wire = cycle_values(&proof.output_claims, &inputs);
-            let cells = [
-                &mut wire.rs1_value,
-                &mut wire.rs2_value,
-                &mut wire.rd_pre_value,
-                &mut wire.imm,
-                &mut wire.fall_through_pc,
-                &mut wire.pc_plus_imm,
-                &mut wire.pc,
-                &mut wire.next_pc,
-                &mut wire.variant_bits,
-                &mut wire.variant,
-                &mut wire.shift_kind,
-                &mut wire.pos_ra_0,
-                &mut wire.pos_ra_1,
-                &mut wire.ram_read_value,
-                &mut wire.access_kind,
-                &mut wire.key_kind,
-                &mut wire.branch,
-                &mut wire.should_branch,
-            ];
-            *cells.into_iter().nth(changed).unwrap() += F128::one();
-            let changed_claims = expand_cycle(&wire);
+            let wire = (&short_proof.output_claims, &short_proof.recorded.proof);
+            let _ = replay_slots(&short, &short_inputs, wire, &mut transcript).unwrap();
+            transcript
+        };
+        for changed in 0..18 {
+            let mut fields = sent.clone();
+            fields[changed] += F128::one();
+            let refused = verify(&mut replayed(), claims, rounds, Ok(fields));
+            let batch = "router.cycles";
             assert!(
-                cycle
-                    .verify_hosted(
-                        &inputs,
-                        &input_points,
-                        &challenges,
-                        &changed_claims,
-                        &proof.recorded.proof,
-                        &[],
-                        &mut transcript,
-                        &[],
-                    )
-                    .is_err(),
+                matches!(refused, Err(BinaryJoltVerifierError::TerminalMismatch { batch: b }) if b == batch),
                 "changed cycle cell {changed}"
             );
         }
+        // Shift and Memory's five cells are one read: a cut inside
+        // `access_kind` fails at `shift_kind`, after the ten Variant cells.
+        let (bytes, shift_kind) = (encode(&sent), 10 * 16);
+        let cut = &bytes[..shift_kind + 4 * 16 + 8];
+        let refused = verify(&mut replayed(), claims, rounds, Err(cut));
+        assert!(
+            matches!(refused, Err(BinaryJoltVerifierError::Wire { at, error: ProofDecodeError::Truncated }) if at == shift_kind),
+            "{refused:?}"
+        );
+        // Only the shift member's alias of `rs2_value` changes; the sent cells do not.
+        let mut aliased = claims.clone();
+        aliased.shift.rs2_value += F128::one();
+        let refused = verify(&mut replayed(), &aliased, rounds, Ok(sent.clone()));
+        assert!(
+            matches!(
+                refused,
+                Err(BinaryJoltVerifierError::Verifier(
+                    VerifierError::StageClaimOpeningMismatch { .. }
+                ))
+            ),
+            "{refused:?}"
+        );
+        // A structured proof with one field past the batch's is refused.
+        let appended = [sent.clone(), vec![F128::one()]].concat();
+        let refused = verify(&mut replayed(), claims, rounds, Ok(appended));
+        assert!(
+            matches!(
+                refused,
+                Err(BinaryJoltVerifierError::ProofDecode(
+                    ProofDecodeError::ProofShape
+                ))
+            ),
+            "{refused:?}"
+        );
+        let mut malformed = rounds.clone();
+        let _ = malformed.round_polynomials.pop();
+        let first = verify(&mut replayed(), claims, &malformed, Ok(sent.clone())).err();
+        let both = verify(&mut replayed(), &aliased, &malformed, Ok(sent.clone())).err();
+        assert_eq!(format!("{both:?}"), format!("{first:?}"));
+        assert!(both.is_some());
     }
+    shifts
 }
 
 // keep: (e) every router cycle value is bound on a program that reaches all five routers
@@ -664,7 +742,7 @@ fn synthetic_router_batches_bind_all_eighteen_cycle_values() {
             Router::Variant => false,
         }));
     }
-    prove_router_batches(&witness);
+    assert!(prove_router_batches(&witness));
 }
 
 // keep: (c) both router batches match direct sums over a replayed witness
@@ -678,5 +756,5 @@ fn router_batches_accept_interpreter_and_replay_counting_loop() {
         source.initial_ram().to_vec(),
     )
     .unwrap();
-    prove_router_batches(&witness);
+    let _ = prove_router_batches(&witness);
 }

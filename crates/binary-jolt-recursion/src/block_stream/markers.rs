@@ -113,7 +113,6 @@ pub(crate) struct RunnerMarkerSession {
     pub(crate) route: String,
     pub(crate) generation: u64,
     pub(crate) pass: u32,
-    pub(crate) warm: bool,
     pub(crate) diagnostic: bool,
 }
 
@@ -133,7 +132,6 @@ impl RunnerMarkerSession {
             route: route.to_owned(),
             generation: 1,
             pass: 1,
-            warm: false,
             diagnostic: true,
         }
     }
@@ -151,7 +149,6 @@ impl RunnerMarkerSession {
             "route": self.route,
             "generation": self.generation,
             "pass": self.pass,
-            "warm": self.warm,
             "diagnostic": self.diagnostic,
             "model_version": MODEL_VERSION,
         });

@@ -2,15 +2,21 @@
 
 use binary_jolt_transcript::sumcheck::{append_scheduled_round, BinaryDegreeSchedule};
 use jolt_field::F128;
-use jolt_poly::{eval_round_wire, WireFormat};
+#[cfg(test)]
+use jolt_poly::eval_round_wire;
+use jolt_poly::WireFormat;
 use jolt_sumcheck::{
-    round_pow_bits, BooleanHypercube, CompressedSumcheckProof, DegreeSchedule, EvaluationClaim,
-    MemberDegrees, SumcheckError, SumcheckVerifier,
+    round_pow_bits, CompressedSumcheckProof, DegreeSchedule, MemberDegrees, SumcheckError,
+    SumcheckVerifier,
 };
+#[cfg(any(test, feature = "test-utils", feature = "prover"))]
+use jolt_sumcheck::{BooleanHypercube, EvaluationClaim};
 use jolt_transcript::FieldTranscript;
 
 use crate::error::ProofDecodeError;
 
+#[path = "../../binary-jolt-transcript/src/schedule/round.rs"]
+pub mod round;
 mod stream;
 pub use stream::SlotReduction;
 
@@ -21,6 +27,7 @@ pub enum RoundEvidence<'a> {
     Owned(&'a CompressedSumcheckProof<F128>),
 }
 
+#[cfg(any(test, feature = "test-utils", feature = "prover"))]
 impl RoundEvidence<'_> {
     pub(crate) fn reduce<T: FieldTranscript<F128>>(
         self,
@@ -90,6 +97,7 @@ mod tests {
     };
     use jolt_poly::CompressedPoly;
     use jolt_sumcheck::grind_round;
+    use jolt_transcript::ClearDomain;
 
     // keep: (e) equal total lengths cannot move a nonce across a round boundary
     #[test]
@@ -135,7 +143,12 @@ mod tests {
                 transcript: recorded_fixture(label),
             };
             let schedule = degree_schedule(widths).unwrap();
-            let _claim = channel.reduce_rounds("memory.value", &schedule, F128::default())?;
+            let _claim = channel.reduce_rounds_in(
+                "memory.value",
+                &schedule,
+                F128::default(),
+                &mut ClearDomain,
+            )?;
             channel.stream.finish()
         };
         verify(&[1, 2]).unwrap();

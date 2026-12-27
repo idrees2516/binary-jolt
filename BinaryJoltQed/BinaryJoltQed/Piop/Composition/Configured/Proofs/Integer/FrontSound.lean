@@ -57,7 +57,6 @@ private theorem combine (s : IntegerStage) (x : s.Stage) (d : s.bundle.Data)
     b.Proves shape d ((x, d) ∈ s.withSparse.inputLanguage) :=
   (dense.and sparse).mono fun h => ⟨h.2, h.1.2⟩
 
-set_option maxHeartbeats 1200000 in
 /-- Each prime source uses the phase map of the selected plan. The sparse checks
 pass through the arithmetic argument as carried identities. At one level the empty
 payload only interprets the sparse claims and introduces no oracle message.

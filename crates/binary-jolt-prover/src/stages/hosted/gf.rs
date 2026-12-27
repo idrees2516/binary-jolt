@@ -16,21 +16,20 @@ use binary_jolt_verifier::bitz::bridge::gf::{roles, sources};
 use binary_jolt_verifier::bitz::bridge::reads::Read;
 use binary_jolt_verifier::commitment::BitsCommitmentScheme;
 use binary_jolt_verifier::error::BinaryJoltVerifierError;
-use binary_jolt_verifier::points;
 use binary_jolt_verifier::stages::hosted::gf::{degrees, rounds, ProductEndpoint};
-use binary_jolt_verifier::stages::hosted::HostedMember;
 use binary_jolt_verifier::stages::link::binary::{gf::pack_h, shapes};
 use binary_jolt_verifier::statement::CheckedInputs;
+use binary_jolt_verifier::verifier::OuterMember;
 use jolt_field::{Zero, F128};
 use jolt_poly::{GruenSplitEqPolynomial, UnivariatePoly};
 use jolt_sumcheck::{ProveRounds, SumcheckError};
-use jolt_verifier::VerifierError;
 use std::array;
 
 type Row = [F128; 4];
 
 pub(crate) struct Forms {
     rows: Vec<Row>,
+    kind: FamilyKind,
     pub(crate) rounds: usize,
 }
 
@@ -161,7 +160,7 @@ pub(crate) fn prepare(
             reads: shared.reads.clone(),
             record_cycles: cycles,
         };
-        result.push((Forms { rows, rounds }, kind, native));
+        result.push((Forms { rows, kind, rounds }, kind, native));
     }
     Ok(result)
 }
@@ -197,6 +196,11 @@ struct Product {
 }
 
 impl Forms {
+    /// The product member these forms become, as the statement lists it.
+    pub(crate) fn outer_member(&self) -> OuterMember {
+        OuterMember::Product(self.kind, degrees(self.rounds))
+    }
+
     pub(crate) fn member(
         self,
         tau: &[F128],
@@ -204,18 +208,22 @@ impl Forms {
         if tau.len() != self.rounds {
             return Err(shape());
         }
-        let equality = if tau.is_empty() {
-            None
-        } else {
-            Some(split_eq(tau, None).map_err(|_| shape())?)
-        };
-        Ok(Box::new(Product {
-            rows: self.rows,
-            tau: tau.to_vec(),
-            equality,
-            degrees: degrees(self.rounds),
-        }))
+        product(self.rows, tau)
     }
+}
+
+fn product(rows: Vec<Row>, tau: &[F128]) -> Result<Box<dyn HostedProver>, BinaryJoltProverError> {
+    let equality = if tau.is_empty() {
+        None
+    } else {
+        Some(split_eq(tau, None).map_err(|_| shape())?)
+    };
+    Ok(Box::new(Product {
+        rows,
+        tau: tau.to_vec(),
+        equality,
+        degrees: degrees(tau.len()),
+    }))
 }
 
 impl Product {
@@ -285,55 +293,7 @@ pub struct OuterProduct<'a> {
 impl OuterProduct<'_> {
     #[cfg(feature = "test-utils")]
     pub fn fixture_member(&self) -> Result<Box<dyn HostedProver>, BinaryJoltProverError> {
-        Forms {
-            rows: self.rows.to_vec(),
-            rounds: self.tau.len(),
-        }
-        .member(self.tau)
-    }
-
-    /// A device receipt must satisfy the same endpoint equation as the folded rows.
-    pub fn check(&self, values: [F128; 4]) -> impl HostedMember + use<> {
-        ProductCheck {
-            tau: self.tau.to_vec(),
-            degrees: degrees(self.tau.len()),
-            values,
-        }
-    }
-}
-
-struct ProductCheck {
-    tau: Vec<F128>,
-    degrees: Vec<usize>,
-    values: Row,
-}
-
-impl HostedMember for ProductCheck {
-    fn degrees(&self) -> &[usize] {
-        &self.degrees
-    }
-
-    fn input_claim(&self) -> F128 {
-        F128::zero()
-    }
-
-    fn absorbs_input(&self) -> bool {
-        false
-    }
-
-    fn output_claims(&self) -> &[F128] {
-        &self.values
-    }
-
-    fn expected_final_claim(&self, point: &[F128]) -> Result<F128, VerifierError> {
-        let weight = points::eq(&self.tau, point).map_err(|error| {
-            VerifierError::StageClaimSumcheckFailed {
-                stage: "spartan.outer".to_owned(),
-                reason: error.to_string(),
-            }
-        })?;
-        let [a, b, p, h] = self.values;
-        Ok(weight * (a * b + p + h))
+        product(self.rows.to_vec(), self.tau)
     }
 }
 

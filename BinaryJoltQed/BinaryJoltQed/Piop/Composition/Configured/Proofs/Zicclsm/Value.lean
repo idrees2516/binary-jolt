@@ -191,7 +191,6 @@ theorem read_values (same : (valueTables native placement).trace d = fieldTable 
     simp only [Read.portRamFinal, Read.twoPartValue, mul_assoc]
     exact finalVal
 
-set_option maxHeartbeats 800000 in
 theorem value_step (ht : a.logT = s.logT) (native : Bytecode.NativeConfiguration a)
     (placement : PortPlacement g v) (router : RouterClaims a g)
     (r : Read.ReadOutput (readConfig native)) (d : B.Data)

@@ -2,7 +2,9 @@
 use crate::claims::router_short::RouterShortOutputClaims;
 use crate::claims::router_short_lane::RouterShortLaneSymbolic;
 pub use crate::claims::router_short_lane::{RouterShortChallenges, RouterShortLaneInputClaims};
-use crate::ids::{DerivedId, Router, RouterShortDerived, FAMILY};
+use crate::ids::{
+    DerivedId, Router, RouterShortDerived, FAMILY,
+};
 use crate::points::PointsError;
 use crate::proof::DimensionedRelation;
 use crate::public::routes::lane::{LaneWeights, ROW_VARIABLES};

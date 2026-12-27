@@ -1,4 +1,5 @@
 import BinaryJoltQed.Piop.Integer.CycleStatements
+import BinaryJoltQed.Piop.Integer.Proofs.Multilinear
 
 /-!
 # Proofs of the cycle gather statements
@@ -29,16 +30,9 @@ variable {R : Type} [CommRing R] {n : ℕ} (point : Fin n → R)
 /-- The Boolean equality weights preserve constants under interpolation. -/
 private theorem interpolate_const (value : R) :
     multilinearAt point (fun _ => value) = value := by
-  let factor (j : Fin n) (b : Fin 2) := if b.val = 1 then point j else 1 - point j
   have mass : (∑ i : Fin (2 ^ n), cubeWeight point i) = 1 := by
-    calc
-      _ = ∑ i : Fin (2 ^ n), ∏ j, factor j (finFunctionFinEquiv.symm i j) := by
-        simp only [cubeWeight, Nat.testBit_eq_decide_div_mod_eq, decide_eq_true_eq,
-          factor, finFunctionFinEquiv_symm_apply_val]
-      _ = ∏ j, ∑ b, factor j b := by
-        rw [Fintype.prod_sum]
-        exact finFunctionFinEquiv.symm.sum_comp (fun b => ∏ j, factor j (b j))
-      _ = 1 := by simp [Fin.sum_univ_two, factor]
+    rw [Fin.sum_univ_eq_sum_range (cubeWeight point)]
+    exact sum_cubeWeight_eq_one point
   rw [multilinearAt, ← Finset.sum_mul, mass, one_mul]
 
 /-- Interpolation commutes with finite sums of tables. -/
@@ -168,7 +162,7 @@ private theorem position_read (chunk : Fin 2) (digit : Fin 7) :
   rw [List.getElem?_eq_getElem (by simp), List.getElem_ofFn]
 
 /-- Interpolating the Boolean source formula recovers its value from native words and reads.
-`crates/binary-jolt-verifier/src/bitz/bridge/claims.rs::SourceId::native_claim` -/
+`crates/binary-jolt-verifier/src/bitz/bridge/claims.rs::SourceId::native_value` -/
 private theorem reconstruct_source (source : CycleSource) (extraCells : ℕ)
     (data : bundle.Data) (bitPoint : Fin wordBits → F128) (cyclePoint : Fin view.logT → F128)
     (words : ℕ → Fin (2 ^ wordBits) → Fin (2 ^ view.logT) → F128)
@@ -218,7 +212,7 @@ private theorem reconstruct_source (source : CycleSource) (extraCells : ℕ)
       interpolate_mul_const, interpolate_const]
 
 /-- Honest native values and reads reconstruct every term in the gather.
-`crates/binary-jolt-verifier/src/bitz/bridge/gather.rs::CycleGather::expected_final_claim` -/
+`crates/binary-jolt-verifier/src/bitz/bridge/gather.rs::cycle_pairs` -/
 theorem cycleMember_termsAgree : CycleMemberTermsAgree := by
   intro bundle shape native view plan weights pending hTables member _ data point
   have hm : member = (0 : Fin 1) := Fin.eq_zero member

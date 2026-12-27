@@ -17,9 +17,11 @@ use binary_jolt_verifier::bitz::bridge::coverage::{
 };
 use binary_jolt_verifier::grinding::{PhaseTable, VectorProver};
 use binary_jolt_verifier::points::equality_table;
-use binary_jolt_verifier::stages::hosted::{verify_standalone, HostSchedule, HostedMember};
+use binary_jolt_verifier::stages::engine::{HostedOnly, Member};
+use binary_jolt_verifier::stages::hosted::HostSchedule;
 use binary_jolt_verifier::transcript::recorded_fixture;
 use jolt_field::{One, Zero, F128};
+use jolt_transcript::ClearDomain;
 
 fn committed(
     records: &IntegerRecords,
@@ -34,7 +36,8 @@ fn committed(
     let plan = PhaseTable::for_phases(membership_phase(placement)).unwrap();
     let mut membership = VectorProver::for_statement(plan.planned_phases());
     let registered =
-        RegisteredCoverage::register(placement, &[], (&mut base, &mut membership)).unwrap();
+        RegisteredCoverage::register(&ClearDomain, placement, &[], (&mut base, &mut membership))
+            .unwrap();
     let cov = records
         .cycles(MOpcode::MUL)
         .iter()
@@ -65,14 +68,16 @@ fn committed(
         })
         .collect::<Vec<_>>();
     let bound = check_coverage(
+        &mut ClearDomain,
         placement,
-        &[cov],
+        (&[cov], &[cov]),
         (&super::advice_values(cov), None),
         &mut base,
     )
     .unwrap();
     let mut reductions = registered
         .prepare(
+            &ClearDomain,
             &pushed,
             bound,
             &r_bit,
@@ -128,15 +133,14 @@ fn compact_m_pointer_omits_the_one_bit_mirror() {
         prove_standalone(vec![member], schedule.clone(), &mut transcript()).unwrap();
     let outputs = &outcomes[0].output_claims;
     assert_eq!((2 * widths.len() + 1 - outputs.len()) * 16, 16);
-    let check = reduction.member(outputs.clone()).unwrap();
-    let endpoints = verify_standalone(
-        "reduce.families",
-        &[&check as &dyn HostedMember],
-        &schedule,
-        &proof.proof,
-        &mut transcript(),
-    )
-    .unwrap();
+    let member = (
+        &reduction as Member<_>,
+        reduction.input_claim(),
+        outputs.len(),
+    );
+    let endpoints = HostedOnly::new("reduce.families", &schedule, vec![member])
+        .verify(&mut transcript(), &proof.proof, outputs.clone())
+        .unwrap();
     assert_eq!(endpoints[0].point, outcomes[0].point);
 }
 
@@ -174,15 +178,16 @@ fn malformed_committed_indicators_cannot_prove_the_record_relation() {
             .into_schedule();
         if let Ok((proof, outcomes)) = prove_standalone(vec![member], schedule.clone(), &mut prover)
         {
-            let check = reduction.member(outcomes[0].output_claims.clone()).unwrap();
-            assert!(verify_standalone(
-                "reduce.families",
-                &[&check as &dyn HostedMember],
-                &schedule,
-                &proof.proof,
-                &mut verifier
-            )
-            .is_err());
+            let outputs = outcomes[0].output_claims.clone();
+            assert_eq!(outputs.len(), reduction.certificate().read_count());
+            let member = (
+                &reduction as Member<_>,
+                reduction.input_claim(),
+                outputs.len(),
+            );
+            assert!(HostedOnly::new("reduce.families", &schedule, vec![member])
+                .verify(&mut verifier, &proof.proof, outputs)
+                .is_err());
         }
     }
 }

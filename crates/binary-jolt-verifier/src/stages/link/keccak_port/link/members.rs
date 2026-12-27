@@ -1,15 +1,19 @@
 //! The five early checks at the partition's flag-link point.
 
 use super::{error, KeccakPortLinkDraw, LinkOutput, LINK_MEMBER_COUNT};
+use crate::domain::{StageDomain, Sum};
+use crate::error::BinaryJoltVerifierError;
 use crate::points;
-use crate::stages::hosted::HostedMember;
+use crate::stages::engine::Hosted;
 use crate::stages::link::keccak_port::KeccakPortShape;
 use crate::stages::link::pointer::mirror_terms;
 use crate::stages::link::record::{
     ColumnScope, ProductTerm, RecordCheck, RecordGeometry, RecordRelation,
 };
+use crate::stages::reduce::ports::Node;
 use crate::stages::router::cycles::ports::FlagLinkDraw;
 use jolt_field::{One, Zero, F128};
+use jolt_transcript::ClearDomain;
 use jolt_verifier::VerifierError;
 
 /// One member column.
@@ -46,6 +50,64 @@ impl LinkMember {
 
     pub fn point(&self) -> &[F128] {
         &self.point
+    }
+
+    /// The output each column reads from `sent` in `wire` order, by column.
+    fn bind<'v, V>(
+        &self,
+        (wire, sent): (&[LinkOutput], &'v [V]),
+    ) -> Result<Vec<Option<&'v V>>, VerifierError> {
+        (self.columns.iter())
+            .map(|column| match column {
+                LinkColumn::Output(output) => (wire.iter().position(|other| other == output))
+                    .and_then(|index| sent.get(index))
+                    .map(Some)
+                    .ok_or_else(|| error("a member output outside the wire")),
+                LinkColumn::Equality => Ok(None),
+            })
+            .collect()
+    }
+
+    /// The terminal over `domain` of the outputs `sent` in `wire` order: each
+    /// monomial's public equality joins its weight, and the hidden factors,
+    /// cycle reads first and flags last, factor as a trie over their leading
+    /// factors.
+    pub fn terminal_in<D: StageDomain>(
+        &self,
+        outputs: (&[LinkOutput], &[D::Value]),
+        point: &[F128],
+        domain: &mut D,
+    ) -> Result<Sum<D::Value>, BinaryJoltVerifierError> {
+        let bound = self.bind(outputs)?;
+        let equality = (self.columns.contains(&LinkColumn::Equality))
+            .then(|| points::eq(&self.point, point).map_err(error))
+            .transpose()?;
+        let mut monomials = Vec::with_capacity(self.check.terms().len());
+        for term in self.check.terms() {
+            let (mut weight, mut factors) = (term.coefficient, Vec::new());
+            for &column in &term.factors {
+                match self.columns.get(column) {
+                    Some(LinkColumn::Equality) => weight *= equality.unwrap_or_default(),
+                    Some(&LinkColumn::Output(output)) => factors.push((rank(output), column)),
+                    None => return Err(error("a member column outside the check").into()),
+                }
+            }
+            monomials.push((weight, factors));
+        }
+        let values: Vec<_> = (bound.into_iter().enumerate())
+            .filter_map(|(column, value)| Some((column, value?.clone())))
+            .collect();
+        Node::new(monomials).evaluate(&values, true, domain)
+    }
+}
+
+/// An output's trie rank: cycle reads, mirrors, padding, then flags.
+fn rank(output: LinkOutput) -> (u8, usize) {
+    match output {
+        LinkOutput::Cycle(i) => (0, i),
+        LinkOutput::Mirror(i) => (1, i),
+        LinkOutput::Padding(i) => (2, i),
+        LinkOutput::Flag(i) => (3, i),
     }
 }
 
@@ -217,8 +279,7 @@ pub struct LinkCheck {
     degrees: Vec<usize>,
     input: F128,
     outputs: Vec<F128>,
-    /// The output each column reads, by column.
-    values: Vec<Option<F128>>,
+    wire: Vec<LinkOutput>,
 }
 
 impl LinkCheck {
@@ -229,61 +290,46 @@ impl LinkCheck {
         outputs: &[F128],
         wire: &[LinkOutput],
     ) -> Result<Self, VerifierError> {
-        let values = (member.columns.iter())
-            .map(|column| match column {
-                LinkColumn::Output(output) => wire
-                    .iter()
-                    .position(|other| other == output)
-                    .and_then(|index| outputs.get(index).copied())
-                    .map(Some)
-                    .ok_or_else(|| error("a member output outside the wire")),
-                LinkColumn::Equality => Ok(None),
-            })
-            .collect::<Result<_, _>>()?;
+        let _bound = member.bind((wire, outputs))?;
         Ok(Self {
             degrees: member.check.degrees(),
             member,
             input,
             outputs: outputs.to_vec(),
-            values,
+            wire: wire.to_vec(),
         })
     }
-}
 
-impl HostedMember for LinkCheck {
-    fn absorbs_input(&self) -> bool {
-        false
-    }
-
-    fn degrees(&self) -> &[usize] {
-        &self.degrees
-    }
-
-    fn input_claim(&self) -> F128 {
+    pub fn input_claim(&self) -> F128 {
         self.input
     }
 
-    fn output_claims(&self) -> &[F128] {
+    /// The early outputs this member sends: GroupFlags sends them all.
+    pub fn output_claims(&self) -> &[F128] {
         if self.member.check.relation() == RecordRelation::GroupFlags {
             &self.outputs
         } else {
             &[]
         }
     }
+}
 
-    fn expected_final_claim(&self, point: &[F128]) -> Result<F128, VerifierError> {
-        let values = (self.member.columns.iter().zip(&self.values))
-            .map(|(column, value)| match (column, value) {
-                (_, Some(value)) => Ok(*value),
-                (LinkColumn::Equality, None) => {
-                    points::eq(&self.member.point, point).map_err(error)
-                }
-                (LinkColumn::Output(_), None) => Err(error("an unbound member output")),
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        if values.is_empty() {
-            return Ok(F128::zero());
-        }
-        self.member.check.evaluate(&values).map_err(error)
+impl Hosted<ClearDomain, F128, Vec<F128>> for LinkCheck {
+    fn degrees(&self) -> &[usize] {
+        &self.degrees
+    }
+
+    fn input(&self, &claim: &F128, _: &mut ClearDomain) -> Result<F128, BinaryJoltVerifierError> {
+        Ok(claim)
+    }
+
+    fn terminal(
+        &self,
+        _: &Vec<F128>,
+        point: &[F128],
+        domain: &mut ClearDomain,
+    ) -> Result<Option<Sum<F128>>, BinaryJoltVerifierError> {
+        let outputs = (self.wire.as_slice(), self.outputs.as_slice());
+        self.member.terminal_in(outputs, point, domain).map(Some)
     }
 }

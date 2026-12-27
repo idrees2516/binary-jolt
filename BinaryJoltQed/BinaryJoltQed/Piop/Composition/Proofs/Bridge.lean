@@ -70,7 +70,6 @@ namespace LivePlan
 variable {shape : Spec.Shape} {inst : Spec.Instance shape} (live : LivePlan inst)
   (read : bundle.Data → Witness shape)
 
-set_option maxHeartbeats 800000 in
 /-- The chosen rectangles give a view on the original projection of the bundle.
 The verifier registers the sources of all reserved classes and reads their witness bits.
 `crates/binary-jolt-verifier/src/verifier/commitments/stream.rs::register_integer` -/

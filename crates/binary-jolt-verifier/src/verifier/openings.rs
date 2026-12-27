@@ -4,42 +4,107 @@ use super::census;
 use super::entry::{record_geometry, record_opening};
 use super::{memory::Memory, reduce, CycleSession, RouterSession, SheetFold, VerifiedChunk};
 use crate::advice::AdviceError;
-use crate::bitz::auxiliary::{self, AuxError};
+use crate::bitz::auxiliary::{self, AuxError, AuxPending};
 use crate::bitz::front::FrontError;
 use crate::commitment::{
     BitsCommitmentScheme, BitsGeometry, BitsOpening, OpeningRequest, StaticOpening,
 };
 use crate::continuation::{self, Requests};
+use crate::domain::StageDomain;
 use crate::error::{BinaryJoltVerifierError, ProofDecodeError};
 #[cfg(all(target_os = "zkvm", feature = "node-row-profile"))]
 use crate::node_row_profile::{RowPhase, Span};
+use crate::proof::stream::{ProofChannel, Stream};
 #[cfg(all(feature = "test-utils", not(target_os = "zkvm")))]
 use crate::proof::stream::{ProofReads, ReadSection};
 use crate::stages::{
-    memory::image as memory_image,
+    memory::{bytecode as memory_bytecode, image as memory_image, prefix as memory_prefix},
     reduce::cycles::{
-        columns,
-        family::{Closure, TensorClaim},
-        verify::FamilyClosure,
+        columns::{self, ColumnsClaim},
+        family::TensorClaim,
+        verify::Reduced,
     },
 };
 use crate::statement::CheckedInputs;
 use crate::transcript::SessionTranscript;
-use crate::whir::{error::WhirError, merkle::MerkleScratch, WhirBits};
+use crate::whir::{error::WhirError, merkle::MerkleScratch, verify::WhirVerifierState, WhirBits};
 use binary_jolt_arith::LOG_SHEET_COLUMNS;
+use jolt_field::F128;
 
-pub(super) fn verify_stream<S: BitsCommitmentScheme, T: SessionTranscript>(
+/// The trace claim and the memory claims that the stages leave for the
+/// openings, with the rest of the session.
+pub(super) struct Stages<'wire, T, St, V> {
+    channel: ProofChannel<'wire, T>,
+    state: St,
+    genesis: Option<WhirVerifierState>,
+    auxiliary: Option<AuxPending>,
+    memory: Memory<V>,
+    trace: TraceClaim<V>,
+}
+
+impl<'wire, T, St, V> Stages<'wire, T, St, V> {
+    pub(super) fn into_parts(self) -> (T, Stream<'wire>) {
+        (self.channel.transcript, self.channel.stream)
+    }
+}
+
+/// The trace opening's points and its column values.
+struct TraceClaim<V> {
+    log_rows: usize,
+    column_point: Vec<F128>,
+    row_point: Vec<F128>,
+    columns: Vec<V>,
+}
+
+/// [`finish_stages`] and then [`open`] on the clear claims.
+pub(super) fn verify_stream<
+    S: BitsCommitmentScheme,
+    T: SessionTranscript,
+    D: StageDomain<Value = F128>,
+>(
     checked: &CheckedInputs<'_, S>,
-    mut router: RouterSession<'_, '_, T, S::VerifierState>,
+    router: RouterSession<'_, '_, T, S::VerifierState>,
     cycles: CycleSession,
-    mut memory: Memory,
+    memory: Memory,
     integer_claims: Option<Vec<TensorClaim>>,
     scratch: &mut MerkleScratch,
+    domain: &mut D,
 ) -> Result<(T, VerifiedChunk), BinaryJoltVerifierError> {
+    let stages = finish_stages(checked, router, cycles, memory, integer_claims, domain)?;
+    open(checked, stages, scratch)
+}
+
+/// `reduce.cycles`, the column continuation or sheet fold and a zero-knowledge
+/// row's endpoint lookup and advice host, through the last draw before the openings.
+pub(super) fn finish_stages<
+    'wire,
+    S: BitsCommitmentScheme,
+    T: SessionTranscript,
+    D: StageDomain,
+>(
+    checked: &CheckedInputs<'_, S>,
+    mut router: RouterSession<'_, 'wire, T, S::VerifierState, D::Value>,
+    cycles: CycleSession<D::Value>,
+    mut memory: Memory<D::Value>,
+    integer_claims: Option<Vec<TensorClaim<D::Value>>>,
+    domain: &mut D,
+) -> Result<Stages<'wire, T, S::VerifierState, D::Value>, BinaryJoltVerifierError> {
     record!(stage("reduce.cycles"));
-    let result = reduce::verify_stream(checked, &mut router, cycles, &mut memory, integer_claims);
+    let result = reduce::verify_stream(
+        checked,
+        &mut router,
+        cycles,
+        &mut memory,
+        integer_claims,
+        domain,
+    );
     record!(sync(&router.channel.transcript));
-    let (output, closure, columns) = result?;
+    let Reduced {
+        output,
+        deferred,
+        columns,
+        ..
+    } = result?;
     record!(stage("open"));
     let RouterSession {
         mut channel,
@@ -51,43 +116,65 @@ pub(super) fn verify_stream<S: BitsCommitmentScheme, T: SessionTranscript>(
         ..
     } = router;
     phases.finish()?;
-    let columns_claim;
-    let folded;
-    let rho;
-    let trace = match closure {
-        Some(FamilyClosure {
-            member,
-            closure:
-                Closure::Columns {
-                    point,
-                    weight,
-                    residual,
-                },
-        }) => {
-            columns_claim =
-                columns::verify_stream(&member, &point, &columns, weight, residual, &mut channel)
-                    .map_err(|error| reduce::in_batch(error, "open.columns"))?;
-            columns_claim.opening()
+    let trace = if let Some(deferred) = deferred {
+        let (q, partials) = columns::verify_stream(&deferred, &columns, &mut channel, domain)
+            .map_err(|error| reduce::in_batch(error, "open.columns"))?;
+        let claim = ColumnsClaim::at(&deferred.point, &q, partials);
+        TraceClaim {
+            log_rows: claim.row_point.len(),
+            column_point: claim.column_point,
+            row_point: claim.row_point,
+            columns: claim.columns,
         }
-        None
-        | Some(FamilyClosure {
-            closure: Closure::Checked,
-            ..
-        }) => {
-            folded = SheetFold::new(
-                checked.layout(),
-                &columns,
-                &output.point,
-                &mut channel.transcript,
-            )?;
-            rho = channel.transcript.challenge_vector(LOG_SHEET_COLUMNS)?;
-            BitsOpening {
-                geometry: BitsGeometry { log_rows },
-                column_point: &rho,
-                row_point: &folded.row_point,
-                columns: &folded.columns,
-            }
+    } else {
+        let folded = SheetFold::fold(
+            checked.layout(),
+            &columns,
+            &output.point,
+            &mut channel.transcript,
+            &*domain,
+        )?;
+        TraceClaim {
+            log_rows,
+            column_point: channel.transcript.challenge_vector(LOG_SHEET_COLUMNS)?,
+            row_point: folded.row_point,
+            columns: folded.columns.into_owned(),
         }
+    };
+    memory_bytecode::lookup::verify_stream(checked, memory.endpoint.take(), &mut channel, domain)?;
+    // No joint opening binds the advice host's exit yet.
+    memory_prefix::verify_stream(memory.prefix.take(), &mut channel, domain)?;
+    Ok(Stages {
+        channel,
+        state,
+        genesis,
+        auxiliary,
+        memory,
+        trace,
+    })
+}
+
+/// The trace, auxiliary and advice openings of the clear claims.
+fn open<S: BitsCommitmentScheme, T: SessionTranscript>(
+    checked: &CheckedInputs<'_, S>,
+    stages: Stages<'_, T, S::VerifierState, F128>,
+    scratch: &mut MerkleScratch,
+) -> Result<(T, VerifiedChunk), BinaryJoltVerifierError> {
+    let Stages {
+        mut channel,
+        state,
+        genesis,
+        auxiliary,
+        memory,
+        trace: claim,
+    } = stages;
+    let trace = BitsOpening {
+        geometry: BitsGeometry {
+            log_rows: claim.log_rows,
+        },
+        column_point: &claim.column_point,
+        row_point: &claim.row_point,
+        columns: &claim.columns,
     };
     let request = request(checked, trace, &memory)?;
     let preprocessing = checked.preprocessing();

@@ -9,10 +9,12 @@ use crate::claims::bytecode_read::{
     BytecodeConsumer, BytecodeReadAddressInputClaims, FamilyOccupancy,
 };
 use crate::key::FamilyEntry;
-use crate::proof::RouterCycleValues;
+use crate::error::{BinaryJoltVerifierError, ProofDecodeError};
+use crate::proof::{stream::Stream, LinkPresence, RouterCycleValues};
+use crate::stages::router::cycles::straddle::{StraddleFamilyValues, StraddleValues};
+use crate::stages::router::cycles::{read_links, read_straddle, Cells, CyclesShape};
 use crate::stages::memory::bytecode::MemoryBytecodeBatchSumchecks;
 use crate::stages::memory::read::RamPortPlan;
-use crate::stages::router::cycles::verify::expand;
 use crate::stages::router::cycles::RouterCyclesBatchSumchecks;
 use crate::statement::FamilyDescriptor;
 use crate::transcript::recorded_fixture;
@@ -26,6 +28,30 @@ pub(crate) const INC: F128 = F128::from_raw(0x1ec);
 const KECCAKF: u32 = 0xc200_000b;
 const BIGINT_THREE_PORTS: u32 = 0xc400_000b;
 const BIGINT_TWO_PORTS: u32 = 0xc400_100b;
+
+impl Cells<F128> for Stream<'_> {
+    fn take(&mut self, width: usize) -> Result<Vec<F128>, BinaryJoltVerifierError> {
+        self.vector(width)
+    }
+}
+
+type Straddle = [Option<F128>; 2];
+
+/// Reads the link inputs and then the native and port output cells, as the
+/// batch hooks do, from a raw stream. Returns the straddle links and counts,
+/// which `read_straddle` takes after the gather.
+pub(crate) fn read_cells(
+    stream: &mut Stream<'_>,
+    links: &PortLinks,
+    presence: LinkPresence,
+    exit: bool,
+) -> Result<(RouterCycleValues, Straddle, Straddle), BinaryJoltVerifierError> {
+    let z_links = stream.vector(links.flags.len() + links.classes.len())?;
+    let [load, store] = presence.straddle;
+    let straddle = [stream.optional(load)?, stream.optional(store)?];
+    let (values, counts) = read_links(stream, (links, presence, exit), (&z_links, straddle))?;
+    Ok((values, straddle, counts))
+}
 
 pub(crate) fn f(value: u128) -> F128 {
     F128::from_raw(value)
@@ -55,7 +81,6 @@ pub(crate) fn router(inc: Option<F128>, advice: F128) -> RouterCycleValues {
         branch: f(56),
         should_branch: f(57),
         exit: None,
-        common_inc_link: None,
         ports: Default::default(),
     }
 }
@@ -165,7 +190,11 @@ fn empty_port_families_send_no_advice_and_keep_the_bytecode_coefficient() {
     };
     let (native, ported) = (batch(None), batch(Some(&empty)));
     assert!(!native.variant.sends_advice() && !ported.variant.sends_advice());
-    assert_eq!(ported.output_claim_count(), native.output_claim_count());
+    let shape = |batch, links| {
+        let shape = CyclesShape::new(batch, &descriptor, links, configuration, None).unwrap();
+        shape.native().to_vec()
+    };
+    assert_eq!(shape(&ported, &empty), shape(&native, &PortLinks::default()));
     let mut transcript = recorded_fixture(b"port-links");
     let native_draws = native.draw_challenges(&mut transcript).unwrap();
     let mut ported_transcript = recorded_fixture(b"port-links");
@@ -178,13 +207,6 @@ fn empty_port_families_send_no_advice_and_keep_the_bytecode_coefficient() {
         PortLinkDraws::default()
     );
     assert_eq!(ported_transcript.events(), transcript.events());
-    let mut values = router(None, f(65));
-    values.advice = None;
-    let claims = expand(&values);
-    assert_eq!(
-        ported.opening_values(&claims),
-        native.opening_values(&claims)
-    );
 
     let occupancy = FamilyOccupancy {
         advice: ported.variant.sends_advice(),
@@ -225,8 +247,32 @@ fn empty_port_families_send_no_advice_and_keep_the_bytecode_coefficient() {
     assert!(occupied.sends_advice());
     let occupied = batch(Some(&occupied));
     assert!(occupied.variant.sends_advice());
+    let links = PortLinks::default();
+    let sent = |batch| CyclesShape::with_presence(batch, &links, Default::default(), None);
     assert_eq!(
-        occupied.output_claim_count(),
-        native.output_claim_count() + 1
+        sent(&occupied).unwrap().native_sent(),
+        sent(&native).unwrap().native_sent() + 1
     );
+}
+
+// keep: (e) both straddle families decode their own count, link and weight,
+// and a cut in the shared pair or either weight is refused at that group's start
+#[test]
+fn straddle_reads_reject_the_second_family_cut() {
+    let bytes: Vec<u8> = (1..=4).flat_map(|v| f(v).to_raw().to_le_bytes()).collect();
+    let (links, counts) = ([Some(f(70)), Some(f(80))], [Some(f(10)), Some(f(11))]);
+    let read = |len| read_straddle(&mut Stream::new(&bytes[..len], 0), links, counts);
+    let family = |count, link, weight| Some(StraddleFamilyValues { count, link, weight });
+    let both = [family(f(10), f(70), f(3)), family(f(11), f(80), f(4))];
+    let expected = StraddleValues {
+        cells: Some([f(1), f(2)]),
+        families: both,
+    };
+    assert_eq!(read(bytes.len()).unwrap(), Some(expected));
+    for cut in 0..bytes.len() {
+        let start = [0, 32, 48].into_iter().rfind(|&start| start <= cut);
+        let refused = read(cut);
+        let truncated = ProofDecodeError::Truncated;
+        assert!(matches!(refused, Err(BinaryJoltVerifierError::Wire { at, error }) if Some(at) == start && error == truncated), "{cut}");
+    }
 }

@@ -246,7 +246,6 @@ fn reporting_requires_positive_elapsed_and_at_most_five_percent_unaccounted() {
             unaccounted_ms: residual,
             overlap_ms: 0.0,
             timeline: Default::default(),
-            omit_lifetime_peak: false,
         };
         let mut summary = Value::Null;
         assert_eq!(report.add_to(&mut summary).is_ok(), accepted);
@@ -303,6 +302,52 @@ fn overlapping_stages_preserve_disjoint_wall_time() -> Result<(), Box<dyn Error>
     Ok(())
 }
 
+// keep: (b) Non-LIFO exits must preserve each interval without crossings on a Perfetto track.
+#[test]
+fn perfetto_preserves_crossing_entries() -> Result<(), Box<dyn Error>> {
+    let profiler = SpanProfiler::default();
+    let origin = Instant::now();
+    let at = |us| origin + Duration::from_micros(us);
+    {
+        let mut run = profiler.0.lock().map_err(|_| "poisoned profiler")?;
+        for name in ["outer", "first", "second", "child"] {
+            run.spans.push(Lifetime {
+                name,
+                parent_id: (name == "child").then_some(2),
+                ..Lifetime::default()
+            });
+        }
+        let timeline = &mut run.timeline;
+        timeline.enter(0, at(0));
+        timeline.enter(1, at(1));
+        timeline.enter(2, at(2));
+        timeline.enter(3, at(3));
+        timeline.enter(2, at(3));
+        timeline.exit(2, at(4));
+        timeline.exit(3, at(4));
+        timeline.exit(1, at(5));
+        timeline.exit(2, at(7));
+        timeline.finish(at(8));
+    }
+    let profile = profiler.finish(Duration::from_micros(8));
+    let mut bytes = Vec::new();
+    perfetto::write_trace(&mut bytes, &[&profile])?;
+    let trace: Value = serde_json::from_slice(&bytes)?;
+    let events = trace["traceEvents"].as_array().ok_or("missing events")?;
+    let spans: Vec<_> = events.iter().filter(|e| e["ph"] == "X").collect();
+    let expected = [(0, 0, 8), (1, 1, 4), (2, 2, 5), (3, 3, 1), (2, 3, 1)];
+    assert_eq!(spans.len(), expected.len());
+    for (event, (id, start, duration)) in spans.iter().zip(expected) {
+        assert_eq!(event["args"]["span_id"], id);
+        assert_eq!(event["ts"], f64::from(start));
+        assert_eq!(event["dur"], f64::from(duration));
+    }
+    assert_eq!(spans[0]["tid"], spans[1]["tid"]);
+    assert_ne!(spans[1]["tid"], spans[2]["tid"]);
+    assert_eq!(spans[2]["tid"], spans[3]["tid"]);
+    Ok(())
+}
+
 // keep: (a) Perfetto needs one complete event per entry, named threads and live memory counters.
 #[test]
 fn perfetto_trace_events() -> Result<(), Box<dyn Error>> {
@@ -346,100 +391,6 @@ fn perfetto_trace_events() -> Result<(), Box<dyn Error>> {
             && e["name"] == name
             && e["ts"].is_number()
             && e["args"]["value"].is_number()));
-    }
-    Ok(())
-}
-
-// keep: (a) warm per-request metrics omit lifetime peak while cold keeps base fields.
-#[test]
-fn take_process_lifetime_peak_strips_warm_per_request_metrics() -> Result<(), Box<dyn Error>> {
-    let profiler = SpanProfiler::default();
-    let start = Instant::now();
-    subscriber::with_default(Registry::default().with(profiler.clone()), || {
-        let _unentered = info_span!("cold.unentered");
-        info_span!("warm.stage").in_scope(|| ());
-    });
-    let mut report = profiler.finish(start.elapsed());
-
-    let cold_json = serde_json::to_value(&report)?;
-    let cold_unentered = cold_json["spans"][0]
-        .as_object()
-        .ok_or("missing cold unentered span")?;
-    assert_eq!(cold_unentered["name"], "cold.unentered");
-    assert_eq!(cold_unentered.get("max_phys_kib"), Some(&Value::Null));
-    let cold_span = cold_json["spans"][1]
-        .as_object()
-        .ok_or("missing cold entered span")?;
-    assert_eq!(cold_span["name"], "warm.stage");
-    assert!(cold_span["max_phys_kib"].is_number());
-    let cold_stage = cold_json["top_level_spans"][0]
-        .as_object()
-        .ok_or("missing cold stage")?;
-    assert_eq!(cold_stage["name"], "warm.stage");
-    assert!(cold_stage["max_phys_kib"].is_number());
-
-    let mut cold_perfetto = Vec::new();
-    perfetto::write_trace(&mut cold_perfetto, &[&report])?;
-    let cold_trace: Value = serde_json::from_slice(&cold_perfetto)?;
-    let cold_events = cold_trace["traceEvents"]
-        .as_array()
-        .ok_or("missing cold events")?;
-    let cold_x_events: Vec<_> = cold_events.iter().filter(|e| e["ph"] == "X").collect();
-    assert_ne!(cold_x_events, [] as [&Value; 0]);
-    for event in cold_x_events {
-        assert!(event["args"]["max_phys_mib"].is_number());
-    }
-
-    let saved_peak = report.spans[1].metrics.max_phys_kib.take();
-    let mut cold_null_perfetto = Vec::new();
-    perfetto::write_trace(&mut cold_null_perfetto, &[&report])?;
-    let cold_null_trace: Value = serde_json::from_slice(&cold_null_perfetto)?;
-    let cold_null_events = cold_null_trace["traceEvents"]
-        .as_array()
-        .ok_or("missing cold null events")?;
-    for event in cold_null_events.iter().filter(|e| e["ph"] == "X") {
-        let args = event["args"].as_object().ok_or("bad cold null args")?;
-        assert_eq!(args.get("max_phys_mib"), Some(&Value::Null));
-    }
-    report.spans[1].metrics.max_phys_kib = saved_peak;
-
-    let lifetime_peak = report.take_process_lifetime_peak_kib();
-    assert!(lifetime_peak.is_some());
-
-    let warm_json = serde_json::to_value(&report)?;
-    let warm_spans = warm_json["spans"].as_array().ok_or("missing warm spans")?;
-    assert_eq!(warm_spans.len(), 2);
-    for span in warm_spans {
-        let obj = span.as_object().ok_or("warm span is not an object")?;
-        assert!(obj.get("max_phys_kib").is_none());
-    }
-    let warm_stages = warm_json["top_level_spans"]
-        .as_array()
-        .ok_or("missing warm stages")?;
-    assert_eq!(warm_stages.len(), 1);
-    for stage in warm_stages {
-        let obj = stage.as_object().ok_or("warm stage is not an object")?;
-        assert!(obj.get("max_phys_kib").is_none());
-    }
-    let warm_spans_json = report.spans_json();
-    let warm_spans_arr = warm_spans_json.as_array().ok_or("missing spans_json")?;
-    assert_eq!(warm_spans_arr.len(), 2);
-    for span in warm_spans_arr {
-        let obj = span.as_object().ok_or("bad spans_json entry")?;
-        assert!(obj.get("max_phys_kib").is_none());
-    }
-
-    let mut bytes = Vec::new();
-    perfetto::write_trace(&mut bytes, &[&report])?;
-    let trace: Value = serde_json::from_slice(&bytes)?;
-    let events = trace["traceEvents"].as_array().ok_or("missing events")?;
-    let warm_x_events: Vec<_> = events.iter().filter(|e| e["ph"] == "X").collect();
-    assert_ne!(warm_x_events, [] as [&Value; 0]);
-    for event in warm_x_events {
-        let args = event["args"]
-            .as_object()
-            .ok_or("warm event args is not an object")?;
-        assert!(args.get("max_phys_mib").is_none());
     }
     Ok(())
 }

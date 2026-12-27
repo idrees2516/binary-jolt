@@ -3,7 +3,7 @@ use crate::backend::BinaryJoltBackend;
 use crate::commitment::BitsCommitmentProver;
 use crate::error::BinaryJoltProverError;
 use crate::plane::BinaryJoltWitness;
-use crate::prover::{advice::CommittedAdvice, ProverPreprocessing, ProvingBackend};
+use crate::prover::{advice::CommittedAdvice, ClearSends, ProverPreprocessing, ProvingBackend};
 use binary_jolt_verifier::advice::AdviceError;
 use binary_jolt_verifier::statement::Statement;
 use binary_jolt_verifier::transcript::BinaryJoltTranscript;
@@ -15,7 +15,7 @@ pub(in crate::prover) fn prove_advised<S: BitsCommitmentProver>(
     statement: &Statement,
     witness: &BinaryJoltWitness,
     backend: &BinaryJoltBackend<F128>,
-    proving: &impl ProvingBackend,
+    proving: &impl ProvingBackend<Sink = ClearSends>,
     bytes: &[u8],
 ) -> Result<Vec<u8>, BinaryJoltProverError> {
     let advice = CommittedAdvice::new_with_backend::<BinaryJoltTranscript>(
@@ -26,12 +26,12 @@ pub(in crate::prover) fn prove_advised<S: BitsCommitmentProver>(
     let replay = advice
         .replay()
         .ok_or(BinaryJoltProverError::Advice(AdviceError::Replay))?;
-    prove_with_input::<S, BinaryJoltTranscript, _>(
+    prove_with_input::<S, BinaryJoltTranscript, _, _>(
         preprocessing,
         statement,
         witness,
         backend,
-        proving,
+        (proving, &mut ClearSends),
         None,
         Some(&replay),
         &preprocessing.registered_parameters()?,

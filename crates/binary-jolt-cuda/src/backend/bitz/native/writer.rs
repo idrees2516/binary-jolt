@@ -6,24 +6,29 @@ use super::*;
 use crate::backend::bitz::shared::Shared;
 use crate::backend::memory::replay_verifier;
 #[cfg(feature = "cuda")]
-use crate::backend::outer::sparse::JointOuter;
+use crate::backend::{outer::sparse::JointOuter, CudaAuxiliaryCommitted};
 use crate::bitz::aux_reduce::records_projection::PlacedM;
 use crate::bitz::tree::folded::{writer_basis, BatchPlan, ForestLease};
 use crate::bitz::{compact::Geometry, query::QueryGeometry};
 use crate::device::encoding::{from_limbs, limbs};
 use crate::device::telemetry::{self, Producer, Stage};
 use binary_jolt_integer::SMALL_PRIMES;
+use binary_jolt_prover::bitz::exponent::lent;
 #[cfg(feature = "cuda")]
 use binary_jolt_prover::bitz::front::PlacedGeometry;
 use binary_jolt_prover::bitz::front::{AuxiliaryCommitted, IntegerRun};
 use binary_jolt_prover::prover::bigint::SharedKeccakDriver;
-use binary_jolt_transcript::schedule::{EndState, Output};
+use binary_jolt_transcript::{
+    event::ClearSends,
+    schedule::{EndState, Output},
+};
 use binary_jolt_verifier::grinding::VectorProver;
 use binary_jolt_verifier::{
     bitz::{
         exponent::{
             batch::{Batch, ARITY, ARITY_LOG},
             gkr::{child_point, combine_children},
+            proof::ExponentSend,
         },
         plan::{BitzVersion, Schedule, WorkWeights},
         prime::PrimeError,
@@ -586,6 +591,7 @@ impl ArithmeticWriter<'_, '_> {
                         )));
                     };
                     let run_body = || -> Result<_, BitzError> {
+                        let mut standalone = ClearSends;
                         let ticks: Vec<_> = driver.plan().ticks().collect();
                         for tick in ticks {
                             if tick.bitz.is_none() && tick.keccak.is_some() {
@@ -610,7 +616,10 @@ impl ArithmeticWriter<'_, '_> {
                                     layer,
                                     claim,
                                     &layer_delta,
-                                    ForestWriter::new(&mut bitz_writer, driver.wire()),
+                                    {
+                                        let (out, sends) = lent(driver.stream(), &mut standalone);
+                                        ForestWriter::new(&mut bitz_writer, out, sends)
+                                    },
                                 )?;
                                 continue;
                             }
@@ -643,13 +652,19 @@ impl ArithmeticWriter<'_, '_> {
                                 .map_err(device_error)?
                                 .proof;
                             let mut nonces = sumcheck_proof.pow_nonces.into_iter();
-                            for (poly, round) in sumcheck_proof
+                            for (index, (poly, round)) in sumcheck_proof
                                 .round_polynomials
                                 .iter()
                                 .zip(tick.shared_rounds::<BinaryJoltTranscript>())
+                                .enumerate()
                             {
                                 let (_, bits) = round.map_err(device_error)?;
-                                driver.write_tick_values(poly.coeffs_except_linear_term());
+                                let message = ExponentSend::Round {
+                                    layer: layer.index(),
+                                    round: index,
+                                    joint: true,
+                                };
+                                driver.write_tick_values(message, poly.coeffs_except_linear_term());
                                 driver
                                     .write_tick_nonce(
                                         bits,
@@ -658,11 +673,15 @@ impl ArithmeticWriter<'_, '_> {
                                     .map_err(device_error)?;
                             }
                             let children = banks.batch[4].read_prefix(ARITY)?;
-                            ForestWriter::new(&mut bitz_writer, driver.wire())
-                                .fields("bitz.children", &children);
+                            let message = ExponentSend::Children {
+                                layer: layer.index(),
+                            };
+                            let (out, sends) = lent(driver.stream(), &mut standalone);
+                            let sent = ForestWriter::new(&mut bitz_writer, out, sends)
+                                .send(message, &children);
                             absorb(
                                 transcript,
-                                &Fields128::new(&children, ARITY).map_err(device_error)?,
+                                &Fields128::new(&sent, ARITY).map_err(device_error)?,
                             );
                             driver.tick_terminals(transcript).map_err(device_error)?;
                             let child_bits = layer.child_grind_bits::<BinaryJoltTranscript>()?;
@@ -673,7 +692,8 @@ impl ArithmeticWriter<'_, '_> {
                             } else {
                                 None
                             };
-                            ForestWriter::new(&mut bitz_writer, driver.wire())
+                            let (out, sends) = lent(driver.stream(), &mut standalone);
+                            ForestWriter::new(&mut bitz_writer, out, sends)
                                 .nonce(child_bits, child_nonce)?;
                             let selector = transcript
                                 .challenge_vector(ARITY_LOG)
@@ -700,7 +720,7 @@ impl ArithmeticWriter<'_, '_> {
                             partials,
                             first,
                             bitz_writer,
-                            driver.wire(),
+                            lent(driver.stream(), &mut standalone),
                         )?;
                         if tail[..13] != checkpoint(transcript)? {
                             return Err(BitzError::ScheduleReceipt);
@@ -1029,7 +1049,14 @@ fn commit(
     rows: AuxiliaryRows,
     t: &mut BinaryJoltTranscript,
 ) -> Result<AuxiliaryCommitted, BitzError> {
-    let (commitment, state) = execution::commit(source, rows, t, None).map_err(device_error)?;
+    #[expect(
+        unsafe_code,
+        reason = "the partial pass initializes the resident auxiliary rows"
+    )]
+    // SAFETY: the partial pass zeroes the row lease and writes every live partial.
+    let rows = unsafe { rows.assume_populated() };
+    let (commitment, state) =
+        CudaAuxiliaryCommitted::commit(source, rows, t, None).map_err(device_error)?;
     let reduction = reduction.clone();
     let rows = state.oracle.rows().clone();
     Ok(AuxiliaryCommitted::Resident {
@@ -1037,7 +1064,7 @@ fn commit(
         state: Box::new(state),
         member: Box::new(move |source, claims, gammas, input| {
             reduction
-                .member(&rows, source, claims, gammas, input, None)
+                .member(&rows, source, claims, gammas, input)
                 .map_err(|e| BinaryJoltProverError::Device(Box::new(e)))
         }),
     })

@@ -1,24 +1,36 @@
 use crate::error::{BinaryJoltVerifierError, ProofDecodeError};
 use binary_jolt_arith::{Layout, SHEET_COLUMNS};
 use jolt_field::{One, F128};
-use jolt_transcript::FieldTranscript;
+use jolt_transcript::{ClaimDomain, ClearDomain, FieldTranscript};
 use std::borrow::Cow;
 
 /// The commitment's 256 column values and low-variable-first cycle-then-sheet point.
 /// Construct after the nine reduction batches and tau-vector sites have completed.
-pub struct SheetFold<'a> {
-    pub columns: Cow<'a, [F128]>,
+pub struct SheetFold<'a, V: Clone = F128> {
+    pub columns: Cow<'a, [V]>,
     pub row_point: Vec<F128>,
 }
 
 impl<'a> SheetFold<'a> {
-    /// Folds the highest sheet variable first.
-    /// Rejects a column count inconsistent with the layout before drawing challenges.
     pub fn new<T: FieldTranscript<F128>>(
         layout: &Layout,
         columns: &'a [F128],
         cycle_point: &[F128],
         transcript: &mut T,
+    ) -> Result<Self, BinaryJoltVerifierError> {
+        Self::fold(layout, columns, cycle_point, transcript, &ClearDomain)
+    }
+}
+
+impl<'a, V: Clone> SheetFold<'a, V> {
+    /// Folds the highest sheet variable first.
+    /// Rejects a column count inconsistent with the layout before drawing challenges.
+    pub fn fold<T: FieldTranscript<F128>, D: ClaimDomain<F128, Value = V>>(
+        layout: &Layout,
+        columns: &'a [V],
+        cycle_point: &[F128],
+        transcript: &mut T,
+        domain: &D,
     ) -> Result<Self, BinaryJoltVerifierError> {
         if columns.len() != layout.columns() {
             return Err(ProofDecodeError::ProofShape.into());
@@ -32,7 +44,10 @@ impl<'a> SheetFold<'a> {
             let half = values.len() / 2;
             let (low, high) = values.split_at_mut(half);
             for (low, high) in low.iter_mut().zip(high.iter()) {
-                *low = (F128::one() + pi) * *low + pi * *high;
+                *low = domain.add(
+                    &domain.scale(low, F128::one() + pi),
+                    &domain.scale(high, pi),
+                );
             }
             values.truncate(half);
         }

@@ -98,7 +98,7 @@ paper are missing or limited:
 | Trusted advice | Not implemented |
 | Recursive aggregation | Experimental, sound only under a heuristic instantiation of the hash functions, with no certified level |
 | GPU proving | One GPU per proof, with the same proof bytes as the CPU prover ([CUDA backend](implementation/cuda.md)) |
-| Formal verification | Lean states round-by-round knowledge soundness of the PIOP for RV64IM\_Zicclsm against the Sail RISC-V model, with every proof complete. For Zicclsm, the Lean model commits the straddle words, which the Rust protocol reads virtually ([Formal verification](security/formal-verification.md)) |
+| Formal verification | Lean states round-by-round knowledge soundness of the PIOP for RV64IM\_Zicclsm against the Sail RISC-V model, with every proof complete. The theorem is over ideal commitments and assumes published prime-count bounds, and no theorem relates the Lean protocol to the Rust verifier ([Formal verification](security/formal-verification.md)) |
 
 ## How this book is organized
 

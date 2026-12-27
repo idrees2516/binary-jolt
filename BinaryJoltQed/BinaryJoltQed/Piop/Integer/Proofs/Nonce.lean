@@ -40,10 +40,13 @@ private theorem uniform_checked_success {α β : Type} [Fintype β]
   exact (prEvent_bind_bind_and ($ᵗ β) ($ᵗ α) (fun y => y = b) p).trans
     (congrArg (· * Pr{let x ← $ᵗ α}[p x]) (SampleableType.prEvent_uniformSample_eq_singleton b))
 
-/-- The number of nonces cancels the grind factor and leaves at least 128 times the return rate. -/
-private theorem nonce_failure_pow_lt (g : ℕ) (p : ℝ)
+/-- The number of nonces cancels the grind factor and leaves at least 128 times the return rate.
+The target exponent `N` is a variable: applying the lemma to the literal would evaluate
+`2 ^ 137` in the reals by repeated multiplication. -/
+private theorem nonce_failure_pow_lt (g N : ℕ) (hN : N = 137) (p : ℝ)
     (hp : 7445 / 10000 < p) (hchance : (2 ^ g : ℝ)⁻¹ * p ≤ 1) :
-    (1 - (2 ^ g : ℝ)⁻¹ * p) ^ (2 ^ (g + 7) : ℕ) < ((2 : ℝ) ^ 137)⁻¹ := by
+    (1 - (2 ^ g : ℝ)⁻¹ * p) ^ (2 ^ (g + 7) : ℕ) < ((2 : ℝ) ^ N)⁻¹ := by
+  subst hN
   have hscale : ((2 ^ (g + 7) : ℕ) : ℝ) * ((2 ^ g : ℝ)⁻¹ * p) = 128 * p := by
     push_cast
     rw [pow_add]
@@ -59,8 +62,6 @@ private theorem nonce_failure_pow_lt (g : ℕ) (p : ℝ)
       norm_num
       linarith only [Real.log_two_lt_d9, hp]
 
--- Elaborating uniform tables unfolds the nested sampler instances for both coordinates.
-set_option maxRecDepth 4096 in
 /-- Independent trials with a uniform grind check amplify the one-draw success lower bound. -/
 private theorem checked_trials_failure_lt {α : Type} [Fintype α] [SampleableType α]
     (g : ℕ) (good : α → Prop)
@@ -84,7 +85,8 @@ private theorem checked_trials_failure_lt {α : Type} [Fintype α] [SampleableTy
       uniform_checked_success good (0 : Fin (2 ^ g))
   simp only [hfactor, ENNReal.toReal_one, ENNReal.toReal_mul, ENNReal.toReal_inv,
     ENNReal.toReal_pow, ENNReal.toReal_ofNat] at hchance ⊢
-  exact nonce_failure_pow_lt g _ hreturn hchance
+  generalize hN : 137 = N
+  exact nonce_failure_pow_lt g N hN.symm _ hreturn hchance
 
 /-- A genuine return rate above 0.7445 puts the full nonce search below the failure target. -/
 theorem honestNonceSearch_of_affordable (h : PrimeScheduleAffordableReturnGt) :

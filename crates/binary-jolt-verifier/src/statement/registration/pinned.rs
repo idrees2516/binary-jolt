@@ -22,10 +22,10 @@ use crate::{
     commitment::BitsCommitmentScheme,
     hosting::Hosting,
     proof::Header,
-    statement::records::NativeRecords,
+    statement::records::{Entries, NativeRecords},
     statement::CheckedInputs,
 };
-use binary_jolt_arith::{family::capacity::RecordEntry, Configuration};
+use binary_jolt_arith::{family::capacity::Declared, Configuration};
 #[cfg(feature = "test-utils")]
 use std::{fmt::Error as FormatError, num::NonZeroU16};
 
@@ -128,11 +128,14 @@ pub struct PinnedIntegerRecipe {
 
 impl PinnedIntegerRecipe {
     /// The recipe stores native table heights and exact integer counts.
-    pub(crate) fn supports_records<'a>(entries: impl Iterator<Item = &'a RecordEntry>) -> bool {
+    pub(crate) fn supports_records<'a, E: Declared + 'a>(
+        entries: impl Iterator<Item = &'a E>,
+    ) -> bool {
         let mut exact = true;
         let flags = Flags::from_records(entries.inspect(|entry| {
-            if entry.ty().is_integer() {
-                exact &= entry.count() == Some(entry.capacity());
+            let reservation = entry.reservation();
+            if reservation.ty().is_integer() {
+                exact &= entry.live_count() == Some(reservation.capacity());
             }
         }));
         exact && flags.dyadic_tables()
@@ -376,7 +379,7 @@ impl PinnedIntegerRecipe {
                 .map_err(|_| ProofDecodeError::ProofShape)?,
             native: NativeRecords {
                 exponents,
-                entries: Some(checked.records()?),
+                entries: Some(Entries::Clear(checked.records()?)),
             },
             final_pc: checked.final_pc,
             counts: placement.counts(),
@@ -391,8 +394,8 @@ impl PinnedIntegerRecipe {
         };
         let mut canonical = checked.families().clone();
         canonical.registration = None;
-        if let Some(records) = canonical.declarations.take() {
-            if materialized.records()?.as_ref() != records.as_ref() {
+        if let Some(declarations) = canonical.declarations.take() {
+            if materialized.records()?.as_ref() != declarations.clear()?.as_ref() {
                 return Err(ProofDecodeError::ProofShape.into());
             }
         }

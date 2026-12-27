@@ -249,6 +249,26 @@ def projectedOutputLanguage (schedule : ExponentSchedule sources.system.logBits)
     (¬placement.ProjectsAdvice (configuredData sources schedule schedule.hasAuxiliary output.2) →
       output ∈ placement.outputLanguage schedule)}
 
+/-- The advice placement as a physical read of the original level. The entry is
+`logicalEntry`, and each class value is `sourceValue` of the class under the weight: the advice
+pieces read the committed cells through the tensor, the other pieces their record projection.
+`crates/binary-jolt-verifier/src/bitz/front.rs::advice_claims` -/
+def toPhysicalRead : PhysicalRead sources where
+  entry := placement.logicalEntry
+  value data weight index :=
+    placement.sourceValue ⟨index, sources.sourceWeight weight (sources.classes.get index), 0⟩ data
+
 end AdvicePlacement
+
+/-- The leaf mode of an optional advice placement: Boolean bits without one, the physical
+read of its advice cells with one. -/
+def AdvicePlacement.leafMode {sources : LeafSources} :
+    Option (AdvicePlacement sources) → LeafMode sources
+  | none => .boolean
+  | some placement => .physical placement.toPhysicalRead
+
+instance {sources : LeafSources} :
+    Coe (Option (AdvicePlacement sources)) (LeafMode sources) :=
+  ⟨AdvicePlacement.leafMode⟩
 
 end BinaryJoltQed.Piop.Integer

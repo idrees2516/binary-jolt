@@ -12,8 +12,8 @@ extension of the witness table at the column point of each column $y$ and the cy
 and checks that the answer is $C_y$. It draws no challenge, so its soundness error is $0$.
 
 The protocol stands for the commitment opening. The compiler that replaces the ideal oracle by
-the WHIR commitment and its opening proof is outside this model
-(`docs/executable-layer/mask3-events.md`).
+the WHIR commitment and its opening proof is outside this model. The event comparison stops at
+this oracle boundary (`docs/arklib-model/epoch1-events.md`, section "Trace opening").
 
 ## Main definitions
 
@@ -45,7 +45,7 @@ def columnPoint (y : Fin 256) : Fin 8 → F128 :=
 /-- Column `y` of the RV64I row as a trace column of `baseView`, which has one sheet of 256
 columns. -/
 def baseColumn {admitted : Admitted} (y : Fin 256) : Fin (baseView admitted).traceColumns :=
-  Fin.cast (by simp [Reduce.Cycles.TableView.traceColumns, baseView]) y
+  Fin.cast (by simp [Reduce.Cycles.SizedTable.traceColumns, baseView]) y
 
 /-- The witness oracle as one oracle slot. Its bundle is `bitsOracle admitted`. The protocol
 notation reads the answer type of a query from the slot. -/

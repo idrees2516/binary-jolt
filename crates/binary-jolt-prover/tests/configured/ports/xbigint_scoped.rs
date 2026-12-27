@@ -38,6 +38,7 @@ use common::{
 };
 use jolt_field::{One, Zero, F128};
 use jolt_program::execution::{TraceInputs, TraceOutput};
+use jolt_transcript::ClearDomain;
 use jolt_verifier::VerifierError;
 use num_bigint::BigUint;
 use serde_json::json;
@@ -614,7 +615,11 @@ fn scoped_xbigint_rejects_tampered_derived_cycle_scalars() {
     let geometry = checked.keccak_link_geometry().unwrap();
     let mut router =
         read_router::<_, RecordedTranscript>(&checked, &header, Some(&common), &geometry).unwrap();
-    let scalars = router.read_cycles(&checked).unwrap().bigint_values.unwrap();
+    let scalars = router
+        .read_cycles(&checked, &mut ClearDomain)
+        .unwrap()
+        .bigint_values
+        .unwrap();
     assert!(scalars.lane.is_zero());
     assert_eq!(scalars.owned_tag, Some(F128::zero()));
     assert!(!BigintCycleValues::sends_scalar_cells(checked.families()));

@@ -152,7 +152,7 @@ theorem asserted_eval (y : Fin s.slotLog → F) :
     have ho : (2 : ℕ) ^ s.slotLog = 1 := by rw [hz, pow_zero]
     unfold ev
     rw [ho, Finset.sum_range_one]
-    have hw : cubeWeight y 0 = 1 := by simpa [ho] using cubeWeight_sum y
+    have hw : cubeWeight y 0 = 1 := by simpa [ho] using sum_cubeWeight_eq_one y
     simp [hw, asserted, hn]
   · rename_i hz
     rw [ev_padded _ _ _ hs (by

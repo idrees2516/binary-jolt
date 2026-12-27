@@ -1,5 +1,6 @@
 import BinaryJoltQed.Piop.Integer.Records.Statements
 import BinaryJoltQed.Piop.Integer.Records.Proofs.RecordArithmetic
+import BinaryJoltQed.Piop.Integer.Records.Proofs.FormEval
 
 /-!
 # Proofs of the M-record statements
@@ -19,6 +20,7 @@ then determines the full destination register, including for the five W opcodes.
 namespace BinaryJoltQed.Piop.Integer.Records
 
 open Arithmetic
+open LinearForm (eval_constant eval_add eval_sub eval_shl eval_zero)
 
 variable {w : ℕ}
 
@@ -33,43 +35,8 @@ private theorem read_bit (n i : ℕ) :
 
 /-- The evaluation of a singleton slice is the corresponding integer. -/
 private theorem eval_slice (v i n : ℕ) (a : ℕ → ℕ) :
-    (LinearForm.slice v i n).eval a = readSlice (a v) i n := by
-  simp [LinearForm.eval, LinearForm.slice, FormTerm.coefficient, readSlice]
-
-/-- A constant contributes its coefficient independently of the views. -/
-private theorem eval_constant (s : ℤ) (i : ℕ) (a : ℕ → ℕ) :
-    (LinearForm.constant s i).eval a = s * 2 ^ i := by
-  simp [LinearForm.eval, LinearForm.constant, FormTerm.coefficient]
-
-/-- Concatenating terms adds their evaluations. -/
-private theorem eval_add (f g : LinearForm) (a : ℕ → ℕ) :
-    (f + g).eval a = f.eval a + g.eval a := by
-  change LinearForm.eval ⟨f.terms ++ g.terms⟩ a = _
-  simp [LinearForm.eval]
-
-/-- Negating the scales subtracts the second form. -/
-private theorem eval_sub (f g : LinearForm) (a : ℕ → ℕ) :
-    (f - g).eval a = f.eval a - g.eval a := by
-  change (f + -g).eval a = _
-  rw [eval_add, sub_eq_add_neg]
-  congr 1
-  change LinearForm.eval ⟨g.terms.map fun t => { t with scale := -t.scale }⟩ a = _
-  simp only [LinearForm.eval, List.map_map, Function.comp_def, FormTerm.coefficient]
-  induction g.terms with
-  | nil => simp
-  | cons t ts ih =>
-    rw [List.map_cons, List.map_cons, List.sum_cons, List.sum_cons, ih, neg_mul, neg_mul, neg_add]
-
-/-- Shifting each term multiplies the form by the corresponding power of two. -/
-private theorem eval_shl (f : LinearForm) (n : ℕ) (a : ℕ → ℕ) :
-    (f.shl n).eval a = 2 ^ n * f.eval a := by
-  simp only [LinearForm.eval, LinearForm.shl, List.map_map, Function.comp_def,
-    FormTerm.coefficient, pow_add]
-  induction f.terms with
-  | nil => simp
-  | cons t ts ih =>
-    rw [List.map_cons, List.map_cons, List.sum_cons, List.sum_cons, ih, mul_add]
-    ring
+    (LinearForm.slice v i n).eval a = readSlice (a v) i n :=
+  LinearForm.eval_slice v i n a
 
 /-- The sign test on the source reads the most significant bit after truncation. -/
 private theorem sign_word (hw : 0 < w) (x : Rv64i.Word) :
@@ -110,9 +77,6 @@ private theorem read_sign (x : BitVec w) :
     readSlice x.toNat (w - 1) 1 = if x.msb then 1 else 0 := by
   rw [read_bit, BitVec.msb_eq_getLsbD_last]
   rfl
-
-/-- The zero form has no terms. -/
-private theorem eval_zero (a : ℕ → ℕ) : (0 : LinearForm).eval a = 0 := rfl
 
 /-- A flag contributes its zero or one value. -/
 private theorem read_flag (b : Bool) :

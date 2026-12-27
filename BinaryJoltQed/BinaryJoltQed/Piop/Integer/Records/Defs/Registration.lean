@@ -86,7 +86,7 @@ def memberData (data : bundle.Data) (index : Fin shapes.length) : HostedMemberDa
 /-- **The host implements the sparse checks.** For every oracle, the ordered evaluations,
 degrees, input claims, honest endpoints, registration maps and terminals agree. No member
 defers its check or uses other reports when computing the terminal.
-`crates/binary-jolt-verifier/src/stages/hosted.rs::HostedMember` -/
+`crates/binary-jolt-verifier/src/stages/engine.rs::Hosted` -/
 def Realizes (shape : SparseShape) (sources : bundle.Data → SparseSources shape)
     (input : PrologueInput shape) (draws : Fin shape.drawCount → SparseField) : Prop :=
   (∀ data, List.ofFn (host.memberData data) = shape.sparseMembers input (sources data) draws) ∧
@@ -100,13 +100,13 @@ def InputHolds (data : bundle.Data) : Prop :=
   ∀ index, host.inputs index = Hosted.cubeSum ((host.members index).summand data)
 
 /-- **The reported values**, with one vector of the prescribed length per member.
-`crates/binary-jolt-verifier/src/bitz/sparse.rs::SparsePrologue::checks` -/
+`crates/binary-jolt-verifier/src/bitz/sparse.rs::SparseHost` -/
 abbrev Reports (shapes : List Hosted.MemberShape) :=
   (index : Fin shapes.length) → Fin (shapes.get index).outputCount → SparseField
 
 /-- The member conjunct of `Hosted.hostOutputLanguage`. Each report is the vector of
 source evaluations on the member's suffix of the host point.
-`crates/binary-jolt-verifier/src/stages/hosted.rs::HostedRounds::check_terminal` -/
+`crates/binary-jolt-verifier/src/stages/engine.rs::verify` -/
 def OutputHolds (data : bundle.Data) {rounds : ℕ} (point : Fin rounds → SparseField)
     (reported : Reports shapes) : Prop :=
   ∀ index, reported index = (host.members index).outputs data

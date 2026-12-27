@@ -20,6 +20,7 @@ use binary_jolt_arith::lift::BitLinearMap;
 use binary_jolt_kernels::packed::buckets::{project_words, ByteBuckets};
 use binary_jolt_kernels::packed::BytePlan;
 use binary_jolt_kernels::round::{fold_adjacent, pair_sums};
+use binary_jolt_verifier::verifier::OuterMember;
 use binary_jolt_verifier::{
     bitz::{
         auxiliary::{
@@ -537,6 +538,10 @@ impl ProveRounds<F128> for AuxRounds {
 impl HostedProver for AuxRounds {
     fn absorbs_input(&self) -> bool {
         false
+    }
+
+    fn outer_member(&self) -> Option<OuterMember> {
+        Some(OuterMember::Auxiliary(self.degrees.clone()))
     }
 
     fn degrees(&self) -> &[usize] {

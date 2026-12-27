@@ -33,7 +33,6 @@ private theorem signed_residual_lt (m h : ℤ) {a b c bound : ℤ}
   omega
 
 -- Expanding the forms and checking the linear bounds covers all thirteen opcode classes.
-set_option maxHeartbeats 3000000 in
 /-- Each class equation stays within two words on arbitrary view values. -/
 theorem class_residual_lt (op : MOpcode) (values : ℕ → ℕ) (eqn : RankOneEquation)
     (heqn : eqn ∈ op.integerClass.equations) :

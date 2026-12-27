@@ -19,8 +19,8 @@ pub use lower::{
     ScheduledMemberDag,
 };
 pub use projection::{
-    expected_port_relations, pushed_view_count, PortProjectionCapacities, PortProjectionPlan,
-    PortSourceBinding, ResidentPortProjection,
+    pushed_view_count, PortProjectionCapacities, PortProjectionPlan, PortSourceBinding,
+    ResidentPortProjection,
 };
 #[cfg(all(test, feature = "test-utils"))]
 pub(crate) use projection::{HostMirrorSession, HostPortSource};

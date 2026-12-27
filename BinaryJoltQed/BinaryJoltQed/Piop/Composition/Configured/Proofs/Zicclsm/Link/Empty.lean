@@ -25,8 +25,6 @@ def project (out : Slots.Output ⟨a.logT⟩) : Cycles.Input a :=
   ⟨out.input.cyclePoint, out.claims.slotPoint,
     fun i => out.claims.folds (Cycles.memberCatalogueRouter i)⟩
 
-set_option maxRecDepth 4096
-set_option maxHeartbeats 650000
 
 theorem empty_run (scope : shape.configuration.InScope = true) (rows : NativeRows inst n)
     (read : B.Data → Witness shape)

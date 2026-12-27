@@ -1,6 +1,7 @@
 //! Inputs shared by the CPU and device proving backends.
 
 use super::*;
+use crate::bitz::exponent::Stream;
 
 /// Opaque, non-cloneable handle to device-resident prepared rows and views
 /// passed across the prover/device boundary without host `BitsRow` storage.
@@ -197,7 +198,7 @@ impl<'a, R> TraceRows<'a, R> {
 }
 
 /// The checked geometry of one trace commit, shared by every backend.
-pub struct TraceCommit<'a, S: BitsCommitmentProver> {
+pub struct TraceCommit<'a, S: BitsCommitmentDriver> {
     pub setup: &'a S::ProverSetup,
     pub suite: HashSuite,
     pub parameters: &'a S::TraceParameters,
@@ -207,13 +208,31 @@ pub struct TraceCommit<'a, S: BitsCommitmentProver> {
 
 /// The two openings the trace oracle answers: the trace alone for a public
 /// program, or the trace with the program's static faces when it is committed.
-pub enum TraceOpeningRequest<'a, 'q, S: BitsCommitmentProver> {
+pub enum TraceOpeningRequest<'a, 'q, S: BitsCommitmentDriver> {
     Public(&'a BitsOpening<'q>),
     Committed {
         trace: &'a BitsOpening<'q>,
         static_state: &'a S::StaticProverState,
         statics: &'a StaticOpening<'q>,
     },
+}
+
+/// A trace opening request and the linear equations its opening proves with
+/// it. A request converted from [`TraceOpeningRequest`] has none.
+pub struct LinearTraceRequest<'a, 'q, S: BitsCommitmentDriver> {
+    pub request: TraceOpeningRequest<'a, 'q, S>,
+    pub equations: LinearEquations<'q>,
+}
+
+impl<'a, 'q, S: BitsCommitmentDriver> From<TraceOpeningRequest<'a, 'q, S>>
+    for LinearTraceRequest<'a, 'q, S>
+{
+    fn from(request: TraceOpeningRequest<'a, 'q, S>) -> Self {
+        Self {
+            request,
+            equations: LinearEquations::empty(),
+        }
+    }
 }
 
 /// Trace and upstream claims for the memory read checks.
@@ -344,11 +363,12 @@ impl<'a> SharedBitzAdapter<'a> {
     }
 
     /// Runs a device-resident BitZ closure inside this adapter's shared-Keccak
-    /// ticked envelope (`prove_ticked_resident`), exposing the live
+    /// ticked envelope (`prove_ticked_resident_deferred`), exposing the live
     /// [`SharedKeccakDriver`] in verifier tick order.
     pub fn with_shared_keccak<T: PreparedTranscript>(
         self,
         transcript: &mut T,
+        sends: &mut dyn Sends<F128>,
         prove: impl FnOnce(
             &mut T,
             &mut VectorProver,
@@ -367,6 +387,7 @@ impl<'a> SharedBitzAdapter<'a> {
             keccak.prove_ticked_resident_deferred(
                 (transcript, vectors),
                 |transcript, vectors, driver| prove(transcript, vectors, Some(driver)),
+                &mut *sends,
             )
         })
     }
@@ -378,7 +399,7 @@ impl<'a> SharedBitzAdapter<'a> {
         checked: &CheckedInputs<'_, S>,
         proving: &(impl ProvingBackend + ?Sized),
         transcript: &mut T,
-        mut wire: Option<&mut Output>,
+        (mut wire, sends): Stream<'_>,
     ) -> Result<IntegerRun, BinaryJoltProverError> {
         match (self.source, self.chain) {
             (SharedBitzSource::Resident(_), _) => {
@@ -395,7 +416,7 @@ impl<'a> SharedBitzAdapter<'a> {
                         prepared,
                         proving,
                         transcript,
-                        wire.as_deref_mut(),
+                        (wire.as_deref_mut(), &mut *sends),
                         Some((keccak, vectors)),
                     )
                 })
@@ -405,7 +426,7 @@ impl<'a> SharedBitzAdapter<'a> {
                 checked.prepared_integer()?,
                 proving,
                 transcript,
-                wire,
+                (wire, sends),
                 None,
             ),
             (SharedBitzSource::Bigint { rows, witness }, Some(chain)) => {
@@ -417,7 +438,7 @@ impl<'a> SharedBitzAdapter<'a> {
                         witness,
                         proving,
                         transcript,
-                        wire.as_deref_mut(),
+                        (wire.as_deref_mut(), &mut *sends),
                         Some((keccak, vectors)),
                     )
                 })
@@ -425,7 +446,13 @@ impl<'a> SharedBitzAdapter<'a> {
             (SharedBitzSource::Bigint { rows, witness }, None) => {
                 let rows = rows.try_into().map_err(|_| shape())?;
                 IntegerRun::prove_bigint_with_backend_stream(
-                    checked, rows, witness, proving, transcript, wire, None,
+                    checked,
+                    rows,
+                    witness,
+                    proving,
+                    transcript,
+                    (wire, sends),
+                    None,
                 )
             }
         }

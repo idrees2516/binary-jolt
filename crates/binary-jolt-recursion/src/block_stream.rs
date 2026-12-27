@@ -2,27 +2,16 @@
 
 use binary_jolt_arith::Configuration;
 use binary_jolt_isa::DecodeMode;
-#[cfg(any(
-    all(feature = "cuda-plan", feature = "test-utils"),
-    all(unix, any(target_arch = "aarch64", target_arch = "x86_64"))
-))]
-use binary_jolt_prover::prover::latch_warm_teardown;
-#[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
-use binary_jolt_prover::prover::{
-    dispose_panic_payload, latch_warm_teardown_join, record_warm_teardown_fault,
-};
 use binary_jolt_prover::{
     continuation::{
         capacity::CapacityProfile, AssembledChunk, ChunkBuilder, PlannedChunk, ScoutedExecution,
     },
-    prover::{CpuBackend, ProverPreprocessing, ProvingBackend},
+    prover::{ClearSends, CpuBackend, ProverPreprocessing, ProvingBackend},
 };
 #[cfg(feature = "test-utils")]
 use binary_jolt_tracer::segment::{Checkpoint, ScoutFootprint};
 #[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
-use binary_jolt_tracer::transpile::{
-    NativeSegmentOptions, NativeSegmentProgram, PreparedSegmentKey, TranspileError,
-};
+use binary_jolt_tracer::transpile::{NativeSegmentOptions, NativeSegmentProgram, TranspileError};
 use binary_jolt_tracer::{
     segment::{RecordDomains, Scout},
     BinaryJoltProgram, SourceTracerBackend, WorkerPanicContext,
@@ -50,14 +39,10 @@ use std::sync::{
 use std::{
     cell::RefCell,
     error::Error,
+    path::Path,
     sync::mpsc::sync_channel,
     thread,
     time::{Duration, Instant},
-};
-#[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
-use std::{
-    panic::{catch_unwind, AssertUnwindSafe},
-    thread::Builder,
 };
 use tracing::field::Empty;
 
@@ -65,12 +50,9 @@ use crate::{guest::fixture::FixtureExecution, tree::check_chunks, PipelineResult
 #[cfg(feature = "cuda-plan")]
 pub(crate) mod cuda;
 #[cfg(all(feature = "cuda-plan", feature = "test-utils"))]
-use cuda::Streaming;
+pub use cuda::ReleaseStreamError;
 #[cfg(all(feature = "cuda-plan", feature = "test-utils"))]
-pub use cuda::{
-    arm_warm_teardown_watchdog, swallow_cleanup_panic, ReleaseStreamError, TeardownWatchdogGuard,
-    WarmBlockInput, WarmProgramRunner, WARM_FAULT_TEARDOWN_TIMEOUT_MS, WARM_TEARDOWN_TIMEOUT_MS,
-};
+use cuda::Streaming;
 mod cuts;
 pub use cuts::{ChunkCut, CutRefusal};
 mod driver;
@@ -136,6 +118,9 @@ pub struct ProgramRequest<'a> {
     pub ram: RamPlan<'a>,
     /// Require exact replay of these cuts before publishing the requests to the tree.
     pub replay_cuts: Option<(&'a MemoryLayout, &'a [ChunkCut])>,
+    /// Directory containing a prebuilt native scout shared object and manifest.
+    /// `None` selects the interpreter scout for CPU tests and oracle runs.
+    pub native_scout: Option<&'a Path>,
 }
 
 /// Benchmark request for an advice-only block with no public input.
@@ -166,6 +151,7 @@ impl<'a> BlockChunksRequest<'a> {
                 .ram_exponents
                 .map_or(RamPlan::Automatic, RamPlan::PerChunk),
             replay_cuts: None,
+            native_scout: None,
         }
     }
 
@@ -193,7 +179,7 @@ impl<'a> BlockChunksRequest<'a> {
     pub fn prove_with_backend_wire(
         self,
         admission: &Admission,
-        proving: &impl ProvingBackend,
+        proving: &impl ProvingBackend<Sink = ClearSends>,
         observe: impl FnMut(BlockChunkTiming, BlockChunkWire<'_>) -> PipelineResult<()>,
     ) -> PipelineResult<()> {
         self.program()
@@ -209,7 +195,7 @@ impl<'a> BlockChunksRequest<'a> {
     pub fn prove_with_backend_markers(
         self,
         admission: &Admission,
-        proving: &impl ProvingBackend,
+        proving: &impl ProvingBackend<Sink = ClearSends>,
         run: &str,
         workload: &str,
         route: &str,
@@ -248,15 +234,11 @@ pub(super) struct PreStartedScout {
     pub(super) receive: Option<Receiver<PlannedChunk>>,
     pub(super) cancel: Arc<AtomicBool>,
     pub(super) done: Receiver<StreamResult<()>>,
-    pub(super) warm: bool,
 }
 
 #[cfg(all(feature = "cuda-plan", feature = "test-utils"))]
 impl Drop for PreStartedScout {
     fn drop(&mut self) {
-        if self.warm && self.receive.is_some() {
-            latch_warm_teardown(true);
-        }
         self.cancel.store(true, Ordering::Release);
         drop(self.receive.take());
     }
@@ -269,8 +251,6 @@ pub(super) enum PreparedProgram<'a> {
         expect(dead_code, reason = "only used by the CUDA release stream pre-scout")
     )]
     Borrowed(&'a AdmittedBlockProgram),
-    #[cfg(all(feature = "cuda-plan", feature = "test-utils"))]
-    Bound(&'a AdmittedBlockProgram),
 }
 
 impl PreparedProgram<'_> {
@@ -279,8 +259,6 @@ impl PreparedProgram<'_> {
         match self {
             Self::Owned(admitted) => admitted.preprocessing(),
             Self::Borrowed(admitted) => admitted.preprocessing(),
-            #[cfg(all(feature = "cuda-plan", feature = "test-utils"))]
-            Self::Bound(admitted) => admitted.preprocessing(),
         }
     }
 }
@@ -490,7 +468,7 @@ impl ScoutedBlock<'_> {
     pub fn prove_with_backend_markers(
         self,
         admission: &Admission,
-        proving: &impl ProvingBackend,
+        proving: &impl ProvingBackend<Sink = ClearSends>,
         run: &str,
         workload: &str,
         route: &str,
@@ -538,55 +516,8 @@ impl AdmittedBlockProgram {
         })
     }
 
-    #[cfg(all(feature = "cuda-plan", feature = "test-utils"))]
-    pub(super) fn admit_predecoded(
-        elf: Vec<u8>,
-        memory: MemoryConfig,
-        configuration: Configuration,
-        admission: &Admission,
-    ) -> PipelineResult<Self> {
-        let program = BlockProgram::admit_predecoded(elf, memory, configuration, admission)
-            .map_err(|error| -> Box<dyn Error> { error })?;
-        Ok(Self {
-            program,
-            requested_memory: memory,
-            configuration,
-        })
-    }
-
-    #[cfg(all(feature = "cuda-plan", feature = "test-utils"))]
-    pub(super) fn join_prebuilt_source(&self) -> PipelineResult<()> {
-        self.program
-            .source
-            .join_prebuilt_segment_source()
-            .map_err(Into::into)
-    }
-
-    #[cfg(all(feature = "cuda-plan", feature = "test-utils"))]
-    pub(super) fn reset_request_caches(&mut self) -> PipelineResult<()> {
-        self.program.preprocessing.reset_verifier_caches()?;
-        self.join_prebuilt_source()?;
-        Ok(())
-    }
-
     pub fn preprocessing(&self) -> &ProverPreprocessing<WhirBits> {
         &self.program.preprocessing
-    }
-
-    #[cfg(all(feature = "cuda-plan", feature = "test-utils"))]
-    pub(super) fn check_config_match(
-        &self,
-        memory: MemoryConfig,
-        configuration: Configuration,
-        admission: &Admission,
-    ) -> StreamResult<()> {
-        if self.requested_memory != memory
-            || self.configuration != configuration
-            || self.program.preprocessing.verifier().admission() != admission
-        {
-            return Err("admitted block program does not match request".into());
-        }
-        Ok(())
     }
 
     fn check_match(
@@ -644,41 +575,6 @@ impl BlockProgram {
         let source = BinaryJoltProgram::from_rv64_image_with_mode(
             elf,
             Vec::new(),
-            decoded,
-            preprocessing.bytecode().configuration().source_profile(),
-            DecodeMode::DataHoles,
-        );
-        Ok(Self {
-            source,
-            preprocessing,
-            memory,
-            protected,
-        })
-    }
-
-    #[cfg(all(feature = "cuda-plan", feature = "test-utils"))]
-    fn admit_predecoded(
-        elf: Vec<u8>,
-        memory: MemoryConfig,
-        configuration: Configuration,
-        admission: &Admission,
-    ) -> StreamResult<Self> {
-        tracing::info_span!("continuation.block.pre.layout")
-            .in_scope(|| check_guest_layout(&elf, memory))?;
-        let (preprocessing, admitted) = ProverPreprocessing::new_advice_descriptor(
-            &elf,
-            memory,
-            DecodeMode::DataHoles,
-            (),
-            configuration.ap(),
-            configuration,
-            admission,
-        )?;
-        let _span = tracing::info_span!("continuation.block.pre.program").entered();
-        let (mut decoded, memory, protected) = admitted.into_parts();
-        decoded.memory_init = Vec::new();
-        let source = BinaryJoltProgram::from_predecoded_with_mode(
-            elf,
             decoded,
             preprocessing.bytecode().configuration().source_profile(),
             DecodeMode::DataHoles,
@@ -844,6 +740,7 @@ impl ProgramRequest<'_> {
             log_T,
             ram,
             replay_cuts,
+            native_scout,
         } = self;
         if replay_cuts.is_some() {
             return Err("replaying cuts requires proving the verified stream".into());
@@ -862,6 +759,7 @@ impl ProgramRequest<'_> {
             memory: program.memory,
             protected: &program.protected,
             advice,
+            native_scout: ScoutSource::from_dir(native_scout),
         };
         let parameters = program.preprocessing.registered_parameters()?;
         let builder = ram
@@ -997,7 +895,7 @@ impl ProgramRequest<'_> {
     pub fn prove_with_backend(
         self,
         admission: &Admission,
-        proving: &impl ProvingBackend,
+        proving: &impl ProvingBackend<Sink = ClearSends>,
     ) -> PipelineResult<()> {
         self.prove_with_backend_observed(admission, proving, |_| Ok(()))
     }
@@ -1007,7 +905,7 @@ impl ProgramRequest<'_> {
     pub fn prove_with_backend_observed(
         self,
         admission: &Admission,
-        proving: &impl ProvingBackend,
+        proving: &impl ProvingBackend<Sink = ClearSends>,
         mut observe: impl FnMut(BlockChunkTiming) -> PipelineResult<()>,
     ) -> PipelineResult<()> {
         self.prove_with_backend_wire(admission, proving, |timing, _| observe(timing))
@@ -1018,7 +916,7 @@ impl ProgramRequest<'_> {
     pub fn prove_with_backend_wire(
         self,
         admission: &Admission,
-        proving: &impl ProvingBackend,
+        proving: &impl ProvingBackend<Sink = ClearSends>,
         mut observe: impl FnMut(BlockChunkTiming, BlockChunkWire<'_>) -> PipelineResult<()>,
     ) -> PipelineResult<()> {
         self.run_with_backend(
@@ -1050,7 +948,7 @@ impl ProgramRequest<'_> {
     pub fn prove_with_backend_markers(
         self,
         admission: &Admission,
-        proving: &impl ProvingBackend,
+        proving: &impl ProvingBackend<Sink = ClearSends>,
         run: &str,
         workload: &str,
         route: &str,
@@ -1079,7 +977,7 @@ impl ProgramRequest<'_> {
         self,
         admitted: AdmittedBlockProgram,
         admission: &Admission,
-        proving: &impl ProvingBackend,
+        proving: &impl ProvingBackend<Sink = ClearSends>,
         run: &str,
         workload: &str,
         route: &str,
@@ -1106,7 +1004,7 @@ impl ProgramRequest<'_> {
         self,
         prepared: Option<PreparedBlock<'_>>,
         admission: &Admission,
-        proving: (&impl ProvingBackend, &impl CutPlanner),
+        proving: (&impl ProvingBackend<Sink = ClearSends>, &impl CutPlanner),
         run: &str,
         workload: &str,
         route: &str,
@@ -1163,7 +1061,7 @@ impl ProgramRequest<'_> {
         self,
         prepared: PreparedBlock<'_>,
         admission: &Admission,
-        proving: &impl ProvingBackend,
+        proving: &impl ProvingBackend<Sink = ClearSends>,
         purpose: StreamPurpose<'_>,
         publish: impl FnMut(StreamEvent<'_>) -> PipelineResult<()>,
     ) -> PipelineResult<()> {
@@ -1188,7 +1086,7 @@ impl ProgramRequest<'_> {
     fn run_with_backend(
         self,
         admission: &Admission,
-        proving: &impl ProvingBackend,
+        proving: &impl ProvingBackend<Sink = ClearSends>,
         purpose: StreamPurpose<'_>,
         publish: impl FnMut(StreamEvent<'_>) -> PipelineResult<()>,
     ) -> PipelineResult<()> {
@@ -1208,7 +1106,7 @@ impl ProgramRequest<'_> {
     fn prove(
         self,
         admission: &Admission,
-        proving: &impl ProvingBackend,
+        proving: &impl ProvingBackend<Sink = ClearSends>,
         purpose: StreamPurpose<'_>,
         start: impl FnOnce(&BlockSource<'_>, RecordDomains, &[(u64, u64)]) -> StreamResult<Scout> + Send,
         publish: impl FnMut(StreamEvent<'_>) -> PipelineResult<()>,
@@ -1231,7 +1129,7 @@ impl ProgramRequest<'_> {
     pub(crate) fn prove_with_fault(
         self,
         admission: &Admission,
-        proving: &impl ProvingBackend,
+        proving: &impl ProvingBackend<Sink = ClearSends>,
         publish: impl FnMut(StreamEvent<'_>) -> PipelineResult<()>,
         mut emit_marker: impl FnMut(Value) -> PipelineResult<()>,
         fault: TestFault,
@@ -1256,223 +1154,26 @@ impl ProgramRequest<'_> {
     }
 }
 
-#[cfg_attr(
-    not(all(feature = "cuda-plan", feature = "test-utils")),
-    expect(
-        dead_code,
-        reason = "native scout diagnostic fields are consumed on the cuda-plan test-utils stream"
-    )
-)]
+#[derive(Clone, Copy)]
+pub(super) enum ScoutSource<'a> {
+    Interpreter,
+    PrebuiltDir(&'a Path),
+}
+
+impl<'a> ScoutSource<'a> {
+    pub(super) const fn from_dir(dir: Option<&'a Path>) -> Self {
+        match dir {
+            Some(dir) => Self::PrebuiltDir(dir),
+            None => Self::Interpreter,
+        }
+    }
+}
+
 struct NativeScoutStatus {
     used_native: bool,
-    reason: String,
+    reason: &'static str,
     load_ms: f64,
     interp_ms: f64,
-}
-
-#[cfg(all(
-    test,
-    feature = "test-utils",
-    unix,
-    any(target_arch = "aarch64", target_arch = "x86_64")
-))]
-mod native_loader_hook {
-    use std::sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-        Mutex, MutexGuard, PoisonError,
-    };
-
-    static LOCK: Mutex<()> = Mutex::new(());
-    static STARTS: AtomicUsize = AtomicUsize::new(0);
-    static RAYON_STARTS: AtomicUsize = AtomicUsize::new(0);
-    static PANIC_ON_LOAD: AtomicBool = AtomicBool::new(false);
-
-    pub(super) struct Guard<'a> {
-        _lock: MutexGuard<'a, ()>,
-        starts: &'static AtomicUsize,
-        rayon_starts: &'static AtomicUsize,
-    }
-
-    impl Guard<'_> {
-        pub(super) fn starts(&self) -> usize {
-            self.starts.load(Ordering::Acquire)
-        }
-
-        pub(super) fn rayon_starts(&self) -> usize {
-            self.rayon_starts.load(Ordering::Acquire)
-        }
-    }
-
-    impl Drop for Guard<'_> {
-        fn drop(&mut self) {
-            PANIC_ON_LOAD.store(false, Ordering::Release);
-            STARTS.store(0, Ordering::Release);
-            RAYON_STARTS.store(0, Ordering::Release);
-        }
-    }
-
-    pub(super) fn install(panic_on_load: bool) -> Guard<'static> {
-        let lock = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-        STARTS.store(0, Ordering::Release);
-        RAYON_STARTS.store(0, Ordering::Release);
-        PANIC_ON_LOAD.store(panic_on_load, Ordering::Release);
-        Guard {
-            _lock: lock,
-            starts: &STARTS,
-            rayon_starts: &RAYON_STARTS,
-        }
-    }
-
-    pub(super) fn on_load_start() {
-        let _ = STARTS.fetch_add(1, Ordering::AcqRel);
-        if rayon::current_thread_index().is_some() {
-            let _ = RAYON_STARTS.fetch_add(1, Ordering::AcqRel);
-        }
-        assert!(
-            !PANIC_ON_LOAD.load(Ordering::Acquire),
-            "injected native scout loader panic"
-        );
-    }
-}
-
-#[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
-enum NativeLoadOutcome {
-    Disabled,
-    Loaded(Result<NativeSegmentProgram, TranspileError>),
-    SpawnFailed(&'static str),
-    WorkerPanicked(&'static str),
-}
-
-#[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
-fn native_scout_enabled() -> bool {
-    std::env::var_os("BINARY_JOLT_DISABLE_NATIVE_SCOUT")
-        .is_none_or(|value| value.is_empty() || value == "0")
-}
-
-#[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
-fn load_native_scout_with_key(
-    source: &BinaryJoltProgram,
-    preprocessing: &ProverPreprocessing<WhirBits>,
-    protected: &ProtectedWords,
-    domains: &RecordDomains,
-    prepared_key: Option<PreparedSegmentKey<'_>>,
-) -> Result<NativeSegmentProgram, TranspileError> {
-    #[cfg(all(test, feature = "test-utils"))]
-    native_loader_hook::on_load_start();
-    tracing::info_span!("continuation.native_scout.warm").in_scope(|| {
-        let precompile = std::env::var_os("BINARY_JOLT_PRECOMPILE_NATIVE_SCOUT")
-            .is_some_and(|value| value == "1");
-        if let Some(key) = prepared_key {
-            if precompile {
-                NativeSegmentProgram::warm_disk_cached_with_key(
-                    &key,
-                    source,
-                    DecodeMode::DataHoles,
-                    preprocessing.bytecode(),
-                    Some(protected.clone()),
-                    domains,
-                    NativeSegmentOptions::default(),
-                )
-            } else {
-                NativeSegmentProgram::load_disk_cached_with_key(
-                    &key,
-                    source,
-                    DecodeMode::DataHoles,
-                    preprocessing.bytecode(),
-                    Some(protected.clone()),
-                    domains,
-                    NativeSegmentOptions::default(),
-                )
-            }
-        } else if precompile {
-            NativeSegmentProgram::warm_disk_cached(
-                source,
-                DecodeMode::DataHoles,
-                preprocessing.bytecode(),
-                Some(protected.clone()),
-                domains,
-                NativeSegmentOptions::default(),
-            )
-        } else {
-            NativeSegmentProgram::load_disk_cached(
-                source,
-                DecodeMode::DataHoles,
-                preprocessing.bytecode(),
-                Some(protected.clone()),
-                domains,
-                NativeSegmentOptions::default(),
-            )
-        }
-    })
-}
-
-#[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
-fn load_native_scout_isolated(
-    source: &BinaryJoltProgram,
-    preprocessing: &ProverPreprocessing<WhirBits>,
-    protected: &ProtectedWords,
-    domains: &RecordDomains,
-    prepared_key: Option<PreparedSegmentKey<'_>>,
-) -> NativeLoadOutcome {
-    if !native_scout_enabled() {
-        return NativeLoadOutcome::Disabled;
-    }
-    if rayon::current_thread_index().is_some() {
-        // Never block a Rayon worker in an OS-thread join when the loader may
-        // submit parallel decode work to the same pool.
-        return match catch_unwind(AssertUnwindSafe(|| {
-            load_native_scout_with_key(source, preprocessing, protected, domains, prepared_key)
-        })) {
-            Ok(result) => NativeLoadOutcome::Loaded(result),
-            Err(payload) => {
-                latch_warm_teardown(true);
-                record_warm_teardown_fault(|| "native scout loader thread panicked".to_owned());
-                dispose_panic_payload(payload);
-                NativeLoadOutcome::WorkerPanicked("native loader panicked")
-            }
-        };
-    }
-    let dispatch = tracing::dispatcher::get_default(Clone::clone);
-    let panic_context = WorkerPanicContext::current();
-    thread::scope(|scope| {
-        let spawned = Builder::new()
-            .name("jolt-native-scout-load".into())
-            .spawn_scoped(scope, move || {
-                panic_context.in_scope(|| {
-                    tracing::dispatcher::with_default(&dispatch, || {
-                        load_native_scout_with_key(
-                            source,
-                            preprocessing,
-                            protected,
-                            domains,
-                            prepared_key,
-                        )
-                    })
-                })
-            });
-        match spawned {
-            Ok(handle) => {
-                let join_latch = latch_warm_teardown_join();
-                match handle.join() {
-                    Ok(result) => {
-                        if let Some(latch) = join_latch {
-                            latch.release();
-                        }
-                        NativeLoadOutcome::Loaded(result)
-                    }
-                    Err(payload) => {
-                        latch_warm_teardown(true);
-                        record_warm_teardown_fault(|| {
-                            "native scout loader thread panicked".to_owned()
-                        });
-                        dispose_panic_payload(payload);
-                        NativeLoadOutcome::WorkerPanicked("native loader panicked")
-                    }
-                }
-            }
-            Err(_) => NativeLoadOutcome::SpawnFailed("native loader thread spawn failed"),
-        }
-    })
 }
 
 struct BlockSource<'a> {
@@ -1482,6 +1183,7 @@ struct BlockSource<'a> {
     memory: MemoryConfig,
     protected: &'a ProtectedWords,
     advice: &'a [u8],
+    native_scout: ScoutSource<'a>,
 }
 
 impl BlockSource<'_> {
@@ -1501,7 +1203,16 @@ impl BlockSource<'_> {
     }
 
     fn start(&self, domains: RecordDomains, image: &[(u64, u64)]) -> StreamResult<Scout> {
-        Ok(self.start_with_mode(domains, image)?.0)
+        let (scout, status) = self.start_with_mode(domains, image)?;
+        tracing::info_span!(
+            "continuation.block.pre.native_scout",
+            used_native = status.used_native,
+            reason = status.reason,
+            load_ms = status.load_ms,
+            interp_ms = status.interp_ms,
+        )
+        .in_scope(|| {});
+        Ok(scout)
     }
 
     fn start_with_mode(
@@ -1509,104 +1220,66 @@ impl BlockSource<'_> {
         domains: RecordDomains,
         image: &[(u64, u64)],
     ) -> StreamResult<(Scout, NativeScoutStatus)> {
-        #[cfg(not(all(unix, any(target_arch = "aarch64", target_arch = "x86_64"))))]
-        {
-            self.start_interpreter_with_status(domains, image, "unsupported_target".to_owned(), 0.0)
-        }
-        #[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
-        {
-            let load_started = Instant::now();
-            let outcome = load_native_scout_isolated(
-                self.source,
-                self.preprocessing,
-                self.protected,
-                &domains,
-                None,
-            );
-            let load_ms = if matches!(outcome, NativeLoadOutcome::Disabled) {
-                0.0
-            } else {
-                load_started.elapsed().as_secs_f64() * 1e3
-            };
-            self.start_with_outcome(domains, image, outcome, load_ms)
-        }
-    }
-
-    #[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
-    fn start_with_outcome(
-        &self,
-        domains: RecordDomains,
-        image: &[(u64, u64)],
-        outcome: NativeLoadOutcome,
-        load_ms: f64,
-    ) -> StreamResult<(Scout, NativeScoutStatus)> {
-        let reason = match outcome {
-            NativeLoadOutcome::Disabled => "disabled_by_env".to_owned(),
-            NativeLoadOutcome::SpawnFailed(reason) => reason.to_owned(),
-            NativeLoadOutcome::WorkerPanicked(reason) => {
-                return Err(Box::new(ScoutWorkerPanic(reason)));
+        match self.native_scout {
+            ScoutSource::Interpreter => {
+                let interp_started = Instant::now();
+                let scout = self.tracer().start_interpreter_scout(
+                    self.source,
+                    self.inputs(),
+                    domains,
+                    Some(image),
+                )?;
+                let interp_ms = interp_started.elapsed().as_secs_f64() * 1e3;
+                Ok((
+                    scout,
+                    NativeScoutStatus {
+                        used_native: false,
+                        reason: "interpreter",
+                        load_ms: 0.0,
+                        interp_ms,
+                    },
+                ))
             }
-            NativeLoadOutcome::Loaded(Err(TranspileError::WorkerPanicked(reason))) => {
-                return Err(Box::new(ScoutWorkerPanic(reason)));
-            }
-            NativeLoadOutcome::Loaded(native) => {
-                match self.finish_native_start(native, image, load_ms) {
-                    Ok(started) => return Ok(started),
-                    Err(reason) => reason,
-                }
-            }
-        };
-        self.start_interpreter_with_status(domains, image, reason, load_ms)
-    }
-
-    #[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
-    fn finish_native_start(
-        &self,
-        native: Result<NativeSegmentProgram, TranspileError>,
-        image: &[(u64, u64)],
-        load_ms: f64,
-    ) -> Result<(Scout, NativeScoutStatus), String> {
-        match native {
-            Ok(program) => match program.start_with_ram(self.inputs(), Some(image)) {
-                Ok(scout) => Ok((
+            #[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
+            ScoutSource::PrebuiltDir(dir) => {
+                let load_started = Instant::now();
+                let program = tracing::info_span!("continuation.native_scout.load")
+                    .in_scope(|| {
+                        NativeSegmentProgram::load_prebuilt_dir(
+                            dir,
+                            self.source,
+                            DecodeMode::DataHoles,
+                            self.preprocessing.bytecode(),
+                            Some(self.protected.clone()),
+                            &domains,
+                            NativeSegmentOptions::default(),
+                        )
+                    })
+                    .map_err(|error| -> Box<dyn Error + Send + Sync> {
+                        match error {
+                            TranspileError::WorkerPanicked(reason) => {
+                                Box::new(ScoutWorkerPanic(reason))
+                            }
+                            other => Box::new(other),
+                        }
+                    })?;
+                let scout = program.start_with_ram(self.inputs(), Some(image))?;
+                let load_ms = load_started.elapsed().as_secs_f64() * 1e3;
+                Ok((
                     scout,
                     NativeScoutStatus {
                         used_native: true,
-                        reason: "ok".to_owned(),
+                        reason: "prebuilt",
                         load_ms,
                         interp_ms: 0.0,
                     },
-                )),
-                Err(error) => Err(format!("start_with_ram: {error}")),
-            },
-            Err(error) => Err(format!("load_disk_cached: {error}")),
+                ))
+            }
+            #[cfg(not(all(unix, any(target_arch = "aarch64", target_arch = "x86_64"))))]
+            ScoutSource::PrebuiltDir(_) => Err(
+                "prebuilt native scout is only supported on unix x86_64 and aarch64 targets".into(),
+            ),
         }
-    }
-
-    fn start_interpreter_with_status(
-        &self,
-        domains: RecordDomains,
-        image: &[(u64, u64)],
-        reason: String,
-        load_ms: f64,
-    ) -> StreamResult<(Scout, NativeScoutStatus)> {
-        let interp_started = Instant::now();
-        let scout = self.tracer().start_interpreter_scout(
-            self.source,
-            self.inputs(),
-            domains,
-            Some(image),
-        )?;
-        let interp_ms = interp_started.elapsed().as_secs_f64() * 1e3;
-        Ok((
-            scout,
-            NativeScoutStatus {
-                used_native: false,
-                reason,
-                load_ms,
-                interp_ms,
-            },
-        ))
     }
 
     #[cfg_attr(
@@ -1699,9 +1372,6 @@ impl BlockSource<'_> {
                 Ok(())
             })();
             if expanded.is_err() {
-                if prestarted.warm {
-                    latch_warm_teardown(true);
-                }
                 prestarted.cancel.store(true, Ordering::Release);
             }
             drop(prestarted.receive.take());

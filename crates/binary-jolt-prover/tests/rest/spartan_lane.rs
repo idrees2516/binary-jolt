@@ -20,12 +20,13 @@ use binary_jolt_verifier::grinding::PhaseTable;
 use binary_jolt_verifier::hash_suite::HashSuite;
 use support::{narrow, NativeTranscriptExt, Program, PROGRAMS};
 
+use binary_jolt_arith::family::capacity::RecordEntries;
 use binary_jolt_arith::rows::LANE_ROWS;
 use binary_jolt_arith::{LaneBlock, LaneWitness};
 use binary_jolt_prover::commitment::{transparent::TransparentBits, BitsCommitmentProver};
 use binary_jolt_prover::optimized::lane::SpartanOuterLanePrepare;
 use binary_jolt_prover::plane::{BinaryJoltPlane, BinaryJoltWitness};
-use binary_jolt_prover::recorder::ClaimRecorder;
+use binary_jolt_prover::recorder::{ClaimRecorder, Steps};
 use binary_jolt_prover::stages::spartan::lane::{self as lane_prover, SpartanLaneBatchKernels};
 use binary_jolt_prover::state::BinaryProofState;
 use binary_jolt_verifier::claims::spartan_outer::SpartanOuterInputClaims;
@@ -35,6 +36,7 @@ use binary_jolt_verifier::grinding::VectorProver;
 use binary_jolt_verifier::ids::{OpeningId, RelationId, VirtualPolynomial};
 use binary_jolt_verifier::points::{equality_table, to_high_to_low};
 use binary_jolt_verifier::proof::BatchProof;
+use binary_jolt_verifier::stages::engine::{verify, Decoded, Instance};
 use binary_jolt_verifier::stages::spartan::lane::spartan_outer::EQ_TAU;
 use binary_jolt_verifier::stages::spartan::lane::verify::LaneValues;
 use binary_jolt_verifier::stages::spartan::lane::{
@@ -42,12 +44,14 @@ use binary_jolt_verifier::stages::spartan::lane::{
 };
 use binary_jolt_verifier::statement::CheckedInputs;
 use binary_jolt_verifier::transcript::{preamble, BinaryJoltTranscript};
+use binary_jolt_verifier::verifier::{Outer, OuterShape};
 use binary_jolt_verifier::whir::params::TraceOpening;
 use jolt_field::{Zero, F128};
 use jolt_kernels::reference::naive::NaiveSumcheckProver;
 use jolt_kernels::{KernelContext, ProverInputs};
 use jolt_poly::{BindingOrder, Polynomial};
 use jolt_sumcheck::{prove_batch, BatchPrelude, ProveRounds, SequentialRounds, SumcheckRecorder};
+use jolt_transcript::ClearDomain;
 use std::collections::BTreeMap;
 
 fn evaluate(table: &[F128], point: &[F128]) -> F128 {
@@ -155,12 +159,24 @@ fn verify_lane(
     proof: &BatchProof<LaneValues>,
     transcript: &mut BinaryJoltTranscript,
 ) -> Result<spartan_lane::Output, BinaryJoltVerifierError> {
-    spartan_lane::verify::verify(
-        checked,
-        proof,
-        transcript,
-        &mut VectorProver::for_statement(checked.phase_plan().unwrap()),
-    )
+    let mut vectors = VectorProver::for_statement(checked.phase_plan().unwrap());
+    let batch = spartan_lane::verify::from_log_T(checked.log_T(), transcript, &mut vectors)?;
+    let records = RecordEntries::default();
+    let shape = OuterShape {
+        sparse: &[],
+        auxiliary: None,
+        records: &records,
+    };
+    let challenges = batch.draw_challenges(transcript)?;
+    let outer = Outer::new(batch, challenges, Vec::new(), shape)?;
+    let LaneValues { az, bz, cz } = proof.values;
+    let fields = vec![az, bz, cz];
+    let mut evidence = Decoded::hosted("spartan.outer", transcript, &proof.rounds, fields);
+    let checked = verify(Instance::new(&outer)?, &mut evidence, &mut ClearDomain)?;
+    Ok(spartan_lane::Output {
+        claims: spartan_lane::verify::expand(&checked.outputs.claims).into(),
+        points: checked.points,
+    })
 }
 
 /// A faithful prover for arbitrary lane tables: it runs the batch's rounds
@@ -183,7 +199,7 @@ fn prove_tables(
     };
     let input_points = batch.empty_input_points();
     let challenges = batch.draw_challenges(transcript).unwrap();
-    let mut recorder = ClaimRecorder::derived_inputs();
+    let mut recorder = ClaimRecorder::new(Steps::skip_inputs("spartan.outer", 1));
     let (prelude, _) = batch
         .begin_batch(&inputs, &challenges, &mut recorder, transcript)
         .unwrap();

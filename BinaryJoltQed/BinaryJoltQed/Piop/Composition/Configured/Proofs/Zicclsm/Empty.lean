@@ -26,8 +26,6 @@ private theorem skip {B : OracleBundle} {X Y : Type} {d : B.Data} {P : Prop}
   exact Batches.proves_step (M := fun _ => P) (.direct fun _ ok => ok.2)
     (fun ⟨⟩ => h)
 
-set_option maxRecDepth 4096 in
-set_option maxHeartbeats 1200000 in
 theorem prove_empty (inst : Spec.Instance s) (scope : s.configuration.InScope = true)
     (empty : s.bitzPlan = none) (d : Witness s) :
     (emptyBatches inst scope).Proves s d (CrossingFacts inst d) := by

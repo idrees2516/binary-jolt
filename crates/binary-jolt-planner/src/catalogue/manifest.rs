@@ -141,6 +141,7 @@ pub const SOURCES: [(&str, &[&str]); 3] = [
             "crates/binary-jolt-planner/src/emit.rs",
             "crates/binary-jolt-planner/src/rust_table.rs",
             "crates/binary-jolt-planner/src/search.rs",
+            "crates/binary-jolt-planner/src/zk_records.rs",
             "crates/binary-jolt-verifier/src/bitz/piop/weight/generate.rs",
             "crates/binary-jolt-verifier/src/bitz/plan/layout.rs",
             "crates/binary-jolt-verifier/src/bitz/plan/schedule/generate.rs",

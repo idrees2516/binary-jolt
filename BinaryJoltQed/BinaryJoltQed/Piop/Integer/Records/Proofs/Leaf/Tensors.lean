@@ -330,7 +330,7 @@ theorem block_weight (h : p.Admitted) {rs : List Rectangle}
     have get := List.getElem?_eq_getElem hk
     simp only [Function.comp_apply]
     by_cases same : p.layout.blocks[k].opcode = op
-    · rw [if_pos same]
+    · rw [ite_eq_left same]
       subst op
       simp only [blockWindow, window, hb, and_true]
       refine Eq.trans ?_ (select_record _ _ _ (fun j =>
@@ -339,12 +339,12 @@ theorem block_weight (h : p.Admitted) {rs : List Rectangle}
             t.slotWeight (p.layout.blocks[k].offset + j) col else 0))
       apply Finset.sum_congr rfl
       intro j hj
-      simp only [g, slot_block hp h.1 get (Finset.mem_range.mp hj), Option.some.injEq,
+      simp only [g, slot_block hp h.1.placed get (Finset.mem_range.mp hj), Option.some.injEq,
         Prod.mk.injEq, true_and]
-    · rw [if_neg same]
+    · rw [ite_eq_right same]
       apply Finset.sum_eq_zero
       intro j hj
-      simp [g, slot_block hp h.1 get (Finset.mem_range.mp hj), same]
+      simp [g, slot_block hp h.1.placed get (Finset.mem_range.mp hj), same]
   · rw [bit_bound t h _ _ _ _ hb]
     simp [blockWindow, window, hb]
 
@@ -361,7 +361,7 @@ private theorem decoder_columns {op : MOpcode} (hd : SparseShape.hasDecoder op)
       [.tagged .rs1, .tagged .rs2, .tagged .rd, .quotient, .gapWithZero] := by
     rcases op with a | a <;> cases a <;> first | rfl | contradiction
   have mem := hr.2
-  rw [reads, ViewKind.sourceReads, if_pos fit] at mem
+  rw [reads, ViewKind.sourceReads, ite_eq_left fit] at mem
   rw [views] at hv get
   change v < 5 at hv
   rw [IntegerClass.viewOffset, views, class_width_eq] at eq
@@ -381,7 +381,7 @@ theorem decoder_rectangles {l : MLayout} (h : l.Admitted) {rs : List Rectangle}
     ∃ r ∈ rs.filter (fun r => decide (r.block = idx)), 5 ≤ r.logWidth ∧
       ∀ col b, readsBit block.opcode part col b →
         r.firstBit ≤ col ∧ col < r.firstBit + 2 ^ r.logWidth := by
-  obtain ⟨split, eq⟩ := local_parts hp h get
+  obtain ⟨split, eq⟩ := local_parts hp h.placed get
   let cover := fun (op : MOpcode) (r : ℕ × ℕ) =>
     let first := (if part = .quotient then 3 else 4) * op.width
     decide (5 ≤ r.2 ∧ r.1 ≤ first ∧ first + op.width ≤ r.1 + 2 ^ r.2)
@@ -405,10 +405,10 @@ private theorem span_bounds {l : MLayout} (ha : l.Admitted) {rs : List Rectangle
     (hp : l.placement = .perClass rs) {i : ℕ} {b : Block} (get : l.blocks[i]? = some b) :
     2 ^ b.logCapacity ∣ l.rankStarts.getD i 0 ∧
     l.rankStarts.getD i 0 + 2 ^ b.logCapacity ≤ l.capacities b.opcode := by
-  have sorted := (span_heights ha hp b.opcode).1
+  have sorted := (span_heights ha.placed hp b.opcode).1
   let height := fun xs : List Block =>
     ((xs.filter fun a => a.opcode == b.opcode).map fun a => 2 ^ a.logCapacity).sum
-  have total : height l.blocks = l.capacities b.opcode := span_total ha hp b.opcode
+  have total : height l.blocks = l.capacities b.opcode := span_total ha.placed hp b.opcode
   have start : l.rankStarts.getD i 0 = height (l.blocks.take i) := by
     simp [MLayout.rankStarts, hp, List.getD_eq_getElem?_getD, List.getElem?_map,
       List.getElem?_zipIdx, get, height]
@@ -452,7 +452,7 @@ theorem per_class (h : p.Admitted) {rs : List Rectangle}
     rw [← eq]
   let spans := p.layout.blocks.zipIdx.filter fun a => decide (a.1.opcode = op)
   have len : spans.length ≤ 32 := by
-    have count := (span_heights h.1 hp op).2.length_eq
+    have count := (span_heights h.1.placed hp op).2.length_eq
     rw [List.length_map] at count
     have count' : spans.length = (dyadicExponents (p.layout.capacities op)).length := by
       have images : spans.map Prod.fst = p.layout.blocks.filter (fun a => a.opcode == op) := by
@@ -478,7 +478,7 @@ theorem per_class (h : p.Admitted) {rs : List Rectangle}
   have decoder : SparseShape.hasDecoder a.opcode := by rw [same]; exact hd
   obtain ⟨r, hr, wide, covers⟩ := decoder_rectangles h.1 hp get decoder part
   obtain ⟨mem, index⟩ := List.mem_filter.mp hr
-  have pack := (per_geometry hp h.1).2.2.1
+  have pack := (per_geometry hp h.1.placed).2.2.1
   have align := pack.aligned r mem
   have bound := pack.bound mem
   simp only [rectangleLogSize, of_decide_eq_true index, get, Option.map_some, Option.getD_some]
@@ -509,7 +509,7 @@ theorem per_class (h : p.Admitted) {rs : List Rectangle}
       obtain ⟨lo, hi⟩ := covers _ _ hit
       exact out ⟨col - r.firstBit, Finset.mem_range.mpr (by omega), Nat.add_sub_of_le lo⟩
     · intro x hx
-      rw [LeafTranscript.slotWeight, rectangle_position hp h.1 get hi.2.1 hr
+      rw [LeafTranscript.slotWeight, rectangle_position hp h.1.placed get hi.2.1 hr
         (Finset.mem_range.mp hx)]
   · rfl
 
@@ -564,7 +564,7 @@ private theorem tile_keys (counts : MOpcode → ℕ) :
 private theorem tile_count {l : MLayout} {ts : List SharedTile} {w : ℕ}
     (ha : l.Admitted) (hp : l.placement = .shared w ts) (op : MOpcode) :
     (ts.filter fun t => decide (t.opcode = op)).length ≤ 32 := by
-  obtain ⟨_, canon, pack, _⟩ := shared_geometry hp ha
+  obtain ⟨_, canon, pack, _⟩ := shared_geometry hp ha.placed
   have bound := ha.2.2
   rw [hp] at bound
   have small : l.logSlots ≤ 31 := bound.2.2.2.2.2.1
@@ -594,7 +594,7 @@ theorem shared (h : p.Admitted) {ts : List SharedTile} {w : ℕ}
     (hp : p.layout.placement = .shared w ts) {block : Block} (hb : block ∈ p.layout.classBlocks)
     (part : DecoderPart) :
     Represented block.logCapacity 64 (p.originalWeight t.claims block.opcode (.decoder part)) := by
-  obtain ⟨live, canon, pack, hw, size⟩ := shared_geometry hp h.1
+  obtain ⟨live, canon, pack, hw, size⟩ := shared_geometry hp h.1.placed
   let op := block.opcode
   have cap : block.logCapacity = Nat.clog 2 (p.layout.capacities op) := by
     obtain ⟨a, _, eq⟩ := List.mem_map.mp hb
@@ -657,7 +657,7 @@ theorem shared (h : p.Admitted) {ts : List SharedTile} {w : ℕ}
       refine Eq.trans ?_ ((select_record a.localStart a.logSize i row).trans ?_)
       · apply Finset.sum_congr rfl
         intro j hj
-        simp only [g, slot_tile hp h.1 ha (Finset.mem_range.mp hj), he, Option.some.injEq,
+        simp only [g, slot_tile hp h.1.placed ha (Finset.mem_range.mp hj), he, Option.some.injEq,
           Prod.mk.injEq, true_and]
         rw [pad_reads t _ _ _ _ _ width]
         congr 1
@@ -669,7 +669,7 @@ theorem shared (h : p.Admitted) {ts : List SharedTile} {w : ℕ}
     · rw [ite_eq_right he]
       apply Finset.sum_eq_zero
       intro j hj
-      simp [g, slot_tile hp h.1 ha (Finset.mem_range.mp hj), he]
+      simp [g, slot_tile hp h.1.placed ha (Finset.mem_range.mp hj), he]
   · rw [bit_bound t h _ _ _ _ hb64]
     simp [f, window, hb64]
 

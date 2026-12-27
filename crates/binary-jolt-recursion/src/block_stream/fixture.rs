@@ -1,6 +1,6 @@
 use super::ChunkPublication;
 #[cfg(feature = "scoped-eth")]
-use super::{scoped::admit_genesis, BlockSource, ProgramRequest};
+use super::{scoped::admit_genesis, BlockSource, ProgramRequest, ScoutSource};
 #[cfg(feature = "scoped-eth")]
 use crate::guest::fixture::{CutObservation, FixtureExecution};
 use crate::{
@@ -40,6 +40,7 @@ pub(crate) fn replay_scoped_base(
         memory: program.memory,
         protected: &program.protected,
         advice,
+        native_scout: ScoutSource::Interpreter,
     };
     let mut cuts = CutObservation::for_ends(cut_ends)?;
     let image = program.preprocessing.image();

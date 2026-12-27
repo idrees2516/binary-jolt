@@ -22,9 +22,7 @@ use binary_jolt_verifier::{
 };
 use jolt_field::F128;
 
-use crate::bitz::compact::{
-    folded::RecordMetadata, BigintPayloadLayout, CompactClassInput, PayloadLayout,
-};
+use crate::bitz::compact::{BigintPayloadLayout, CompactClassInput, PayloadLayout, RecordMetadata};
 
 pub(in crate::backend) struct Case {
     pub log_t: u8,

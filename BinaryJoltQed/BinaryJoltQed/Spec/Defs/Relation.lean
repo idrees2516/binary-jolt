@@ -4,6 +4,8 @@ import BinaryJoltQed.Hart.Run
 /-!
 # A run of the public program in Sail
 
+This file models epoch 5. `Spec/Defs/Relation/Epoch1.lean` models epoch 1.
+
 The extractor returns the number of steps before the halt.
 The initial state and Sail's deterministic `try_step` determine the state sequence.
 The model uses the RISC-V implementation in `LeanRV64D`.

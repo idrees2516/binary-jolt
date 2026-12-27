@@ -24,9 +24,9 @@ At \\(T = 2^{26}\\) a chunk proof is 683,304 bytes (measured), and each certific
 A recursive root is one proof of at most \\(2^{26}\\) rows, whatever the chunk count, and the
 prover can drop chunk proofs once a leaf has verified them.
 
-Hash-based signatures are the conservative post-quantum choice, but a leanXMSS signature is 1,894
-bytes and needs 112 Keccak-f[1600] calls to verify, and a leanSPHINCS signature is 5,646 bytes and
-needs 829. Drake, Khovratovich, Kudinov and Wagner propose hash-based multi-signatures for
+Hash-based signatures are the conservative post-quantum choice, but a leanXMSS signature is 2,264
+bytes and needs 126 Keccak-f[1600] calls to verify, and a leanSPHINCS signature is 6,772 bytes and
+needs 920. Drake, Khovratovich, Kudinov and Wagner propose hash-based multi-signatures for
 post-quantum Ethereum whose aggregate is a succinct proof
 ([ePrint 2025/055](https://eprint.iacr.org/2025/055),
 [ePrint 2025/1332](https://eprint.iacr.org/2025/1332)), and
@@ -121,9 +121,10 @@ The Node row uses a committed program, SHA3-256 Merkle trees and all six add-ons
 covers every instruction the guest might execute. The CUDA backend proves this configuration
 entirely on the device, and the recursion prover can prove Nodes with it.
 
-The aggregation statement is a strictly sorted list of claims, each a public key and a message,
-and the signatures are untrusted advice, as in leanVM. The verifier reads 72 bytes per claim
-instead of every signature, which would be 3.4 MB for 1,300 leanXMSS signatures.
+The aggregation statement holds one strictly sorted list of claims per scheme, each claim a public
+key and a message, and the signatures are untrusted advice, as in leanVM. The verifier reads 80
+bytes per claim instead of the signatures, which for 1,300 leanXMSS signatures are 3.5 MB of
+untrusted advice.
 
 ## Proposed work
 
@@ -203,7 +204,7 @@ on-chain verification without a trusted setup; until then the recursion above â€
 An aggregation tree reuses the Node with a different statement. The existing aggregation guest is
 the leaf. An aggregation Node verifies child proofs, reads their claims from advice, merges the
 sorted lists, rejects duplicates and outputs the digest of the merged list. A flat digest costs
-about \\(72/136 \approx 0.53\\) permutations per claim per level, under 0.5% of one leanXMSS
+about \\(80/136 \approx 0.59\\) permutations per claim per level, under 0.5% of one leanXMSS
 verification, and the verifier computes it without knowing the tree.
 
 ## Costs
@@ -221,17 +222,20 @@ adds two thirds or one seventh to the proving work of large chunks.
 
 | Scheme | Keccak-f calls per signature | Cycles per signature | Signatures per \\(2^{26}\\)-row proof |
 |---|---:|---:|---:|
-| leanXMSS | 112.5 | 6,000 | about 11,000 |
-| leanSPHINCS | 829.5 | 35,200 | about 1,900 |
+| leanXMSS | 126.6 | about 9,000 | about 7,500 |
+| leanSPHINCS | 920.6 | about 52,400 | about 1,280 |
 | SLH-DSA-SHAKE-128s | 2,193 | 77,600 | about 860 |
 | SLH-DSA-SHA2-128s | none | over 7.0M | at most 9 |
 
-Signatures per proof are upper bounds from rows alone. leanVM merges two 1,300-signature leaves in
-0.155 s into a 321.6 KiB proof on an M4 Max, and Binary Jolt's aggregation leaf is 15 to 23 times
-slower than leanVM's ([Benchmarks](../guide/benchmarks.md)).
+The leanXMSS and leanSPHINCS cycle counts are the approximate figures of
+[Benchmarks](../guide/benchmarks.md). Signatures per proof are estimates, \\(2^{26}\\) rows divided
+by the cycles per signature, and they ignore every other resource limit. leanVM
+[merges two 1,300-signature leaves](https://github.com/leanEthereum/leanVM/blob/652b0d5b70044988073c5ebb1ae542adae741809/README.md#L144-L157)
+in 0.158 s into a 321.4 KiB proof on an M4 Max.
 
 ## Open questions
 
 - The real child cost, since the code's constants and the earlier profile differ tenfold.
 - Whether applications accept a minimum leaf size, which would lower the extraction loss.
-- How recursion composes with zero-knowledge chunk proofs ([Zero knowledge](zero-knowledge.md)).
+- Recursive soundness of the proposed zero-knowledge last step, which keeps the ordinary child proofs
+  private ([Zero knowledge](zero-knowledge.md)).

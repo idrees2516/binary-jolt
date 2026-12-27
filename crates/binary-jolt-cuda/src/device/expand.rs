@@ -12,13 +12,10 @@ mod early;
 mod host;
 mod stream;
 pub(crate) use early::EarlyPrebuildSlot;
-#[cfg(feature = "test-utils")]
-pub use stream::expansion_prebuild_pool_threads;
-pub use stream::prime_expansion_prebuild_pool;
 use stream::UploadedInputs;
 pub(crate) use stream::{
-    broadcast_expansion_prebuild_pool, HostScratch, PendingPrebuild, Prebuilt, ProgramStatics,
-    RamDigest, ReadPortScratch, StreamInputs,
+    HostScratch, PendingPrebuild, Prebuilt, ProgramStatics, RamDigest, ReadPortScratch,
+    StreamInputs,
 };
 #[cfg(test)]
 mod tests;
@@ -424,19 +421,6 @@ impl ExpandLayout {
             bytes: _bytes,
             upload_bytes,
         })
-    }
-
-    pub(crate) fn declare_late_scratch(mut self, shape: &mut Shape) -> Result<Self, PlanError> {
-        let lens = self
-            .capacity
-            .input_lens(self.cycles)
-            .ok_or(PlanError::Overflow)?;
-        for (id, len) in self.inputs.iter_mut().zip(lens).skip(2) {
-            *id = shape.table(len, OUTER..=OUTER)?;
-        }
-        self.updates = Some(shape.table(lens[1], OUTER..=OUTER)?);
-        self.staged_at_commit = false;
-        Ok(self)
     }
 
     pub(crate) fn can_stage_at_commit(&self) -> bool {

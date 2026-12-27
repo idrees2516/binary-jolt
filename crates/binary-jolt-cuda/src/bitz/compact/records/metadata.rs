@@ -4,13 +4,11 @@ use binary_jolt_verifier::bitz::piop::IntegerLayout;
 use jolt_field::F128;
 
 use super::{
-    bank_used, BigintPayloadLayout, CompactError, CompactLayout, FoldedRecords, PayloadLayout,
-    Prepared, CLASS_WORDS, EQUATION_WORDS, TERM_WORDS,
+    bank_used, BigintPayloadLayout, CompactError, CompactLayout, PayloadLayout, Prepared,
+    CLASS_WORDS, EQUATION_WORDS, TERM_WORDS,
 };
-use crate::device::{DeviceTable, ProofContext};
-
-#[cfg(all(test, feature = "test-utils"))]
-mod tests;
+use crate::device::DeviceTable;
+use std::marker::PhantomData;
 
 // Keep the catalogue's slice merging and term ordering. A doubling adds a shift
 // to each digit. Addition of distinct coefficients concatenates their digits.
@@ -102,8 +100,9 @@ impl Recipes {
 }
 
 pub(super) enum Coefficients<'a, 'q> {
+    #[cfg(all(test, feature = "test-utils"))]
     Host(&'a ProofPrime<'q>),
-    Device(&'a mut Recipes),
+    Device(&'a mut Recipes, PhantomData<&'q ()>),
 }
 
 /// The descriptor recipe also sizes the two banks and the wide first-round triples.
@@ -119,13 +118,13 @@ pub(crate) struct RecordMetadata {
     rectangles: Vec<u64>,
     recipes: Vec<u64>,
     jobs: usize,
-    modulus: u128,
     rows: PayloadLayout,
     wide: Option<BigintPayloadLayout>,
 }
 
 impl RecordMetadata {
     pub(crate) fn new(fq: &ProofPrime<'_>, layout: &IntegerLayout) -> Result<Self, CompactError> {
+        let _ = fq;
         let rows = PayloadLayout::from_counts(layout.m_blocks().map(|(op, b)| (op, b.records)))?;
         let wide = layout
             .is_bigint()
@@ -133,7 +132,7 @@ impl RecordMetadata {
             .transpose()?;
         let mut recipes = Recipes::default();
         let prepared = Prepared::prepare(
-            Coefficients::Device(&mut recipes),
+            Coefficients::Device(&mut recipes, PhantomData),
             layout,
             &rows,
             (),
@@ -154,7 +153,6 @@ impl RecordMetadata {
             equations: prepared.equations,
             terms: prepared.terms,
             rectangles: prepared.rectangles,
-            modulus: fq.modulus().value(),
             rows,
             wide,
         };
@@ -255,10 +253,6 @@ impl RecordMetadata {
         &self.compact
     }
 
-    pub(crate) fn equation_count(&self) -> usize {
-        self.equation_count
-    }
-
     pub(crate) fn bank_words(&self) -> [usize; 2] {
         self.bank_words
     }
@@ -280,11 +274,6 @@ impl RecordMetadata {
         (&self.recipes, self.jobs)
     }
 
-    #[cfg(all(test, feature = "test-utils"))]
-    pub(super) fn modulus(&self) -> u128 {
-        self.modulus
-    }
-
     pub(super) fn payload_lengths(&self) -> (usize, Option<usize>) {
         let wide = self.wide.as_ref().map(BigintPayloadLayout::bytes);
         if self.rows.bytes == 0 {
@@ -304,28 +293,10 @@ pub(crate) struct RecordTables<'a> {
     equations: &'a DeviceTable<F128>,
     terms: &'a DeviceTable<F128>,
     rectangles: &'a DeviceTable<F128>,
-    metadata: Option<&'a RecordMetadata>,
-}
-
-impl<'a> From<&'a FoldedRecords> for RecordTables<'a> {
-    fn from(records: &'a FoldedRecords) -> Self {
-        Self::borrow(
-            None,
-            &records.payload,
-            None,
-            [
-                &records.classes,
-                &records.equations,
-                &records.terms,
-                &records.rectangles,
-            ],
-        )
-    }
 }
 
 impl<'a> RecordTables<'a> {
     pub(super) fn borrow(
-        metadata: Option<&'a RecordMetadata>,
         payload: &'a DeviceTable<F128>,
         wide_payload: Option<&'a DeviceTable<F128>>,
         [classes, equations, terms, rectangles]: [&'a DeviceTable<F128>; 4],
@@ -337,7 +308,6 @@ impl<'a> RecordTables<'a> {
             equations,
             terms,
             rectangles,
-            metadata,
         }
     }
 
@@ -353,53 +323,5 @@ impl<'a> RecordTables<'a> {
 
     pub(crate) fn secondary(&self) -> Option<&'a DeviceTable<F128>> {
         self.wide_payload
-    }
-
-    pub(crate) fn validate(
-        &self,
-        metadata: &RecordMetadata,
-        fq: &ProofPrime<'_>,
-        ctx: &ProofContext,
-    ) -> Result<(), CompactError> {
-        let tables = self.primary();
-        for (i, table) in tables.iter().enumerate() {
-            if tables[..i]
-                .iter()
-                .chain(self.wide_payload.iter())
-                .any(|other| table.device() == other.device())
-            {
-                return Err(CompactError::Shape);
-            }
-        }
-        let actual = self.metadata.ok_or(CompactError::Binding)?;
-        if actual.layout != metadata.layout
-            || actual.modulus != metadata.modulus
-            || actual.modulus != fq.modulus().value()
-        {
-            return Err(CompactError::Binding);
-        }
-        let check = |table: &DeviceTable<F128>, bytes: usize| {
-            if !ctx.same_context(&table.ctx) {
-                return Err(CompactError::Identity);
-            }
-            if table.len() < bytes.div_ceil(size_of::<F128>()) {
-                return Err(CompactError::Shape);
-            }
-            Ok(())
-        };
-        let (primary, secondary) = metadata.payload_lengths();
-        check(self.payload, primary)?;
-        match (self.wide_payload, secondary) {
-            (Some(table), Some(bytes)) => check(table, bytes)?,
-            (None, None) => {}
-            _ => return Err(CompactError::Shape),
-        }
-        for (table, words) in [self.classes, self.equations, self.terms, self.rectangles]
-            .into_iter()
-            .zip(metadata.descriptors())
-        {
-            check(table, size_of_val(words))?;
-        }
-        Ok(())
     }
 }

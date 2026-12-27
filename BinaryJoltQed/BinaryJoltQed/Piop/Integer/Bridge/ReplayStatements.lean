@@ -118,7 +118,7 @@ def CycleReplayRefines : Prop :=
 /-- The configured gather and straddle links use the same native opening in replay
 and in the interactive core. The link phase has already supplied the statement. The
 serializer expands the native counts before the port, gather and straddle outputs.
-`crates/binary-jolt-verifier/src/stages/router/cycles/verify.rs::verify_drawn` -/
+`crates/binary-jolt-verifier/src/verifier/lanes.rs::RouterSession::cycle_batch` -/
 def GatherReplayRefines : Prop :=
   ∀ {O : OracleBundle} (host : CycleHost O) (portValues : host.ports.Opening → List F128)
     (linked : Cycles.LinkedStatement host.Statement host.phase)
@@ -192,7 +192,7 @@ of occupied port families, the batching weights and the round challenges in that
 The record may be absent or have an empty window. The replay returns the same address,
 record and port openings as the interactive batch.
 `crates/binary-jolt-verifier/src/verifier/memory/stream.rs::verify`,
-`crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs::Inputs::finish_stream` -/
+`crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs::finish` -/
 def BytecodeReplayRefines : Prop :=
   ∀ {O : OracleBundle} (schedule : BytecodeSchedule O),
     let batch := schedule.batch
@@ -209,7 +209,7 @@ def BytecodeReplayRefines : Prop :=
 
 /-- Without any hosted member the configured bytecode protocol consumes the native
 coefficients, the single batching weight and the address rounds. There are no record reads.
-`crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs::Inputs::finish_stream` -/
+`crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs::finish` -/
 def EmptyBytecodeReplayRefines : Prop :=
   ∀ (admitted : Admitted) (native : Memory.Bytecode.NativeConfiguration admitted)
     (occupancy : Memory.Bytecode.Occupancy)

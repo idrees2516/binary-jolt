@@ -26,7 +26,7 @@ use binary_jolt_verifier::{
         },
         reduce::cycles as reduce_cycles,
         reduce::cycles::ReduceCyclesBatchSumchecks,
-        router::cycles::RouterCyclesBatchSumchecks,
+        router::cycles::{ports::PortLinks, CyclesShape, RouterCyclesBatchSumchecks},
         router::{cycles as router_cycles, slots as router_slots},
         spartan::lane as spartan_outer,
         spartan::lane::SpartanLaneBatchSumchecks,
@@ -37,6 +37,7 @@ use binary_jolt_verifier::{
 use jolt_field::{CanonicalBytes, F128};
 use jolt_protocol_traits::expr::SymbolicSumcheck;
 use jolt_sumcheck::BatchPrelude;
+use jolt_transcript::ClearDomain;
 use jolt_verifier::stages::relations::ConcreteSumcheck;
 use serde_json::Value;
 use std::slice::Iter;
@@ -202,7 +203,9 @@ fn generated_schedule_matches_both_reference_layouts() {
             RouterShortLaneSymbolic::new(())
                 .expected_output_openings::<F128>()
                 .len(),
-            cycles.output_claim_count(),
+            CyclesShape::with_presence(&cycles, &PortLinks::default(), Default::default(), None)
+                .unwrap()
+                .native_sent(),
             read.output_claim_count(),
             ImageInitEvalSymbolic::new(m)
                 .expected_output_openings::<F128>()
@@ -260,7 +263,10 @@ fn concrete_member_windows_match_the_envelope_schedule_on_a_counting_loop() {
     };
     let header = inspect(&proof, preprocessing.verifier(), &statement).unwrap();
     let mut router = read_router::<_, RecordedTranscript>(&checked, &header, None, &[]).unwrap();
-    let router_cycles_output = router.read_cycles(&checked).unwrap().output;
+    let router_cycles_output = router
+        .read_cycles(&checked, &mut ClearDomain)
+        .unwrap()
+        .output;
     let spartan_outer_output = router.outer;
     let router_slots_output = router.slots;
     let channel = &mut router.channel;
@@ -313,6 +319,8 @@ fn concrete_member_windows_match_the_envelope_schedule_on_a_counting_loop() {
         &mut router.phases,
         &router_slots_output,
         &router_cycles_output,
+        memory_read::verify::ReadInputs::upstream(&router_slots_output, &router_cycles_output),
+        &mut ClearDomain,
     )
     .unwrap()
     .output;
@@ -328,6 +336,7 @@ fn concrete_member_windows_match_the_envelope_schedule_on_a_counting_loop() {
         channel,
         &router_slots_output,
         &memory_read_output,
+        &mut ClearDomain,
     )
     .unwrap();
     check_batch(
@@ -355,6 +364,7 @@ fn concrete_member_windows_match_the_envelope_schedule_on_a_counting_loop() {
         &Default::default(),
         Default::default(),
         |_, _| None,
+        &mut ClearDomain,
     )
     .unwrap();
     let bytecode_inputs = memory_bytecode::verify::from_upstream(
@@ -367,9 +377,20 @@ fn concrete_member_windows_match_the_envelope_schedule_on_a_counting_loop() {
     )
     .unwrap();
     check_batch(6, bytecode_inputs.batch.geometry().unwrap());
-    let memory_bytecode_output = bytecode_inputs
-        .verify_native_stream(&checked, channel)
-        .unwrap();
+    let draws = memory_bytecode::verify::draw_host_challenges(
+        &checked,
+        &bytecode_inputs.batch,
+        &mut channel.transcript,
+    );
+    let draws = draws.unwrap();
+    let (memory_bytecode_output, ..) = memory_bytecode::verify::verify(
+        &checked,
+        bytecode_inputs.view(),
+        &draws,
+        &Default::default(),
+        (channel, &mut ClearDomain),
+    )
+    .unwrap();
     check_batch(
         7,
         reduce_cycles::verify::from_upstream(

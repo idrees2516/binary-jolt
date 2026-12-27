@@ -21,15 +21,20 @@ use binary_jolt_verifier::bitz::bridge::claims::SourceId;
 #[cfg(not(target_os = "zkvm"))]
 use binary_jolt_verifier::bitz::bridge::ports::{OwnedPortPrefix, PortPrefix};
 use binary_jolt_verifier::bitz::front::advice_claims;
+use binary_jolt_verifier::stages::memory::bytecode::verify::{endpoint_bits, exchange_endpoint};
 use binary_jolt_verifier::stages::reduce::cycles::family::FamilyClaims;
 #[cfg(not(target_os = "zkvm"))]
 use binary_jolt_verifier::stages::reduce::ports::LateInputs;
 use jolt_prover::ProverError;
+use jolt_transcript::ClearDomain;
 pub(crate) mod gf;
+mod lookup;
 pub(super) mod openings;
+mod prefix;
 
 pub(crate) mod family_inputs;
 mod header;
+pub(super) use header::Start;
 mod integer_coverage;
 #[cfg(not(target_os = "zkvm"))]
 pub(in crate::prover) mod ports;
@@ -49,13 +54,14 @@ use setup::OuterSetup;
     reason = "the committed proof's inputs and the registered outer setup"
 )]
 fn prove_from_outer<
-    S: BitsCommitmentProver,
+    S: BitsCommitmentDriver,
     T: PreparedTranscript,
     D: DigitWord,
-    B: ProvingBackend,
+    E: StageSink,
+    B: DriverBackend<S, E>,
 >(
     preprocessing: &ProverPreprocessing<S>,
-    checked: &CheckedInputs<'_, S>,
+    checked: &CheckedInputs<'_, S::Scheme>,
     kernels: &mut KernelContext<
         '_,
         F128,
@@ -64,7 +70,7 @@ fn prove_from_outer<
         BinaryProofState<D>,
     >,
     mut transcript: T,
-    state: B::Oracle<S>,
+    state: B::Oracle,
     geometry: BitsGeometry,
     (mut wire, initial_ram, final_ram): (Wire, InitialRam<'_>, &[u64]),
     observe: &mut impl FnMut(&'static str),
@@ -82,8 +88,10 @@ fn prove_from_outer<
     }: OuterSetup<'_>,
     witness: BinaryWitnessView<'_>,
     advice: impl ProverAdvice,
-    proving: &B,
+    dispatch: B,
+    sends: &mut E,
 ) -> Result<(Vec<u8>, T), BinaryJoltProverError> {
+    let proving = dispatch.backend();
     let family_tables = family.as_ref().map(FamilyInput::tables);
     let coverage_slot = execution.coverage();
     let integer_slot = coverage_slot.and_then(|slot| slot.integer.as_ref());
@@ -153,6 +161,7 @@ fn prove_from_outer<
                 &mut transcript,
                 &mut vectors,
                 &mut wire,
+                sends,
             )
             .map_err(|error| error.in_batch("spartan.outer"))
     };
@@ -239,6 +248,7 @@ fn prove_from_outer<
         &mut transcript,
         &mut vectors,
         &mut wire,
+        sends,
     )?;
     drop(prefix);
     let mut staged = || {
@@ -254,6 +264,7 @@ fn prove_from_outer<
                 &mut transcript,
                 &spartan_outer_output,
                 &mut wire,
+                sends,
             )
         ))
     };
@@ -349,6 +360,7 @@ fn prove_from_outer<
                 (&mut transcript, &mut vectors, &mut wire),
                 &spartan_outer_output,
                 &router_slots_output,
+                sends,
             );
             stage.map_err(|error| error.in_batch("router.cycles"))
         })
@@ -368,7 +380,7 @@ fn prove_from_outer<
         coverage.as_ref().map_or(&[][..], G2Run::products),
         &router_cycles,
         &mut router_cycles_output,
-        (&mut transcript, &mut wire),
+        (&mut transcript, &mut wire, sends),
     )?;
     #[cfg(not(target_os = "zkvm"))]
     let keccak_port_link = checked
@@ -387,6 +399,7 @@ fn prove_from_outer<
             (residual.as_ref().unwrap_or(&router_cycles), classes),
             router_cycles_output.r_3(),
             (&mut transcript, &mut vectors, &mut wire),
+            sends,
         )?;
     }
     #[cfg(not(target_os = "zkvm"))]
@@ -401,7 +414,7 @@ fn prove_from_outer<
         ),
         scalar
             .registrations
-            .prefix(r_bit, scalar.alpha, &scalar.bound)?,
+            .prefix(&ClearDomain, r_bit, scalar.alpha, &scalar.bound)?,
     )
     .as_ref()
     .map(PortPrefix::to_owned);
@@ -418,7 +431,7 @@ fn prove_from_outer<
         step!("memory.read");
         observe("memory.read");
         tracing::info_span!("rv64i.memory.read").in_scope(|| {
-            let stage = proving.memory_read_stream(
+            let stage = dispatch.read(
                 checked,
                 kernels,
                 (&mut transcript, &mut vectors, &mut wire),
@@ -430,6 +443,7 @@ fn prove_from_outer<
                     router_cycles: &router_cycles_output,
                     memory,
                 },
+                sends,
             );
             stage.map_err(|error| error.in_batch("memory.read"))
         })
@@ -451,6 +465,7 @@ fn prove_from_outer<
                         (&mut transcript, &mut wire),
                         &router_slots_output,
                         &memory_read_output,
+                        sends,
                     );
                     stage.map_err(|error| error.in_batch("memory.image"))
                 })
@@ -463,7 +478,9 @@ fn prove_from_outer<
         ProgramShape::Public { .. } | ProgramShape::Committed(_) => None,
     };
     let address = memory_read_output.a_ram().map_err(|_| shape())?;
-    let advice = advice.reduce_stream(proving, address, r_bit, &mut transcript, &mut wire)?;
+    let prefix = advice.prefix(checked)?;
+    let advice =
+        advice.reduce_stream(proving, address, r_bit, &mut transcript, &mut wire, sends)?;
     let mut snapshot = crate::snapshot_columns::values(
         checked,
         (initial_ram, final_ram),
@@ -478,8 +495,10 @@ fn prove_from_outer<
                 ("snapshot.out", snapshot.c_out.take())
             };
             let columns = columns.ok_or(ProofDecodeError::ProofShape)?;
-            wire.fields(tag, columns.as_ref());
-            Ok(columns)
+            let event = continuation::snapshot_event(input).1;
+            let sent = sends.send(&event, columns.as_ref()).into_owned();
+            wire.fields(tag, &sent);
+            Ok((columns, sent))
         })
     })?;
     drop(snapshot);
@@ -487,7 +506,7 @@ fn prove_from_outer<
         step!("memory.value");
         observe("memory.value");
         let result = tracing::info_span!("rv64i.memory.value").in_scope(|| {
-            let stage = proving.memory_value_stream(
+            let stage = dispatch.value(
                 checked,
                 kernels,
                 (&mut transcript, &mut wire),
@@ -501,6 +520,7 @@ fn prove_from_outer<
                         genesis: advice.genesis_evaluation(),
                     },
                 },
+                sends,
             );
             stage.map_err(|error| error.in_batch("memory.value"))
         })?;
@@ -512,6 +532,7 @@ fn prove_from_outer<
     let bigint_lanes = bigint.lane_claims();
     #[cfg(not(target_os = "zkvm"))]
     let mut prepared_ports = None;
+    let mut endpoint = None;
     let mut staged = || {
         tracing::info_span!("rv64i.take_bytecode")
             .in_scope(|| kernels.apply_state(TakeBytecode))
@@ -519,6 +540,12 @@ fn prove_from_outer<
         step!("memory.bytecode");
         observe("memory.bytecode");
         let result = tracing::info_span!("rv64i.memory.bytecode").in_scope(|| {
+            endpoint = exchange_endpoint(checked, &mut transcript, &mut ClearDomain, |event| {
+                let lanes = endpoint_bits(checked)?;
+                let sent = sends.send(event, &lanes).into_owned();
+                wire.fields("endpoint", &sent);
+                Ok((lanes, sent))
+            })?;
             let stage = proving.memory_bytecode_stream(
                 checked,
                 kernels,
@@ -531,7 +558,7 @@ fn prove_from_outer<
                     memory_value: &memory_value_output,
                     bigint_lanes,
                 },
-                |_transcript, kernels, _wire| {
+                |_transcript, kernels, _wire, _sends| {
                     #[cfg(not(target_os = "zkvm"))]
                     let resident_k2 = if let Some(chain) = keccak_chain.as_mut() {
                         let resident = proving.resident_k2_addresses(
@@ -543,7 +570,7 @@ fn prove_from_outer<
                             keccak_link,
                             (r_bit, router_cycles_output.r_3()),
                             resident.as_deref(),
-                            (_transcript, &mut vectors, _wire),
+                            (_transcript, &mut vectors, _wire, _sends),
                             kernels,
                         )?;
                         resident
@@ -646,6 +673,7 @@ fn prove_from_outer<
                     }
                     Ok(())
                 },
+                sends,
             );
             stage.map_err(|error| error.in_batch("memory.bytecode"))
         })?;
@@ -684,21 +712,25 @@ fn prove_from_outer<
         for (product, outcome) in prepared_binary.iter().zip(outcomes) {
             targets.extend(
                 product
-                    .finish(&outcome.point, &outcome.output_claims)
+                    .finish(&ClearDomain, &outcome.point, &outcome.output_claims)
                     .map_err(BinaryJoltVerifierError::from)?,
             );
         }
         Some(targets)
     };
     let mut bridge_columns = binary_jolt_verifier::verifier::bigint::merge_columns(
+        &ClearDomain,
         bigint.take_columns(),
         binary_columns,
     );
     let integer_claims = match (coverage, coverage_slot) {
         (Some(integer), Some(_)) => {
             let CoverageOutput { claims, columns } = integer.finish(kernels)?;
-            bridge_columns =
-                binary_jolt_verifier::verifier::bigint::merge_columns(bridge_columns, columns);
+            bridge_columns = binary_jolt_verifier::verifier::bigint::merge_columns(
+                &ClearDomain,
+                bridge_columns,
+                columns,
+            );
             Some(claims)
         }
         _ => None,
@@ -834,6 +866,7 @@ fn prove_from_outer<
                     family_member = Some(member);
                     Ok(())
                 },
+                sends,
             );
             stage.map_err(|error| error.in_batch("reduce.cycles"))
         })
@@ -879,6 +912,7 @@ fn prove_from_outer<
                     outcome.weight(),
                     outcome.residual(),
                     (&mut transcript, &mut wire),
+                    sends,
                 )?,
                 FamilyTables::Resident(_) => proving
                     .reduce_columns(
@@ -888,6 +922,7 @@ fn prove_from_outer<
                         outcome.weight(),
                         outcome.residual(),
                         (&mut transcript, &mut wire),
+                        sends,
                     )?
                     .ok_or_else(shape)?,
             })
@@ -917,6 +952,10 @@ fn prove_from_outer<
         }
     };
     drop(sheet_fold);
+    let rows = &preprocessing.statics.rows;
+    lookup::prove(checked, endpoint, rows, (&mut transcript, &mut wire), sends)?;
+    prefix::prove(prefix, (&mut transcript, &mut wire), sends)?;
+    sends.conclude(&mut transcript, &mut wire)?;
     step!("request");
     let request = OpeningRequest {
         trace,
@@ -945,13 +984,14 @@ fn prove_from_outer<
     };
     kernels.session().proof_scope().open_all(|| {
         tracing::info_span!("rv64i.open").in_scope(|| {
-            proving
-                .open_trace_stream(
+            dispatch
+                .open(
                     &preprocessing.scheme,
                     state,
-                    opening,
+                    opening.into(),
                     &mut transcript,
                     &mut wire,
+                    sends,
                 )
                 .map_err(|error| BinaryJoltProverError::Scheme(Box::new(error)))
         })?;
@@ -960,9 +1000,9 @@ fn prove_from_outer<
         }
         if let Some(integer) = integer_run {
             tracing::info_span!("rv64i.integer.open")
-                .in_scope(|| integer.open_stream(proving, &mut transcript, &mut wire))?;
+                .in_scope(|| integer.open_stream(proving, &mut transcript, &mut wire, sends))?;
         }
-        advice.open_stream(proving, &mut transcript, &mut wire)
+        advice.open_stream(proving, &mut transcript, &mut wire, sends)
     })?;
     let seal = if checked.continuation().is_some() {
         Some(

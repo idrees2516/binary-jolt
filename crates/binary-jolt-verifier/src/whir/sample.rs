@@ -2,9 +2,13 @@
 //! A message `g` in `μ_g` variables is read as `ĝ(X) = Σ_t g[t]·X_t(X)`,
 //! and its sample at `z ∈ H` is the linear claim with weight `X_t(z)`.
 
+use super::challenge::draw_element;
 use super::code::STEPS;
+use super::error::WhirError;
 use super::field::OpeningElement;
-use jolt_field::{One, Ring, Zero};
+use super::lanes::SamplePrefix;
+use jolt_field::{One, Ring, Zero, F128};
+use jolt_transcript::FieldTranscript;
 
 /// `Ŵ_0(z), …, Ŵ_{m−1}(z)` into `y` of length `m <= 33` at any `z ∈ H`,
 /// from `Ŵ_0(z) = z` by the recurrence `Ŵ_{l+1} = κ_l·(Ŵ_l^2 + Ŵ_l)`: two
@@ -62,9 +66,86 @@ pub fn sample_value(z: OpeningElement, g: &[OpeningElement]) -> Option<OpeningEl
     folded.first().copied()
 }
 
+/// Attempts at an invertible pad matrix before the draw fails.
+const MATRIX_ATTEMPTS: usize = 4;
+
+/// The two samples of a private root at `z_1, z_2`:
+/// `y_j = Σ_(t<N) X_t(z_j)·v[t] + Σ_h J[j,h]·R_h`, where `v` is the lanes'
+/// flat vector (`t = l·s + u` for lane `u` and row `s`) and the pads
+/// `R_1, R_2` sit at flat positions `N` and `N + 1`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PaddedSamples {
+    coordinates: [[OpeningElement; 33]; 2],
+    matrix: [[OpeningElement; 2]; 2],
+    prefix: SamplePrefix,
+}
+
+impl PaddedSamples {
+    /// Draws `z_1, z_2`, then the four entries of `J` in row order, drawing
+    /// the whole matrix again while its determinant is zero.
+    pub fn draw<T: FieldTranscript<F128>>(
+        transcript: &mut T,
+        prefix: SamplePrefix,
+    ) -> Result<Self, WhirError> {
+        let mut coordinates = [[OpeningElement::zero(); 33]; 2];
+        for coordinates in &mut coordinates {
+            sample_coordinates(draw_element(transcript)?, coordinates);
+        }
+        for _ in 0..MATRIX_ATTEMPTS {
+            let mut row =
+                || Ok::<_, WhirError>([draw_element(transcript)?, draw_element(transcript)?]);
+            let matrix = [row()?, row()?];
+            let [[a, b], [c, d]] = matrix;
+            if a * d != b * c {
+                return Ok(Self {
+                    coordinates,
+                    matrix,
+                    prefix,
+                });
+            }
+        }
+        Err(WhirError::Transcript)
+    }
+
+    /// `N`: the pads sit at flat positions `N` and `N + 1`.
+    pub fn prefix(&self) -> u64 {
+        self.prefix.get()
+    }
+
+    /// `z_1, z_2`.
+    pub fn points(&self) -> [OpeningElement; 2] {
+        self.coordinates.map(|coordinates| coordinates[0])
+    }
+
+    /// `J`, by rows.
+    pub fn matrix(&self) -> [[OpeningElement; 2]; 2] {
+        self.matrix
+    }
+
+    /// The weight of sample `j` on flat coordinate `t`: `X_t(z_j)` below
+    /// `N`, `J[j,h]` on pad `h`, and zero on the masks, seeds and slack.
+    pub fn weight(&self, j: usize, t: u64) -> OpeningElement {
+        let (Some(coordinates), Some(row)) = (self.coordinates.get(j), self.matrix.get(j)) else {
+            return OpeningElement::zero();
+        };
+        match t.checked_sub(self.prefix.get()) {
+            None => coordinates
+                .iter()
+                .enumerate()
+                .filter(|&(bit, _)| (t >> bit) & 1 == 1)
+                .fold(OpeningElement::one(), |acc, (_, &w)| acc * w),
+            Some(pad) => usize::try_from(pad)
+                .ok()
+                .and_then(|pad| row.get(pad).copied())
+                .unwrap_or_else(OpeningElement::zero),
+        }
+    }
+}
+
 #[cfg(test)]
 #[expect(clippy::indexing_slicing, reason = "small literal tests")]
 mod tests {
+    use super::super::code::{coordinates, Domain};
     use super::*;
 
     /// `X_t(z) = Π_{l ∈ bits(t)} Ŵ_l(z)`, by definition, against the fold and
@@ -97,7 +178,7 @@ mod tests {
         }
         // At a position the coordinates are the query weights' `Ŵ_l(x)`.
         let mut at = [OpeningElement::zero(); 5];
-        super::super::code::coordinates(9, &mut at);
+        assert_eq!(coordinates(Domain::Clear, 9, &mut at), Ok(()));
         sample_coordinates(OpeningElement::from_raw(9), &mut w);
         assert_eq!(at, w);
         assert_eq!(sample_value(z, &g[..1]), Some(g[0]));

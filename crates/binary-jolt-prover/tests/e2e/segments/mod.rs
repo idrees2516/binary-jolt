@@ -6,7 +6,7 @@
 //! random bits and leave random tensor claims of every window kind on each, valued by
 //! enumeration. The prover runs the real stages; the
 //! verifier starts from the prover's transcript before `reduce.cycles` and checks that
-//! batch through `verify_hosted` with the family member hosted, then its closure and
+//! batch through the engine with the family member hosted, then its closure and
 //! the opening on WHIR. Every tamper must reject.
 
 use crate::support::{
@@ -16,15 +16,20 @@ use binary_jolt_arith::family::segments::{Placement, Rect};
 use binary_jolt_arith::{BitsRow, Configuration, Layout, LOG_SHEET_COLUMNS};
 use binary_jolt_prover::backend::BinaryJoltBackend;
 use binary_jolt_prover::commitment::{transparent::TransparentBits, BitsCommitmentProver};
+use binary_jolt_prover::error::BinaryJoltProverError;
 use binary_jolt_prover::key::StaticBytecode;
 use binary_jolt_prover::plane::{BinaryJoltPlane, BinaryJoltWitness};
 use binary_jolt_prover::prover::ProverPreprocessing;
 use binary_jolt_prover::stages as prover_stages;
 use binary_jolt_prover::stages::hosted::{HostedOutcome, HostedProver};
 use binary_jolt_prover::stages::reduce::cycles::family::{
-    column_values, evaluate, prove_columns, FamilyProver,
+    column_values, evaluate, prove_columns_stream, FamilyProver,
 };
-use binary_jolt_prover::state::{HostMembers, MemberGroup, TakeHostedOutcomes};
+use binary_jolt_prover::state::{
+    Host, HostMembers, MemberGroup, QueuedMembers, TakeHostedOutcomes,
+};
+use binary_jolt_transcript::event::{EventId, Message, Sends};
+use binary_jolt_transcript::schedule::Output;
 use binary_jolt_transcript::LaneInspection;
 use binary_jolt_transcript::ScriptedLaneInspection;
 use binary_jolt_verifier::commitment::{BitsCommitmentScheme, BitsGeometry, BitsOpening};
@@ -32,13 +37,16 @@ use binary_jolt_verifier::grinding::{FrontEndSite, PhaseTable, RoundBatch, Vecto
 use binary_jolt_verifier::hash_suite::HashSuite;
 use binary_jolt_verifier::points::equality_table;
 use binary_jolt_verifier::program::ProgramMode;
+use binary_jolt_verifier::proof::stream::{ProofChannel, Stream};
 use binary_jolt_verifier::proof::{geometry as schedule, BatchProof, BitsColumns};
-use binary_jolt_verifier::stages::hosted::{HostSchedule, HostedMember};
+use binary_jolt_verifier::stages::engine::Decoded;
+use binary_jolt_verifier::stages::hosted::HostSchedule;
 use binary_jolt_verifier::stages::reduce::cycles as reduce_cycles;
-use binary_jolt_verifier::stages::reduce::cycles::columns;
+use binary_jolt_verifier::stages::reduce::cycles::columns::{self, ColumnsClaim};
 use binary_jolt_verifier::stages::reduce::cycles::family::{
-    Closure, FamilyMember, TensorClaim, TensorRead, Window,
+    FamilyMember, TensorClaim, TensorRead, Window, FAMILY_DEGREE,
 };
+use binary_jolt_verifier::stages::reduce::cycles::verify::{verify_drawn, ReductionShape};
 use binary_jolt_verifier::statement::{CheckedInputs, Statement};
 use binary_jolt_verifier::transcript::{preamble, recorded_fixture, RecordedTranscript};
 use binary_jolt_verifier::verifier::SheetFold;
@@ -47,9 +55,9 @@ use jolt_field::{One, Zero, F128};
 use jolt_kernels::KernelContext;
 use jolt_poly::{CompressedPoly, UnivariatePoly};
 use jolt_sumcheck::{ProveRounds, SumcheckError};
-use jolt_transcript::{FieldTranscript, Script, ScriptedTranscript, Transcript};
-use jolt_verifier::VerifierError;
+use jolt_transcript::{ClearDomain, FieldTranscript, Script, ScriptedTranscript, Transcript};
 use rand::{rngs::StdRng, Rng, SeedableRng};
+use std::borrow::Cow;
 use std::fmt::Display;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -162,16 +170,17 @@ fn true_sum(member: &FamilyMember, rows: &[BitsRow]) -> F128 {
 }
 
 /// A dishonest family member: honest rounds on its table, each shifted by the running
-/// error `e·(1 − X)` so that the messages sum to its false claim.
+/// error `e·(1 − X)` so that the messages sum to its false claim. It reports `degrees`.
 struct Shifted {
     inner: FamilyProver,
     claim: F128,
     error: F128,
+    degrees: Vec<usize>,
 }
 
 impl ProveRounds<F128> for Shifted {
     fn num_rounds(&self) -> usize {
-        self.inner.num_rounds()
+        self.degrees.len()
     }
 
     fn prove_round(
@@ -202,7 +211,11 @@ impl HostedProver for Shifted {
     }
 
     fn degrees(&self) -> &[usize] {
-        self.inner.degrees()
+        &self.degrees
+    }
+
+    fn reduces_family(&self) -> bool {
+        self.inner.reduces_family()
     }
 
     fn input_claim(&self) -> F128 {
@@ -235,16 +248,17 @@ enum Tamper {
     SegmentBit((usize, u64)),
     /// The prover commits this cell changed and proves everything from the old table.
     StaleTable((usize, u64)),
+    /// The family member reports one round more than the shape's.
+    Widened,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ZeroWeight {
     Coefficient,
-    IdleFactor,
 }
 
 /// Armed after the family's gamma draws: four native batch coefficients precede
-/// its coefficient. A second, longer member makes its first round an idle round.
+/// its coefficient.
 struct ZeroChallenges {
     zero: Option<ZeroWeight>,
     armed: Arc<AtomicBool>,
@@ -259,86 +273,11 @@ impl Script<F128> for ZeroChallenges {
             return;
         }
         for challenge in challenges {
-            match (self.zero, self.draws) {
-                (Some(ZeroWeight::Coefficient), 4) => *challenge = F128::zero(),
-                (Some(ZeroWeight::IdleFactor), 6) => *challenge = F128::one(),
-                _ => {}
+            if let (Some(ZeroWeight::Coefficient), 4) = (self.zero, self.draws) {
+                *challenge = F128::zero();
             }
             self.draws += 1;
         }
-    }
-}
-
-/// A zero polynomial enlarges the production host window by one round without
-/// contributing a terminal; the family's idle scale must still be retained.
-struct LongerZero {
-    degrees: Vec<usize>,
-}
-
-impl LongerZero {
-    fn new() -> Self {
-        Self {
-            degrees: vec![1; LOG_T + 1],
-        }
-    }
-}
-
-impl ProveRounds<F128> for LongerZero {
-    fn num_rounds(&self) -> usize {
-        self.degrees.len()
-    }
-
-    fn prove_round(
-        &mut self,
-        _bind: Option<F128>,
-        _round: usize,
-        _previous_claim: F128,
-    ) -> Result<UnivariatePoly<F128>, SumcheckError<F128>> {
-        Ok(UnivariatePoly::new(vec![F128::zero()]))
-    }
-
-    fn finish_rounds(&mut self, _bind: F128) -> Result<(), SumcheckError<F128>> {
-        Ok(())
-    }
-}
-
-impl HostedProver for LongerZero {
-    fn absorbs_input(&self) -> bool {
-        HostedMember::absorbs_input(self)
-    }
-
-    fn degrees(&self) -> &[usize] {
-        &self.degrees
-    }
-
-    fn input_claim(&self) -> F128 {
-        F128::zero()
-    }
-
-    fn output_claims(&self) -> Result<Vec<F128>, SumcheckError<F128>> {
-        Ok(Vec::new())
-    }
-}
-
-impl HostedMember for LongerZero {
-    fn absorbs_input(&self) -> bool {
-        false
-    }
-
-    fn degrees(&self) -> &[usize] {
-        &self.degrees
-    }
-
-    fn input_claim(&self) -> F128 {
-        F128::zero()
-    }
-
-    fn output_claims(&self) -> &[F128] {
-        &[]
-    }
-
-    fn expected_final_claim(&self, _point: &[F128]) -> Result<F128, VerifierError> {
-        Ok(F128::zero())
     }
 }
 
@@ -388,6 +327,14 @@ fn pipeline(fixture: &Fixture, tamper: Tamper) -> Proved {
 }
 
 fn pipeline_with_zero(fixture: &Fixture, tamper: Tamper, zero: Option<ZeroWeight>) -> Proved {
+    prove(fixture, tamper, zero).unwrap()
+}
+
+fn prove(
+    fixture: &Fixture,
+    tamper: Tamper,
+    zero: Option<ZeroWeight>,
+) -> Result<Proved, BinaryJoltProverError> {
     let mut proving = fixture.rows.clone();
     let mut committed = fixture.rows.clone();
     match tamper {
@@ -452,7 +399,7 @@ fn pipeline_with_zero(fixture: &Fixture, tamper: Tamper, zero: Option<ZeroWeight
         },
     );
     let mut drawn = None;
-    let (proof, output) = prover_stages::reduce::cycles::prove_hosting(
+    let proved = prover_stages::reduce::cycles::prove_hosting(
         &checked,
         &mut context,
         &mut transcript,
@@ -472,33 +419,35 @@ fn pipeline_with_zero(fixture: &Fixture, tamper: Tamper, zero: Option<ZeroWeight
             armed.store(true, Ordering::Relaxed);
             let family = FamilyProver::new(&member, &proving)?;
             let error = member.input_claim() - true_sum(&member, &proving);
-            let hosted: Box<dyn HostedProver> = if error == F128::zero() {
+            let mut degrees = member.degrees();
+            if tamper == Tamper::Widened {
+                degrees.push(FAMILY_DEGREE);
+            }
+            let hosted: Box<dyn HostedProver> = if error == F128::zero() && degrees.len() == LOG_T {
                 Box::new(family)
             } else {
                 Box::new(Shifted {
                     inner: family,
                     claim: member.input_claim(),
                     error,
+                    degrees,
                 })
             };
-            let mut members = vec![hosted];
-            if zero == Some(ZeroWeight::IdleFactor) {
-                members.push(Box::new(LongerZero::new()));
-            }
             context.apply_state(HostMembers {
                 group: MemberGroup::Family,
-                members,
+                members: vec![hosted],
             });
             drawn = Some(member);
             Ok(())
         },
-    )
-    .unwrap();
-    let mut outcomes = context.apply_state(TakeHostedOutcomes(MemberGroup::Family));
-    assert_eq!(
-        outcomes.len(),
-        1 + usize::from(zero == Some(ZeroWeight::IdleFactor))
     );
+    if tamper == Tamper::Widened {
+        let queued = QueuedMembers(Host::Reduction, |member| member.degrees().len());
+        assert_eq!(context.apply_state(queued).concat(), [LOG_T + 1]);
+    }
+    let (proof, output) = proved?;
+    let mut outcomes = context.apply_state(TakeHostedOutcomes(MemberGroup::Family));
+    assert_eq!(outcomes.len(), 1);
     let transcript = transcript.into_inner();
     let member = drawn.unwrap();
 
@@ -512,18 +461,13 @@ fn pipeline_with_zero(fixture: &Fixture, tamper: Tamper, zero: Option<ZeroWeight
     let native_plan = PhaseTable::new(t, b, a, m).unwrap();
     let mut plan = native_plan.clone();
     let native = schedule(t, b, a, m).unwrap().reduce_cycles;
-    let (degrees, zero_degrees) = (member.degrees(), LongerZero::new().degrees);
-    let mut members: Vec<&[usize]> = vec![&degrees];
-    if zero == Some(ZeroWeight::IdleFactor) {
-        members.push(&zero_degrees);
-    }
     let hosted = HostSchedule::new(
         &binary_jolt_verifier::stages::hosted::boolean_rounds(native.degree_schedule()),
-        &members,
+        &[&member.degrees()],
     )
     .unwrap();
     plan.host(RoundBatch::Reduction, hosted.degrees()).unwrap();
-    Proved {
+    Ok(Proved {
         zero,
         claims,
         proving,
@@ -540,7 +484,7 @@ fn pipeline_with_zero(fixture: &Fixture, tamper: Tamper, zero: Option<ZeroWeight
         member,
         plan,
         native_plan,
-    }
+    })
 }
 
 /// The family closure's branch and the endpoint of the hosted member.
@@ -580,6 +524,7 @@ fn verify(fixture: &Fixture, proved: &Proved, tamper: Tamper) -> Result<Run, Str
             draws: 0,
         },
     );
+    let shape = ReductionShape::hosted(LOG_T);
     let challenges = inputs.batch.draw_challenges(&mut t).map_err(at(REDUCE))?;
     let member = FamilyMember::draw(
         claims,
@@ -603,32 +548,18 @@ fn verify(fixture: &Fixture, proved: &Proved, tamper: Tamper) -> Result<Run, Str
         }
         _ => {}
     }
-    let outputs = inputs.batch.expand(&values).map_err(at(REDUCE))?;
-    let hosted = member.hosted(&values);
-    let longer = LongerZero::new();
-    let mut members: Vec<&dyn HostedMember> = vec![&hosted];
-    if proved.zero == Some(ZeroWeight::IdleFactor) {
-        members.push(&longer);
-    }
-    let (points, endpoints) = inputs
-        .batch
-        .verify_hosted(
-            &inputs.claims,
-            &inputs.points,
-            &challenges,
-            &outputs,
-            &rounds,
-            &members,
-            &mut t,
-            &inputs.batch.opening_values(&outputs),
-        )
-        .map_err(at(REDUCE))?;
-    let point = points.bits_reduction.columns.into_iter().next().unwrap();
-    assert_eq!(
-        endpoints.len(),
-        1 + usize::from(proved.zero == Some(ZeroWeight::IdleFactor))
-    );
-    let endpoint = endpoints.into_iter().next().unwrap();
+    inputs.batch.check_width(values.len()).map_err(at(REDUCE))?;
+    let mut evidence = Decoded::hosted(REDUCE, &mut t, &rounds, values.clone());
+    let reduced = verify_drawn(
+        &shape,
+        &mut evidence,
+        inputs,
+        &challenges,
+        Some(member.clone()),
+        &mut ClearDomain,
+    )
+    .map_err(at(REDUCE))?;
+    let point = reduced.output.point;
     let mut t = t.into_inner();
     if tamper == Tamper::None {
         assert_eq!(
@@ -637,24 +568,18 @@ fn verify(fixture: &Fixture, proved: &Proved, tamper: Tamper) -> Result<Run, Str
             "transcripts diverge after reduce.cycles"
         );
         assert_eq!(point, proved.point);
-        assert_eq!(endpoint.point, point, "the family ends at r_6");
-        assert_eq!(endpoint.point, proved.outcome.point);
-        assert_eq!(
-            (endpoint.coefficient, endpoint.scale),
-            (proved.outcome.coefficient, proved.outcome.scale)
-        );
+        assert_eq!(proved.outcome.point, point, "the family ends at r_6");
         assert_eq!(member, proved.member);
     }
 
     if matches!(tamper, Tamper::Round(_, _)) {
         assert_ne!(point, proved.point, "the changed round changes r_6");
     }
-    let closure = member.closure(&endpoint).map_err(at("closure"))?;
     let mut p = t.fork();
     let mut folded = None;
     let mut columns_claim = None;
-    let opening = match closure {
-        Closure::Checked => {
+    let opening = match reduced.deferred {
+        None => {
             assert!(!member.grows());
             let prover_fold = SheetFold::new(&fixture.layout, &values, &point, &mut p).unwrap();
             let prover_rho = p.challenge_vector(LOG_SHEET_COLUMNS).unwrap();
@@ -673,50 +598,47 @@ fn verify(fixture: &Fixture, proved: &Proved, tamper: Tamper) -> Result<Run, Str
                 columns: &fold.columns,
             }
         }
-        Closure::Columns {
-            point: endpoint_point,
-            weight,
-            residual,
-        } => {
+        Some(mut deferred) => {
             assert!(member.grows());
-            assert_eq!(endpoint_point, point);
+            assert_eq!(deferred.point, point);
+            let weight = deferred.weight;
+            let honest = honest_residual(&member, &proved.proving, &point, weight);
             if tamper == Tamper::None {
                 assert_eq!(weight, proved.outcome.weight());
-                assert_eq!(residual, proved.outcome.residual(), "u = c_F·λ·c_end(F)");
                 assert_eq!(
-                    residual,
-                    honest_residual(&member, &proved.proving, &point, weight)
+                    deferred.residual,
+                    proved.outcome.residual(),
+                    "u = c_F·λ·c_end(F)"
                 );
+                assert_eq!(deferred.residual, honest);
             }
-            let used = if tamper == Tamper::Residual {
-                residual + F128::one()
-            } else {
-                residual
-            };
+            if tamper == Tamper::Residual {
+                deferred.residual += F128::one();
+            }
             let honest_columns =
                 column_values(&proved.proving, member.log_committed_sheets(), &point).unwrap();
-            let (mut proof, prover_claim) = prove_columns(
+            let mut wire = Output::default();
+            let prover_claim = prove_columns_stream(
                 &member,
                 &proved.proving,
                 &point,
                 &honest_columns[..member.trace_columns()],
                 weight,
-                honest_residual(&member, &proved.proving, &point, weight),
-                &mut p,
+                honest,
+                (&mut p, &mut wire),
+                &mut ColumnTamper(tamper),
             )
             .unwrap();
-            match tamper {
-                Tamper::Partial(b) => proof.partials[b] += F128::one(),
-                Tamper::ColumnsRound(round, k) => {
-                    let stored = &mut proof.rounds.round_polynomials[round];
-                    let mut coefficients = stored.coeffs_except_linear_term().to_vec();
-                    coefficients[k] += F128::one();
-                    *stored = CompressedPoly::new(coefficients);
-                }
-                _ => {}
-            }
-            let claim = columns::verify(&member, &point, &values, weight, used, &proof, &mut t)
-                .map_err(at("open.columns"))?;
+            let bytes = wire.into_bytes();
+            let mut channel = ProofChannel {
+                stream: Stream::new(&bytes, 0),
+                transcript: t,
+            };
+            let verified =
+                columns::verify_stream(&deferred, &values, &mut channel, &mut ClearDomain);
+            t = channel.transcript;
+            let (q, partials) = verified.map_err(at("open.columns"))?;
+            let claim = ColumnsClaim::at(&point, &q, partials);
             assert_eq!(claim, prover_claim);
             let opening = columns_claim.insert(claim).opening();
             assert_eq!(opening.geometry, proved.geometry);
@@ -753,6 +675,22 @@ fn verify(fixture: &Fixture, proved: &Proved, tamper: Tamper) -> Result<Run, Str
         grows: member.grows(),
         point,
     })
+}
+
+/// Changes one sent field of `open.columns`: a partial or a round coefficient.
+struct ColumnTamper(Tamper);
+
+impl Sends<F128> for ColumnTamper {
+    fn send<'f>(&mut self, event: &EventId<'_>, fields: &'f [F128]) -> Cow<'f, [F128]> {
+        let at = match (self.0, event.message) {
+            (Tamper::Partial(b), Message::Output) => b,
+            (Tamper::ColumnsRound(round, k), Message::Round) if event.occurrence == round => k,
+            _ => return Cow::Borrowed(fields),
+        };
+        let mut fields = fields.to_vec();
+        fields[at] += F128::one();
+        Cow::Owned(fields)
+    }
 }
 
 fn at<E: Display>(step: &'static str) -> impl Fn(E) -> String {

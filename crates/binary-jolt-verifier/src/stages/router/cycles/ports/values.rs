@@ -1,40 +1,43 @@
 //! Port link wire values, the owner of the one `inc_link` cell and the
 //! port-aware `Advice(r_3)` presence. The codec is in `proof::router_cycle::ports`.
 
-use super::PortLinks;
+use super::{ClassLink, FlagLink, PortLinks};
 use crate::points::PointsError;
-use crate::proof::{LinkPresence, RouterCycleValues};
+use crate::claims::router_cycle::ports::{LinkOutput, LinkSource};
+use crate::proof::LinkPresence;
 use crate::stages::router::cycles::RouterCyclesBatchSumchecks;
 use crate::statement::FamilyDescriptor;
 use binary_jolt_arith::Layout;
+use binary_jolt_transcript::event::Action;
 use jolt_field::{JoltField, F128};
 
 /// A flag family's sent input and cells.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FlagLinkValues {
+pub struct FlagLinkValues<V = F128> {
     /// `z_{link,P}`, sent before the batch's rounds.
-    pub z_link: F128,
+    pub z_link: V,
     /// `W_f(r_3)` in flavour order.
-    pub weights: Vec<F128>,
+    pub weights: Vec<V>,
     /// `count_P(r_3)`, its term of the advice coverage equation.
-    pub count: F128,
+    pub count: V,
 }
 
 /// A class's sent input and its one weight.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ClassLinkValues {
-    pub z_link: F128,
-    pub weight: F128,
+pub struct ClassLinkValues<V = F128> {
+    pub z_link: V,
+    pub weight: V,
 }
 
 /// The port links' wire values: flag families in key order, then classes.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct PortLinkValues {
-    pub flags: Vec<FlagLinkValues>,
-    pub classes: Vec<ClassLinkValues>,
+pub struct PortLinkValues<V = F128> {
+    pub flags: Vec<FlagLinkValues<V>>,
+    pub classes: Vec<ClassLinkValues<V>>,
     /// `Inc(r_bit, r_3)`, present exactly when a port member owns the cell.
-    pub inc_link: Option<F128>,
+    pub inc_link: Option<V>,
 }
+
 
 /// The one link that writes `inc_link`; every other link pulling `Inc` aliases it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,13 +65,26 @@ impl PortLinks {
             None
         }
     }
-}
 
-impl PortLinkValues {
-    /// The `inc_link` cell of any key: the existing owner's, else a port
-    /// owner's.
-    pub fn inc_cell(&self, router: &RouterCycleValues) -> Option<F128> {
-        router.inc_link().or(self.inc_link)
+    /// Each link's output slot actions in member order: weights are sent, the
+    /// first link's `Inc` when a link owns it, and every other source reuses
+    /// a router cell.
+    pub fn actions(&self, owns_inc: bool) -> Vec<Vec<Action>> {
+        let flags = self.flags.iter().map(FlagLink::output_slots);
+        let classes = self.classes.iter().map(ClassLink::output_slots);
+        (flags.chain(classes).enumerate())
+            .map(|(member, slots)| {
+                (slots.into_iter())
+                    .map(|slot| match slot {
+                        LinkOutput::Weight(_) => Action::Send,
+                        LinkOutput::Source(LinkSource::Inc) if owns_inc && member == 0 => {
+                            Action::Send
+                        }
+                        LinkOutput::Source(_) => Action::Skip,
+                    })
+                    .collect()
+            })
+            .collect()
     }
 }
 

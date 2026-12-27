@@ -10,6 +10,7 @@ use binary_jolt_arith::keccak::{KeccakCallExt, KeccakPartition};
 use binary_jolt_arith::records::KeccakRecord;
 use binary_jolt_isa::{CallPort, PortAccess};
 use jolt_field::{One, Zero, F128};
+use jolt_transcript::ClaimDomain;
 
 /// Each port reserves the writer's width, including narrower read ports.
 pub fn weight_offset(writer_words: usize, port: usize, lane: usize) -> Option<usize> {
@@ -68,13 +69,14 @@ impl<'a> RamGatherPoint<'a> {
     }
 
     /// Add this partition to one opening's RamPre equation. The input target is
-    /// joint, so every term carries the top and zero-extension factors.
-    pub fn add_input(
+    /// joint, so every term carries the top and zero-extension factors. Only
+    /// the short partition reads its input `flags`.
+    pub fn add_input<D: ClaimDomain<F128>>(
         &self,
-        endpoint: &mut PortGatherEndpoint,
-        top: F128,
-        extension: F128,
-        flags: [F128; 2],
+        domain: &D,
+        endpoint: &mut PortGatherEndpoint<D::Value>,
+        (top, extension): (F128, F128),
+        flags: &[D::Value; 2],
     ) -> Result<(), BinaryJoltVerifierError> {
         if endpoint.source != SourceId::RamPre {
             return Err(failure("input endpoint needs RamPre"));
@@ -88,7 +90,8 @@ impl<'a> RamGatherPoint<'a> {
                         weight * lift.evaluate(call.initialization_constant(lane))
                     })
                     .sum();
-                endpoint.value += factor * flag * constant;
+                endpoint.value =
+                    domain.add(&endpoint.value, &domain.scale(flag, factor * constant));
             }
         }
         for (port, abi) in self.ports.iter().enumerate() {
@@ -111,17 +114,19 @@ impl<'a> RamGatherPoint<'a> {
 
     /// The output target is per partition, so its weight carries only the
     /// zero-extension factor. The bit point is the native fixed word tail.
-    pub fn output(
+    pub fn output<D: ClaimDomain<F128>>(
         &self,
+        domain: &D,
         extension: F128,
-        flags: [F128; 2],
-        outputs: &[F128; 25],
-    ) -> Result<PortGatherEndpoint, BinaryJoltVerifierError> {
-        let padding = F128::one() + extension * flags.into_iter().sum::<F128>();
+        [sha3, keccak]: &[D::Value; 2],
+        outputs: &[D::Value; 25],
+    ) -> Result<PortGatherEndpoint<D::Value>, BinaryJoltVerifierError> {
+        let flags = domain.scale(&domain.add(sha3, keccak), extension);
+        let padding = domain.add(&domain.constant(F128::one()), &flags);
         let word_scale = eq_index(self.bits, 0).map_err(failure)?;
         let mut endpoint = PortGatherEndpoint {
             source: SourceId::RamPost,
-            value: F128::zero(),
+            value: domain.constant(F128::zero()),
             weights: Vec::with_capacity(self.words),
         };
         let lanes = self
@@ -129,9 +134,10 @@ impl<'a> RamGatherPoint<'a> {
             .iter()
             .zip(outputs)
             .zip(KeccakRecord::DEAD_OUTPUT);
-        for (lane, ((&weight, &output), pad)) in lanes.take(self.words).enumerate() {
-            endpoint.value +=
-                word_scale * weight * (output + padding * F128::from_raw(u128::from(pad)));
+        for (lane, ((&weight, output), pad)) in lanes.take(self.words).enumerate() {
+            let padded = domain.add(output, &domain.scale(&padding, F128::from_raw(pad.into())));
+            let term = domain.scale(&padded, word_scale * weight);
+            endpoint.value = domain.add(&endpoint.value, &term);
             endpoint
                 .weights
                 .push(self.weight(self.writer, lane, extension * weight)?);
@@ -144,6 +150,7 @@ impl<'a> RamGatherPoint<'a> {
 mod tests {
     use super::*;
     use crate::points::eq;
+    use jolt_transcript::ClearDomain;
 
     // keep: (c) Keccak input and output keys differ by the top factor even on an RW port.
     #[test]
@@ -166,12 +173,17 @@ mod tests {
                 value: field(71),
                 weights: Vec::new(),
             };
-            point.add_input(&mut pre, top, extension, flags).unwrap();
-            let post = point.output(extension, flags, &outputs).unwrap();
+            let factors = (top, extension);
+            point
+                .add_input(&ClearDomain, &mut pre, factors, &flags)
+                .unwrap();
+            let post = point
+                .output(&ClearDomain, extension, &flags, &outputs)
+                .unwrap();
             assert_eq!(pre.weights.len(), pre_count);
             assert_eq!(post.weights.len(), post_count);
             let lane_zero = eq_index(&lane, 0).unwrap();
-            let evaluation = |endpoint: &PortGatherEndpoint| {
+            let evaluation = |endpoint: &PortGatherEndpoint<F128>| {
                 let key = endpoint.weights.first().unwrap();
                 assert_eq!(key.omega.term_count(), 1);
                 key.omega.evaluate(&record, &bits).unwrap()
@@ -201,7 +213,7 @@ mod tests {
                     .map(|word| field(word.into()));
                 let gather = |lanes: &[F128; 25]| {
                     point
-                        .output(extension, [F128::zero(); 2], lanes)
+                        .output(&ClearDomain, extension, &[F128::zero(); 2], lanes)
                         .unwrap()
                         .value
                 };

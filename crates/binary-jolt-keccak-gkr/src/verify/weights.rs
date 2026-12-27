@@ -1,9 +1,11 @@
 use crate::{
     keccak::{LANES, PI, RHO, WORD_VARS},
     primitives::multilinear::{dot, eq_table},
+    transcript::combine,
     F128,
 };
 use jolt_field::{One, Zero};
+use jolt_transcript::{ClaimDomain, ClearDomain};
 use std::iter::Sum;
 
 const K_BITS: usize = 1 << WORD_VARS;
@@ -44,31 +46,31 @@ impl Weights {
             }
             Self::Layer(weights) => {
                 let correlations = equality_correlations(&weights.point, point);
-                weights.contract(lanes, |shift| correlations[shift])
+                weights.contract(&ClearDomain, lanes, |shift| correlations[shift])
             }
         }
     }
 
-    pub(super) fn at_slices(&self, lanes: &[F128], slices: &[F128]) -> F128 {
+    pub(super) fn at_slices<D: ClaimDomain<F128>>(
+        &self,
+        domain: &D,
+        lanes: &[F128],
+        slices: &[D::Value],
+    ) -> D::Value {
         match self {
             Self::Output(output) => {
-                let bits = F128::sum(
-                    slices
-                        .iter()
-                        .enumerate()
-                        .map(|(bit, &weight)| F128::from_raw(1 << bit) * weight),
+                let bits = combine(
+                    domain,
+                    (0..K_BITS).map(|bit| F128::from_raw(1 << bit)),
+                    slices,
                 );
-                bits * dot(output, &lanes[..LANES])
+                domain.scale(&bits, dot(output, &lanes[..LANES]))
             }
             Self::Layer(weights) => {
                 let bits = eq_table(&weights.point);
-                weights.contract(lanes, |shift| {
-                    F128::sum(
-                        slices
-                            .iter()
-                            .enumerate()
-                            .map(|(z, &weight)| bits[(z + shift) & WORD_MASK] * weight),
-                    )
+                weights.contract(domain, lanes, |shift| {
+                    let shifted = (0..K_BITS).map(|z| bits[(z + shift) & WORD_MASK]);
+                    combine(domain, shifted, slices)
                 })
             }
         }
@@ -90,16 +92,23 @@ impl Weights {
 impl LayerWeights {
     /// Undo rho on the bit axis, then contract theta's two column terms
     /// against the sums of the target lanes in each column.
-    fn contract(&self, lanes: &[F128], mut correlation: impl FnMut(usize) -> F128) -> F128 {
+    fn contract<D: ClaimDomain<F128>>(
+        &self,
+        domain: &D,
+        lanes: &[F128],
+        mut correlation: impl FnMut(usize) -> D::Value,
+    ) -> D::Value {
         let columns: [F128; 5] =
             std::array::from_fn(|x| F128::sum(lanes[..LANES].iter().skip(x).step_by(5).copied()));
-        F128::sum(RHO.into_iter().enumerate().map(|(lane, rotation)| {
-            let x = lane % 5;
-            let shift = rotation as usize;
-            self.lanes[lane]
-                * ((lanes[lane] + columns[(x + 4) % 5]) * correlation(shift)
-                    + columns[(x + 1) % 5] * correlation((shift + 1) & WORD_MASK))
-        }))
+        let mut sum = domain.constant(F128::zero());
+        for (lane, rotation) in RHO.into_iter().enumerate() {
+            let (x, shift) = (lane % 5, rotation as usize);
+            let own = domain.scale(&correlation(shift), lanes[lane] + columns[(x + 4) % 5]);
+            let next = domain.scale(&correlation((shift + 1) & WORD_MASK), columns[(x + 1) % 5]);
+            let term = domain.add(&own, &next);
+            sum = domain.add(&sum, &domain.scale(&term, self.lanes[lane]));
+        }
+        sum
     }
 
     fn iota(&self, masks: &(impl Clone + Iterator<Item = (F128, u64)>)) -> F128 {
@@ -163,7 +172,7 @@ fn equality_correlations(source: &[F128; WORD_VARS], target: &[F128; WORD_VARS])
 
 #[cfg(test)]
 mod tests {
-    use super::{dot, eq_table, One, Weights, Zero, F128, K_BITS, LANES};
+    use super::{dot, eq_table, ClearDomain, One, Weights, Zero, F128, K_BITS, LANES};
     use crate::keccak::{linear, BITS, RC, WORD_VARS};
     use crate::primitives::packed::from_limbs;
 
@@ -228,7 +237,7 @@ mod tests {
                 );
             }
             assert_eq!(
-                weights.at_slices(&targets, &arbitrary_bits),
+                weights.at_slices(&ClearDomain, &targets, &arbitrary_bits),
                 reference(&targets, &arbitrary_bits)
             );
             assert_eq!(

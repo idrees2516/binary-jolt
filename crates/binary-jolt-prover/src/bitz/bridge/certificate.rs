@@ -59,7 +59,9 @@ impl CertificateTables {
             .iter_mut()
             .map(|table| table.values.as_mut_slice())
             .collect();
-        plan.accumulate(rows, 0, outputs, 0)?;
+        // Leave several tiles per worker for uneven indicator densities.
+        let per_job = stored.div_ceil(4 * rayon::current_num_threads());
+        plan.accumulate(rows, 0, outputs, per_job.max(RECORD_CHUNK))?;
         Ok(Self {
             tables,
             terms: certificate.terms(),
@@ -68,10 +70,6 @@ impl CertificateTables {
 }
 
 const RECORD_CHUNK: usize = 1 << 10;
-
-// At most sixteen ranges retain task scratch at once. Each range processes
-// 1024-record tiles, sharing immutable equality factors and folded bit tables.
-const PARALLEL_DEPTH: usize = 4;
 
 struct CertificatePlan<'a> {
     spans: &'a [RecordSpan],
@@ -152,11 +150,11 @@ impl<'a> CertificatePlan<'a> {
         rows: &[BitsRow],
         first: usize,
         mut outputs: Vec<&mut [F128]>,
-        depth: usize,
+        per_job: usize,
     ) -> Result<(), VerifierError> {
         let records = outputs.first().map_or(0, |table| table.len());
-        if records > RECORD_CHUNK && depth < PARALLEL_DEPTH {
-            let middle = records / 2;
+        if records > per_job {
+            let middle = records.div_ceil(RECORD_CHUNK) / 2 * RECORD_CHUNK;
             let mut left = Vec::with_capacity(outputs.len());
             let mut right = Vec::with_capacity(outputs.len());
             for output in outputs {
@@ -165,8 +163,8 @@ impl<'a> CertificatePlan<'a> {
                 right.push(high);
             }
             let (left, right) = rayon::join(
-                || self.accumulate(rows, first, left, depth + 1),
-                || self.accumulate(rows, first + middle, right, depth + 1),
+                || self.accumulate(rows, first, left, per_job),
+                || self.accumulate(rows, first + middle, right, per_job),
             );
             left?;
             return right;
@@ -305,9 +303,9 @@ mod tests {
         check_coverage, membership_phase, pointer_phase, RecordReduction, RegisteredCoverage,
     };
     use binary_jolt_verifier::grinding::{PhaseTable, VectorProver};
-    use binary_jolt_verifier::stages::hosted::HostedMember;
     use binary_jolt_verifier::transcript::recorded_fixture;
     use jolt_field::{One, Zero, F128};
+    use jolt_transcript::ClearDomain;
     use rayon::ThreadPoolBuilder;
 
     fn fixture(mul: u64, div: u64) -> (RecordPlacement, RecordReduction) {
@@ -327,23 +325,29 @@ mod tests {
         let mut transcript = recorded_fixture(b"certificate-projection-tiles");
         let plan = PhaseTable::for_phases(membership_phase(placement)).unwrap();
         let mut membership = VectorProver::for_statement(plan.planned_phases());
-        let registered =
-            RegisteredCoverage::register(placement, &[], (&mut transcript, &mut membership))
-                .unwrap();
+        let registered = RegisteredCoverage::register(
+            &ClearDomain,
+            placement,
+            &[],
+            (&mut transcript, &mut membership),
+        )
+        .unwrap();
         let mut vectors = VectorProver::for_statement(
             PhaseTable::for_phases(pointer_phase(placement, registered.gathers().len()))
                 .unwrap()
                 .planned_phases(),
         );
         let bound = check_coverage(
+            &mut ClearDomain,
             placement,
-            &[F128::zero()],
+            (&[F128::zero()], &[F128::zero()]),
             (&advice_values(F128::zero()), None),
             &mut transcript,
         )
         .unwrap();
         let mut reductions = registered
             .prepare(
+                &ClearDomain,
                 &vec![F128::zero(); registered.gathers().len()],
                 bound,
                 &(17..23).map(F128::from_raw).collect::<Vec<_>>(),
@@ -407,7 +411,7 @@ mod tests {
         let pool = ThreadPoolBuilder::new().num_threads(2).build().unwrap();
         let terminal = |rows: &[BitsRow]| {
             let tables = pool.install(|| CertificateTables::new(&reduction, rows).unwrap());
-            let reads = tables
+            let reads: Vec<_> = tables
                 .tables
                 .iter()
                 .take(reduction.certificate().read_count())
@@ -419,20 +423,21 @@ mod tests {
                         .unwrap_or(table.default)
                 })
                 .collect();
+            let point = [F128::one(); 12];
             reduction
-                .member(reads)
+                .terminal(&reads, &mut ClearDomain, &point)
                 .unwrap()
-                .expected_final_claim(&[F128::one(); 12])
-                .unwrap()
+                .affine
         };
         assert!(terminal(&rows).is_zero());
         rows[row as usize][column / 64] |= 1 << (column % 64);
         assert!(!terminal(&rows).is_zero());
     }
 
+    // keep: (c) compare packed spans to individual indicators across complete and partial tiles.
     #[test]
     fn certificate_tiles_read_committed_indicators_and_keep_dummy_weights() {
-        for live in [3, 1025] {
+        for live in [3, 1023, 1024, 1025, 3073] {
             let (placement, reduction) = fixture(live, 0);
             let certificate = reduction.certificate();
             let (_, rects) = placement.record_rects().unwrap();

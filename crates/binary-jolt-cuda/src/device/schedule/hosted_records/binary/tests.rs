@@ -5,7 +5,8 @@
 
 use super::*;
 use binary_jolt_arith::{Addon, Configuration, Layout};
-use binary_jolt_verifier::{key::FamilyEntry, stages::hosted::HostedMember};
+use binary_jolt_verifier::key::FamilyEntry;
+use jolt_transcript::ClearDomain;
 use oracle::groups;
 
 // keep: (d) compare every weighted coefficient, shared sender and tensor against the CPU batch
@@ -54,7 +55,9 @@ fn binary_projections_match_hosted_members() {
                 check.expected_final_claim(&outcome.point).unwrap(),
                 outcome.final_claim
             );
-            let tensors = reduction.claims(&outcome.point, &outputs).unwrap();
+            let tensors = reduction
+                .claims(&ClearDomain, &outcome.point, &outputs)
+                .unwrap();
             assert_eq!(tensors.len(), reduction.shape().record_outputs());
             let slots = &layout.ranges()[i].claims;
             assert_eq!(slots.len(), tensors.len());

@@ -20,8 +20,6 @@ open Router Reduce.Ports Reduce.Cycles
 
 variable {shape : Spec.Shape} {inst : Spec.Instance shape} {bundle : OracleBundle}
 
--- The cycle output projects both the native router values and the dependent record input.
-set_option maxHeartbeats 1400000 in
 /-- The joint gathers pass the link targets and the prepared record claims to memory. -/
 theorem LivePlan.registered_prefix (live : LivePlan inst) {read : bundle.Data → Witness shape}
     (view : BridgeView bundle)

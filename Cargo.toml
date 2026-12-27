@@ -38,6 +38,10 @@ members = [
   "crates/binary-jolt-transcript",
   "crates/binary-jolt-kernels",
   "crates/binary-jolt-cuda",
+  "crates/binary-jolt-zk-common",
+  "crates/binary-jolt-zk-verifier",
+  "crates/binary-jolt-zk-prover",
+  "crates/binary-jolt-zk-tests",
 ]
 
 # Path dependencies add binary-jolt-keccak as a member. Listing its directory
@@ -167,6 +171,7 @@ shake = { version = "=0.1.0", default-features = false }
 blake2 = "0.10.6"
 blake3 = { version = "1.8.5" }
 spongefish = { version = "=0.8.0", default-features = false }
+zeroize = { version = "1.9.2", default-features = false }
 
 # Core Utilities
 clap = { version = "4.6.1", features = ["derive"] }
@@ -218,6 +223,7 @@ object = { version = "0.41.0", features = [
   "build_core",
   "elf",
 ], default-features = false }
+rustc-demangle = "0.1.27"
 
 # Build and Development
 hex = "0.4.3"
@@ -240,6 +246,7 @@ jolt-poly = { git = "https://github.com/a16z/jolt", branch = "extension-points",
 jolt-transcript = { git = "https://github.com/a16z/jolt", branch = "extension-points", default-features = false }
 jolt-utils = { git = "https://github.com/a16z/jolt", branch = "extension-points" }
 jolt-sumcheck = { git = "https://github.com/a16z/jolt", branch = "extension-points" }
+jolt-zk = { git = "https://github.com/a16z/jolt", branch = "extension-points" }
 jolt-riscv = { git = "https://github.com/a16z/jolt", branch = "extension-points", default-features = false }
 binary-jolt-xbigint = { path = "./crates/binary-jolt-xbigint" }
 binary-jolt-sha256-gkr = { path = "./crates/binary-jolt-sha256-gkr" }

@@ -1,20 +1,16 @@
-//! Resident compact integer records and the equality-factored Fq zerocheck.
+//! Resident compact integer records and the placed Fq workspace geometry.
 
-#[cfg_attr(
-    not(feature = "cuda"),
-    expect(dead_code, reason = "host planning uses the table declarations")
-)]
-pub(crate) mod folded;
-pub(crate) mod launch;
 mod layout;
 mod records;
 pub(crate) use layout::CompactLayout;
 #[cfg(test)]
-pub(crate) use records::{payload_bytes, CLASS_WORDS};
-pub(crate) use records::{BigintPayloadLayout, CompactError, CompactSource, PayloadLayout};
+pub(crate) use records::payload_bytes;
 #[cfg(all(test, feature = "test-utils"))]
-pub(crate) use records::{CompactClassInput, PackedBigintClassInput};
-pub(crate) use records::{FoldedRecordLayout, FoldedRecords, RecordError};
+pub(crate) use records::CompactClassInput;
+pub(crate) use records::{
+    BigintPayloadLayout, CompactError, CompactSource, FoldedRecordLayout, PayloadLayout,
+    PayloadWriter, RecordError, RecordMetadata, RecordTables, ScatterReceipt,
+};
 
 use crate::device::launch::MAX_BLOCKS;
 use binary_jolt_verifier::bitz::piop::IntegerLayout;
@@ -30,10 +26,7 @@ pub enum BitzZerocheckError {
 
 #[derive(Debug)]
 pub(crate) struct Geometry {
-    inner: u64,
-    eq_tasks: u64,
     round_tasks: u64,
-    bind_tasks: u64,
 }
 
 impl Geometry {
@@ -44,13 +37,17 @@ impl Geometry {
         bank_words: [usize; 2],
     ) -> Result<u64, CompactError> {
         let g = Self::new(layout, compact, 0).map_err(|_| CompactError::Shape)?;
+        let rounds = layout.log_slots();
+        let rest = rounds.saturating_sub(1);
+        let inner = 1u64 << (rest / 2);
+        let eq_tasks = inner + (1u64 << rest.div_ceil(2));
         let equations = layout.equation_slots() as u64;
         [
-            layout.log_slots() as u64 + equations,
+            rounds as u64 + equations,
             initial_words as u64,
             bank_words[0] as u64,
             bank_words[1] as u64,
-            g.eq_tasks,
+            eq_tasks,
             2 * g.partial_blocks(),
             2,
             3 * equations,
@@ -70,11 +67,7 @@ impl Geometry {
         if rounds >= 63 || round > rounds {
             return Err(BitzZerocheckError::Geometry);
         }
-        let rest = rounds.saturating_sub(round + 1);
-        let inner = 1u64 << (rest / 2);
-        let eq_tasks = inner + (1u64 << rest.div_ceil(2));
         let mut round_tasks = compact.blocks().len() as u64 * layout.equation_slots() as u64;
-        let mut bind_tasks = 0u64;
         for block in compact.blocks() {
             let equations = block.kind.equations().len() as u64;
             let pairs = block.records.div_ceil(1u64 << (round + 1));
@@ -87,21 +80,10 @@ impl Geometry {
                     )
                     .ok_or(BitzZerocheckError::Geometry)?;
             }
-            bind_tasks = bind_tasks
-                .checked_add(
-                    equations
-                        .checked_mul(pairs + 1)
-                        .ok_or(BitzZerocheckError::Geometry)?,
-                )
-                .ok_or(BitzZerocheckError::Geometry)?;
         }
-        Ok(Self {
-            inner,
-            eq_tasks,
-            round_tasks,
-            bind_tasks,
-        })
+        Ok(Self { round_tasks })
     }
+
     fn blocks(&self) -> u64 {
         self.round_tasks.div_ceil(128).clamp(1, MAX_BLOCKS)
     }
@@ -114,4 +96,19 @@ impl Geometry {
             blocks
         }
     }
+}
+
+#[cfg(all(test, feature = "test-utils"))]
+pub(crate) mod test_support {
+    use binary_jolt_verifier::bitz::piop::BigintCounts;
+
+    use super::CompactSource;
+
+    pub(crate) const SOURCE: CompactSource = CompactSource {
+        epoch: 1,
+        source_id: 7,
+        trace_rows: 1 << 16,
+    };
+
+    pub(crate) const B: BigintCounts = [5, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 }

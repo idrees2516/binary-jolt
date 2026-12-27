@@ -87,12 +87,13 @@ For a role without an output it rejects a public row at the final PC that
 does not match the halt selected by the panic bit.
 
 The verifier computes all 256 columns locally at $a_{\rm bc}$. Compare
-`crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs::Inputs::reduce_stream`
+`crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs::verify`
 and `crates/binary-jolt-verifier/src/public/bytecode.rs::packed_bytecode_columns`.
 After the terminal check, the verifier absorbs **only the address claim** for the
-native member (`verify.rs::transcript_outputs`). The driver then absorbs any
-hosted members’ outputs in order (`verify.rs::Inputs::finish_stream`,
-`crates/binary-jolt-verifier/src/stages/hosted.rs::append_outputs`).
+native member, then any hosted members’ outputs in order: `verify.rs::Bytecode::outputs`
+reads them, and `crates/binary-jolt-verifier/src/stages/engine.rs::verify` appends
+them through `crates/binary-jolt-verifier/src/stages/mod.rs::append_output_values`.
+`verify.rs::finish` then computes the bytecode folds.
 See also [`verifyPrepared`](BinaryJoltQed/Verifier/Stages/Memory/Bytecode.lean).
 
 `crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs::finish` passes
@@ -162,7 +163,7 @@ The derived values, and some verifier steps outside the member expressions, eval
 | `eq` | $a_{\rm ram}$ | a | `ramOutputCheck.eqTau` |
 | `eq` | $a_{\rm ram}$, table sum | a | `ramOutputCheck.ioMask`, `ramOutputCheck.valIo`, `ramValEvaluation.ramInitialInput`, `ramValEvaluation.protectionWeight` |
 | `eq` | $a_{\rm bc}$ | b | `bytecodeReadAddress.eqFinal` |
-| `eq` | $a_{\rm bc}$, table sum | b | `bytecodeReadCycle.bytecodeFold(w)`. Verifier, batch `memory.bytecode`: `packed_bytecode_columns` evaluates every column of the packed bytecode sheet at $a_{\rm bc}$ from `points::equality_table` (`stages/memory/bytecode/verify.rs::Inputs::reduce_stream`, `public/bytecode.rs::packed_columns`, `public/bytecode.rs::packed_bytecode_columns`) |
+| `eq` | $a_{\rm bc}$, table sum | b | `bytecodeReadCycle.bytecodeFold(w)`. Verifier, batch `memory.bytecode`: `packed_bytecode_columns` evaluates every column of the packed bytecode sheet at $a_{\rm bc}$ from `points::equality_table` (`stages/memory/bytecode/verify.rs::verify`, `public/bytecode.rs::packed_columns`, `public/bytecode.rs::packed_bytecode_columns`) |
 | `eq` | the Variant, ShiftKind, AccessKind and KeyKind selector slots of $x$, table sum | selector bits: variant 6, shiftKind 3, accessKind 4, keyKind 3 | `bytecodeReadCycle.bytecodeFold(w)` |
 | `eq` | $a_{\rm reg}$, table sum | register bits, 5 | `bytecodeReadCycle.bytecodeFold(w)` |
 | `eq` | $p_d$ | $k_{\mathrm{Pos}_d}$, 3 | `bitsReduction.posZero(i)`, `bitsReduction.columnWeight(i)` |
@@ -170,7 +171,7 @@ The derived values, and some verifier steps outside the member expressions, eval
 | `lt` | the suffix $a_{\rm ram}[v_2(h)..a)$ for each interior mask endpoint $0<h<2^a$ (`io_mask_start`, `io_mask_end`); the endpoints $h=2^a$ and $h=0$ give the constants 1 and 0 without a call | $a-v_2(h)$ | Verifier, batch `memory.read`: `io_mask` computes `ramOutputCheck.ioMask` as the sum of the terms of its two endpoints; `below` calls `points::lt` once per interior endpoint, on a suffix whose width depends on the endpoint, where Lean sums the mask table (`public/io.rs::below`, `public/io.rs::io_mask`) |
 | `next` | a cycle point $r_1$ to $r_6$ | t | `bytecodeReadCycle.weight(w)` |
 | `lift` | $p$ | 6 | `ramOutputCheck.valIo`, `ramValEvaluation.ramInitialInput`, `bytecodeReadAddress.entryPc`, `bytecodeReadAddress.finalPc`, `bytecodeReadCycle.bytecodeFold(w)`. Verifier, after batch `memory.bytecode`: `finish` builds the five bytecode folds from the packed sheet columns with word-lift weights at $p$ (`stages/memory/bytecode/verify.rs::finish`, `stages/memory/bytecode/bytecode_read.rs::BytecodeReadAddress::for_geometry`, `stages/memory/bytecode/bytecode_read.rs::BytecodeReadAddress::public_weights`, `public/bytecode.rs::from_columns`) |
-| `chunkEval` | $m_c$ and $1+m_c$, one pair per chunk ($1+m_c$ for the `mirrorFlip` openings) | $k_c$ | Verifier, batch `reduce.cycles`: `RamRaProduct::project` and `BytecodeReadCycle::project` compute the projected chunk openings at $m_c$ from the committed columns, each calling `points::chunk` once per chunk (`crates/binary-jolt-verifier/src/stages/reduce/cycles/ram_ra_product.rs::project`, `crates/binary-jolt-verifier/src/stages/reduce/cycles/bytecode_read_cycle.rs::project`, `points::chunk` at `crates/binary-jolt-verifier/src/points.rs::chunk`). `ChunkMirror::project_with` reuses those RAM and bytecode projections as its mirror openings at $m_c$ and computes, through `ChunkWeights`, the `Pos` chunk openings at $m_c$ and every mirror flip at $1+m_c$ (`crates/binary-jolt-verifier/src/stages/reduce/cycles/chunk_mirror.rs::project_with`), reading the table of $m_c$ at complemented digits for $1+m_c$ (`points.rs::evaluate_complement`); the batch passes the reused projections at `crates/binary-jolt-verifier/src/stages/reduce/cycles/mod.rs::expand` (`stages/reduce/cycles`) |
+| `chunkEval` | $m_c$ and $1+m_c$, one pair per chunk ($1+m_c$ for the `mirrorFlip` openings) | $k_c$ | Verifier, batch `reduce.cycles`: `RamRaProduct::project` and `BytecodeReadCycle::project` compute the projected chunk openings at $m_c$ from the decoded column vector, each through one `ChunkWeights` table per chunk and `ChunkWeights::evaluate_in` (`crates/binary-jolt-verifier/src/stages/reduce/cycles/ram_ra_product.rs::project`, `crates/binary-jolt-verifier/src/stages/reduce/cycles/bytecode_read_cycle.rs::project`, `crates/binary-jolt-verifier/src/points.rs::evaluate_in`). `ChunkMirror::project_with` reuses those RAM and bytecode projections as its mirror openings at $m_c$, computes the `Pos` chunk openings at $m_c$ the same way, and computes every mirror flip at $1+m_c$ by `evaluate_in` on the same table at complemented digits (`crates/binary-jolt-verifier/src/stages/reduce/cycles/chunk_mirror.rs::project_with`); the batch's outputs step projects the decoded column vector this way, before the engine checks the terminal, and passes the reused projections (`crates/binary-jolt-verifier/src/stages/reduce/cycles/mod.rs::project`, `crates/binary-jolt-verifier/src/stages/reduce/cycles/verify.rs::Prepared`) |
 | `mirrorTarget` | $m_c$, one per chunk | $k_c$ | `chunkMirror.mirrorInput`; $\pi_k$ is written out inline in Lean (`EvalContext.mirrorInput`) and Rust (`ChunkMirror::mirror_input`) |
 
 ## Batches

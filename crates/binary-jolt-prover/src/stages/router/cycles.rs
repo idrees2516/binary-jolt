@@ -3,10 +3,9 @@ pub(crate) mod links;
 pub(crate) mod ports;
 #[cfg(not(target_os = "zkvm"))]
 pub mod straddle;
-use crate::recorder::{ClaimLayout, ClaimRecorder, StreamRecorder};
-use crate::state::Host;
+use crate::recorder::{ClaimRecorder, Steps, StreamRecorder};
 pub use links::PortLinkRecord;
-use links::{LinkCells, LinkOutput, LinkSource};
+use links::LinkCells;
 
 use crate::backend::{delegate_kernels, BinaryJoltBackend};
 use crate::error::BinaryJoltProverError;
@@ -19,8 +18,10 @@ use crate::plane::{BinaryJoltPlane, BinaryWitnessView, DigitWord};
 use crate::prover::backend::CpuKernels;
 use crate::prover::bigint::ResidentBigintBridge;
 use crate::stages::link::ports::PortRecord;
+use crate::stages::hosted::{HostedOutcome, HostedRecorder};
 use crate::stages::StageProver;
-use crate::state::{BinaryProofState, HostMembers, MemberGroup, TakeHostedOutcomes};
+use crate::state::{BinaryProofState, CycleMembers, HostCycles, PublishGather, TakeCycles};
+use binary_jolt_transcript::event::Sends;
 use binary_jolt_transcript::schedule::Output as Wire;
 use binary_jolt_verifier::commitment::BitsCommitmentScheme;
 use binary_jolt_verifier::grinding::{VectorChallenges, VectorProver};
@@ -28,7 +29,8 @@ use binary_jolt_verifier::proof::{BatchProof, LinkPresence, RouterCycleValues};
 use binary_jolt_verifier::stages::router::cycles as router_cycles;
 use binary_jolt_verifier::stages::router::cycles::ports::{PortLinkDraws, PortLinks};
 use binary_jolt_verifier::stages::router::cycles::straddle::{StraddleDraws, StraddleFamilyValues};
-use binary_jolt_verifier::stages::router::cycles::{verify::Inputs, Output};
+use binary_jolt_verifier::stages::router::cycles::{read_links, verify::Inputs, Output};
+use binary_jolt_verifier::stages::router::cycles::{CycleMember, CyclesShape, GatherReads};
 use binary_jolt_verifier::stages::router::cycles::{
     RouterCycleBranch, RouterCycleCompare, RouterCycleMemory, RouterCycleShift, RouterCycleVariant,
     RouterCyclesBatchChallenges, RouterCyclesBatchInputClaims, RouterCyclesBatchInputPoints,
@@ -38,9 +40,10 @@ use binary_jolt_verifier::stages::router::slots::Output as RouterSlotsBatchOutpu
 use binary_jolt_verifier::stages::spartan::lane::Output as SpartanOuterBatchOutput;
 use binary_jolt_verifier::statement::CheckedInputs;
 use jolt_field::{JoltField, F128};
+use jolt_protocol_traits::claims::OutputClaims;
 use jolt_kernels::KernelContext;
 use jolt_kernels::{KernelSlots, PrepareKernelWithPlane};
-use jolt_sumcheck::{CompressedSumcheckProof, SequentialRounds};
+use jolt_sumcheck::SequentialRounds;
 use jolt_transcript::{FieldTranscript, ProverTranscript};
 use std::sync::Arc;
 
@@ -76,7 +79,23 @@ impl<D: DigitWord> Default for RouterCyclesBatchKernels<F128, D> {
     }
 }
 
-binary_jolt_verifier::router_cycles_batch_sumchecks_members!(impl_binary_stage_prover label="router.cycles", hosting=Some(Host::Cycles), driver={plane=BinaryJoltPlane, native_inc=|claims| claims.memory.inc,},);
+binary_jolt_verifier::router_cycles_batch_sumchecks_members!(impl_binary_stage_prover label="router.cycles", hosting=None, driver={plane=BinaryJoltPlane, curate=|_batch, claims, _points| { Ok(native_cells(claims)) },},);
+
+macro_rules! native_cells {
+    (
+        batch = $batch:ident,
+        label = $label:literal,
+        aggregates = $aggregates:tt,
+        shape = $shape:ident,
+        members = [$({ name: $member:ident, relation: $relation:path, presence: required },)+]
+    ) => {
+        /// Every native cell in canonical member order, aliased cells included.
+        fn native_cells<F: JoltField>(claims: &RouterCyclesBatchOutputClaims<F>) -> Vec<F> {
+            [$(claims.$member.opening_values(),)+].concat()
+        }
+    };
+}
+binary_jolt_verifier::router_cycles_batch_sumchecks_members!(native_cells);
 
 /// Proves this batch from checked dimensions and verified upstream cells in low-variable-first order.
 /// Concrete input conversion is shared with verification; invalid points or equations return a typed error.
@@ -159,10 +178,12 @@ pub fn prove_with_ports<
 
 /// Draw all links before sending their inputs. The optional joined gather
 /// has one derived input between the port and straddle links.
+/// Every sent element passes through `sends`.
 pub fn prove_with_ports_stream<
     D: DigitWord,
     S: BitsCommitmentScheme,
     T: FieldTranscript<F128> + ProverTranscript,
+    E: Sends<F128>,
 >(
     checked: &CheckedInputs<'_, S>,
     kernels: &mut CpuKernels<'_, D>,
@@ -170,6 +191,7 @@ pub fn prove_with_ports_stream<
     spartan_outer: &SpartanOuterBatchOutput,
     router_slots: &RouterSlotsBatchOutput,
     witness: LinkWitness<'_>,
+    sends: &mut E,
 ) -> Result<(RouterCycleValues, Output), BinaryJoltProverError> {
     let prepared = prepare_router_cycles(
         checked,
@@ -184,51 +206,97 @@ pub fn prove_with_ports_stream<
         router_slots,
         Some(witness),
     )?;
-    prepared.prove_host_stream(checked, kernels, transcript, wire)
+    prepared.prove_host_stream(checked, kernels, transcript, wire, sends)
 }
 
 impl PreparedRouterCycles {
-    /// Claim order for host recording and device replay.
-    pub fn layout<S: BitsCommitmentScheme>(&self, checked: &CheckedInputs<'_, S>) -> ClaimLayout {
-        let families = checked.families();
-        let gather = families.has_integer_records()
-            || families.has_bigint_records()
-            || LinkPresence::of_families(families).binary
-            || straddle::admitted(checked);
-        cycle_layout(
-            &self.batch,
-            checked.port_links(),
-            gather,
-            self.straddle
-                .as_ref()
-                .map_or(0, |(_, families)| families.iter().flatten().count()),
-        )
+    /// The shape of `batch`, with the joined gather when `reads` is present.
+    pub fn shape<'c, S: BitsCommitmentScheme>(
+        batch: &RouterCyclesBatchSumchecks<F128>,
+        checked: &'c CheckedInputs<'_, S>,
+        reads: Option<&GatherReads>,
+    ) -> Result<CyclesShape<'c>, BinaryJoltProverError> {
+        let configuration = checked.layout().configuration();
+        let (families, links) = (checked.families(), checked.port_links());
+        let gather = reads.and_then(GatherReads::widths);
+        Ok(CyclesShape::new(batch, families, links, configuration, gather)?)
     }
 
+    /// The shape of the `queued` members, whose identities must equal its
+    /// members in order, with the gather [`admitted`](Self::admits_reads).
+    pub fn queued_shape<'c, S: BitsCommitmentScheme>(
+        &self,
+        checked: &'c CheckedInputs<'_, S>,
+        queued: &CycleMembers,
+        subset: bool,
+    ) -> Result<CyclesShape<'c>, BinaryJoltProverError> {
+        if !Self::admits_reads(checked, queued.reads(), subset)? {
+            return Err(straddle::shape());
+        }
+        let shape = Self::shape(&self.batch, checked, queued.reads())?;
+        if !queued.identities().iter().copied().eq(shape.members()) {
+            return Err(straddle::shape());
+        }
+        Ok(shape)
+    }
+
+    /// Whether `reads` are the gather the statement registers, or absent when
+    /// the families declare none or `subset` lets a structured caller leave it out.
+    pub fn admits_reads<S: BitsCommitmentScheme>(
+        checked: &CheckedInputs<'_, S>,
+        reads: Option<&GatherReads>,
+        subset: bool,
+    ) -> Result<bool, BinaryJoltProverError> {
+        let declared = Self::gathers(checked);
+        Ok(match reads {
+            Some(reads) => declared && *reads == GatherReads::registered(checked)?,
+            None => subset || !declared,
+        })
+    }
+
+    /// Whether the statement's families declare the joined gather.
+    pub fn gathers<S: BitsCommitmentScheme>(checked: &CheckedInputs<'_, S>) -> bool {
+        let families = checked.families();
+        families.has_integer_records()
+            || families.has_bigint_records()
+            || LinkPresence::of_families(families).binary
+            || straddle::admitted(checked)
+    }
+
+    /// Every sent element passes through `sends`.
     pub fn prove_host_stream<
         D: DigitWord,
         S: BitsCommitmentScheme,
         T: FieldTranscript<F128> + ProverTranscript,
+        E: Sends<F128>,
     >(
         self,
         checked: &CheckedInputs<'_, S>,
         kernels: &mut CpuKernels<'_, D>,
         transcript: &mut T,
         wire: &mut Wire,
+        sends: &mut E,
     ) -> Result<(RouterCycleValues, Output), BinaryJoltProverError> {
-        let recorder = StreamRecorder::new(wire, "router.cycles").with_layout(self.layout(checked));
+        let queued = kernels.apply_state(TakeCycles);
+        let shape = self.queued_shape(checked, &queued, false)?;
+        let events = shape.plan(&self.batch, checked.log_T())?.events().collect::<Vec<_>>();
+        let widths = shape.widths().collect();
+        let (members, reads) = queued.into_members();
+        let mut steps = Steps::new(STAGE, events);
+        let recorder = StreamRecorder::new(wire, &mut steps, sends);
         let self_checks = kernels.session().prover_self_checks();
-        let (claims, points) = self.batch.prove_stream(
+        let proved = self.batch.prove_with_recorder(
             kernels,
             &mut SequentialRounds,
             &self.inputs,
             &self.points,
             &self.challenges,
-            recorder,
+            |_| HostedRecorder::new(recorder, members).with_widths(widths),
             transcript,
             self_checks,
         )?;
-        self.finish_stream(checked, kernels, claims, points)
+        let claims = (proved.output_claims, proved.output_points);
+        self.finish_stream(checked, kernels, claims, (proved.outcomes, reads))
     }
 }
 
@@ -313,13 +381,13 @@ pub fn prepare_router_cycles<
             .apply_state(RegisterCycleLinks(attached))
             .map_err(|error| BinaryJoltProverError::Prover(error.into()))?;
     }
-    let straddle = straddles.map(|(prepared, members)| {
-        kernels.apply_state(HostMembers {
-            group: MemberGroup::Straddles,
-            members,
-        });
-        prepared
-    });
+    let straddle = straddles
+        .map(|(prepared, members)| {
+            let members = CycleMembers::new(members, None);
+            kernels.apply_state(HostCycles(members)).map(|()| prepared)
+        })
+        .transpose()
+        .map_err(|error| BinaryJoltProverError::Prover(error.into()))?;
     Ok(PreparedRouterCycles {
         batch,
         inputs,
@@ -330,42 +398,7 @@ pub fn prepare_router_cycles<
     })
 }
 
-fn cycle_layout(
-    batch: &RouterCyclesBatchSumchecks<F128>,
-    links: &PortLinks,
-    gather: bool,
-    straddles: usize,
-) -> ClaimLayout {
-    // The five native router inputs are the folds sent by router.slots.
-    let links_end = 5 + links.flags.len() + links.classes.len();
-    let start = links_end + usize::from(gather);
-    let mut recorder = ClaimLayout::derived_inputs()
-        .send_inputs(5..links_end)
-        .send_inputs(start..start + straddles);
-
-    let native = batch.output_claim_count();
-    let mut owns_inc = batch.memory.sends_inc();
-    // Port registers, Advice and Imm reuse the native cells. Flag counts
-    // are weights in the port relation and are transmitted at their slots.
-    let slots = links
-        .flags
-        .iter()
-        .flat_map(|link| link.output_slots())
-        .chain(links.classes.iter().flat_map(|link| link.output_slots()));
-    for (index, slot) in slots.enumerate() {
-        match slot {
-            LinkOutput::Weight(_) => continue,
-            LinkOutput::Source(LinkSource::Inc) if !owns_inc => {
-                owns_inc = true;
-                continue;
-            }
-            LinkOutput::Source(_) => {}
-        }
-        let at = native + index;
-        recorder = recorder.skip_outputs(at..at + 1);
-    }
-    recorder
-}
+const STAGE: &str = "router.cycles";
 
 impl PreparedRouterCycles {
     /// Runs the CPU rounds after preparation has drawn the prelude and queued the hosted members.
@@ -385,70 +418,84 @@ impl PreparedRouterCycles {
         >,
         transcript: &mut T,
     ) -> Result<(BatchProof<RouterCycleValues>, Output), BinaryJoltProverError> {
+        let queued = kernels.apply_state(TakeCycles);
+        // A structured caller queues the gather only when it proves one.
+        let shape = self.queued_shape(checked, &queued, true)?;
+        let steps = shape.plan(&self.batch, checked.log_T())?.events().collect::<Vec<_>>();
+        let widths = shape.widths().collect();
+        let (members, reads) = queued.into_members();
         let self_checks = kernels.session().prover_self_checks();
-        let proved = self.batch.prove_with_self_checks(
+        let proved = self.batch.prove_with_recorder(
             kernels,
             &mut SequentialRounds,
             &self.inputs,
             &self.points,
             &self.challenges,
-            ClaimRecorder::with_layout(self.layout(checked)),
+            |_| {
+                let recorder = ClaimRecorder::new(Steps::new(STAGE, steps));
+                HostedRecorder::new(recorder, members).with_widths(widths)
+            },
             transcript,
             self_checks,
         )?;
-        self.finish(
-            checked,
-            kernels,
-            proved.recorded.proof,
-            proved.output_claims,
-            proved.output_points,
-        )
-    }
-
-    /// Assembles the wire and downstream outputs after the backend publishes
-    /// the hosted outcomes in their original queue order.
-    pub fn finish<D: DigitWord, S: BitsCommitmentScheme>(
-        self,
-        checked: &CheckedInputs<'_, S>,
-        kernels: &mut CpuKernels<'_, D>,
-        rounds: CompressedSumcheckProof<F128>,
-        claims: RouterCyclesBatchOutputClaims<F128>,
-        points: RouterCyclesBatchOutputPoints<F128>,
-    ) -> Result<(BatchProof<RouterCycleValues>, Output), BinaryJoltProverError> {
-        let (values, output) = self.finish_stream(checked, kernels, claims, points)?;
+        let claims = (proved.output_claims, proved.output_points);
+        let (values, output) =
+            self.finish_stream(checked, kernels, claims, (proved.outcomes, reads))?;
+        let rounds = proved.recorded.proof;
         Ok((BatchProof { rounds, values }, output))
     }
 
-    /// Retain link cells for the later coverage and bytecode equations.
+    /// Hands each hosted outcome, in the shape's member order, to its
+    /// consumer: the gather's fields go out split by source. Retains link
+    /// cells for the later coverage and bytecode equations.
     pub fn finish_stream<D: DigitWord, S: BitsCommitmentScheme>(
         self,
         checked: &CheckedInputs<'_, S>,
         kernels: &mut CpuKernels<'_, D>,
-        claims: RouterCyclesBatchOutputClaims<F128>,
-        points: RouterCyclesBatchOutputPoints<F128>,
+        (claims, points): (RouterCyclesBatchOutputClaims<F128>, RouterCyclesBatchOutputPoints<F128>),
+        (outcomes, reads): (Vec<HostedOutcome>, Option<GatherReads>),
     ) -> Result<(RouterCycleValues, Output), BinaryJoltProverError> {
         let links = checked.port_links();
+        let shape = Self::shape(&self.batch, checked, reads.as_ref())?;
+        let members = shape.members().collect::<Vec<_>>();
+        if members.len() != outcomes.len() {
+            return Err(straddle::shape());
+        }
+        let (mut port_outcomes, mut straddle_outcomes) = (Vec::new(), Vec::new());
+        for (identity, outcome) in members.into_iter().zip(outcomes) {
+            match identity {
+                CycleMember::Flag(_) | CycleMember::Class(_) => port_outcomes.push(outcome),
+                CycleMember::Straddle(_) => straddle_outcomes.push(outcome),
+                CycleMember::Gather => {
+                    let split = reads.as_ref().and_then(|r| r.split(outcome.output_claims));
+                    let pieces = split.ok_or_else(straddle::shape)?;
+                    let point = outcome.point;
+                    kernels.apply_state(PublishGather { point, pieces });
+                }
+            }
+        }
         let Self {
-            inputs,
             port_draws,
             straddle,
             ..
         } = self;
-        let mut values = router_cycles::verify::values(&claims, &inputs);
-        values.ports = ports::finish(links, &values, kernels)?;
+        let native = shape.sent(&claims);
+        let counts = [claims.variant.straddle_load, claims.variant.straddle_store];
+        let native_shape = (&PortLinks::default(), shape.presence, shape.exit);
+        let (mut values, _) = read_links(&mut native.iter(), native_shape, (&[], counts))?;
+        values.ports = ports::finish(links, &values, &port_outcomes)?;
         let straddle = straddle
             .map(|(draws, families)| {
-                let outcomes = kernels.apply_state(TakeHostedOutcomes(MemberGroup::Straddles));
-                if outcomes.len() != families.iter().flatten().count() {
+                if straddle_outcomes.len() != families.iter().flatten().count() {
                     return Err(straddle::shape());
                 }
-                let counts = [claims.variant.straddle_load, claims.variant.straddle_store];
-                straddle::output(families, &outcomes, counts).map(|values| (draws, values))
+                let values = straddle::output(families, &straddle_outcomes, counts)?;
+                Ok((draws, values))
             })
             .transpose()?;
         values.straddle = straddle.as_ref().map(|(_, values)| values.clone());
         let output = Output {
-            claims,
+            claims: claims.into(),
             points,
             straddle,
             ports: port_draws,
@@ -462,53 +509,3 @@ impl PreparedRouterCycles {
 pub use prepare_router_cycles as prepare_router_cycles_device;
 
 binary_jolt_verifier::router_cycles_batch_sumchecks_members!(delegate_kernels stage=router_cycles,);
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use binary_jolt_arith::Layout;
-    use binary_jolt_verifier::{
-        stages::router::cycles::ports::{ClassLink, PortRegister},
-        transcript::recorded_fixture,
-    };
-    use jolt_sumcheck::SumcheckRecorder;
-    use std::error::Error;
-
-    // keep: (d) The first port transmits Inc, and a joined gather skips one input.
-    #[test]
-    fn cycle_stream_sends_link_cells_once() -> Result<(), Box<dyn Error>> {
-        let links = PortLinks {
-            flags: vec![],
-            classes: vec![ClassLink {
-                family: 1,
-                registers: vec![PortRegister::Rs1],
-                record_bits: 1,
-            }],
-        };
-        let layout = Layout::new(8, 10, 0)?;
-        let batch = RouterCyclesBatchSumchecks::for_geometry(3, &layout)?;
-        for joined in [false, true] {
-            let native = batch.output_claim_count();
-            let gather = 6;
-            let inputs: Vec<_> = (0..gather + usize::from(joined) + 2)
-                .map(|i| F128::from_raw(i as u128))
-                .collect();
-            let outputs: Vec<_> = (0..native + 6)
-                .map(|i| F128::from_raw(i as u128 + 100))
-                .collect();
-            let mut transcript = recorded_fixture(b"cycle-cell-order");
-            let mut wire = Wire::default();
-            let mut recorder = StreamRecorder::new(&mut wire, "router.cycles")
-                .with_layout(cycle_layout(&batch, &links, joined, 2));
-            recorder.absorb_input_claims(&inputs, &mut transcript);
-            let _ = recorder.finish(&outputs, &mut transcript)?;
-            let mut expected = Wire::default();
-            expected.fields("links", &inputs[5..gather]);
-            expected.fields("straddles", &inputs[gather + usize::from(joined)..]);
-            expected.fields("native, class weight and Inc", &outputs[..native + 2]);
-            expected.fields("gather and straddles", &outputs[native + 3..]);
-            assert_eq!(wire.into_bytes(), expected.into_bytes());
-        }
-        Ok(())
-    }
-}

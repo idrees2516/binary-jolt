@@ -40,10 +40,9 @@ For each run the test:
   of `ValIo`;
 * flips the first byte of the first value, `rs1_ra`, 112 bytes before the end of the section. Rust
   absorbs the values only after the terminal check
-  (`crates/binary-jolt-verifier/src/stages/memory/read/verify.rs::verify_stream` calls
-  `check_outputs`, which runs
-  `crates/binary-jolt-verifier/src/stages/hosted.rs::HostedRounds::check_terminal`, and then
-  `append_output_values`), so the rounds still
+  (`crates/binary-jolt-verifier/src/stages/memory/read/verify.rs::verify_stream` runs the batch
+  through `crates/binary-jolt-verifier/src/stages/engine.rs::verify`, which checks the terminal
+  equation before `append_output_values`), so the rounds still
   accept and Rust fails the terminal equation with `TerminalMismatch { batch: "memory.read" }`
   (`crates/binary-jolt-verifier/src/error.rs::BinaryJoltVerifierError::TerminalMismatch`). The
   Lean run must reject it with `outputMismatch 4` after Rust's

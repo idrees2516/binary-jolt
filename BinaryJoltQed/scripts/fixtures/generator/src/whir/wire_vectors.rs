@@ -134,6 +134,7 @@ fn opening(schedule: &Schedule, parameters: ParameterSet) -> WhirOpeningProof {
             };
             let width = l.leaf_bytes / 8;
             WhirLevelProof {
+                mask: None,
                 rounds,
                 round_nonces: l.fold_grind_bits.iter().map(|b| b.map(|_| 0)).collect(),
                 batch_nonce: i

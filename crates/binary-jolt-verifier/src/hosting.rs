@@ -13,8 +13,6 @@
 //! bytes are native.
 
 use crate::bitz::bigint::BigintClassPlacement;
-use crate::bitz::bridge::bigint_record::BigintRecordReduction;
-use crate::bitz::bridge::records::RecordRelation;
 use crate::bitz::bridge::{
     bigint::{record_phase, registration_phase},
     coverage::{gf_record_phase, membership_phase, pointer_phase},
@@ -27,10 +25,12 @@ use crate::stages::hosted::{gf, HostSchedule};
 use crate::stages::link::binary::{self, BinaryRecordShape};
 use crate::stages::link::keccak::Routing;
 use crate::stages::link::keccak_port::KeccakPortShape;
+use crate::stages::memory::bytecode::verify::Group;
 use crate::stages::reduce::cycles::columns::{round_count as column_rounds, COLUMNS_DEGREE};
 use crate::stages::reduce::cycles::family::FAMILY_DEGREE;
 use crate::stages::reduce::ports::PortSchedule;
 use crate::stages::router::cycles::straddle::StraddleDraws;
+use crate::stages::router::cycles::CyclesShape;
 use crate::statement::FamilyDescriptor;
 use binary_jolt_arith::integer::placement::RecordPlacement;
 use binary_jolt_arith::keccak::{KeccakNative, KeccakPartition};
@@ -77,6 +77,11 @@ pub(crate) fn bigint_record_bits(class: &BigintClassPlacement) -> Result<u32, Pr
 }
 
 impl Hosting {
+    /// Places the members of `groups`, from the [`Group`] listing, in Bytecode.
+    pub(crate) fn place_groups(&mut self, groups: Vec<Group>) {
+        self.place_memory_members(groups.into_iter().flat_map(|group| group.degrees));
+    }
+
     fn place_memory_members(&mut self, degrees: impl IntoIterator<Item = Vec<usize>>) {
         self.bytecode.extend(degrees.into_iter().map(Arc::from));
     }
@@ -297,33 +302,14 @@ impl Hosting {
             KeccakNative::from_local_logs(logs).map_or_else(Vec::new, Routing::native_phases);
     }
 
-    pub(crate) fn place_keccak_members<'a>(
-        &mut self,
-        shapes: impl Iterator<Item = &'a KeccakPortShape>,
-    ) -> Result<(), ProofDecodeError> {
-        let mut degrees = Vec::new();
-        for shape in shapes {
-            degrees.extend(
-                shape
-                    .link_degrees()
-                    .map_err(|_| ProofDecodeError::ProofShape)?,
-            );
-        }
-        self.place_memory_members(degrees);
-        Ok(())
-    }
-
-    pub(crate) fn place_binary_members(
-        &mut self,
-        binary: &[BinaryRecordShape],
-    ) -> Result<(), ProofDecodeError> {
+    /// Places each binary record's Outer member and phases; its Bytecode
+    /// members come from [`Group::records`].
+    pub(crate) fn place_binary_products(&mut self, binary: &[BinaryRecordShape]) {
         for family in binary {
             self.outer.push(gf::degrees(family.rounds()).into());
-            self.place_memory_members(family.degrees().map_err(|_| ProofDecodeError::ProofShape)?);
         }
         self.pair = binary.iter().any(BinaryRecordShape::is_gf);
         self.set_binary_phases(binary);
-        Ok(())
     }
 
     /// Generates the family schedule from the admitted header and layout.
@@ -340,16 +326,8 @@ impl Hosting {
         &mut self,
         classes: impl IntoIterator<Item = &'a BigintClassPlacement>,
     ) -> Result<(), ProofDecodeError> {
-        for class in classes {
-            let height = 1u64
-                .checked_shl(bigint_record_bits(class)?)
-                .filter(|&height| class.live() <= height)
-                .ok_or(ProofDecodeError::ProofShape)?;
-            let pointer = class.pointer().ok_or(ProofDecodeError::ProofShape)?;
-            let degrees = BigintRecordReduction::degrees_for(height, pointer.pointer())
-                .map_err(|_| ProofDecodeError::ProofShape)?;
-            self.place_memory_members([degrees]);
-        }
+        let groups = classes.into_iter().map(Group::bigint);
+        self.place_groups(groups.collect::<Result<_, _>>()?);
         Ok(())
     }
 
@@ -366,18 +344,16 @@ impl Hosting {
             hosting.columns = vec![COLUMNS_DEGREE; column_rounds(log_sheets)];
         }
 
-        hosting.place_keccak_members(keccak.iter().map(|family| &family.shape))?;
-        for _ in descriptor.straddle_records().into_iter().flatten() {
+        let shapes = keccak.iter().map(|family| &family.shape);
+        hosting.place_groups(Group::records(
+            shapes,
+            descriptor.integer_placement(),
+            &binary,
+        )?);
+        for _ in 0..CyclesShape::straddle_members(LinkPresence::of_families(descriptor)) {
             hosting.add_straddle_member(log_T);
         }
-        let integer = descriptor.integer_placement();
-        if let Some((pointer, rounds)) = integer.and_then(|p| p.pointer().zip(p.log_records())) {
-            let degree = RecordRelation::new(pointer.widths().len())
-                .map_err(shape)?
-                .masked_degree();
-            hosting.bytecode.push(vec![degree; rounds as usize].into());
-        }
-        hosting.place_binary_members(&binary)?;
+        hosting.place_binary_products(&binary);
         if !hosting.cycles.is_empty()
             || !hosting.bytecode.is_empty()
             || descriptor.occupied_bigint().is_some()

@@ -30,10 +30,14 @@ mod production;
 #[path = "proof_golden/ingress.rs"]
 mod ingress;
 
+#[path = "proof_golden/compatibility.rs"]
+mod compatibility;
 #[path = "proof_golden/cpu_routes.rs"]
 mod cpu_routes;
 #[path = "proof_golden/fixtures.rs"]
 mod fixtures;
+#[path = "support/segment_columns.rs"]
+mod segment_columns;
 
 // CUDA CI and qualification select these cases by their full test names, so each case keeps a
 // root delegate; its contract is documented at the implementation.

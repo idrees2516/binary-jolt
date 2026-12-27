@@ -12,9 +12,8 @@ A deterministic challenge has zero error and needs no ledger entry.
 * `binaryJoltNodeError` gives the error bound at one challenge node.
 * `remainingError` gives the same bound after the initial commitment.
 
-## Main results
-
-`BinaryJoltPathErrorLe` bounds the sum of the errors on any path.
+`Statements.lean` uses these errors in `BinaryJoltPathErrorLe`, which no theorem in this tree
+proves.
 -/
 
 noncomputable section
@@ -33,7 +32,6 @@ The left case gives the position. The right case certifies that the verifier has
 value.
 An empty membership point needs no entry.
 The pointer certificate and column reads use one vector and share one entry.
-`phaseAt_id` identifies the batch, layer and draw at each position.
 `crates/binary-jolt-verifier/src/grinding/coverage/bitz.rs::rows` -/
 def phaseAt (node : ChallengeNode oracleRoles (binaryJoltSpec shape mask)) :
     ℕ ⊕

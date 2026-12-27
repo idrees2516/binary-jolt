@@ -47,9 +47,9 @@ theorem exactFamily (run : AdmissibleRun inst n states) (bound : n ≤ 2 ^ shape
 /-- The counts of a canonical run round to 32-bit capacities. The verifier checks their
 sum separately.
 `crates/binary-jolt-arith/src/family/capacity.rs::ladder_k` -/
-theorem headerExists (canonical : CanonicalMask3 shape.registration)
-    (bound : n ≤ 2 ^ shape.logT) (run : AdmissibleRun inst n states)
-    (fits : FitsCapacity inst.admitted.header inst.admitted.bitzPlan inst.source states) :
+theorem headerExists (_canonical : CanonicalMask3 shape.registration)
+    (bound : n ≤ 2 ^ shape.logT) (_run : AdmissibleRun inst n states)
+    (_fits : FitsCapacity inst.admitted.header inst.admitted.bitzPlan inst.source states) :
     ∃ header, honestHeader inst n = some header := by
   obtain ⟨h, eq, _⟩ := honestRecordFacts inst bound
   exact ⟨h, eq⟩

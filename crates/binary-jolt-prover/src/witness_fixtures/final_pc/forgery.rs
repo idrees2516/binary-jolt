@@ -7,7 +7,9 @@ use crate::stages::hosted::gf as gf_product;
 use crate::state::{MemberGroup, TakeHostedOutcomes};
 use binary_jolt_arith::family::capacity::{RecordEntries, RecordEntry, RecordType};
 use binary_jolt_verifier::proof::inspect_checked;
+use binary_jolt_verifier::stages::memory::bytecode::verify::Group;
 use binary_jolt_verifier::stages::spartan::lane::verify::draw_outer;
+use jolt_transcript::ClearDomain;
 
 /// One sum-check factor pair `(h, r)` of batch `memory.bytecode`.
 type AddressPair = (Polynomial<F128>, Polynomial<F128>);
@@ -123,6 +125,7 @@ pub(super) fn prove_bypassed(
     )
     .unwrap();
     let mut wire = Output::logged();
+    let mut sends = ClearSends;
     write_trace_header(&checked, &mut wire);
     bits_commitment.send_commitment(|root, samples| {
         wire.append("trace.commitment", "digest", root);
@@ -155,6 +158,7 @@ pub(super) fn prove_bypassed(
         &mut transcript,
         &mut vectors,
         &mut wire,
+        &mut sends,
     )
     .unwrap();
     let mut coverage = None;
@@ -181,6 +185,7 @@ pub(super) fn prove_bypassed(
         &mut transcript,
         &spartan_outer_output,
         &mut wire,
+        &mut sends,
     )
     .unwrap();
     if let Some(run) = coverage.as_mut() {
@@ -201,6 +206,7 @@ pub(super) fn prove_bypassed(
             straddle_order: Default::default(),
             straddles: &Default::default(),
         },
+        &mut sends,
     )
     .unwrap();
     if let Some(run) = coverage.as_mut() {
@@ -212,7 +218,7 @@ pub(super) fn prove_bypassed(
         gf,
         &router_cycles,
         &mut router_cycles_output,
-        (&mut transcript, &mut wire),
+        (&mut transcript, &mut wire, &mut sends),
     )
     .unwrap();
     let memory_read_output = memory_read::prove_stream(
@@ -226,6 +232,7 @@ pub(super) fn prove_bypassed(
             router_cycles: &router_cycles_output,
             memory: router_slots_output.memory.clone(),
         },
+        &mut sends,
     )
     .unwrap();
     let committed = checked.preprocessing().key().is_some();
@@ -237,6 +244,7 @@ pub(super) fn prove_bypassed(
             &router_slots_output,
             &memory_read_output,
             &mut wire,
+            &mut sends,
         )
         .unwrap()
     });
@@ -252,6 +260,7 @@ pub(super) fn prove_bypassed(
             snapshots: &Default::default(),
             advice: AdvisedRam { genesis: None },
         },
+        &mut sends,
     )
     .unwrap();
     let inputs = address_verify::from_upstream(
@@ -292,7 +301,7 @@ pub(super) fn prove_bypassed(
             panic!("missing record check")
         };
         let _ = prepared
-            .finish(&outcome.point, &outcome.output_claims)
+            .finish(&ClearDomain, &outcome.point, &outcome.output_claims)
             .unwrap();
     }
     let (reduce_cycles, reduce_cycles_output) = reduce_cycles::prove_stream(
@@ -310,6 +319,7 @@ pub(super) fn prove_bypassed(
         },
         |_| Ok(Vec::new()),
         |_, _, _| Ok(()),
+        &mut sends,
     )
     .unwrap();
     let _ = vectors.finish().unwrap();
@@ -364,13 +374,16 @@ fn forge_bytecode_address_batch(
     let committed = checked.preprocessing().key().is_some();
     let challenges = inputs.batch.draw_challenges(transcript).unwrap();
     let members = host(transcript, wire);
-    let recorder = StreamRecorder::new(wire, "memory.bytecode").derived_inputs();
-    let recorder = if committed {
-        recorder
-    } else {
-        recorder.skip_outputs(1..1 + SHEET_COLUMNS)
-    };
-    let mut recorder = HostedRecorder::stream(recorder, members);
+    let mut steps = crate::stages::memory::bytecode::steps(
+        checked,
+        inputs,
+        &challenges,
+        &Group::for_checked(checked).unwrap(),
+    )
+    .unwrap();
+    let mut sends = ClearSends;
+    let recorder = StreamRecorder::new(wire, &mut steps, &mut sends);
+    let mut recorder = HostedRecorder::new(recorder, members);
     let (prelude, _) = inputs
         .batch
         .begin_batch(&inputs.claims, &challenges, &mut recorder, transcript)
@@ -480,16 +493,16 @@ fn forge_bytecode_address_batch(
         .derive_opening_points(&point, &inputs.points)
         .unwrap();
     let (_, outcomes) = recorder
-        .finish_hosted(&inputs.batch.opening_values(&claims), None, transcript)
+        .finish_hosted(&inputs.batch.opening_values(&claims), transcript)
         .unwrap();
     let column_point = committed.then(|| {
         binary_jolt_verifier::transcript::static_columns(transcript, Face::Bytecode).unwrap()
     });
     let memory_bytecode_output = address_verify::finish(
+        &ClearDomain,
         checked,
         &inputs.batch,
-        claims,
-        output_points,
+        (claims.bytecode_read_address, output_points),
         &challenges,
         column_point,
     )
@@ -641,8 +654,10 @@ pub(super) fn forge_hole_fetch_prefix(
         spartan_outer: Default::default(),
     };
     let input_points = batch.empty_input_points();
-    let recorder = StreamRecorder::new(&mut wire, "spartan.outer").derived_inputs();
-    let mut recorder = HostedRecorder::stream(recorder, members);
+    let mut steps = Steps::skip_inputs("spartan.outer", 1);
+    let mut sends = ClearSends;
+    let recorder = StreamRecorder::new(&mut wire, &mut steps, &mut sends);
+    let mut recorder = HostedRecorder::new(recorder, members);
     let (prelude, coefficients) = batch
         .begin_batch(&inputs, &challenges, &mut recorder, &mut transcript)
         .unwrap();
@@ -715,7 +730,7 @@ pub(super) fn forge_hole_fetch_prefix(
         proved.final_claim
     );
     let _ = recorder
-        .finish_hosted(&batch.opening_values(&claims), None, &mut transcript)
+        .finish_hosted(&batch.opening_values(&claims), &mut transcript)
         .unwrap();
     proof[..wire.position()].copy_from_slice(&wire.into_bytes());
 }

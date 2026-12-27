@@ -1,7 +1,100 @@
 //! Field messages and challenges use the caller's transcript implementation.
-use crate::{primitives::multilinear::poly_eval, Shape, VerifierError, F128};
+use crate::{Shape, VerifierError, F128};
+use binary_jolt_transcript::event::{Encoding, EventId, Message, Numbered};
 use jolt_field::Ring;
-use std::iter::Sum;
+use jolt_transcript::{ClaimDomain, ClearDomain};
+use std::borrow::Cow;
+
+/// The values the reduction's checks run over: field elements in the clear,
+/// or handles that a check may add, scale by public values and multiply.
+pub trait Values: ClaimDomain<F128> {
+    /// The values of fields the prover sent under the identities `events`, in
+    /// order; the transcript observes the fields.
+    ///
+    /// # Errors
+    /// The domain's rejection of the read.
+    fn sent<'a, const N: usize>(
+        &mut self,
+        events: &[EventId<'_>],
+        wire: &'a [F128; N],
+    ) -> Result<Cow<'a, [Self::Value; N]>, VerifierError>;
+
+    /// The error of `check` when the domain rejects it with `error`.
+    fn failed(&mut self, _: Self::Error, check: VerifierError) -> VerifierError {
+        check
+    }
+
+    /// The check `weight · (affine + x · y) = target`, failing with `check`.
+    ///
+    /// # Errors
+    /// `check` when the domain rejects it.
+    fn terminal(
+        &mut self,
+        affine: Self::Value,
+        pair: (Self::Value, Self::Value),
+        weight: F128,
+        target: Self::Value,
+        check: VerifierError,
+    ) -> Result<(), VerifierError>;
+}
+
+impl Values for ClearDomain {
+    fn sent<'a, const N: usize>(
+        &mut self,
+        _: &[EventId<'_>],
+        wire: &'a [F128; N],
+    ) -> Result<Cow<'a, [F128; N]>, VerifierError> {
+        Ok(Cow::Borrowed(wire))
+    }
+
+    fn terminal(
+        &mut self,
+        affine: F128,
+        (x, y): (F128, F128),
+        weight: F128,
+        target: F128,
+        check: VerifierError,
+    ) -> Result<(), VerifierError> {
+        require(weight * (affine + x * y) == target, check)
+    }
+}
+
+/// The check `value = 0`, failing with `check`.
+pub(crate) fn check_zero<D: Values>(
+    domain: &mut D,
+    value: D::Value,
+    check: VerifierError,
+) -> Result<(), VerifierError> {
+    let result = domain.check_zero(value);
+    result.map_err(|error| domain.failed(error, check))
+}
+
+/// `Σ weights_i · values_i` for public weights.
+pub(crate) fn combine<'v, D: ClaimDomain<F128>>(
+    domain: &D,
+    weights: impl IntoIterator<Item = F128>,
+    values: impl IntoIterator<Item = &'v D::Value>,
+) -> D::Value
+where
+    D::Value: 'v,
+{
+    (weights.into_iter().zip(values)).fold(domain.constant(F128::from_raw(0)), |sum, (w, v)| {
+        domain.add(&sum, &domain.scale(v, w))
+    })
+}
+
+/// The polynomial with coefficients `values`, lowest first, at the public `x`.
+pub(crate) fn evaluate<D: ClaimDomain<F128>>(domain: &D, values: &[D::Value], x: F128) -> D::Value {
+    (values.iter().rev()).fold(domain.constant(F128::from_raw(0)), |acc, value| {
+        domain.add(&domain.scale(&acc, x), value)
+    })
+}
+
+fn sum<D: ClaimDomain<F128>>(domain: &D, values: &[D::Value]) -> D::Value {
+    (values.iter()).fold(domain.constant(F128::from_raw(0)), |sum, value| {
+        domain.add(&sum, value)
+    })
+}
 /// The transcript operations required by the reduction.
 /// `sample` must be uniform and unpredictable given all prior observations,
 /// and must depend on all of them. Observations must use injective encodings
@@ -64,17 +157,39 @@ pub fn require(ok: bool, e: VerifierError) -> Result<(), VerifierError> {
         Err(e)
     }
 }
-pub(crate) struct Transcript<'ch, 'proof> {
-    pub(crate) ch: &'ch mut dyn Challenger,
-    messages: Option<&'proof [F128]>,
+/// The stage label of the reduction's sends: each round is one event, and
+/// each other field is one claim event.
+pub const SEND_STAGE: &str = "keccak.gkr";
+
+/// The unread component messages, if any, and the identities already used.
+pub(crate) type Cursor<'proof> = (Option<&'proof [F128]>, Numbered<'static>);
+
+pub(crate) fn cursor(messages: Option<&[F128]>) -> Cursor<'_> {
+    (messages, Numbered::new(SEND_STAGE))
 }
-impl<'ch, 'proof> Transcript<'ch, 'proof> {
-    pub fn new(ch: &'ch mut dyn Challenger, messages: Option<&'proof [F128]>) -> Self {
-        Self { ch, messages }
+
+pub(crate) struct Transcript<'ch, 'proof, 'd, D> {
+    pub(crate) ch: &'ch mut dyn Challenger,
+    pub(crate) domain: &'d mut D,
+    messages: Option<&'proof [F128]>,
+    events: Numbered<'static>,
+}
+impl<'ch, 'proof, 'd, D: Values> Transcript<'ch, 'proof, 'd, D> {
+    pub fn new(
+        ch: &'ch mut dyn Challenger,
+        domain: &'d mut D,
+        (messages, events): Cursor<'proof>,
+    ) -> Self {
+        Self {
+            ch,
+            domain,
+            messages,
+            events,
+        }
     }
 
-    pub fn remaining(&self) -> Option<&'proof [F128]> {
-        self.messages
+    pub fn remaining(&self) -> Cursor<'proof> {
+        (self.messages, self.events)
     }
     pub fn sample(&mut self) -> F128 {
         self.ch.sample()
@@ -82,14 +197,22 @@ impl<'ch, 'proof> Transcript<'ch, 'proof> {
     pub fn samples(&mut self, n: usize) -> Vec<F128> {
         (0..n).map(|_| self.sample()).collect()
     }
-    pub fn next_scalar(&mut self) -> Result<F128, VerifierError> {
-        self.with_scalars::<1, _>(|_, &[field]| Ok(field))
+    pub fn next_scalar(&mut self) -> Result<D::Value, VerifierError> {
+        self.with_scalars::<1, _>(|_, _, [field]| Ok(field.clone()))
     }
 
     /// Component proofs lend their fields. Only the byte stream needs scratch space.
     pub fn with_scalars<const N: usize, R>(
         &mut self,
-        consume: impl FnOnce(&mut dyn Challenger, &[F128; N]) -> Result<R, VerifierError>,
+        consume: impl FnOnce(&mut dyn Challenger, &mut D, &[D::Value; N]) -> Result<R, VerifierError>,
+    ) -> Result<R, VerifierError> {
+        self.read(false, consume)
+    }
+
+    fn read<const N: usize, R>(
+        &mut self,
+        round: bool,
+        consume: impl FnOnce(&mut dyn Challenger, &mut D, &[D::Value; N]) -> Result<R, VerifierError>,
     ) -> Result<R, VerifierError> {
         let mut decoded;
         let fields = if let Some(messages) = self.messages {
@@ -106,7 +229,16 @@ impl<'ch, 'proof> Transcript<'ch, 'proof> {
         for &field in fields {
             self.ch.observe(field);
         }
-        consume(self.ch, fields)
+        let events = &mut self.events;
+        let values = if round {
+            let event = events.next(Message::Round, Encoding::Claims, N);
+            self.domain.sent(&[event], fields)
+        } else {
+            let claims: [_; N] =
+                std::array::from_fn(|_| events.next(Message::Output, Encoding::Claims, 1));
+            self.domain.sent(&claims, fields)
+        }?;
+        consume(self.ch, self.domain, &values)
     }
     pub fn finish(self) -> Result<(), VerifierError> {
         require(
@@ -117,38 +249,40 @@ impl<'ch, 'proof> Transcript<'ch, 'proof> {
     pub fn sumcheck_round(
         &mut self,
         count: usize,
-        claim: F128,
+        claim: &D::Value,
         form: RoundForm,
-    ) -> Result<(F128, F128), VerifierError> {
-        let evaluate = |ch: &mut dyn Challenger, fields: &[F128]| {
+    ) -> Result<(F128, D::Value), VerifierError> {
+        let evaluate = |ch: &mut dyn Challenger, domain: &mut D, fields: &[D::Value]| {
             let (value, tail) = match form {
                 RoundForm::Equality(r) => {
-                    let constant = claim + r * F128::sum(fields.iter().copied());
+                    let constant = domain.add(claim, &domain.scale(&sum(domain, fields), r));
                     let x = ch.sample();
-                    return Ok((x, poly_eval(fields, x) * x + constant));
+                    let value = domain.scale(&evaluate(domain, fields, x), x);
+                    return Ok((x, domain.add(&value, &constant)));
                 }
                 RoundForm::Plain => fields.split_first().ok_or(VerifierError::Shape)?,
             };
-            let linear = claim + F128::sum(tail.iter().copied());
+            let linear = domain.add(claim, &sum(domain, tail));
             let x = ch.sample();
-            Ok((x, (poly_eval(tail, x) * x + linear) * x + *value))
+            let high = domain.add(&domain.scale(&evaluate(domain, tail, x), x), &linear);
+            Ok((x, domain.add(&domain.scale(&high, x), value)))
         };
         match count {
-            3 => self.with_scalars::<2, _>(|ch, fields| evaluate(ch, fields)),
-            4 => self.with_scalars::<3, _>(|ch, fields| evaluate(ch, fields)),
+            3 => self.read::<2, _>(true, |ch, domain, fields| evaluate(ch, domain, fields)),
+            4 => self.read::<3, _>(true, |ch, domain, fields| evaluate(ch, domain, fields)),
             _ => Err(VerifierError::Shape),
         }
     }
 }
 
-pub fn sumcheck(
-    transcript: &mut Transcript,
-    mut claim: F128,
+pub fn sumcheck<D: Values>(
+    transcript: &mut Transcript<'_, '_, '_, D>,
+    mut claim: D::Value,
     count: usize,
     point: &mut [F128],
-) -> Result<F128, VerifierError> {
+) -> Result<D::Value, VerifierError> {
     for coordinate in point {
-        (*coordinate, claim) = transcript.sumcheck_round(count, claim, RoundForm::Plain)?;
+        (*coordinate, claim) = transcript.sumcheck_round(count, &claim, RoundForm::Plain)?;
     }
     Ok(claim)
 }

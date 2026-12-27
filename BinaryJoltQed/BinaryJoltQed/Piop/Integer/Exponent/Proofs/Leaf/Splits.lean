@@ -18,39 +18,38 @@ def weightedTotal {n : ℕ} (sch : ExponentSchedule n) (t w : ℕ → ℕ → F)
   ∑ l ∈ Finset.range sch.levelCount,
     ∑ i ∈ Finset.range (2 ^ sch.logBits l), w l i * t l i
 
-variable (s : LeafSources) (sch : ExponentSchedule s.system.logBits)
-  (a : Option (AdvicePlacement s)) (d : (exponentOracles s sch).Data) (w : ℕ → ℕ → F)
+variable (s : SplitSources) (sch : ExponentSchedule s.system.logBits) (a : LeafMode s)
+  (d : (exponentOracles s sch).Data) (w : ℕ → ℕ → F)
 
 /-- Both readings of the configured sources give the same adjustment for dummy records. -/
-private theorem original_total (z : Fin (pieceCount sch s) → F)
+private theorem original_total (z : Fin (pieceCount sch s) → F) (total : a.TotalEq)
     (h : (exponentClaims s sch w z, d) ∈ outputLanguage s sch a) :
-    ∑ i : Fin s.classes.length, z (i.castAdd sch.nonterminalCount) =
+    ∑ i : Fin s.classCount, z (i.castAdd sch.nonterminalCount) =
       (∑ i : Fin (2 ^ sch.logBits 0), w 0 i * entries s sch a d 0 i) +
         s.constant (fun i => w 0 i) := by
   let data := configuredData s sch sch.hasAuxiliary d
   cases a with
-  | none =>
-    have horig : ∀ i : Fin s.classes.length, z (i.castAdd sch.nonterminalCount) =
+  | boolean =>
+    have horig : ∀ i : Fin s.classCount, z (i.castAdd sch.nonterminalCount) =
         s.honestSplit data (fun i => w 0 i) i := h.1
-    rw [Finset.sum_congr rfl (fun i _ => horig i),
-      compiledSourceSum_eq s data (fun i => w 0 i)]
+    rw [Finset.sum_congr rfl (fun i _ => horig i), total data (fun i => w 0 i)]
     refine congrArg (· + s.constant (fun i => w 0 i)) ?_
     change (∑ i : Fin (2 ^ s.system.logBits), w 0 i * bitValue (s.bitsOf data i)) =
-      ∑ i : Fin (2 ^ s.system.logBits), w 0 i * entries s sch none d 0 i
+      ∑ i : Fin (2 ^ s.system.logBits), w 0 i * entries s sch .boolean d 0 i
     refine Finset.sum_congr rfl fun i _ => ?_
     change _ = w 0 i * bitValue (boundedBits (s.bitsOf data) i.val)
     simp [boundedBits, i.isLt]
-  | some placement =>
-    have horig : ∀ i : Fin s.classes.length, z (i.castAdd sch.nonterminalCount) =
-        placement.sourceValue ((exponentClaims s sch w z).boundPiece i) data := h.1
+  | physical read =>
+    have horig : ∀ i : Fin s.classCount, z (i.castAdd sch.nonterminalCount) =
+        read.value data (fun i => w 0 i) i := h.1
     rw [Finset.sum_congr rfl (fun i _ => horig i)]
-    exact physicalCompiledSourceSum_eq s sch placement (exponentClaims s sch w z) data
+    exact total data (fun i => w 0 i)
 
 /-- Evaluating a successor table reads only the corresponding auxiliary slice. -/
 private theorem auxiliary_total (z : Fin (pieceCount sch s) → F)
     (h : (exponentClaims s sch w z, d) ∈ outputLanguage s sch a)
     (l : Fin sch.nonterminalCount) :
-    z (Fin.natAdd s.classes.length l) =
+    z (Fin.natAdd s.classCount l) =
       ∑ i ∈ Finset.range (2 ^ sch.logBits (l.val + 1)),
         w (l.val + 1) i * entries s sch a d (l.val + 1) i := by
   let payload := auxiliaryData s sch sch.hasAuxiliary d
@@ -66,12 +65,12 @@ private theorem auxiliary_total (z : Fin (pieceCount sch s) → F)
   rfl
 
 /-- Correct split claims sum to the weighted total plus the public constant. -/
-theorem splits_total (z : Fin (pieceCount sch s) → F)
+theorem splits_total (z : Fin (pieceCount sch s) → F) (total : a.TotalEq)
     (h : (exponentClaims s sch w z, d) ∈ outputLanguage s sch a) :
     ∑ i, z i = splitTarget s w (weightedTotal sch (entries s sch a d) w) := by
   unfold splitTarget weightedTotal ExponentSchedule.levelCount
-  erw [Finset.sum_range_succ', Fin.sum_univ_add (a := s.classes.length) (b := sch.nonterminalCount) z]
-  rw [original_total s sch a d w z h,
+  erw [Finset.sum_range_succ', Fin.sum_univ_add (a := s.classCount) (b := sch.nonterminalCount) z]
+  rw [original_total s sch a d w z total h,
     Finset.sum_congr rfl (fun l _ => auxiliary_total s sch a d w z h l),
     Fin.sum_univ_eq_sum_range (n := 2 ^ sch.logBits 0) (fun i => w 0 i * entries s sch a d 0 i),
     ← Fin.sum_univ_eq_sum_range (n := sch.nonterminalCount) (fun l =>
@@ -82,12 +81,10 @@ theorem splits_total (z : Fin (pieceCount sch s) → F)
 theorem honestSplits_hold :
     (exponentClaims s sch w (honestSplits s sch w
       (configuredData s sch sch.hasAuxiliary d) (auxiliaryData s sch sch.hasAuxiliary d)), d)
-      ∈ outputLanguage s sch none := by
+      ∈ outputLanguage s sch .boolean := by
   constructor
   · intro i
-    simp only [OriginalClaim.Holds, ExponentClaims.boundPiece, exponentClaims, honestSplits,
-      Fin.append_left]
-    rfl
+    simp only [exponentClaims, honestSplits, Fin.append_left]
   · intro l
     simp only [AuxiliaryClaim.Holds, exponentClaims, honestSplits, Fin.append_right]
 

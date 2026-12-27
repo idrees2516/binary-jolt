@@ -33,7 +33,7 @@ abbrev AuxiliaryTables : Type :=
   (level : Fin schedule.nonterminalCount) → Fin (2 ^ schedule.logBits (level.val + 1)) → Bool
 
 /-- Query one level of the auxiliary commitment in its local coordinates.
-`crates/binary-jolt-verifier/src/bitz/auxiliary/reduce.rs::AuxMember` -/
+`crates/binary-jolt-verifier/src/bitz/auxiliary/reduce.rs::AuxHost` -/
 @[reducible]
 def tableInterface : OracleInterface schedule.AuxiliaryTables where
   Query := (level : Fin schedule.nonterminalCount) × (Fin (schedule.logBits (level.val + 1)) →

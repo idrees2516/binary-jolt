@@ -277,16 +277,12 @@ binary_jolt_bitz_sparse_initialize(const __grid_constant__ Args a,
     const U item = U(blockIdx.x) * Threads + threadIdx.x;
     if (!ready(a, terminal, Init)) return;
     if constexpr (IsComparison) {
-        if (a.source == Source::Placed) {
-            const F128* draws = prologue(a) + 4;
-            if (item == 0) *reinterpret_cast<F128*>(a.p[3]) = zero();
-            comparison_factors(a, draws, item);
-            if (item <= m.live) comparison_scatter(a, m, item, draws);
-        } else if (item <= m.live) {
-            comparison_scatter(a, m, item, fields(a));
-        }
+        const F128* draws = prologue(a) + 4;
+        if (item == 0) *reinterpret_cast<F128*>(a.p[3]) = zero();
+        comparison_factors(a, draws, item);
+        if (item <= m.live) comparison_scatter(a, m, item, draws);
     } else {
-        if (a.source == Source::Placed) decoder_factors(a, plan, prologue(a) + 4, item);
+        decoder_factors(a, plan, prologue(a) + 4, item);
     }
     complete(a, terminal, Init);
 }
@@ -693,7 +689,7 @@ binary_jolt_bitz_sparse_finish(const __grid_constant__ Args a, Terminal terminal
     finish_checked(a, terminal);
 }
 
-static int launch_sparse(void* stream, const Args& a, Terminal terminal = {}, const FactorPlan* plan = nullptr) {
+static int launch_sparse(void* stream, const Args& a, Terminal terminal, const FactorPlan& plan) {
     const auto queue = static_cast<cudaStream_t>(stream);
     const auto& m = a.member;
     const bool is_cmp = comparison(m);
@@ -701,22 +697,15 @@ static int launch_sparse(void* stream, const Args& a, Terminal terminal = {}, co
     const unsigned grid = unsigned(a.tiles);
     switch (a.op) {
         case Clear:
-            if (a.source != Source::Placed || a.round) return int(cudaErrorInvalidValue);
+            if (a.round) return int(cudaErrorInvalidValue);
             binary_jolt_bitz_sparse_clear<<<1, Threads, 0, queue>>>(a, terminal);
             break;
-        case Init: {
-            if (a.source != Source::Placed) {
-                const auto clear = cudaMemsetAsync(reinterpret_cast<void*>(a.p[4]), 0,
-                                                  a.history_fields * sizeof(F128), queue);
-                if (clear != cudaSuccess) return int(clear);
-            }
-            const FactorPlan effective = plan ? *plan : FactorPlan{};
+        case Init:
             if (is_cmp)
-                binary_jolt_bitz_sparse_initialize<true><<<grid, Threads, 0, queue>>>(a, effective, terminal);
+                binary_jolt_bitz_sparse_initialize<true><<<grid, Threads, 0, queue>>>(a, plan, terminal);
             else
-                binary_jolt_bitz_sparse_initialize<false><<<grid, Threads, 0, queue>>>(a, effective, terminal);
+                binary_jolt_bitz_sparse_initialize<false><<<grid, Threads, 0, queue>>>(a, plan, terminal);
             break;
-        }
         case Prepare:
             if (is_cmp)
                 binary_jolt_bitz_sparse_prepare<true><<<grid, Threads, 0, queue>>>(a, terminal);
@@ -770,10 +759,6 @@ static int launch_sparse(void* stream, const Args& a, Terminal terminal = {}, co
     return int(cudaGetLastError());
 }
 
-extern "C" int binary_jolt_launch_bitz_sparse(void* stream, const Packet* args) {
-    return launch_sparse(stream, Args{*args, Source::Separate, {}, 0, 0});
-}
-
 extern "C" int binary_jolt_launch_bitz_sparse_placed(void* stream, const Packet* args,
         const bjc_records::PlacedM* placed, U first, U pointers, const Terminal* terminal, const FactorPlan* plan) {
     if (!plan || !args || !placed || !placed->fault || !args->p[0] || !args->p[7] ||
@@ -796,7 +781,7 @@ extern "C" int binary_jolt_launch_bitz_sparse_placed(void* stream, const Packet*
             9 + (U(1) << plan->row_log) + plan->column_log) &&
          (comparison(m) || args->point[0].hi != 9)))
         return int(cudaErrorInvalidValue);
-    return launch_sparse(stream, Args{*args, Source::Placed, *placed, first, pointers}, *terminal, plan);
+    return launch_sparse(stream, Args{*args, *placed, first, pointers}, *terminal, *plan);
 }
 
 __global__ void __launch_bounds__(64, 1)
@@ -828,7 +813,7 @@ extern "C" int binary_jolt_launch_bitz_sparse_step(void* stream, const Packet* p
         packet->point[0].hi != (comparison(m) ? m.log_capacity + 12 : 9))
         return int(cudaErrorInvalidValue);
     binary_jolt_sparse_draw<<<1, 64, 0, static_cast<cudaStream_t>(stream)>>>(
-        Args{*packet, Source::Placed, *placed, 0, 0}, *terminal, challenge);
+        Args{*packet, *placed, 0, 0}, *terminal, challenge);
     return int(cudaGetLastError());
 }
 

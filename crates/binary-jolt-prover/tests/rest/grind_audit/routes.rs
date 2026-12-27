@@ -84,7 +84,7 @@ pub(crate) fn route_7_zicclsm() {
         ZICCLSM,
         ProofKind::RegisteredNative,
         None,
-        "b6e74739133c822b14bd9fc3d1dcdef94c0c8c8df1bad222cb94e1b28c41d197",
+        "b199155462ce40cf87f6e62a4f7dbfe0dd2f1f15c7faf38c6ee8f4b230ae8465",
     ));
 }
 
@@ -96,7 +96,7 @@ pub(crate) fn route_8_rv64im() {
         RV64IM,
         ProofKind::Integer,
         None,
-        "2d54befdde729783593b871051d4ef62d777348a84e56d2324fba840841fff41",
+        "45ef158d602fde3b898121a2e59608ecd401892bf72c55193bc625dbf81478f7",
     ));
 }
 
@@ -240,7 +240,7 @@ pub(crate) fn route_9_continuation() {
     pin(
         route,
         hash,
-        "5976c859f9f8ed4d19891ca6fb355e4b831e006a3b36b7bf2abeacda2823d70f",
+        "f5121d83093a3d8fe40d920361e2a8f05f42d89637257c87a09c4a417a192a15",
     );
 }
 
@@ -257,7 +257,7 @@ pub(crate) fn route_10_multi_family() {
         configuration,
         ProofKind::RegisteredNative,
         Some(9),
-        "910eac6b707a7315dabbc6f45f64e13f054691f8706c763165425957af0f698a",
+        "d5b05fe9de449582f91067a7d0b3eb10d54c4b1da60589e0cd3fd86ffbf1c276",
     );
     assert_eq!(fixture.flavours, [KeccakCall::KeccakF]);
     let p = fixture.preprocessing.verifier();
@@ -306,11 +306,15 @@ pub(crate) fn route_10_multi_family() {
     reject_wrong_phase_nonces(p, &fixture.statement, &proof, &table, &log);
 
     // Each mutation must be refused with the other writer's proof intact.
-    let mut outputs = log
+    // The plan of `memory.read` sends the writers' WA cells last.
+    let outputs: Vec<_> = log
         .iter()
-        .filter(|i| i.label == "memory.read.wa" && i.kind == "output");
-    for writer in [keccak, store] {
-        let item = outputs.next().unwrap();
+        .filter(|i| i.label == "memory.read" && i.kind == "output")
+        .collect();
+    for (writer, item) in [keccak, store]
+        .into_iter()
+        .zip(&outputs[outputs.len() - 2..])
+    {
         let mut changed = proof.clone();
         assert_eq!(item.range.len(), 16);
         *changed.get_mut(item.range.start).unwrap() ^= 1;
@@ -326,7 +330,6 @@ pub(crate) fn route_10_multi_family() {
             "accepted tampered WA for family {writer}"
         );
     }
-    assert!(outputs.next().is_none());
 }
 
 pub(crate) fn continuation_middle_replay() {

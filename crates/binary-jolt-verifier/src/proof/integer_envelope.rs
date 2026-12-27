@@ -72,13 +72,12 @@ impl PinnedIntegerShape<'_> {
         };
         let layout = RegisteredHeaderLayout::new(row, admitted.frame().log_T);
         let header = layout.read(&mut cursor)?;
+        let counts = header.counts.ok_or(ProofDecodeError::ProofShape)?;
         if header.log_K_ram != self.log_K_ram
             || header.exponents.as_ref() != self.family_exponents
-            || header.counts.integer_counts != self.counts
+            || counts.integer_counts != self.counts
             || !PinnedIntegerRecipe::supports_records(header.records.iter())
-            || self
-                .bigint
-                .is_some_and(|counts| *counts != header.counts.counts)
+            || self.bigint.is_some_and(|bigint| *bigint != counts.counts)
         {
             return Err(ProofDecodeError::ProofShape);
         }

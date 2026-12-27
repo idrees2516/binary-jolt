@@ -523,12 +523,13 @@ fn zero_variable_top_layer_checks_the_child_product() {
     }
 }
 
-/// Verifier F128 products on all-ones tensors, where every first-level
-/// exponentiation is one window. The batch costs five products per round and
-/// six per layer, plus the root and leaf interpolations. Each real leaf uses
-/// `2R - 2` products for its bit claim. The remaining products are for the
-/// terminal root and parity, the nonzero upper 11-bit windows of `g^T_j`, and on later
-/// levels one product per modular-doubling overflow plus `g^(-q)` once.
+/// Verifier F128 products on all-ones tensors. The batch costs five products
+/// per round and six per layer, plus the root and leaf interpolations. Each
+/// real leaf uses `2R - 2` products for its bit claim. A power of `g` costs nine
+/// window products, plus one when the exponent's top eight bits are nonzero:
+/// one per first-level row, terminal `g^T_j` and later-level doubling seed,
+/// and `g^(-q)` once. The rest are the terminal root and parity and one
+/// product per modular-doubling overflow.
 #[cfg(feature = "binary-mul-count")]
 #[test]
 fn verifier_products_match_the_cost_formula() {
@@ -547,7 +548,7 @@ fn verifier_products_match_the_cost_formula() {
         &[(18, 9), (16, 8), (15, 7)][..],
     ] {
         let mut case = Case::random(levels, 12);
-        // Every row lift is 1, so every first-level exponentiation is a single window.
+        // Every row lift is 1, so each doubling chain runs through the powers of two.
         case.factors.fill([1, 1]);
         let run = run(&case, None);
         let _ = (pow_g(1), partial_bases());
@@ -557,6 +558,28 @@ fn verifier_products_match_the_cost_formula() {
         let terminal = run.truth.partials.last().unwrap();
         assert_eq!(measured, expected_products(levels, terminal), "{levels:?}");
     }
+}
+
+// keep: (c) a MULW and Keccak proof has shared ticks; its count pins the
+// clear verifier's products, those of the shared ticks included.
+#[cfg(feature = "binary-mul-count")]
+#[test]
+fn shared_ticks_keep_the_clear_products() {
+    use super::support::RV64IM;
+    use super::support::{checked, execution, population::Population, prove as prove_program};
+    use binary_jolt_arith::Addon;
+    use binary_jolt_verifier::program::ProgramMode;
+    let prepared = Population::new(RV64IM.with(Addon::Xkeccak), ProgramMode::Public).prepare();
+    let proof = prove_program(&prepared);
+    assert!(checked(&prepared, &proof)
+        .chains()
+        .unwrap()
+        .has_shared_ticks());
+    execution(&prepared, &proof).unwrap();
+    let _ = F128::take_multiplication_counts();
+    execution(&prepared, &proof).unwrap();
+    let measured = F128::take_multiplication_counts().iter().sum::<u64>();
+    assert_eq!(measured, 58155, "shared-tick proof products {measured}");
 }
 
 #[cfg(feature = "binary-mul-count")]
@@ -580,23 +603,20 @@ fn expected_products(levels: &[(u8, u8)], terminal: &[u128]) -> u64 {
     let overflows = (0..127u32)
         .filter(|&b| BigUint::from(2u8).modpow(&BigUint::from(b), &q) * 2u8 >= q)
         .count() as u64;
-    let window_products = |exponent: u128| {
-        (11..u128::BITS)
-            .step_by(11)
-            .filter(|shift| (exponent >> shift) & 0x7ff != 0)
-            .count() as u64
-    };
+    let power = |exponent: u128| 9 + u64::from(exponent >> 120 != 0);
     let mut products = 5 * rounds + 6 * layers + root_products;
-    products += terminal.iter().map(|&t| window_products(t)).sum::<u64>();
+    products += terminal.iter().map(|&t| power(t)).sum::<u64>();
     if levels.len() > 1 {
-        products += window_products(u128::MAX - Q);
+        products += power(u128::MAX - Q);
     }
     for (index, &(n, r)) in levels.iter().enumerate() {
         let (n, r) = (u32::from(n), u32::from(r));
         let c = n - r;
         products += padded_leaf_products(u64::from(r)) + (2 << r) - 2;
-        if index > 0 && r >= 7 {
-            products += overflows << (r - 7);
+        if index == 0 {
+            products += power(1) << r;
+        } else if r >= 7 {
+            products += (power(1) + overflows) << (r - 7);
         }
         if index + 1 == levels.len() {
             products += if c == 0 {

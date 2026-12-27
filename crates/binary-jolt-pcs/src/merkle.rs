@@ -516,7 +516,7 @@ mod tests {
     use crate::parallel::UninitTreeBuf;
     use binary_jolt_verifier::hash_suite::HashSuite;
     use binary_jolt_verifier::whir::{
-        code::{encode_by_definition, DomainTable},
+        code::{encode_by_definition, Domain, DomainTable},
         error::{WhirError, WhirPart},
         merkle::{digest_lanes, sibling_indices, verify_multiproof, Digest, Leaves},
     };
@@ -593,7 +593,7 @@ mod tests {
                     ]
                     .map(|shape| (suite, shape))
                 }) {
-                    let table = DomainTable::new(c, d).unwrap();
+                    let table = DomainTable::for_domain(Domain::Clear, c, d).unwrap();
                     let encoder = Encoder::new(&table, c, d, lanes)
                         .unwrap()
                         .with_hash_suite(suite);
@@ -624,7 +624,7 @@ mod tests {
                     }
                     check_encoded_tree(suite, &words, lanes, builder);
                 }
-                let table = DomainTable::new(0, 3).unwrap();
+                let table = DomainTable::for_domain(Domain::Clear, 0, 3).unwrap();
                 let mut empty = UninitTreeBuf::new(0).unwrap();
                 assert!(matches!(
                     empty.fill_next(0, |_, leaves| {

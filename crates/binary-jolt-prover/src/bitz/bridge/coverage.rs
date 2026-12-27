@@ -46,7 +46,6 @@ pub(super) fn advice_values(advice: F128) -> RouterCycleValues {
         branch: zero,
         should_branch: zero,
         exit: None,
-        common_inc_link: None,
         ports: Default::default(),
     }
 }

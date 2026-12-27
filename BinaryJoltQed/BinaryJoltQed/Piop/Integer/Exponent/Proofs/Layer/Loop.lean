@@ -21,9 +21,9 @@ open scoped ENNReal
 
 local notation "F" => BF128Ghash.ConcreteBF128Ghash
 
-variable (s : LeafSources) (a : ExponentSchedule s.system.logBits) {q : ℕ}
+variable (s : SplitSources) (a : ExponentSchedule s.system.logBits) {q : ℕ}
     (p : Fin s.system.logBits → ZMod q) (v : Fin (2 ^ a.columnLog a.terminal) → Word)
-    (ad : Option (AdvicePlacement s))
+    (ad : LeafMode s)
 
 /-- The loop starting from the root claim, including the leaf checks and splits. -/
 def loop : OracleScript (LayerState a 0) (exponentOracles s a)
@@ -106,7 +106,7 @@ private theorem invariant_sound (l : Fin a.layerCount) :
     exact ⟨ha.1, ha.2.1⟩
 
 /-- Compose all layers and the leaf opening with exactly their scheduled errors. -/
-theorem loop_sound :
+theorem loop_sound (total : ad.TotalEq) :
     (oracleVerifier (loop s a p v)).rbrSoundnessUsing
       {x | x ∈ correct s a p (entries s a ad) 0 ∧ Parities a p (entries s a ad x.2) v}
       (outputLanguage s a ad)
@@ -118,22 +118,23 @@ theorem loop_sound :
     (p := layerProtocolSpec a) a.layerCount (fun i => exponentLayer s a p i) (leafScript s a p v)
     (invariant s a p v ad) (fun i => layerRoundError a i) (invariant_sound s a p v ad) ?_
   rw [invariant_leaf]
-  exact leaf_sound s a p v ad
+  exact leaf_sound s a p v ad total
 
 /-- Honest layers preserve all pointwise parities until they imply the leaf tests. -/
-theorem loop_complete :
+theorem loop_complete (sum : s.SplitSumEq) :
     PerfectlyComplete (loop s a p v)
-      {x | x.1 ∈ correct s a p (entries s a none) 0 ∧ Parities a p (entries s a none x.1.2) v}
+      {x | x.1 ∈ correct s a p (entries s a .boolean) 0 ∧
+        Parities a p (entries s a .boolean x.1.2) v}
       {x | x.1 ∈ exponentClaimsLanguage s a} := by
-  let P := fun d => Parities a p (entries s a none d) v
+  let P := fun d => Parities a p (entries s a .boolean d) v
   have he : ∀ (l : ℕ) (x : LayerState a l × (exponentOracles s a).Data),
-      x ∈ correct s a p (entries s a none) l ↔
+      x ∈ correct s a p (entries s a .boolean) l ↔
       x.1.claim = multilinearAt x.1.point (a.nodeTable p (frontTables s a x.2) l) := by
     intro l x
     rw [← nodeTable_bits]
     rfl
   have hi : {x : (LayerState a 0 × (exponentOracles s a).Data) × Unit |
-      x.1 ∈ correct s a p (entries s a none) 0 ∧ Parities a p (entries s a none x.1.2) v} =
+      x.1 ∈ correct s a p (entries s a .boolean) 0 ∧ Parities a p (entries s a .boolean x.1.2) v} =
       honest s a p P 0 :=
     Set.ext fun x => (and_congr_left (fun _ => he _ x.1)).trans and_comm
   rw [hi]
@@ -141,9 +142,9 @@ theorem loop_complete :
     (p := layerProtocolSpec a) a.layerCount (body := fun i => exponentLayer s a p i)
     (tail := leafScript s a p v) (honest s a p P) (fun i => layer_complete s a p i i.isLt P) ?_
   rintro ⟨x,d⟩ w ⟨hp,hx⟩
-  apply leaf_complete s a p v (x,d) w
+  apply leaf_complete s a p v sum (x,d) w
   have hc := (he a.layerCount (x,d)).mpr hx
   refine ⟨?_, parities_eval a p _ v hp x.point⟩
-  exact hc.trans (interpolate_leaves a p (entries s a none d) x.point)
+  exact hc.trans (interpolate_leaves a p (entries s a .boolean d) x.point)
 
 end BinaryJoltQed.Piop.Integer.LayerProof

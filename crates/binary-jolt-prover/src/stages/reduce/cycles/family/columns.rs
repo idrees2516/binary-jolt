@@ -12,7 +12,7 @@ use jolt_sumcheck::{
     prove_batch, BatchMember, BatchPrelude, DegreeSchedule, MemberDegrees, ProveRounds,
     SequentialRounds, SumcheckError, SumcheckRecorder,
 };
-use jolt_transcript::{FieldTranscript, ProverTranscript};
+use jolt_transcript::{ClearDomain, FieldTranscript, ProverTranscript};
 
 struct ColumnRounds {
     psi: Vec<F128>,
@@ -102,7 +102,7 @@ pub(super) fn prove_column_values<
     }
     let bits = values.clone();
     let weights = member.column_weights(point)?;
-    let mix = ColumnMix::draw(member, columns, residual, transcript)?;
+    let mix = ColumnMix::draw(member, columns, residual, transcript, &ClearDomain)?;
     let psi: Vec<F128> = weights
         .iter()
         .enumerate()

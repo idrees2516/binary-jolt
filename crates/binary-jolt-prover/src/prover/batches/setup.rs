@@ -1,4 +1,5 @@
 use super::*;
+use crate::commitment::driver::Commitment;
 #[cfg(not(target_os = "zkvm"))]
 use crate::{bitz::bridge::ports::HashGathers, stages::link::keccak::framework::KeccakChain};
 
@@ -22,14 +23,15 @@ pub(super) struct OuterSetup<'a> {
     reason = "the committed proof's inputs and commitment, passed through unchanged"
 )]
 pub(in crate::prover) fn prove_batches<
-    S: BitsCommitmentProver,
+    S: BitsCommitmentDriver,
     T: PreparedTranscript,
     D: DigitWord,
     A: ProverAdvice,
-    B: ProvingBackend,
+    E: StageSink,
+    B: DriverBackend<S, E>,
 >(
     preprocessing: &ProverPreprocessing<S>,
-    checked: &CheckedInputs<'_, S>,
+    checked: &CheckedInputs<'_, S::Scheme>,
     kernels: &mut KernelContext<
         '_,
         F128,
@@ -38,16 +40,18 @@ pub(in crate::prover) fn prove_batches<
         BinaryProofState<D>,
     >,
     mut transcript: T,
-    state: B::Oracle<S>,
+    state: B::Oracle,
     geometry: BitsGeometry,
-    committed: (u8, u64, S::Commitment, InitialRam<'_>, &[u64]),
+    committed: (u8, u64, Start<Commitment<S>>, InitialRam<'_>, &[u64]),
     witness: BinaryWitnessView<'_>,
     observe: &mut impl FnMut(&'static str),
     source_through_slots: Span,
     (mut family, execution): (Option<FamilyInput<'_>>, &ProofExecution),
     advice: A,
-    proving: &B,
+    dispatch: B,
+    sends: &mut E,
 ) -> Result<(Vec<u8>, T), BinaryJoltProverError> {
+    let proving = dispatch.backend();
     let setup = tracing::info_span!("rv64i.family.setup").entered();
     #[cfg(not(feature = "test-utils"))]
     let mut wire = Wire::default();
@@ -111,8 +115,7 @@ pub(in crate::prover) fn prove_batches<
                     checked,
                     slot,
                     proving,
-                    &mut transcript,
-                    &mut wire,
+                    (&mut transcript, &mut wire, &mut *sends),
                     #[cfg(not(target_os = "zkvm"))]
                     keccak_chain
                         .as_mut()
@@ -131,7 +134,7 @@ pub(in crate::prover) fn prove_batches<
             family.as_mut(),
             integer_run,
             proving,
-            (&mut transcript, &mut vectors, &mut wire),
+            (&mut transcript, &mut vectors, &mut wire, &mut *sends),
             #[cfg(not(target_os = "zkvm"))]
             keccak_chain
                 .as_mut()
@@ -153,7 +156,12 @@ pub(in crate::prover) fn prove_batches<
         .map(|chain| {
             let _keccak =
                 tracing::info_span!("rv64i.keccak.native_stream", part = "prove").entered();
-            chain.prove_native_stream((&mut transcript, &mut vectors), proving, &mut wire)?;
+            chain.prove_native_stream(
+                (&mut transcript, &mut vectors),
+                proving,
+                &mut wire,
+                sends,
+            )?;
             let gathers = chain.register_ram(&mut transcript)?;
             let bigint_ported = checked
                 .families()
@@ -197,6 +205,7 @@ pub(in crate::prover) fn prove_batches<
         },
         witness,
         advice,
-        proving,
+        dispatch,
+        sends,
     )
 }

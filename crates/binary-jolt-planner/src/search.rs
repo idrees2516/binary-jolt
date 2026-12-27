@@ -4,22 +4,25 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
+use binary_jolt_arith::LOG_T_MAX;
 use binary_jolt_verifier::grinding::policy::DEFAULT_MAX_BITS;
+use binary_jolt_verifier::whir::lanes::{private_carry, single_shape_bits};
 use binary_jolt_verifier::whir::params::LevelKind;
-use binary_jolt_verifier::whir::params::{ParameterSet, SetRole, MAX_DOMAIN_VARIABLES};
+use binary_jolt_verifier::whir::params::{ParameterSet, MAX_DOMAIN_VARIABLES};
 use num::bigint::BigUint;
 use num::One;
 use rayon::prelude::*;
 use std::ops::RangeInclusive;
 use thiserror::Error;
 
-use crate::cost::{MAX_BITS, STATIC_ROW_EXPONENTS, TRACE_EXPONENTS};
+use crate::candidates::Candidates;
+use crate::cost::{Wire, MAX_BITS, STATIC_ROW_EXPONENTS, TRACE_EXPONENTS};
 use crate::exact::{Bytes, Dyadic};
-use crate::geometry::{level0_layout, successors, Shape};
+use crate::geometry::{level0_layout, successors, Shape, LEAF_WIDTH_MAX};
 use crate::levels::{level_options, Body, Kinds};
 use crate::phases::{
     entry_cost, entry_phases, fixed_part, Phase, Site, COMMIT_SAMPLE_ERROR_BITS,
-    SAMPLED_SNAPSHOT_FROM,
+    PRICED_BYTECODE_EXPONENT, SAMPLED_SNAPSHOT_FROM,
 };
 use crate::row::{Role, Row, RowId};
 /// Snapshot exponents `s`.
@@ -48,7 +51,9 @@ struct Prefix {
     path: Path,
 }
 
-type ByQueries = BTreeMap<u64, Prefix>;
+/// Prefixes by the last level's `(Q, E)`: its position count and, on a private level, the
+/// fields it carries into the next (zero on a clear level).
+type ByQueries = BTreeMap<(u64, u64), Prefix>;
 type Pending = BTreeMap<(Reverse<u32>, Shape, usize), ByQueries>;
 
 pub(crate) struct LevelCaps {
@@ -57,7 +62,7 @@ pub(crate) struct LevelCaps {
 }
 
 pub(crate) fn level_caps(id: RowId, index: usize, max_bits: u32) -> LevelCaps {
-    let RowId::Trace { t, .. } = id else {
+    let (RowId::Trace { t, .. } | RowId::Private { t, .. }) = id else {
         return LevelCaps {
             site: max_bits,
             positions: max_bits,
@@ -84,23 +89,47 @@ struct Search {
     kinds0: Kinds,
     step: u32,
     reset_rate: Option<u32>,
+    /// The fields level 0 of a private row carries.
+    private: Option<u64>,
 }
 
 impl Search {
+    fn wire(self) -> Wire {
+        Wire::of(self.private.is_some())
+    }
+
+    /// Whether `(score, path)` ranks before `old`: by score and, on a private row, then by
+    /// the numeric fields of its levels in order.
+    fn before(self, score: Score, path: &Path, old: &Prefix) -> bool {
+        score < old.score
+            || self.private.is_some() && score == old.score && fields(path) < fields(&old.path)
+    }
+
+    fn keep(self, out: &mut ByQueries, key: (u64, u64), score: Score, path: impl FnOnce() -> Path) {
+        let old = out.get(&key);
+        if old.is_some_and(|old| score > old.score || score == old.score && self.private.is_none())
+        {
+            return;
+        }
+        let path = path();
+        if old.is_none_or(|old| self.before(score, &path, old)) {
+            let _ = out.insert(key, Prefix { score, path });
+        }
+    }
+
     fn entry(
         self,
         body: &Body,
         index: usize,
         cap: u32,
-        prefix: &[(u64, Prefix)],
+        prefix: &[((u64, u64), Prefix)],
     ) -> Option<Prefix> {
         let first = index == 0;
         let mut best: Option<Prefix> = None;
-        let previous = prefix.iter().map(|(q, p)| (Some(*q), p.clone()));
+        let previous = prefix.iter().map(|((q, _), p)| (Some(*q), p.clone()));
         let first_entry = first.then(|| (None, Prefix::default()));
         for (q, p) in first_entry.into_iter().chain(previous) {
-            let (phases, samples) =
-                entry_phases(&body.level, index, q, self.id.role(), self.id.mu());
+            let (phases, samples) = entry_phases(&body.level, index, q, self.id);
             if first && self.id.role() == Role::Snapshot {
                 let ceiling = Dyadic::new(BigUint::one(), COMMIT_SAMPLE_ERROR_BITS);
                 if phases
@@ -114,11 +143,14 @@ impl Search {
                 // Later entry difficulty is nondecreasing in the previous query count.
                 break;
             }
-            let Some((_, bytes)) = entry_cost(&phases, samples, index) else {
+            let Some((_, bytes)) = entry_cost(&phases, samples, index, self.wire()) else {
                 continue;
             };
             let score = p.score.plus(bytes, bit_sum(&phases));
-            if best.as_ref().is_none_or(|best| score < best.score) {
+            if best
+                .as_ref()
+                .is_none_or(|best| self.before(score, &p.path, best))
+            {
                 best = Some(Prefix {
                     score,
                     path: p.path,
@@ -128,67 +160,101 @@ impl Search {
         best
     }
 
-    fn at_shape(self, shape: Shape, index: usize, incoming: ByQueries) -> ByQueries {
+    /// The best prefixes through a level of `shape`; on a private row, `last` selects the
+    /// closing level's lanes and base pair.
+    fn at_shape(self, shape: Shape, index: usize, incoming: ByQueries, last: bool) -> ByQueries {
         let first = index == 0;
         let caps = level_caps(self.id, index, self.cap);
-        // A shorter/equal prefix with fewer queries stays shorter/equal through any
-        // next entry. Only the batching loss depends on the previous query count.
-        let mut least = None;
+        // A shorter/equal prefix with fewer queries and no more carried fields stays
+        // shorter/equal through any next entry. Only the batching loss depends on the
+        // previous query count. A private tie stays for the field rule.
+        let mut least: Vec<(u64, Score)> = Vec::new();
+        let ties = self.private.is_some();
         let prefix: Vec<_> = incoming
             .into_iter()
-            .filter(|(_, p)| {
-                if least.is_some_and(|l| l <= p.score) {
+            .filter(|((_, e), p)| {
+                if least
+                    .iter()
+                    .any(|&(le, ls)| le <= *e && (ls < p.score || ls == p.score && !ties))
+                {
                     return false;
                 }
-                least = Some(p.score);
+                least.push((*e, p.score));
                 true
             })
             .collect();
         let (k, c, d) = shape;
-        let kinds = if first {
-            self.kinds0
-        } else {
-            Role::Trace.kinds0()
+        let kinds = match (first, self.private) {
+            (true, _) => self.kinds0,
+            (false, None) => Role::Trace.kinds0(),
+            (false, Some(_)) => Kinds::Only(LevelKind::Johnson),
         };
+        let mut carries: Vec<u64> = prefix.iter().map(|((_, e), _)| *e).collect();
+        carries.sort_unstable();
+        carries.dedup();
+        if first {
+            carries = vec![self.private.unwrap_or(0)];
+        }
         let mut out = ByQueries::new();
-        let mut entries: HashMap<_, Option<Prefix>> = HashMap::new();
-        for body in level_options(k, c, d, kinds) {
-            let v = &body.level;
-            if v.gq > caps.positions || v.gf.iter().any(|&g| g > caps.site) {
-                continue;
+        for carry in carries {
+            let group: Vec<_> = prefix
+                .iter()
+                .filter(|((_, e), _)| first || *e == carry)
+                .cloned()
+                .collect();
+            let private = self.private.map(|_| (carry, last));
+            let mut entries: HashMap<_, Option<Prefix>> = HashMap::new();
+            for body in level_options(k, c, d, kinds, private) {
+                let v = &body.level;
+                if v.gq > caps.positions || v.sites().any(|g| g > caps.site) {
+                    continue;
+                }
+                let prefix = entries
+                    .entry((v.kind, v.entry_list(), v.prefix()))
+                    .or_insert_with(|| self.entry(&body, index, caps.site, &group));
+                let Some(prefix) = prefix else { continue };
+                // A later level's root and count word.
+                let overhead = if first { 0 } else { 32 + self.wire().count() };
+                let score = prefix
+                    .score
+                    .plus(body.bytes + Bytes::whole(overhead), v.bits());
+                self.keep(&mut out, (v.q, v.extra()), score, || {
+                    Some(Arc::new(PathLevel {
+                        body,
+                        previous: prefix.path.clone(),
+                    }))
+                });
             }
-            let prefix = entries
-                .entry((v.kind, v.entry_list()))
-                .or_insert_with(|| self.entry(&body, index, caps.site, &prefix));
-            let Some(prefix) = prefix else { continue };
-            let overhead = if first { 0 } else { 40 };
-            let bits = v.gf.iter().copied().map(u64::from).sum::<u64>() + u64::from(v.gq);
-            let score = prefix.score.plus(body.bytes + Bytes::whole(overhead), bits);
-            keep_best(&mut out, v.q, score, || {
-                Some(Arc::new(PathLevel {
-                    body,
-                    previous: prefix.path.clone(),
-                }))
-            });
         }
         out
     }
 
-    fn best(self, root: Shape) -> Option<(Score, Path)> {
+    fn best(self, roots: &[Shape]) -> Option<(Score, Path)> {
         let key = |shape: Shape, index| (Reverse(shape.1), shape, index);
-        let mut pending = Pending::from([(key(root, 0), ByQueries::new())]);
-        let mut best = None;
+        let mut pending: Pending = roots
+            .iter()
+            .map(|&root| (key(root, 0), ByQueries::new()))
+            .collect();
+        let mut best: Option<Prefix> = None;
         while let Some(((_, shape, index), incoming)) = pending.pop_first() {
-            let outgoing = self.at_shape(shape, index, incoming);
-            if let Some(p) = outgoing.values().min_by_key(|p| p.score) {
-                let (closing, _, bytes) = fixed_part(self.id.mu(), &[shape]);
-                if closing.iter().all(|&g| g <= self.cap) {
-                    let score = p
-                        .score
-                        .plus(bytes, closing.into_iter().map(u64::from).sum());
-                    if best.as_ref().is_none_or(|(old, _)| score < *old) {
-                        best = Some((score, p.path.clone()));
-                    }
+            let closing = self
+                .private
+                .map(|_| self.at_shape(shape, index, incoming.clone(), true));
+            let outgoing = self.at_shape(shape, index, incoming, false);
+            let (closing_g, _, bytes) = fixed_part(self.id.mu(), &[shape], self.wire());
+            let ends = closing.as_ref().unwrap_or(&outgoing).values();
+            for p in ends.filter(|_| closing_g.iter().all(|&g| g <= self.cap)) {
+                let score = p
+                    .score
+                    .plus(bytes, closing_g.iter().copied().map(u64::from).sum());
+                if best
+                    .as_ref()
+                    .is_none_or(|old| self.before(score, &p.path, old))
+                {
+                    best = Some(Prefix {
+                        score,
+                        path: p.path.clone(),
+                    });
                 }
             }
             if outgoing.is_empty() {
@@ -196,25 +262,24 @@ impl Search {
             }
             for next in successors(shape, self.reset_rate.filter(|_| index == 0), self.step) {
                 let dest = pending.entry(key(next, index + 1)).or_default();
-                for (&q, p) in &outgoing {
-                    keep_best(dest, q, p.score, || p.path.clone());
+                for (&key, p) in &outgoing {
+                    self.keep(dest, key, p.score, || p.path.clone());
                 }
             }
         }
-        best
+        best.map(|p| (p.score, p.path))
     }
 }
 
-fn keep_best(out: &mut ByQueries, q: u64, score: Score, path: impl FnOnce() -> Path) {
-    if out.get(&q).is_none_or(|p| score < p.score) {
-        let _ = out.insert(
-            q,
-            Prefix {
-                score,
-                path: path(),
-            },
-        );
+/// The numeric fields of a path's levels, from level 0.
+fn fields(path: &Path) -> Vec<u64> {
+    let mut levels = Vec::new();
+    let mut next = path.as_deref();
+    while let Some(node) = next {
+        levels.push(node.body.level.fields());
+        next = node.previous.as_deref();
     }
+    levels.into_iter().rev().flatten().collect()
 }
 
 fn bit_sum(phases: &[Phase]) -> u64 {
@@ -229,6 +294,7 @@ pub fn search_row(id: RowId, max_bits: u32) -> Option<Row> {
         RowId::Static { b_s } => STATIC_ROW_EXPONENTS.contains(&b_s),
         RowId::Snapshot { s } => SNAPSHOT_EXPONENTS.contains(&s),
         RowId::AuxiliaryPricing { t, rate } => (1..=22).contains(&t) && (9..=10).contains(&rate),
+        RowId::Private { .. } => false,
     };
     if max_bits > MAX_BITS || !supported {
         return None;
@@ -246,7 +312,7 @@ pub fn search_row(id: RowId, max_bits: u32) -> Option<Row> {
     } else {
         vec![(None, shrink)]
     };
-    let (score, path) = variants
+    let best = variants
         .into_iter()
         .filter_map(|(reset_rate, step)| {
             Search {
@@ -255,10 +321,41 @@ pub fn search_row(id: RowId, max_bits: u32) -> Option<Row> {
                 kinds0,
                 step,
                 reset_rate,
+                private: None,
             }
-            .best(root)
+            .best(&[root])
         })
         .min_by_key(|(score, _)| *score)?;
+    finish(id, max_bits, best)
+}
+
+/// The smallest private (zero-knowledge) trace row at logical size `t` with `carry` fields
+/// after the trace at level 0, over every root width `3 <= k_0 <= LEAF_WIDTH_MAX`, the
+/// geometry and the agreement grid of the first trace set's rate and shrink: every level
+/// folds at least three variables, samples fewer positions than it has leaves and sizes
+/// its lanes from its queries. Ties in bytes and bits go to the lexicographically least
+/// fields.
+pub fn search_private_row(t: u32, carry: u64) -> Option<Row> {
+    let id = RowId::Private { t, carry };
+    let (r0, step) = rates(id);
+    let mu = id.mu();
+    let roots: Vec<Shape> = (3..=LEAF_WIDTH_MAX.min(mu - 1))
+        .map(|k| (k, mu - k, mu - k + r0))
+        .filter(|&(_, _, d)| d as usize <= MAX_DOMAIN_VARIABLES)
+        .collect();
+    let search = Search {
+        id,
+        cap: DEFAULT_MAX_BITS,
+        kinds0: Kinds::Only(LevelKind::Johnson),
+        step,
+        reset_rate: None,
+        private: Some(carry),
+    };
+    let best = search.best(&roots)?;
+    finish(id, DEFAULT_MAX_BITS, best)
+}
+
+fn finish(id: RowId, max_bits: u32, (score, path): (Score, Path)) -> Option<Row> {
     let mut levels = Vec::new();
     let mut next = path.as_deref();
     while let Some(node) = next {
@@ -280,22 +377,6 @@ pub fn search_row(id: RowId, max_bits: u32) -> Option<Row> {
     Some(row)
 }
 
-/// Every parameter set, trace and auxiliary, in id order.
-pub fn parameter_sets() -> Vec<ParameterSet> {
-    (1..=u8::MAX)
-        .filter_map(|id| ParameterSet::new(id).ok())
-        .collect()
-}
-
-/// The [`SetRole::Trace`] sets in id order: the configured sets, sources and join tails of
-/// the committed selection. The auxiliary sets take no part in it.
-pub fn trace_parameter_sets() -> Vec<ParameterSet> {
-    parameter_sets()
-        .into_iter()
-        .filter(|set| set.role() == SetRole::Trace)
-        .collect()
-}
-
 /// Whether `set` has a trace-role row at `t`: its level-0 domain fits
 /// [`MAX_DOMAIN_VARIABLES`]. Every trace set has a row at every `t`.
 pub fn has_row(t: u32, set: ParameterSet) -> bool {
@@ -303,12 +384,29 @@ pub fn has_row(t: u32, set: ParameterSet) -> bool {
     d as usize <= MAX_DOMAIN_VARIABLES
 }
 
-/// Every row of the manifest, in manifest order: trace-role rows by (t, set), statics by
-/// `b_s`, snapshots by `s`.
-pub fn jobs() -> Vec<RowId> {
+/// The level-0 carry of a public private single, from its shape bits at the priced bytecode
+/// exponent.
+fn ordinary_carry(t: u32) -> Option<u64> {
+    private_carry(t, single_shape_bits(t, PRICED_BYTECODE_EXPONENT)?)
+}
+
+/// Every row of the manifest of `candidates`, in manifest order: trace-role rows by
+/// (t, set), statics by `b_s`, snapshots by `s`; or, for the zero-knowledge list, one
+/// private trace row per `log T` in `1..=LOG_T_MAX` at its ordinary carry, which each has.
+pub fn jobs(candidates: &Candidates) -> Vec<RowId> {
+    if candidates.zk_set().is_some() {
+        return (1..=u32::from(LOG_T_MAX))
+            .filter_map(|t| {
+                Some(RowId::Private {
+                    t,
+                    carry: ordinary_carry(t)?,
+                })
+            })
+            .collect();
+    }
     let mut out = Vec::new();
     for t in TRACE_EXPONENTS {
-        for set in parameter_sets() {
+        for &set in candidates.sets() {
             if has_row(t, set) {
                 out.push(RowId::Trace { t, set });
             }
@@ -328,10 +426,13 @@ pub struct NoSchedule(pub RowId);
 
 /// Searches the current rayon pool, largest jobs first, and returns the rows
 /// in manifest order. `progress` sees each finished job.
-pub fn generate(progress: impl Fn(RowId) + Sync) -> Result<Vec<Row>, NoSchedule> {
-    let ids = jobs();
+pub fn generate(
+    candidates: &Candidates,
+    progress: impl Fn(RowId) + Sync,
+) -> Result<Vec<Row>, NoSchedule> {
+    let ids = jobs(candidates);
     let weight = |id: RowId| match id {
-        RowId::Trace { t, .. } | RowId::AuxiliaryPricing { t, .. } => t,
+        RowId::Trace { t, .. } | RowId::AuxiliaryPricing { t, .. } | RowId::Private { t, .. } => t,
         RowId::Static { b_s } => b_s + 2,
         RowId::Snapshot { s } => s + 2,
     };
@@ -342,7 +443,11 @@ pub fn generate(progress: impl Fn(RowId) + Sync) -> Result<Vec<Row>, NoSchedule>
         .with_max_len(1)
         .map(|&i| {
             let id = ids[i];
-            let row = search_row(id, DEFAULT_MAX_BITS).ok_or(NoSchedule(id))?;
+            let row = match id {
+                RowId::Private { t, carry } => search_private_row(t, carry),
+                _ => search_row(id, DEFAULT_MAX_BITS),
+            }
+            .ok_or(NoSchedule(id))?;
             progress(id);
             Ok((i, row))
         })
@@ -357,6 +462,7 @@ pub(crate) fn rates(id: RowId) -> (u32, u32) {
     match id {
         RowId::Trace { set, .. } => (u32::from(set.log_inverse_rate()), u32::from(set.shrink())),
         RowId::AuxiliaryPricing { rate, .. } => (rate, 1),
+        RowId::Private { .. } => (1, 2),
         RowId::Static { .. } => (3, 1),
         RowId::Snapshot { .. } => (1, 1),
     }
@@ -365,7 +471,7 @@ pub(crate) fn rates(id: RowId) -> (u32, u32) {
 /// A row from its chosen levels, with exact wire and reporting totals.
 pub fn make_row(id: RowId, levels: Vec<Arc<Body>>) -> Option<Row> {
     let bodies: Vec<&Body> = levels.iter().map(Arc::as_ref).collect();
-    let ev = crate::phases::evaluate(id.mu(), &bodies, id.role())?;
+    let ev = crate::phases::evaluate(id.mu(), &bodies, id)?;
     Some(Row {
         id,
         levels,
@@ -381,8 +487,11 @@ pub fn make_row(id: RowId, levels: Vec<Arc<Body>>) -> Option<Row> {
 #[expect(clippy::unwrap_used, reason = "tests")]
 mod tests {
     use super::*;
+    use crate::candidates::CandidatesError;
     use crate::certificate::check_trace;
     use crate::emit::parse_manifest;
+    use crate::phases::padding_draws;
+    use binary_jolt_arith::MAX_LOG_K_BYTECODE;
 
     // keep: (d) The default trace set has a certified row at every supported exponent.
     #[test]
@@ -391,7 +500,7 @@ mod tests {
         assert_eq!((set.id(), set.name()), (5, "r1-s2"));
         let manifest = parse_manifest(
             include_str!("../../../scripts/binary_jolt_johnson_schedules.json"),
-            &parameter_sets(),
+            &Candidates::legacy(),
         )
         .unwrap();
         for t in TRACE_EXPONENTS {
@@ -411,7 +520,7 @@ mod tests {
         let id = RowId::Trace { t: 22, set };
         let manifest = parse_manifest(
             include_str!("../../../scripts/binary_jolt_johnson_schedules.json"),
-            &parameter_sets(),
+            &Candidates::legacy(),
         )
         .unwrap();
         let expected = check_trace(&manifest, id).unwrap();
@@ -425,5 +534,81 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(levels(&row), levels(&expected));
+    }
+
+    // keep: (b) a private trace below 2^16 cycles keeps the 2^17-cell encoder capacity, and
+    // its padding sites follow the public layout: S3's fixture at 15, and the shape stream's
+    // unused bits at every size
+    #[test]
+    fn small_private_traces_take_the_cutoff_capacity() {
+        assert_eq!(padding_draws(15, 17, 127), [(false, 16), (true, 0)]);
+        assert_eq!(padding_draws(16, 17, 0), []);
+        for t in [11, 12, 15, 16] {
+            let row = search_private_row(t, ordinary_carry(t).unwrap()).unwrap();
+            let level0 = &row.levels[0].level;
+            assert_eq!(level0.k + level0.c, 17, "t={t}");
+            let (phases, _) = entry_phases(level0, 0, None, row.id);
+            let padding: Vec<_> = phases
+                .iter()
+                .filter(|p| matches!(p.site, Site::Padding(_)))
+                .map(|p| (p.site, p.error.clone()))
+                .collect();
+            match t {
+                15 => assert_eq!(
+                    padding,
+                    [
+                        (Site::Padding(false), Dyadic::units(16_u32)),
+                        (Site::Padding(true), Dyadic::units(6_u32))
+                    ]
+                ),
+                16 => assert_eq!(padding, [(Site::Padding(true), Dyadic::units(6_u32))]),
+                _ => {}
+            }
+        }
+    }
+
+    // keep: (c) one private row per log T serves every admitted bytecode size: each fills
+    // the same shape cells and has the same padding sites, with no more draws than priced
+    #[test]
+    fn the_priced_shape_stream_covers_every_bytecode_size() {
+        assert_eq!(
+            (single_shape_bits(5, 1), single_shape_bits(5, 28)),
+            (Some(97), Some(124))
+        );
+        assert_eq!(padding_draws(5, 17, 124), [(false, 17), (true, 2)]);
+        for t in 1..=u32::from(LOG_T_MAX) {
+            let stream = |n| single_shape_bits(t, n).unwrap();
+            let sites = |n| -> Vec<_> {
+                let draws = padding_draws(t, t.max(16) + 1, stream(n));
+                draws.into_iter().filter(|&(_, h)| h > 0).collect()
+            };
+            let priced = sites(PRICED_BYTECODE_EXPONENT);
+            for n in 1..=MAX_LOG_K_BYTECODE {
+                let cells = |n| stream(n).div_ceil(128);
+                assert_eq!(cells(n), cells(PRICED_BYTECODE_EXPONENT), "t={t} n={n}");
+                let other = sites(n);
+                assert_eq!(other.len(), priced.len(), "t={t} n={n}");
+                assert!(other
+                    .iter()
+                    .zip(&priced)
+                    .all(|(o, p)| o.0 == p.0 && o.1 <= p.1));
+            }
+        }
+    }
+
+    // keep: (e) a gap in the candidate ids drops only that set's rows, and a malformed list is refused
+    #[test]
+    fn a_gap_in_the_candidates_drops_only_its_rows() {
+        let gap = Candidates::new(&[1, 2, 3, 4, 5, 7, 8, 9, 10]).unwrap();
+        let six = ParameterSet::new(6).unwrap();
+        let mut expected = jobs(&Candidates::legacy());
+        expected.retain(|id| !matches!(id, RowId::Trace { set, .. } if *set == six));
+        assert_eq!(jobs(&gap), expected);
+        assert_eq!(Candidates::new(&[2, 1]), Err(CandidatesError::Order(1)));
+        assert_eq!(Candidates::new(&[1, 1]), Err(CandidatesError::Order(1)));
+        assert_eq!(
+            Candidates::new(&[11]),
+            Err(CandidatesError::Unregistered(11))
+        );
     }
 }

@@ -21,7 +21,6 @@ open private sound_attached from BinaryJoltQed.Piop.Composition.Configured.Proof
 open private core_input absent from BinaryJoltQed.Piop.Composition.Configured.Proofs.Zicclsm.Link.Claims
 open private link_terminal_without_advice from BinaryJoltQed.Piop.Composition.Proofs.Honest.Slots
 
-set_option maxRecDepth 4096
 
 variable {shape : Spec.Shape} {a : Verifier.Admitted} {B : OracleBundle}
   {view : Reduce.Cycles.TableView a B} {g : PortGeometry}
@@ -65,7 +64,6 @@ variable (other : Fin pre.count → Cycles.CycleMember a B) (claims : Set (pre.O
 def revisedBatch : Cycles.NativeBatch a ⟨B,trace⟩ Unit (linkPhase g) :=
   {pre with member := fun _ => other, outputClaims := claims}
 
-set_option maxHeartbeats 600000 in
 theorem early_links
     (ht : a.logT = shape.logT) (hg : g = headerPorts shape)
     (contract : (attached n p trace records x advice pre project).OutputContract)

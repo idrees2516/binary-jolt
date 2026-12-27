@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 #[cfg(not(feature = "cuda"))]
 use binary_jolt_arith::BitsRow;
-use binary_jolt_prover::recorder::ClaimRecorder;
+use binary_jolt_prover::recorder::{ClaimRecorder, Steps};
 use binary_jolt_prover::stages::hosted::{HostedProver, HostedRecorder};
 use binary_jolt_transcript::schedule::{
     extract, run_host, BatchClaim, Channel, ClaimChannels, OpSink, ProducerInputs, Recorded,
@@ -169,7 +169,10 @@ impl Fixture {
         hosted.extend(
             records(&self.record_rounds).map(|member| Box::new(member) as Box<dyn HostedProver>),
         );
-        let mut recorder = HostedRecorder::new(ClaimRecorder::derived_inputs(), hosted);
+        let mut recorder = HostedRecorder::new(
+            ClaimRecorder::new(Steps::skip_inputs("reduce.cycles", 4)),
+            hosted,
+        );
         let mut transcript = tape();
         let prefix = (!self.record_rounds.is_empty()).then(|| transcript.challenge().unwrap());
         let claims = native.claims();
@@ -207,9 +210,7 @@ impl Fixture {
                 .unwrap();
             columns.push(value);
         }
-        let (recorded, outcomes) = recorder
-            .finish_hosted(&columns, None, &mut transcript)
-            .unwrap();
+        let (recorded, outcomes) = recorder.finish_hosted(&columns, &mut transcript).unwrap();
         let proof = CompressedSumcheckProof {
             round_polynomials: run
                 .records

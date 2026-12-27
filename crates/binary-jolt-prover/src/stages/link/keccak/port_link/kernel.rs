@@ -15,6 +15,7 @@ use binary_jolt_verifier::stages::link::keccak_port::link::{
 use binary_jolt_verifier::stages::link::keccak_port::{KeccakPortRecord, KeccakPortShape};
 use binary_jolt_verifier::stages::link::pointer::{AuxRead, PointerLayout};
 use binary_jolt_verifier::stages::link::record::RecordRelation;
+use binary_jolt_verifier::stages::memory::bytecode::verify::{Family, Member};
 use jolt_field::{One, Zero, F128};
 use jolt_poly::UnivariatePoly;
 use jolt_sumcheck::{ProveRounds, SumcheckError};
@@ -289,6 +290,14 @@ impl HostedProver for LinkProver {
         false
     }
 
+    fn bytecode_member(&self) -> Option<Member> {
+        Some(Member {
+            family: Family::Keccak(self.partition),
+            relation: Some(self.member.check().relation()),
+            degrees: self.degrees().to_vec(),
+        })
+    }
+
     fn device_spec(&self) -> Option<HostedDeviceSpec<'_>> {
         Some(HostedDeviceSpec::KeccakLink(KeccakLinkSpec {
             partition: Some(self.partition),
@@ -325,13 +334,13 @@ impl HostedProver for LinkProver {
 /// Only the transcript prelude runs on the host. The resident projection supplies
 /// all rounds and GroupFlags outputs from the authenticated headers.
 pub(super) struct ResidentLink {
-    pub(super) degrees: Vec<usize>,
+    pub(super) member: Member,
     pub(super) input: F128,
 }
 
 impl ProveRounds<F128> for ResidentLink {
     fn num_rounds(&self) -> usize {
-        self.degrees.len()
+        self.member.degrees.len()
     }
 
     fn prove_round(
@@ -357,8 +366,12 @@ impl HostedProver for ResidentLink {
         false
     }
 
+    fn bytecode_member(&self) -> Option<Member> {
+        Some(self.member.clone())
+    }
+
     fn degrees(&self) -> &[usize] {
-        &self.degrees
+        &self.member.degrees
     }
 
     fn input_claim(&self) -> F128 {

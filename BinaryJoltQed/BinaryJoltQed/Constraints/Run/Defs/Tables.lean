@@ -5,6 +5,8 @@ import BinaryJoltQed.Protocol.Constraints.Protection
 /-!
 # Configured whole runs: the RAM history and the constraint entries
 
+This file models epoch 5. `Constraints/Run/Defs/Tables/Epoch1.lean` models epoch 1.
+
 The configured RAM history adds the increments of the straddle records to the native history
 `Protocol.Tables.ramVal`. The configured lane witness reads the fetched row with the variants of
 `cfg` and evaluates the lane words of `cfg`. The configured constraint entries replace the RV64I

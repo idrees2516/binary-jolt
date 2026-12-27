@@ -6,6 +6,7 @@ use super::{
 };
 use crate::commitment::BitsCommitmentProver;
 use crate::prover::ProvingBackend;
+use binary_jolt_transcript::event::ClearSends;
 use binary_jolt_verifier::{
     advice::CheckedAdvisedExecution,
     commitment::BitsCommitmentScheme,
@@ -25,7 +26,7 @@ pub enum CpuStreamError {
     Retirement(&'static str),
 }
 
-impl<S: BitsCommitmentProver, B: ProvingBackend> ChunkSealer<'_, S, B> {
+impl<S: BitsCommitmentProver, B: ProvingBackend<Sink = ClearSends>> ChunkSealer<'_, S, B> {
     /// Seals a chunk and drains host CPU retirement before the next proof.
     pub fn prove_cpu_stream(
         &mut self,

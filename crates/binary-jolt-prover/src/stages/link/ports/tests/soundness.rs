@@ -16,7 +16,7 @@ fn verdict(
     draws: &Draws,
     relation: RecordRelation,
     target: F128,
-) -> Result<(), VerifierError> {
+) -> Result<(), BinaryJoltVerifierError> {
     let pushed = |port, _, row| draws.pushed(port, row);
     let member = member(draws, family, relation);
     let tables = draws
@@ -52,7 +52,7 @@ fn short_port_masks_cover_the_whole_family_cube() {
     let prover = PortProver::new(&member, tables).unwrap();
     let claimed = prover.input_claim();
     let (_, verdict) = prove_and_verify(&draws, &[member], vec![prover], &[claimed]);
-    let _rejected: VerifierError = verdict.unwrap_err();
+    assert!(matches!(verdict, Err(BinaryJoltVerifierError::Verifier(_))));
 }
 
 // keep: (e) the base certificate rejects a nonzero base on a port the flavour leaves unused, and on a dead record
@@ -64,12 +64,16 @@ fn port_one_hot_rejects_nonzero_bases_on_unused_ports_and_dead_records() {
     verdict(&family, &honest, &draws, one_hot, F128::zero()).unwrap();
     let mut unused = honest.clone();
     unused[0].bases[1] = 37;
-    let _rejected: VerifierError =
-        verdict(&family, &unused, &draws, one_hot, F128::zero()).unwrap_err();
+    assert!(matches!(
+        verdict(&family, &unused, &draws, one_hot, F128::zero()),
+        Err(BinaryJoltVerifierError::Verifier(_))
+    ));
     let mut dead = honest;
     dead[5].bases[0] = 9;
-    let _rejected: VerifierError =
-        verdict(&family, &dead, &draws, one_hot, F128::zero()).unwrap_err();
+    assert!(matches!(
+        verdict(&family, &dead, &draws, one_hot, F128::zero()),
+        Err(BinaryJoltVerifierError::Verifier(_))
+    ));
 }
 
 // keep: (e) the last-word bound rejects a four-word port whose last word is the first index past the RAM
@@ -78,14 +82,16 @@ fn port_bounds_reject_a_last_word_past_the_ram_domain() {
     let (family, mut records, _) = mulmod();
     let draws = Draws::new(&family, 0x3c6e_f372);
     records[0].bases[2] = (1 << family.ram.log_K_ram()) - 3;
-    let _rejected: VerifierError = verdict(
-        &family,
-        &records,
-        &draws,
-        RecordRelation::PortBounds,
-        F128::zero(),
-    )
-    .unwrap_err();
+    assert!(matches!(
+        verdict(
+            &family,
+            &records,
+            &draws,
+            RecordRelation::PortBounds,
+            F128::zero(),
+        ),
+        Err(BinaryJoltVerifierError::Verifier(_))
+    ));
 }
 
 // keep: (e) RA_P binds each head to its own word index: bases one word low miss the RAM reads
@@ -102,7 +108,10 @@ fn port_access_rejects_a_head_shifted_by_one_word() {
             *base -= 1;
         }
     }
-    let _rejected: VerifierError = verdict(&family, &shifted, &draws, access, ram).unwrap_err();
+    assert!(matches!(
+        verdict(&family, &shifted, &draws, access, ram),
+        Err(BinaryJoltVerifierError::Verifier(_))
+    ));
 }
 
 // keep: (e) PortWrite ties a stored increment to its own port's head, not to another port of the record
@@ -134,7 +143,10 @@ fn port_write_rejects_an_increment_moved_between_ports() {
             moved += delta * (at(&points.a_ram, record.bases[0] + lane) * cycles + residual);
         }
     }
-    let _rejected: VerifierError = verdict(&family, &records, &draws, write, moved).unwrap_err();
+    assert!(matches!(
+        verdict(&family, &records, &draws, write, moved),
+        Err(BinaryJoltVerifierError::Verifier(_))
+    ));
 }
 
 // keep: (b) PortWitness::build rejects an oversized empty-tail record slice before trimming dead rows

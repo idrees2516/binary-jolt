@@ -86,7 +86,7 @@ def linkResidual {logT : ℕ} (family : Family) (α : LinkCoefficients)
 /-- **The straddle link summand** of one family, of degree two over the $t$ cycle variables. Its
 sum over the cube is $\sum_j W_P(j)T_P(j)$, which the record side computes as
 $z_P=\sum_g E(g)U_P(g)$ (`docs/book/src/04-families.md`).
-`crates/binary-jolt-verifier/src/stages/router/cycles/straddle.rs::StraddleValues::members` -/
+`crates/binary-jolt-verifier/src/stages/router/cycles/straddle.rs::StraddleValues::pairs` -/
 def linkSummand (logT : ℕ) (family : Family) (α : LinkCoefficients) : Summand F128 2 where
   Stmt := FixedPoint logT
   Oracle _ := columnOracle LinkColumn logT
@@ -110,7 +110,7 @@ def linkWireAt {logT : ℕ} (family : Family) (point : FixedPoint logT 0)
 
 /-- The values family `family`'s link term reads from the wire: the shared cells, its weight, the
 native $\mathrm{RdPre}$, and the native increment for a load or zero for a store.
-`crates/binary-jolt-verifier/src/stages/router/cycles/straddle.rs::StraddleValues::members` -/
+`crates/binary-jolt-verifier/src/stages/router/cycles/straddle.rs::StraddleValues::pairs` -/
 def LinkWire.memberOpenings {family : Family} (wire : LinkWire family) : LinkOpenings :=
   ⟨wire.cells.code, wire.cells.address, wire.weight, wire.rdPre,
     if hLoad : family = .load then wire.inc hLoad else 0⟩

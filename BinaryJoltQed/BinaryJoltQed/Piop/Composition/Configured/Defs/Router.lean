@@ -14,9 +14,7 @@ The configured terminal uses `memberOutput` in that case, whose Memory weight re
 * `routers` is `Composition.routers` with the configured terminal.
 * `nativeRouter` is `Composition.nativeRouter` with the configured routers.
 
-## Main results
-
-`Proofs/Agreement.lean` shows that each definition agrees with the original under Zicclsm.
+This tree no longer proves that each definition agrees with the original under Zicclsm.
 -/
 
 noncomputable section

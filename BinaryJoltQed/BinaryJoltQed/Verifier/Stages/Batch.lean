@@ -53,7 +53,7 @@ inductive StageError where
   | grinding (e : GrindingError)
   /-- The reduced claim differs from the expected final claim
   (`BinaryJoltVerifierError::TerminalMismatch` from the batch driver,
-  `crates/binary-jolt-verifier/src/stages/hosted.rs::HostedRounds::check_terminal`, or
+  `crates/binary-jolt-verifier/src/stages/engine.rs::verify`, or
   `VerifierError::StageClaimOutputMismatch { stage }` from the upstream driver of `router.slots`
   and `memory.image`, `jolt-verifier-derive/src/lib.rs::expand`). -/
   | outputMismatch (stage : Nat)

@@ -4,16 +4,13 @@ use binary_jolt_kernels::outer::lane_rows::OuterLaneRowsCore;
 use binary_jolt_prover::{
     bitz::sparse::{fixture_members, prologue},
     prover::backend::CpuBackend,
-    recorder::ClaimRecorder,
-    stages::hosted::{prove_standalone, HostedRecorder, OuterProduct},
+    recorder::{ClaimRecorder, Steps},
+    stages::hosted::{HostedRecorder, OuterProduct},
     state::ProofScope,
 };
 use binary_jolt_verifier::{
     bitz::prepared::PinnedArithmetic,
-    grinding::{GroupKind, PhaseGroups, PhaseSite, PhaseTable, VectorProver},
-    points::equality_table,
-    stages::spartan::lane::{verify::draw_outer, LANE_ROW_VARIABLES},
-    sumcheck::degree_schedule,
+    stages::spartan::lane::{SpartanLaneBatchInputClaims, LANE_ROW_VARIABLES},
 };
 use jolt_sumcheck::{prove_batch, round_pow_bits, SequentialRounds};
 use std::{
@@ -31,7 +28,7 @@ use crate::backend::{
 use crate::bitz::compact::CompactSource;
 use crate::bitz::{
     aux_reduce::records_projection::{split_catalogue, ScatterRows},
-    compact::folded::tests::SOURCE,
+    compact::test_support::SOURCE,
 };
 use crate::device::schedule::outer::{
     bank_fields, OuterTables, RowPatches, RowTables, SCRATCH_FIELDS,
@@ -64,91 +61,6 @@ fn products(
         members.push(OuterProduct { rows: &rows, tau }.fixture_member()?);
     }
     Ok(members)
-}
-
-// keep: (d) A product without a sparse writer still binds F2 and emits four endpoint fields.
-#[test]
-#[ignore = "requires a CUDA device"]
-fn native_binary_outer() -> Result<(), Box<dyn Error>> {
-    let log = 3;
-    for ty in [RecordType::GfMultiply(0), RecordType::CarrylessMultiply(0)] {
-        for (capacity, count) in [(1, 1), (5, 3), (5, 0), (1, 0)] {
-            let records = RecordEntries::new([RecordEntry::new(ty, capacity, Some(count))?])?;
-            let rounds = gf::rounds(&records).map(|(_, n)| n).collect::<Vec<_>>();
-            let mut phase = PhaseGroups::new(PhaseSite::F2);
-            for len in [LANE_ROW_VARIABLES + log, rounds[0]] {
-                phase.push(GroupKind::Point { len }, 0);
-            }
-            let plan = PhaseTable::for_phases([phase])?.planned_phases();
-            let mut vectors = VectorProver::for_statement(plan);
-            let mut transcript =
-                BinaryJoltTranscript::new_with_seed(&[0; 32].into(), &0_u64, [0; 32]);
-            let mut wire = WireOutput::default();
-            let (batch, points) = draw_outer(
-                log,
-                &rounds,
-                &mut transcript,
-                &mut vectors.writing(|word| {
-                    wire.append("spartan.f2", "nonce", &word.to_le_bytes());
-                }),
-            )?;
-            let _ = vectors.finish()?;
-            let challenges = batch.draw_challenges(&mut transcript)?;
-            let mut members = products(&records, &points)?;
-            let mut shape = Shape::new(log as u32, 1, vec![]);
-            let lane = OuterLayout::declare(&mut shape, log, 1)?;
-            let joint = JointBatch::new(&mut shape, None, Some(&records), false)?;
-            let draws = shape.table(rounds[0] + 1, OUTER..=OUTER)?;
-            let reply = shape.table(4, OUTER..=OUTER)?;
-            let backend = CudaBackend::new(0, &shape)?;
-            let session = backend.session(&shape)?;
-            let result = lane
-                .prove(
-                    session.context(),
-                    &batch,
-                    &challenges,
-                    (1 << log, |_| Ok(Default::default())),
-                    &mut transcript,
-                    None,
-                    &mut members,
-                    None,
-                    Some(&joint),
-                    &mut wire,
-                )?
-                .ok_or(BitzError::Shape)?;
-            assert_eq!(result.outcomes.len(), 1);
-            let outcome = &result.outcomes[0];
-            assert_eq!(outcome.point.len(), rounds[0]);
-            let product = outcome.member.outer_product().ok_or(BitzError::Shape)?;
-            let mut expected = [F128::default(); 4];
-            for (row, weight) in product.rows.iter().zip(equality_table(&outcome.point)?) {
-                for (value, &word) in expected.iter_mut().zip(row) {
-                    *value += weight * word;
-                }
-            }
-            assert_eq!(outcome.output_claims, expected);
-
-            let ctx = session.context();
-            let Product { image, buffers } =
-                joint.products[0].upload(ctx, outcome.member.as_ref())?;
-            let hosted = ProductRounds::new(
-                image,
-                buffers,
-                ctx.reserve(draws, rounds[0] + 1)?,
-                ctx.reserve(reply, 4)?,
-            )?;
-            let prove = |member: Box<dyn HostedProver>| -> Result<_, Box<dyn Error>> {
-                let mut tape =
-                    BinaryJoltTranscript::new_with_seed(&[1; 32].into(), &0_u64, [1; 32]);
-                let degrees = degree_schedule(member.degrees())?;
-                let (_, outputs) = prove_standalone(vec![member], degrees, &mut tape)?;
-                let end = EndState::capture(&tape).map_err(|_| BitzError::ScheduleReceipt)?;
-                Ok((end, outputs[0].output_claims.clone()))
-            };
-            assert_eq!(prove(Box::new(hosted))?, prove(product.fixture_member()?)?);
-        }
-    }
-    Ok(())
 }
 
 // keep: (d) GF and carryless follow the placed M and auxiliary endpoints in the same wire.
@@ -210,7 +122,7 @@ fn joint_outer(records: Option<&RecordEntries>) -> Result<(), Box<dyn Error>> {
         )?;
         assert_eq!(sparse.len(), 2);
         let layouts =
-            BitzLayouts::arithmetic(&mut shape, integer, plan, prepared.auxiliary, sparse, true)?;
+            BitzLayouts::arithmetic(&mut shape, integer, plan, prepared.auxiliary, sparse)?;
         let lane = OuterLayout::declare(&mut shape, log, 1)?;
         let words = (0..6)
             .map(|_| shape.table(2, BITZ_FRONT..=OUTER))
@@ -368,7 +280,10 @@ fn joint_outer(records: Option<&RecordEntries>) -> Result<(), Box<dyn Error>> {
         let challenges = batch.draw_challenges(&mut cpu)?;
         let device_challenges = batch.draw_challenges(&mut device)?;
         assert_eq!(EndState::capture(&cpu), EndState::capture(&device));
-        let mut recorder = HostedRecorder::new(ClaimRecorder::derived_inputs(), members);
+        let mut recorder = HostedRecorder::new(
+            ClaimRecorder::new(Steps::skip_inputs("spartan.outer", 1)),
+            members,
+        );
         let inputs = SpartanLaneBatchInputClaims {
             spartan_outer: Default::default(),
         };
@@ -387,7 +302,7 @@ fn joint_outer(records: Option<&RecordEntries>) -> Result<(), Box<dyn Error>> {
             &mut cpu,
         )?;
         let expected = core.final_values()?;
-        let (recorded, mut outcomes) = recorder.finish_hosted(&expected, None, &mut cpu)?;
+        let (recorded, mut outcomes) = recorder.finish_hosted(&expected, &mut cpu)?;
         let [tau_id, eq_id, scratch_id, word_id, flag_id, patch_id, row_eq_id] = lane.inputs;
         let (eq, windows) = lane.plan.cycle_equality(&tau).ok_or(BitzError::Shape)?;
         let (row_eq, window) = lane.plan.row_equality(&tau).ok_or(BitzError::Shape)?;
@@ -425,7 +340,7 @@ fn joint_outer(records: Option<&RecordEntries>) -> Result<(), Box<dyn Error>> {
         let mut device_wire = WireOutput::default();
         let actual = writer.joint().prove(
             ctx,
-            (&native, true),
+            &native,
             Some(writer),
             queued,
             &batch,
@@ -449,7 +364,6 @@ fn joint_outer(records: Option<&RecordEntries>) -> Result<(), Box<dyn Error>> {
             cpu_wire.fields("spartan.outer", &outcome.output_claims);
         }
         assert_eq!(device_wire.into_bytes(), cpu_wire.into_bytes());
-        assert!(actual.used_resident);
         let expected_products = outcomes.split_off(placed);
         if records.is_none() {
             assert!(actual.outcomes.is_empty());

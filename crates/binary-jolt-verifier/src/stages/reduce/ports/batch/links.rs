@@ -48,17 +48,17 @@ pub enum LinkSelector {
 
 /// A linked family's late link and the targets its early proofs bound.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FamilyLink<'a> {
+pub struct FamilyLink<'a, V = F128> {
     pub link: &'a PortLink,
     /// `LinkAddr`'s target: Keccak's bound share, or a class's whole `z_{link,c}`.
-    pub target: F128,
+    pub target: V,
     /// An Xbigint class's `w_c = W_c(r_3)`, `LinkWeights`'s target.
-    pub weight: Option<F128>,
+    pub weight: Option<V>,
 }
 
 /// Per family in key order, a linked family's link; `None` for a family
 /// without a link.
-pub type FamilyLinks<'a> = [Option<FamilyLink<'a>>];
+pub type FamilyLinks<'a, V = F128> = [Option<FamilyLink<'a, V>>];
 
 impl PortLink {
     /// Class `c`'s link: `E = eq(r_{link,c}, g)` and one
@@ -82,17 +82,28 @@ impl PortLink {
     }
 }
 
+/// The byte address over its reads: the high word, each word read, and each
+/// lifted carry `C_c` into a chunk with its delta read, over the chain of
+/// generating chunks with their factors to the top. `factors` lists the
+/// expanded products' reads in first-use order.
 struct AddressMonomials {
     high: u64,
-    terms: Vec<(Option<u64>, Range<usize>)>,
+    terms: Vec<(Option<u64>, AddressTerm)>,
+    starts: Vec<(usize, Range<usize>)>,
     factors: Vec<PortColumn>,
 }
 
+#[derive(Clone, Copy)]
+enum AddressTerm {
+    Read(usize),
+    Carry { delta: Option<usize>, end: usize },
+}
+
 impl AddressMonomials {
-    fn term(&mut self, lift: Option<u64>, factors: impl IntoIterator<Item = PortColumn>) {
+    fn push(&mut self, factors: impl IntoIterator<Item = PortColumn>) -> Range<usize> {
         let start = self.factors.len();
         self.factors.extend(factors);
-        self.terms.push((lift, start..self.factors.len()));
+        start..self.factors.len()
     }
 }
 
@@ -212,16 +223,19 @@ impl PortFamily {
                 .get_mut(port)
                 .ok_or(PortError::Geometry("a port outside the bases"))?;
             let prefix = [equality, builder.column(selector)];
-            let (high, terms, factors) = if let Some(indexed) = slot {
+            let (high, terms, factors, chain) = if let Some(indexed) = slot {
                 indexed
             } else {
                 let monomials = self.address_monomials(reads, port)?;
-                let factors = monomials
-                    .factors
-                    .into_iter()
+                let factors = (monomials.factors.into_iter())
                     .map(|read| builder.column(read))
                     .collect::<Vec<_>>();
-                slot.insert((monomials.high, monomials.terms, factors))
+                let starts = (monomials.starts.into_iter())
+                    .map(|(start, range)| Some((start, factors.get(range)?.to_vec())))
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or_else(missing)?;
+                let chain = builder.chain(starts)?;
+                slot.insert((monomials.high, monomials.terms, factors, chain))
             };
             builder.indexed(
                 Coefficient::Link {
@@ -231,9 +245,19 @@ impl PortFamily {
                 &prefix,
                 &[],
             );
-            for (lift, range) in terms {
-                let factors = factors.get(range.clone()).ok_or_else(missing)?;
-                builder.indexed(Coefficient::Link { term, lift: *lift }, &prefix, factors);
+            for &(lift, address) in terms.iter() {
+                let factor = |index: usize| factors.get(index).copied().ok_or_else(missing);
+                let coefficient = Coefficient::Link { term, lift };
+                match address {
+                    AddressTerm::Read(index) => {
+                        builder.indexed(coefficient, &prefix, &[factor(index)?]);
+                    }
+                    AddressTerm::Carry { delta, end } => {
+                        let delta = delta.map(factor).transpose()?;
+                        let prefix: Vec<_> = prefix.into_iter().chain(delta).collect();
+                        builder.carry(coefficient, &prefix, *chain, end);
+                    }
+                }
             }
         }
         builder.finish(RecordRelation::LinkAddr, false)
@@ -268,6 +292,7 @@ impl PortFamily {
         let mut monomials = AddressMonomials {
             high,
             terms: Vec::with_capacity(digits.len()),
+            starts: Vec::new(),
             factors: Vec::with_capacity(digits.len()),
         };
         let mut generates = Vec::new();
@@ -291,7 +316,8 @@ impl PortFamily {
         for (chunk, digit) in digits.iter().enumerate() {
             let read = |delta| PortColumn::Read(Functional::Address { port, chunk, delta });
             if digit.word.is_some() {
-                monomials.term(None, [read(false)]);
+                let range = monomials.push([read(false)]);
+                monomials.terms.push((None, AddressTerm::Read(range.start)));
             }
             if digit.word_delta.is_some() {
                 let descriptor = layout.chunks().get(chunk).ok_or_else(missing)?;
@@ -309,16 +335,28 @@ impl PortFamily {
                 } else {
                     (None, Some(read(true)))
                 };
+                let mut delta = None;
                 for &start in generates.iter().rev() {
-                    monomials.term(lift, factor.into_iter().chain(carry(start, chunk)));
+                    let range = monomials.push(factor.into_iter().chain(carry(start, chunk)));
+                    delta = delta.or(factor.map(|_| range.start));
+                }
+                if !generates.is_empty() {
+                    let end = chunk;
+                    monomials.terms.push((lift, AddressTerm::Carry { delta, end }));
                 }
             }
             if digit.generate.is_some() {
                 generates.push(chunk);
             }
         }
-        for start in generates.into_iter().rev() {
-            monomials.term(Some(high_delta), carry(start, digits.len()));
+        for start in generates.iter().rev() {
+            let range = monomials.push(carry(*start, digits.len()));
+            monomials.starts.push((*start, range));
+        }
+        if !generates.is_empty() {
+            let end = digits.len();
+            let term = AddressTerm::Carry { delta: None, end };
+            monomials.terms.push((Some(high_delta), term));
         }
         Ok(monomials)
     }

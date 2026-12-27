@@ -24,19 +24,19 @@ theorem columnLimit {b a : ℕ} {choice : AddressChoice} (mem : choice ∈ chunk
   cases eq
   exact le_of_not_gt (by assumption)
 
-/-- Taking up to twelve chunks gives a candidate with at most 36 indicators per address. -/
-private theorem compact {n : ℕ} (hn : 1 ≤ n ∧ n ≤ 20) :
+/-- Taking up to twelve chunks gives a candidate with at most 64 indicators per address. -/
+private theorem compact {n : ℕ} (hn : 1 ≤ n ∧ n ≤ 31) :
     min 12 n ∈ (List.range' 1 (min 12 n)).filter (chunksFit n) ∧
-      widthColumns (Layout.balancedWidths n (min 12 n)) ≤ 36 := by
-  have table : ∀ i : Fin 20, let b := i.val + 1
+      widthColumns (Layout.balancedWidths n (min 12 n)) ≤ 64 := by
+  have table : ∀ i : Fin 31, let b := i.val + 1
     min 12 b ∈ (List.range' 1 (min 12 b)).filter (chunksFit b) ∧
-      widthColumns (Layout.balancedWidths b (min 12 b)) ≤ 36 := by decide +kernel
+      widthColumns (Layout.balancedWidths b (min 12 b)) ≤ 64 := by decide +kernel
   simpa only [Nat.sub_add_cancel hn.1] using table ⟨n - 1, by omega⟩
 
 /-- The canonical bytecode and RAM sizes have at least one joint address choice. -/
-theorem candidates {b a : ℕ} (hb : 1 ≤ b ∧ b ≤ 20) (ha : 5 ≤ a ∧ a ≤ 20) :
+theorem candidates {b a : ℕ} (hb : 1 ≤ b ∧ b ≤ 28) (ha : 5 ≤ a ∧ a ≤ 31) :
     chunkCandidates b a ≠ [] := by
-  obtain ⟨bc, wb⟩ := compact hb
+  obtain ⟨bc, wb⟩ := compact (n := b) (by omega)
   obtain ⟨ram, wr⟩ := compact (n := a) (by omega)
   let used := widthColumns (Layout.balancedWidths b (min 12 b)) +
     widthColumns (Layout.balancedWidths a (min 12 a))
@@ -57,11 +57,26 @@ structure Trial (h : Header cfg t) (b : ℕ) (c : Candidate) : Prop where
   member : (c.nativeKey, c.placement.bytecodeChunks, c.placement.ramChunks) ∈
     chunkCandidates b h.logKRam.toNat
   small : ∀ l ∈ c.placement.integer, Small t l
-  sheets : c.placement.logSheets ≤ 5
+  sheets : c.placement.logSheets ≤ 4
   correct : Correct t (Layout.fixedColumns + c.nativeKey.2.2.1) (c.placement.segments h)
     (c.placement.logSheets, c.placement.rects)
 
-set_option maxHeartbeats 1600000 in
+/-- The retry choice keeps a property of the first packing when every kept retry result also
+has it. -/
+private theorem retry_spec (P : ℕ × List Rect → Prop) {largest : ℕ × List Rect}
+    {retry : Option (ℕ × List Rect)} {keep : ℕ × List Rect → Bool} (base : P largest)
+    (step : ∀ r, retry = some r → keep r = true → P r) :
+    P (match (generalizing := false) retry with
+      | some result => if keep result then result else largest
+      | none => largest) := by
+  cases retry with
+  | none => exact base
+  | some r =>
+    dsimp only
+    split
+    · exact step r rfl ‹_›
+    · exact base
+
 /-- Retry may replace the initial packing only with another successful, no larger one. -/
 private theorem trialExists (lim : Limits h) {choice : AddressChoice}
     (mem : choice ∈ chunkCandidates b h.logKRam.toNat) (integer : Option IntegerPlacement)
@@ -75,18 +90,16 @@ private theorem trialExists (lim : Limits h) {choice : AddressChoice}
   unfold placeCandidate
   dsimp only [columns, p] at placed
   simp only [Option.bind_eq_bind, placed, Option.bind_some, Option.pure_def]
-  refine ⟨_, rfl, ⟨mem, small, ?_, ?_⟩, rfl⟩
-  all_goals
-    dsimp only
-    split <;> try assumption
-    rename_i result retry
-    split at retry <;> try contradiction
-    have other := correct retry
-    split
-    · rename_i allowed
-      simp only [Bool.and_eq_true, decide_eq_true_eq] at allowed
-      first | exact other | exact allowed.1.trans sheets
-    · assumption
+  refine ⟨_, rfl, ⟨mem, small, ?_, ?_⟩, rfl⟩ <;> dsimp only
+  · refine retry_spec (fun r => r.1 ≤ 4) sheets fun _ _ allowed => ?_
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at allowed
+    exact allowed.1.trans sheets
+  · refine retry_spec (fun r => Correct t (Layout.fixedColumns + key.2.2.1) (p.segments h) r)
+      first ?_
+    intro r retry _
+    split at retry
+    · exact correct retry
+    · contradiction
 
 /-- A nonempty filtered search returns some successful input, regardless of the sort key. -/
 private theorem pick {xs : List AddressChoice} {f : AddressChoice → Option Candidate}
@@ -120,13 +133,13 @@ private theorem baseline (lim : Limits h) (total : ∑ i, capacities i ≤ 2 ^ t
     have budget := (segmentBudget lim p ok).1
     simp only [Placement.segments, p, Option.toList_some, List.flatMap_cons, List.flatMap_nil,
       List.append_nil] at budget
-    have padded : (cost d + 2 ^ t - 1) / 2 ^ t ≤ 4096 := by
+    have padded : (cost d + 2 ^ t - 1) / 2 ^ t ≤ 2048 := by
       apply Nat.le_of_lt_succ
       rw [Nat.div_lt_iff_lt_mul (Nat.two_pow_pos _)]
-      change cost d ≤ 4096 * 2 ^ t at budget
+      change cost d ≤ 2048 * 2 ^ t at budget
       have := Nat.two_pow_pos t
       omega
-    have sheets : sheetsForArea t used (cost d) ≤ 5 := by
+    have sheets : sheetsForArea t used (cost d) ≤ 4 := by
       apply Nat.clog_le_of_le_pow
       unfold Layout.width at room
       omega
@@ -175,7 +188,7 @@ private theorem upgradeMember (t n : ℕ) (f : ℕ → ℕ) (start : ℕ) (xs : 
 
 /-- The minimum-column choice passes the sheet comparison, so the integer search succeeds. -/
 private theorem integerChoice (lim : Limits h) (total : ∑ i, capacities i ≤ 2 ^ t)
-    (hb : 1 ≤ b ∧ b ≤ 20) (inter : Bool) :
+    (hb : 1 ≤ b ∧ b ≤ 28) (inter : Bool) :
     ∃ c, selectInteger h capacities (chunkCandidates b h.logKRam.toNat) inter = some c ∧
       Trial h b c ∧ c.placement.integer.isSome := by
   let xs := chunkCandidates b h.logKRam.toNat
@@ -211,7 +224,7 @@ private theorem integerChoice (lim : Limits h) (total : ∑ i, capacities i ≤ 
 trace, including separate advice and rank padding.
 `crates/binary-jolt-arith/src/family/capacity.rs::spans` -/
 theorem selectedTrial (lim : Limits h) (total : ∑ i, h.integerCapacity i ≤ 2 ^ t)
-    (hb : 1 ≤ b ∧ b ≤ 20) :
+    (hb : 1 ≤ b ∧ b ≤ 28) :
     ∃ c, selectedPlacement h b = some c.placement ∧ Trial h b c := by
   let xs := chunkCandidates b h.logKRam.toNat
   obtain ⟨x, hx⟩ := List.exists_mem_of_ne_nil _ (candidates hb lim.ram)

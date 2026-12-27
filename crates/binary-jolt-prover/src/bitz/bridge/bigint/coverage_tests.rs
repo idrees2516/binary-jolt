@@ -29,7 +29,6 @@ use binary_jolt_verifier::grinding::PhaseTable;
 use binary_jolt_verifier::grinding::VectorProver;
 use binary_jolt_verifier::points::eq_index;
 use binary_jolt_verifier::program::ProgramMode;
-use binary_jolt_verifier::stages::hosted::HostedMember;
 use binary_jolt_verifier::stages::memory::read::RamPortPlan;
 use binary_jolt_verifier::statement::CheckedInputs;
 use binary_jolt_verifier::transcript::recorded_fixture;
@@ -37,6 +36,7 @@ use binary_jolt_verifier::whir::WhirBits;
 use common::constants::RAM_START_ADDRESS;
 use jolt_field::F128;
 use jolt_kernels::KernelContext;
+use jolt_transcript::ClearDomain;
 use std::sync::Arc;
 use support::binary_fixture::{prepare_elf_padded_with_scheme, Prepared};
 use tracer::emulator::elf_analyzer::test_elf::{build_elf64, StrtabOrder};
@@ -143,8 +143,8 @@ pub(crate) fn closes(reduction: &BigintRecordReduction) -> bool {
         .map(|bit| F128::from_raw(u128::from(bit)))
         .collect::<Vec<_>>();
     let values = reduction.outputs_from_indicators(&[], &raw).unwrap();
-    let member = reduction.member(values).unwrap();
-    member.expected_final_claim(&[]).unwrap() == member.input_claim()
+    let terminal = reduction.terminal(&values, &mut ClearDomain, &[]).unwrap();
+    terminal.affine == reduction.input_claim()
 }
 
 /// The bridge prover's emitted cycle message for one `MULMOD` call in port
@@ -233,8 +233,8 @@ impl Emitted {
         )
         .unwrap();
         let r_3 = router_cycles_output.r_3().to_vec();
-        let outcome = Run::cycle_values(&mut kernels, &r_3).unwrap();
-        let cycle = BigintCycleValues::from_fields(&outcome.output_claims, families).unwrap();
+        let fields = Run::cycle_values(&mut kernels, &r_3).unwrap();
+        let cycle = BigintCycleValues::from_fields(&fields, families).unwrap();
         Self {
             prepared,
             configuration,
@@ -258,8 +258,10 @@ impl Emitted {
         ])
         .unwrap();
         let mut vectors = VectorProver::for_statement(phases.planned_phases());
-        let registered = RegisteredBigint::register(placement, &[], (&mut t, &mut vectors))?;
+        let registered =
+            RegisteredBigint::register(&ClearDomain, placement, &[], (&mut t, &mut vectors))?;
         registered.prepare(
+            &ClearDomain,
             placement,
             cycle,
             &self.r_bit,

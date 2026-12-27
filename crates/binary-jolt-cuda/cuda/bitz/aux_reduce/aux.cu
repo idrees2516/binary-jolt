@@ -138,68 +138,6 @@ extern "C" int binary_jolt_launch_bitz_aux_scale_round(cudaStream_t stream, cons
   return int(cudaGetLastError());
 }
 
-struct SplitArgs {
-  U pointers[6], terms, tasks;
-};
-struct SplitWindow {
-  U tiles, end;
-};
-static_assert(sizeof(SplitArgs) == 64 && sizeof(SplitWindow) == 16,
-              "auxiliary split launch ABI");
-
-__global__ void binary_jolt_aux_split_tiles(SplitArgs batch) {
-  const auto* terms = reinterpret_cast<const Projection*>(batch.pointers[1]);
-  const auto* windows = reinterpret_cast<const SplitWindow*>(terms + batch.terms);
-  auto* partials = fields(batch.pointers[3]);
-  U term = 0, first = 0;
-  for (U task = blockIdx.x; task < batch.tasks; task += gridDim.x) {
-    while (task >= windows[term].end) first = windows[term++].end;
-    const auto t = windows[term];
-    Args a{};
-    a.p[0] = batch.pointers[0];
-    a.p[2] = batch.pointers[2];
-    a.projection = terms[term];
-    a.tiles = t.tiles;
-    const U local = task - first;
-    F128 sums[ByteBits]{};
-    project_byte(a, local, threadIdx.x, Threads, sums);
-    bjc::block_reduce(sums, partials + ByteBits * task);
-    __syncthreads();
-  }
-}
-
-__global__ void binary_jolt_aux_split_reduce(SplitArgs batch) {
-  const auto* projections = reinterpret_cast<const Projection*>(batch.pointers[1]);
-  const auto* terms = reinterpret_cast<const SplitWindow*>(projections + batch.terms);
-  const U term = blockIdx.x;
-  const U first = term ? terms[term - 1].end : 0;
-  const auto t = projections[term];
-  Args a{};
-  a.p[5] = batch.pointers[3] + first * ByteBits * sizeof(F128);
-  a.tiles = terms[term].tiles;
-  const auto* weights = fields(batch.pointers[2]) + t.row_base;
-  auto* marginals = fields(batch.pointers[5]) + t.row_base;
-  bjc::F128Accumulator sum;
-  for (U i = threadIdx.x; i < t.rows; i += Threads) {
-    const auto value = projected(a, i);
-    marginals[i] = value;
-    sum.add(weights[i], value);
-  }
-  F128 reply[] = {sum.reduce()};
-  bjc::block_reduce(reply, fields(batch.pointers[4]) + term);
-}
-
-extern "C" int binary_jolt_launch_bitz_aux_split_tiles(cudaStream_t stream, const SplitArgs* args) {
-  const unsigned blocks = unsigned(args->tasks < 4096 ? args->tasks : 4096);
-  binary_jolt_aux_split_tiles<<<blocks, Threads, 0, stream>>>(*args);
-  return int(cudaGetLastError());
-}
-
-extern "C" int binary_jolt_launch_bitz_aux_split_reduce(cudaStream_t stream, const SplitArgs* args) {
-  binary_jolt_aux_split_reduce<<<unsigned(args->terms), Threads, 0, stream>>>(*args);
-  return int(cudaGetLastError());
-}
-
 extern "C" int binary_jolt_launch_bitz_aux_folded_round(cudaStream_t stream, const Args* args) {
   const auto a = *args;
   if (!valid_challenge_source(a)) return int(cudaErrorInvalidValue);
@@ -217,5 +155,5 @@ extern "C" int binary_jolt_preload_bitz_aux_reduce() {
       binary_jolt_aux_write<Partials>, binary_jolt_aux_write<CompactWeights>, binary_jolt_aux_write<Expand>,
       binary_jolt_aux_round<false>, binary_jolt_aux_round<true>, binary_jolt_aux_reduce<2>,
       binary_jolt_aux_round<false, 3>, binary_jolt_aux_round<true, 3>, binary_jolt_aux_reduce<3>,
-      binary_jolt_bitz_aux_scale, binary_jolt_aux_lift, binary_jolt_aux_weights, binary_jolt_aux_split_tiles, binary_jolt_aux_split_reduce));
+      binary_jolt_bitz_aux_scale, binary_jolt_aux_lift, binary_jolt_aux_weights));
 }

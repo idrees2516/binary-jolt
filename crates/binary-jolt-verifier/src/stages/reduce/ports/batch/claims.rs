@@ -5,28 +5,24 @@ use super::super::family::PortError;
 use super::carrier::PortEndpoint;
 use super::deferred::DeferredPortFamily;
 use super::geometry::{PortFamilies, PortGeometry};
+use crate::domain::StageDomain;
 use crate::error::BinaryJoltVerifierError;
 use crate::stages::link::keccak::RoutedClaims;
-use crate::stages::reduce::cycles::family::{RecordPieces, RecordWindows, TensorClaim, Window};
+use crate::stages::reduce::cycles::family::{RecordPieces, TensorClaim, Window};
 use binary_jolt_arith::{FamilyKind, MemoryFamily};
 use jolt_field::{Zero, F128};
+use jolt_transcript::ClearDomain;
 use jolt_verifier::VerifierError;
 use std::collections::BTreeMap;
 
 /// One claim per sent field. Only full pointers store nonzero indicators
 /// for the public zero records beyond capacity.
-pub fn tensor_claims(
+pub(crate) fn tensor_claims_with<D: StageDomain>(
     geometry: &PortGeometry,
-    endpoint: PortEndpoint,
-) -> Result<Vec<TensorClaim>, PortError> {
-    tensor_claims_with(geometry, endpoint, false)
-}
-
-fn tensor_claims_with(
-    geometry: &PortGeometry,
-    endpoint: PortEndpoint,
+    endpoint: PortEndpoint<D::Value>,
     fused: bool,
-) -> Result<Vec<TensorClaim>, PortError> {
+    domain: &D,
+) -> Result<Vec<TensorClaim<D::Value>>, PortError> {
     let invalid = || PortError::Geometry("a segment read outside its rectangle");
     if endpoint.fields.len() != endpoint.values.len()
         || endpoint.record.len() != geometry.family.records
@@ -114,40 +110,59 @@ fn tensor_claims_with(
                 }
             }
             if let Some(suffix) = suffix {
-                value += suffix * dead;
+                value = domain.add(&value, &domain.constant(suffix * dead));
             }
             Ok(TensorClaim { reads, value })
         })
         .collect()
 }
 
+/// The Keccak and Xbigint prefix claims, each with its port claims once joined.
+type Joined<V> = (Option<RoutedClaims<V>>, Option<Vec<TensorClaim<V>>>);
+
 /// The port tensor claims of each memory-family kind, families in key order.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct PortClaims {
-    pub keccak: Vec<TensorClaim>,
-    pub bigint: Vec<TensorClaim>,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PortClaims<V = F128> {
+    pub keccak: Vec<TensorClaim<V>>,
+    pub bigint: Vec<TensorClaim<V>>,
     /// The straddle families' claims, which no `reduce.cycles` group takes
     /// before the router wiring.
-    pub straddle: Vec<TensorClaim>,
-    pub(crate) deferred_keccak: Vec<DeferredPortFamily>,
+    pub straddle: Vec<TensorClaim<V>>,
+    /// The families whose claims the terminal evaluates directly, by kind.
+    pub(crate) deferred: Vec<(FamilyKind, DeferredPortFamily<V>)>,
+}
+
+impl<V> Default for PortClaims<V> {
+    fn default() -> Self {
+        Self {
+            keccak: Vec::new(),
+            bigint: Vec::new(),
+            straddle: Vec::new(),
+            deferred: Vec::new(),
+        }
+    }
 }
 
 impl PortClaims {
     pub fn new(families: &[PortGeometry], endpoints: Vec<PortEndpoint>) -> Result<Self, PortError> {
-        Self::build(families, endpoints, false)
+        Self::build(families, endpoints, false, &ClearDomain)
     }
+}
 
-    pub(crate) fn new_fused(
+impl<V> PortClaims<V> {
+    pub(crate) fn new_fused<D: StageDomain<Value = V>>(
         families: &[PortGeometry],
-        endpoints: Vec<PortEndpoint>,
+        endpoints: Vec<PortEndpoint<V>>,
+        domain: &D,
     ) -> Result<Self, PortError> {
-        Self::build(families, endpoints, true)
+        Self::build(families, endpoints, true, domain)
     }
 
-    fn build(
+    fn build<D: StageDomain<Value = V>>(
         families: &[PortGeometry],
-        endpoints: Vec<PortEndpoint>,
+        endpoints: Vec<PortEndpoint<V>>,
         fused: bool,
+        domain: &D,
     ) -> Result<Self, PortError> {
         if families.len() != endpoints.len() {
             return Err(PortError::Geometry("one endpoint per family"));
@@ -165,19 +180,9 @@ impl PortClaims {
                         deferred,
                         endpoint.values,
                         endpoint.record,
+                        domain,
                     )?;
-                    match geometry.kind() {
-                        Ok(MemoryFamily::Keccak) => claims.deferred_keccak.push(family),
-                        Ok(MemoryFamily::Bigint) => {
-                            claims.bigint.push(RecordWindows::deferred_sentinel(family));
-                        }
-                        Err(_) if geometry.is_straddle() => {
-                            claims
-                                .straddle
-                                .push(RecordWindows::deferred_sentinel(family));
-                        }
-                        Err(error) => return Err(error),
-                    }
+                    claims.deferred.push((geometry.family_kind()?, family));
                     continue;
                 }
             }
@@ -187,14 +192,14 @@ impl PortClaims {
                 Err(_) if geometry.is_straddle() => &mut claims.straddle,
                 Err(error) => return Err(error),
             };
-            group.extend(tensor_claims_with(geometry, endpoint, fused)?);
+            group.extend(tensor_claims_with(geometry, endpoint, fused, domain)?);
         }
         Ok(claims)
     }
 
     /// The verifier defers port endpoints until after the ordinary tensor
     /// claims. Keep that order when the prover materializes all endpoints.
-    pub fn take_straddles(&mut self, mut delta: Vec<TensorClaim>) -> Vec<TensorClaim> {
+    pub fn take_straddles(&mut self, mut delta: Vec<TensorClaim<V>>) -> Vec<TensorClaim<V>> {
         delta.append(&mut self.straddle);
         delta
     }
@@ -203,18 +208,21 @@ impl PortClaims {
     /// records and shard, the Xbigint advice and bridge), which must exist,
     /// so the kind registers once in [`FamilyClaims`](crate::stages::reduce::cycles::family::FamilyClaims).
     pub fn join(
-        self,
-        mut keccak: Option<RoutedClaims>,
-        mut bigint: Option<Vec<TensorClaim>>,
-    ) -> Result<(Option<RoutedClaims>, Option<Vec<TensorClaim>>), PortError> {
-        let missing = || PortError::Geometry("port claims without their family's claims");
-        if !self.keccak.is_empty() || !self.deferred_keccak.is_empty() {
-            let routed = keccak.as_mut().ok_or_else(missing)?;
-            routed.claims.extend(self.keccak);
-            routed.deferred_ports.extend(self.deferred_keccak);
+        &mut self,
+        mut keccak: Option<RoutedClaims<V>>,
+        mut bigint: Option<Vec<TensorClaim<V>>>,
+    ) -> Result<Joined<V>, PortError> {
+        let defers = |kind| self.deferred.iter().any(|(known, _)| *known == kind);
+        let needs_keccak = !self.keccak.is_empty() || defers(FamilyKind::Keccak);
+        let needs_bigint = !self.bigint.is_empty() || defers(FamilyKind::Bigint);
+        if (needs_keccak && keccak.is_none()) || (needs_bigint && bigint.is_none()) {
+            return Err(PortError::Geometry("port claims without their family's claims"));
         }
-        if !self.bigint.is_empty() {
-            bigint.as_mut().ok_or_else(missing)?.extend(self.bigint);
+        if let Some(routed) = keccak.as_mut() {
+            routed.claims.append(&mut self.keccak);
+        }
+        if let Some(bigint) = bigint.as_mut() {
+            bigint.append(&mut self.bigint);
         }
         Ok((keccak, bigint))
     }
@@ -226,17 +234,23 @@ impl From<PortError> for BinaryJoltVerifierError {
     }
 }
 
+impl PortGeometry {
+    /// The kind of the family-claims group that takes this family's claims.
+    fn family_kind(&self) -> Result<FamilyKind, PortError> {
+        match self.kind() {
+            Ok(MemoryFamily::Keccak) => Ok(FamilyKind::Keccak),
+            Ok(MemoryFamily::Bigint) => Ok(FamilyKind::Bigint),
+            Err(_) if self.is_straddle() => Ok(FamilyKind::StraddleLoad),
+            Err(error) => Err(error),
+        }
+    }
+}
+
 impl PortFamilies {
     pub(crate) fn terminal_counts(&self) -> Result<BTreeMap<u16, usize>, PortError> {
         let mut counts = BTreeMap::new();
         for (geometry, plan) in self.families().iter().zip(self.endpoint_plans()) {
-            let kind = match geometry.kind() {
-                Ok(MemoryFamily::Keccak) => FamilyKind::Keccak,
-                Ok(MemoryFamily::Bigint) => FamilyKind::Bigint,
-                Err(_) if geometry.is_straddle() => FamilyKind::StraddleLoad,
-                Err(error) => return Err(error),
-            };
-            *counts.entry(kind.code()).or_default() += plan.len();
+            *counts.entry(geometry.family_kind()?.code()).or_default() += plan.len();
         }
         Ok(counts)
     }

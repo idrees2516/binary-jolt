@@ -53,7 +53,7 @@ def LastOpening.run (shape : BatchShape admitted) (output : CyclesOutput view sh
 
 /-- Read the port reports at the ends of the shared windows. The record member, when
 present, occupies index zero even if it had no rounds.
-`crates/binary-jolt-verifier/src/stages/reduce/ports/batch/claims.rs::tensor_claims` -/
+`crates/binary-jolt-verifier/src/stages/reduce/ports/batch/claims.rs::tensor_claims_with` -/
 def portTensors (placement : PortPlacement geometry view) (input : PortInput geometry)
     (draws : ParameterDraws geometry) (preceding : ℕ) {shape : NativeShape}
     {shapes : List MemberShape} (output : HostOutput shape shapes) : List (TensorClaim view) :=

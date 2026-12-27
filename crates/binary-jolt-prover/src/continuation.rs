@@ -23,6 +23,8 @@ use sysinfo::System;
 
 mod advice;
 mod budget;
+#[cfg(test)]
+pub(crate) use budget::tests::committed_program;
 #[path = "family/capacity.rs"]
 pub mod capacity;
 mod caps;
@@ -48,8 +50,6 @@ mod profile;
 mod prove;
 mod resources;
 mod scout;
-#[cfg(feature = "test-utils")]
-pub(crate) use scout::expand_table_caches_empty;
 mod seal;
 pub mod stream;
 mod validate;

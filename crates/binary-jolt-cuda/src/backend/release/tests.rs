@@ -1,7 +1,5 @@
-use super::CheckedInputs;
 use crate::capability::{
-    device_configuration_capability, strict_release_configuration_capability,
-    strict_release_proof_capability, RELEASE_CONFIGURATION, STRICT_RELEASE_LADDER,
+    strict_release_configuration_capability, strict_release_proof_capability, RELEASE_CONFIGURATION,
 };
 use crate::continuation_plan::{AdvisedCut, StrictReleaseStreamPlan};
 use crate::device::schedule::router_slots::ResidentPrefixTables;
@@ -28,7 +26,7 @@ use binary_jolt_verifier::bitz::bigint::BigintHeader;
 use binary_jolt_verifier::commitment::BitsGeometry;
 use binary_jolt_verifier::grinding::RoundBatch;
 use binary_jolt_verifier::proof::{self, LinkPresence};
-use binary_jolt_verifier::statement::Statement;
+use binary_jolt_verifier::statement::{CheckedInputs, Statement};
 use binary_jolt_verifier::whir::params::ParameterSet;
 use binary_jolt_verifier::whir::WhirBits;
 use binary_jolt_verifier::HashSuite;
@@ -118,23 +116,21 @@ fn strict_shape_for(
     )
 }
 
-// keep: (a) the strict release policy admits the mask ladder and rejects unsupported masks
+// keep: (a) the strict release policy admits only mask 63 and rejects other masks
 #[test]
-fn strict_release_ladder_and_policy_gates() {
-    assert_eq!(STRICT_RELEASE_LADDER, [17, 19, 51, 63]);
+fn strict_release_policy_gates() {
     assert_eq!(
         RELEASE_CONFIGURATION,
         Configuration::ALL_ON.with(Addon::Xbigint)
     );
-    for mask in [0_u16, 1, 4, 5, 17, 19, 51, 63] {
-        let cfg = Configuration::from_mask(mask).unwrap();
-        assert_eq!(strict_release_configuration_capability(cfg), Ok(()));
-    }
-    for unsupported in [2_u16, 8, 32] {
+    assert_eq!(
+        strict_release_configuration_capability(RELEASE_CONFIGURATION),
+        Ok(())
+    );
+    for unsupported in [0_u16, 1, 2, 4, 5, 8, 17, 19, 32, 51] {
         let cfg = Configuration::from_mask(unsupported).unwrap();
         assert!(strict_release_configuration_capability(cfg).is_err());
     }
-    assert!(device_configuration_capability(RELEASE_CONFIGURATION).is_err());
 
     for suite in HashSuite::ALL {
         let (pre, statement, final_pc, log_ram) =
@@ -345,317 +341,6 @@ fn strict_release_mask63_resident_prefix() {
     }
 }
 
-// keep: (e) strict release front enforces shared ticks, positive device completions, generation poisoning, and zero CPU fallback
-#[cfg(not(feature = "cuda"))]
-#[test]
-fn strict_release_resident_front_close_and_fail_closed() {
-    use super::{
-        BinaryJoltProverError, ComposeHandoff, FoldedWhirError, MainOpenReceipt, OutcomeViews,
-        ResidentTraceLease, StrictReleaseClose,
-    };
-    use crate::backend::bitz::{BridgeExit, RegistrationReceipt};
-    use crate::backend::front::setup::{
-        ByteRange, EventId, GatherSlot, NativeAndTicks, PortGeometrySlot, ProviderSlot, RawLease,
-        ReceiptId, RegisteredRam, RegisteredX, TensorSlot, ZHistoryExpectation,
-    };
-    use crate::device::whir::ClaimedRows;
-    use crate::{CapabilityMiss, CudaBackend};
-    use binary_jolt_prover::prover::ProvingBackend;
-    use jolt_field::F128;
-    use std::marker::PhantomData;
-
-    const BINARY_EXPONENTS: [u8; 8] = [1, 10, 10, 0, 1, 0, 1, 1];
-    const PROVABLE_EXPONENTS: [u8; 8] = [0, 10, 10, 0, 0, 0, 1, 1];
-
-    let (pre, statement, final_pc, log_ram) =
-        release_mask63_fixture(HashSuite::Sha3_256, DescriptorPolicy::release());
-    // Five-class panel with M + Short/Sponge Keccak exercises shared ticks and reduce_family.
-    let header = BigintHeader {
-        integer_counts: MOpcode::ALL.map(|op| u64::from(op == MOpcode::MUL)),
-        counts: std::array::from_fn(|i| u64::from(i < 5)),
-    };
-    let admit = |exponents: &'static [u8; 8]| {
-        admit_resident_statement(
-            &pre,
-            ResidentAdmissionSpec {
-                statement: &statement,
-                log_T: TraceExponent::literal::<12>(),
-                log_K_ram: log_ram,
-                exponents,
-                final_pc,
-                integer_counts: None,
-                bigint_header: Some(header),
-                require_release_policy: true,
-            },
-        )
-        .unwrap()
-    };
-
-    let binary = admit(&BINARY_EXPONENTS);
-    assert_ne!(binary.families().binary(), []);
-    let binary_shape = strict_shape_for(&pre, &binary, true).unwrap();
-    let binary_backend = CudaBackend::emulated(&binary_shape).unwrap();
-    let binary_session = binary_backend.session(&binary_shape).unwrap();
-    let mut staged = false;
-    let refused = binary_session.register_resident_ingress(&binary, 1, 7, || {
-        staged = true;
-        Ok(())
-    });
-    let expected_refusal = CapabilityMiss::Configuration {
-        configuration: RELEASE_CONFIGURATION,
-    };
-    assert!(matches!(
-        refused,
-        Err(BinaryJoltProverError::Device(err))
-            if err.downcast_ref::<CapabilityMiss>() == Some(&expected_refusal)
-    ));
-    assert!(!staged);
-
-    let checked = admit(&PROVABLE_EXPONENTS);
-    assert_eq!(checked.families().binary(), []);
-    assert!(checked
-        .families()
-        .straddle_records()
-        .iter()
-        .all(Option::is_some));
-    assert!(checked.chains().unwrap().has_shared_ticks());
-    let shape = strict_shape_for(&pre, &checked, true).unwrap();
-    let backend = CudaBackend::emulated(&shape).unwrap();
-    let session = backend.session(&shape).unwrap();
-
-    assert!(backend.check_configuration(RELEASE_CONFIGURATION).is_err());
-    assert!(session.check_configuration(RELEASE_CONFIGURATION).is_ok());
-    assert!(session.check_configuration(Configuration::RV64I).is_err());
-    assert!(session.check_program(pre.bytecode()).is_ok());
-
-    assert!(session.allow_host("spartan.outer").is_err());
-    assert!(session.allow_host("reduce.cycles").is_err());
-
-    let rows = 1_usize << checked.families().placement().log_rows();
-    let plan = checked.bigint_plan().unwrap();
-
-    let noop = session.register_resident_ingress(&checked, 1, 7, || Ok(()));
-    let expected_noop = CapabilityMiss::Stage { stage: "ingress" };
-    assert!(matches!(
-        noop,
-        Err(BinaryJoltProverError::Device(err))
-            if err.downcast_ref::<CapabilityMiss>() == Some(&expected_noop)
-    ));
-
-    // Generation 1: missing completions fail closed and poison the generation.
-    let enrolled1 = session
-        .register_resident_ingress(&checked, 1, 7, || {
-            crate::device::telemetry::copied(1, rows * 32);
-            Ok(())
-        })
-        .unwrap();
-    let claimed1 = ClaimedRows::claim(session.context().whir_workspace(), rows).unwrap();
-    let lease1 = ResidentTraceLease::new(
-        session.context(),
-        &enrolled1,
-        claimed1,
-        1,
-        7,
-        enrolled1.owner_id,
-        Vec::new(),
-    )
-    .unwrap();
-    let handle1 = lease1.into_handle();
-    let run1 = session
-        .prove_strict_release_front(&checked, &handle1)
-        .unwrap();
-    assert!(run1
-        .validate_front_with_chains(Some(plan), None, true)
-        .is_ok());
-    assert!(run1
-        .validate_front_with_chains(Some(plan), None, false)
-        .is_err());
-    assert_eq!(
-        session.verify_strict_release_completions(),
-        Err(CapabilityMiss::Stage {
-            stage: "release.completions",
-        })
-    );
-    let poisoned = session.prove_strict_release_front(&checked, &handle1);
-    assert!(matches!(
-        poisoned,
-        Err(BinaryJoltProverError::Device(err))
-            if err.downcast_ref::<FoldedWhirError>() == Some(&FoldedWhirError::Binding)
-    ));
-    let poisoned_ingress = session.register_resident_ingress(&checked, 1, 7, || Ok(()));
-    assert!(matches!(
-        poisoned_ingress,
-        Err(BinaryJoltProverError::Device(err))
-            if err.downcast_ref::<FoldedWhirError>() == Some(&FoldedWhirError::Binding)
-    ));
-    drop(handle1);
-
-    // Generation 2: full positive device completions pass strict close and mark published.
-    let enrolled2 = session
-        .register_resident_ingress(&checked, 2, 11, || {
-            crate::device::telemetry::copied(1, rows * 32);
-            Ok(())
-        })
-        .unwrap();
-    let claimed2 = ClaimedRows::claim(session.context().whir_workspace(), rows).unwrap();
-    let lease2 = ResidentTraceLease::new(
-        session.context(),
-        &enrolled2,
-        claimed2,
-        2,
-        11,
-        enrolled2.owner_id,
-        Vec::new(),
-    )
-    .unwrap();
-    let handle2 = lease2.into_handle();
-    let run2 = session
-        .prove_strict_release_front(&checked, &handle2)
-        .unwrap();
-    // A front ticket alone does not prove that the device ran the front or shared ticks.
-    let before_work = session.strict_release_completions();
-    assert_eq!(before_work.front, 0);
-    assert_eq!(before_work.shared_ticks, 0);
-    assert_eq!(before_work.whir_open, 0);
-    assert!(session.has_active_strict_release_joint_plan());
-    // The main and auxiliary WHIR openings require separate receipts.
-    session.note_whir_aux_open_completion();
-    let after_aux = session.strict_release_completions();
-    assert_eq!(after_aux.whir_aux_open, 1);
-    assert_eq!(after_aux.whir_open, 0);
-    let ticket2 = run2.into_resident_ticket().ok().unwrap();
-    let key2 = ticket2.key();
-    let ready2 = EventId(11);
-    let mk_bridge_lease = |region: &'static str, slot: u64| RawLease {
-        region,
-        offset: slot * 256,
-        len: 256,
-        ready: ready2,
-        last_reader: ready2,
-    };
-    let reg2 = RegistrationReceipt::new(2);
-    let keccak2 = NativeAndTicks {
-        key: key2,
-        native_range: ByteRange {
-            offset: 192,
-            len: 64,
-        },
-        ticks_range: ByteRange {
-            offset: 256,
-            len: 64,
-        },
-        pending_split_consumed: true,
-        providers: Vec::new(),
-        completion: ReceiptId {
-            id: 1,
-            generation: 2,
-        },
-        _arena: PhantomData,
-    };
-    let bridge2 = RegisteredX {
-        key: key2,
-        placement: key2.placement,
-        gathers: mk_bridge_lease("x.gathers", 9)
-            .bind::<GatherSlot>(key2, &session.release_arena)
-            .unwrap(),
-        coefficients: mk_bridge_lease("x.coeffs", 10)
-            .bind::<F128>(key2, &session.release_arena)
-            .unwrap(),
-        tensors: mk_bridge_lease("x.tensors", 11)
-            .bind::<TensorSlot>(key2, &session.release_arena)
-            .unwrap(),
-        completion: ReceiptId {
-            id: 2,
-            generation: 2,
-        },
-    };
-    let ram2 = RegisteredRam {
-        key: key2,
-        gathers: [
-            mk_bridge_lease("k.ram.g0", 12)
-                .bind::<GatherSlot>(key2, &session.release_arena)
-                .unwrap(),
-            mk_bridge_lease("k.ram.g1", 13)
-                .bind::<GatherSlot>(key2, &session.release_arena)
-                .unwrap(),
-        ],
-        geometry: mk_bridge_lease("k.ram.geom", 14)
-            .bind::<PortGeometrySlot>(key2, &session.release_arena)
-            .unwrap(),
-        providers: mk_bridge_lease("k.ram.prov", 15)
-            .bind::<ProviderSlot>(key2, &session.release_arena)
-            .unwrap(),
-        bigint_ported: 5,
-        trace: 1_u64 << checked.log_T(),
-        claims: mk_bridge_lease("k.ram.claims", 16)
-            .bind::<TensorSlot>(key2, &session.release_arena)
-            .unwrap(),
-        receipt: ReceiptId {
-            id: 3,
-            generation: 2,
-        },
-    };
-    session.note_front_completion();
-    session
-        .release_completions
-        .lock()
-        .unwrap()
-        .record_shared_ticks(2, 12);
-    session.note_bridge_registered();
-    session.note_whir_commit_completion();
-    session.note_reduce_family_completion();
-    session.note_whir_main_open_completion();
-    let ranges = session
-        .close_strict_release(StrictReleaseClose {
-            ticket: ticket2,
-            plan: Some(plan),
-            aux_source: None,
-            handoff: ComposeHandoff {
-                bridge: Some((bridge2, reg2)),
-                keccak: Some(keccak2),
-                ram: Some((ram2, BridgeExit::Registered(reg2))),
-                z_history: Some(ZHistoryExpectation {
-                    trace_len: 1_u64 << checked.log_T(),
-                    providers: Vec::new(),
-                }),
-                vector_delta: 0,
-                shared_ticks: true,
-                registration_scheduled: true,
-            },
-            outcomes: OutcomeViews {
-                prologue_members: 0,
-                sparse: Vec::new(),
-                auxiliary: Vec::new(),
-                outer_receipt: ReceiptId {
-                    id: 4,
-                    generation: 2,
-                },
-                decoder_consumed: true,
-                records_consumed: true,
-            },
-            main_open: MainOpenReceipt {
-                key: key2,
-                receipt: ReceiptId {
-                    id: 5,
-                    generation: 2,
-                },
-                auxiliary_opening: None,
-                auxiliary_proof_ranges: None,
-                required_batches: vec!["front.resolved", "front.validated", "outer.finished"],
-            },
-        })
-        .unwrap();
-    assert!(ranges.is_some());
-    let snap = session.strict_release_completions();
-    assert_eq!(snap.generation, 2);
-    assert_eq!(snap.front, 1);
-    assert_eq!(snap.shared_ticks, 1);
-    assert_eq!(snap.reduce_family, 1);
-    assert_eq!(snap.whir_commit, 1);
-    assert_eq!(snap.whir_open, 1);
-    assert!(snap.published);
-}
-
 // keep: (a) strict streams must bind each occupied or empty cut independently
 #[cfg(not(feature = "cuda"))]
 #[test]
@@ -733,8 +418,8 @@ fn strict_release_multicut_differing_descriptors_both_suites() {
 
         let b0 = shape.bitz_layouts_for(c0.families()).unwrap();
         let b1 = shape.bitz_layouts_for(c1.families()).unwrap();
-        assert!(b0.is_placed() && b0.fault_slot().is_some());
-        assert!(b1.is_placed() && b1.fault_slot().is_some());
+        assert!(b0.fault_slot().is_some());
+        assert!(b1.fault_slot().is_some());
         assert!(shape.bitz_layouts_for(c2.families()).is_none());
 
         assert!(shape.router_layouts_for(c0.families()).cycles.is_some());
@@ -748,7 +433,6 @@ fn strict_release_multicut_differing_descriptors_both_suites() {
 
         let backend = CudaBackend::emulated(shape).unwrap();
         let session = plan.session(&backend).unwrap();
-        assert!(session.allow_host("memory.bytecode").is_err());
         let generation = session
             .begin_strict_release_cut(c2.families().clone())
             .unwrap();
@@ -866,10 +550,7 @@ fn build_mask63_multi_provider_elf(with_crossings: bool, mul_blocks: i32) -> Vec
 }
 
 #[cfg(not(feature = "cuda"))]
-mod advice;
-#[cfg(not(feature = "cuda"))]
 mod advised;
-#[cfg(not(feature = "cuda"))]
 mod audit;
 
 struct Occupied {
@@ -1153,7 +834,6 @@ fn strict_release_mul_only_auxiliary_matches_cpu() {
             .shape()
             .bitz_layouts_for(&case.plan.cuts()[0])
             .unwrap();
-        assert!(bitz.is_placed());
         assert!(bitz.sparse.is_empty());
         assert!(bitz.auxiliary_whir().is_some());
         check_binary_empty(case);

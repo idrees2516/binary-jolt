@@ -44,9 +44,7 @@ private theorem acceptedPlan : inst.admitted.bitzPlan = shape.bitzPlan := by
   simp only [ite_eq_iff, dite_eq_iff, reduceCtorEq, Except.ok.injEq, and_false,
     or_false, exists_false] at ok
   obtain ⟨_, _, _, _, _, _, _, _, result⟩ := ok
-  first
-    | exact congrArg Spec.Admitted.bitzPlan result.symm
-    | exact congrArg Spec.Admitted.bitzPlan result
+  exact congrArg Spec.Admitted.bitzPlan result.symm
 
 /-- Regrouping the address chunks preserves both dimensions of the public rows. -/
 private theorem public_rows :

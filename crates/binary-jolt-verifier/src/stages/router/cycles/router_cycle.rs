@@ -453,14 +453,18 @@ impl<F: JoltField> RouterCycleMemory<F> {
     /// Checks the low-variable-first short slots from batch `router.slots` and returns `PointsError` for malformed geometry.
     /// The caller supplies the checked layout and verified batch `spartan.outer` cycle point, whose width checked inputs establish.
     pub fn new(layout: &Layout, r_1: Vec<F>, x: Vec<F>) -> Result<Self, PointsError> {
-        Self::new_shared(layout, Arc::new(r_1), Arc::new(x))
+        Self::new_shared(layout, Arc::new(r_1), Arc::new(x), false)
     }
+    /// `straddle_load` says whether an occupied straddle load makes Memory
+    /// own `Inc(r_bit, r_3)`.
     pub(crate) fn new_shared(
         layout: &Layout,
         r_1: Arc<Vec<F>>,
         x: Arc<Vec<F>>,
+        straddle_load: bool,
     ) -> Result<Self, PointsError> {
-        let symbolic = Self::symbolic_for(r_1.len(), layout);
+        let mut symbolic = Self::symbolic_for(r_1.len(), layout);
+        symbolic.straddle_load = straddle_load;
         Ok(Self {
             output: symbolic.output_expression(),
             symbolic,
@@ -474,15 +478,6 @@ impl<F: JoltField> RouterCycleMemory<F> {
     /// The low-variable-first short coordinates verified by batch `router.slots`.
     pub fn x(&self) -> &[F] {
         &self.geometry.x
-    }
-    pub(crate) fn set_straddle_load(&mut self) {
-        self.symbolic.straddle_load = true;
-        self.output = self.symbolic.output_expression();
-    }
-
-    /// Whether Memory owns `Inc(r_bit, r_3)` for an occupied straddle load.
-    pub fn sends_inc(&self) -> bool {
-        self.symbolic.straddle_load
     }
     /// The router's restriction of the verified batch `router.slots` short point.
     /// Returns `PointsError` when that restriction cannot be represented with the required slot geometry.

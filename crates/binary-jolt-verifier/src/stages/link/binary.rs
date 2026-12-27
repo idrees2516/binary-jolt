@@ -8,6 +8,7 @@ use crate::statement::FamilyDescriptor;
 use binary_jolt_arith::family::segments::Rect;
 pub use descriptor::BinaryRecordShape;
 use jolt_field::{Zero, F128};
+use jolt_transcript::ClaimDomain;
 use jolt_verifier::VerifierError;
 
 pub const STAGE: &str = "memory.bytecode:RecordCheck";
@@ -68,14 +69,15 @@ impl BinaryRecordShape {
         .ok_or_else(invalid)
     }
 
-    fn read_claims(
+    fn read_claims<D: ClaimDomain<F128>>(
         &self,
+        domain: &D,
         rects: &[Rect],
         endpoint: &[F128],
         reads: Vec<BinaryRead>,
-        outputs: &[F128],
+        outputs: &[D::Value],
         fused: bool,
-    ) -> Result<Vec<TensorClaim>, VerifierError> {
+    ) -> Result<Vec<TensorClaim<D::Value>>, VerifierError> {
         if endpoint.len() != self.rounds() || outputs.len() != reads.len() {
             return Err(error("binary read dimensions"));
         }
@@ -86,15 +88,16 @@ impl BinaryRecordShape {
         reads
             .into_iter()
             .zip(outputs)
-            .map(|(read, &value)| {
-                let mut value = value + read.constant;
+            .map(|(read, value)| {
+                let mut constant = read.constant;
                 if records.len() > 1 && read.group == Self::AUX_GROUP && !self.pointer.is_affine() {
                     let mut dead = F128::zero();
                     for column in self.pointer.encoded_columns(0).map_err(error)? {
                         dead += *read.weights.get(column).ok_or_else(invalid)?;
                     }
-                    value += suffix * dead;
+                    constant += suffix * dead;
                 }
+                let value = domain.add(value, &domain.constant(constant));
                 let mut pieces = Vec::with_capacity(if fused { 1 } else { records.len() });
                 if let Some(tiles) = self.physical_tiles() {
                     for (segment, tile) in tiles.iter().enumerate() {
@@ -181,6 +184,7 @@ mod tests {
     use crate::points;
     use crate::stages::link::pointer::{MirrorCoefficients, PointerLayout};
     use jolt_field::{One, Zero, F128};
+    use jolt_transcript::ClearDomain;
 
     // keep: (c) full-domain binary reads include the encoded-zero pointer in every public slot
     #[test]
@@ -251,7 +255,7 @@ mod tests {
                     }
                 }
                 let claims = shape
-                    .read_claims(place.rects(), &point, reads, &outputs, false)
+                    .read_claims(&ClearDomain, place.rects(), &point, reads, &outputs, false)
                     .unwrap();
                 assert_eq!(claims.len(), outputs.len());
                 for claim in claims {
@@ -355,8 +359,15 @@ mod tests {
             .collect::<Vec<_>>();
         let placement = Placement::new(&Layout::new(8, 12, 0).unwrap(), 12, &exponents).unwrap();
         let point = [3, 5, 7, 11].map(F128::from_raw);
-        let claim =
-            gf::packed_claim(&shape, placement.rects(), &point, F128::zero(), &records).unwrap();
+        let claim = gf::packed_claim(
+            &mut ClearDomain,
+            &shape,
+            placement.rects(),
+            &point,
+            F128::zero(),
+            &records,
+        )
+        .unwrap();
         claim.check(placement.log_rows()).unwrap();
         let tiles = records.class_tiles(FamilyKind::CarrylessMultiply).unwrap();
         let classes = tiles
@@ -382,7 +393,8 @@ mod tests {
     // keep: (e) Moving H into the virtual term preserves the product but fails reduction on its own.
     #[test]
     fn balanced_zbc_split_fails_the_committed_reduction() {
-        use crate::stages::hosted::{gf::ProductCheck, verify_merged};
+        use crate::stages::engine::HostedOnly;
+        use crate::stages::hosted::{gf::ProductHost, HostSchedule};
         use crate::stages::reduce::cycles::family::FamilyMember;
         use crate::transcript::recorded_fixture;
         use binary_jolt_arith::family::capacity::{RecordEntries, RecordEntry, RecordType};
@@ -410,22 +422,25 @@ mod tests {
             let b = F128::from_raw(b);
             for high in [a * b, F128::zero()] {
                 let mut transcript = recorded_fixture(b"zbc-split");
-                let product = ProductCheck {
-                    tau: vec![],
-                    degrees: vec![],
-                    values: [a, b, a * b + high, high],
+                let product = ProductHost {
+                    tau: &[],
+                    degrees: &[],
+                    index: 0,
                 };
-                let _ =
-                    verify_merged("spartan.outer", &[&product], &proof, &mut transcript).unwrap();
-                let claim = gf::packed_claim(&shape, &rects, &[], high, &records).unwrap();
+                let rounds = HostSchedule::standalone(&[&[]]).unwrap().into_schedule();
+                let batch =
+                    HostedOnly::new("spartan.outer", &rounds, vec![(&product, F128::zero(), 4)]);
+                let fields = vec![a, b, a * b + high, high];
+                let _ = batch.verify(&mut transcript, &proof, fields).unwrap();
+                let claim = gf::packed_claim(&mut ClearDomain, &shape, &rects, &[], high, &records)
+                    .unwrap();
                 let member = FamilyMember::draw(vec![claim], 0, 0, 0, &mut transcript).unwrap();
-                let result = verify_merged(
-                    "reduce.cycles",
-                    &[&member.hosted(&columns)],
-                    &proof,
-                    &mut transcript,
+                let terminal = member.trace_terminal(&[], &columns).unwrap();
+                assert_eq!(
+                    terminal == member.input_claim(),
+                    high == a * b,
+                    "{class:?} {high:?}"
                 );
-                assert_eq!(result.is_ok(), high == a * b, "{class:?} {high:?}");
             }
         }
     }

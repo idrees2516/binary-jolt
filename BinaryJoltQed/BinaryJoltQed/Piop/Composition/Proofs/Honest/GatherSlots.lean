@@ -75,8 +75,6 @@ private theorem slot_projection (lanes : Fin 2 → F128)
       exact congrArg result.2.2.1 (order i)
     exact congrArg (fun f => (⟨input.cyclePoint, result.1, f⟩ : Cycles.Input view.admitted)) same.symm
 
--- Comparing the supported prefix run with its transcript traverses the seventeen slot rounds.
-set_option maxHeartbeats 700000 in
 /-- The joint prefix preserves the witness and supplies both inputs to the cycle host. -/
 theorem gather_slots_complete (sums : routing.SumsToClaim) (terminal : routing.FinalValueMatches)
     (truth : (input, data) ∈ Slots.inputLanguage routing)

@@ -20,7 +20,7 @@ pub struct RamReadCheckingInputClaims<C> {
 #[derive(Clone, Debug, PartialEq, Eq, OutputClaims, Serialize, Deserialize)]
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 #[protocol(ids = crate::ids)]
-#[claims(crate = "jolt_protocol_traits::claims")]
+#[claims(crate = "jolt_protocol_traits::claims", map_cells)]
 #[relation(RamReadChecking)]
 pub struct RamReadCheckingOutputClaims<C> {
     #[opening(RamRa)]

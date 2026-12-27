@@ -64,8 +64,6 @@ section
 
 open Sail Sail.ConcurrencyInterfaceV1 LeanRV64D LeanRV64D.Functions
 
-set_option autoImplicit true
-
 noncomputable section
 
 namespace Step
@@ -493,8 +491,6 @@ end
 section
 
 open Sail Sail.ConcurrencyInterfaceV1 LeanRV64D LeanRV64D.Functions
-
-set_option autoImplicit true
 
 noncomputable section
 

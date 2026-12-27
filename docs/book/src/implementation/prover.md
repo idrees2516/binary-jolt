@@ -10,13 +10,18 @@ how the output stays deterministic.
 
 The prover splits each batch of sum-checks into four layers.
 
-- **Relations.** `binary-jolt-verifier` defines each batch's members, claims, points, degrees and
-  transcript order ([PIOP relations and constraint system](../protocol/piop.md)). The prover
-  imports these definitions and never restates them.
+- **Relations and declarations.** `binary-jolt-verifier` defines each batch's members, claims,
+  points and degrees ([PIOP relations and constraint system](../protocol/piop.md)), and each
+  batch's declaration: its hosted members, built from the public shape, and its plan of reads and
+  transcript events, which the verifier's engine runs
+  ([Batch declarations](../05-layout.md#batch-declarations)). It also defines one identity per
+  transcript binding between batches. The prover imports these definitions and never restates
+  them.
 - **Stage driver.** The driver runs one batch. It prepares each member, runs the batched
   sum-check, publishes the outputs, and compares the final claim with the value the verifier's
   formula predicts. A kernel bug therefore surfaces as a prover error, not as a proof the
-  verifier later rejects.
+  verifier later rejects. The driver's recorder follows the batch's plan. It checks each supplied
+  segment against the plan before the segment's first write or bind.
 - **Adapters.** An adapter, one per member, implements upstream Jolt's kernel-preparation trait. It
   reads the witness and the proof state and builds a core at the dimensions and points of the
   verifier's relation instance.
@@ -25,7 +30,12 @@ The prover splits each batch of sum-checks into four layers.
 
 A separate trait, `ProvingBackend`, decides where each batch runs. Its default methods run the
 CPU stages, and a device backend overrides the batches it implements
-([CUDA backend](cuda.md)).
+([CUDA backend](cuda.md)). The backend's type also fixes the sink that the CPU recorder passes
+each sent vector of the proof stream through. A structured clear proof bypasses the backend's stream sink. A device backend accepts only the clear sink, which returns the fields
+unchanged. A CPU backend that is generic in its sink runs the CPU stages for any other sink, such as
+the padding sink that zero knowledge would need, which is proposed and not built
+([Zero knowledge](../future/zero-knowledge.md)). Code that proves with another sink on a device
+backend does not compile.
 
 ## Proof flow
 
@@ -106,9 +116,10 @@ buckets and two half-size equality tables. Continuation snapshots reuse it.
 Batches pass tables to each other through the proof state, and each shared table has one producer
 and one consumer. For example, `router.cycles` publishes the increment lift that the memory
 batches consume. A consumer checks that the table was built at its own point. If the producer did
-not run, the consumer builds the table itself, so a missing producer costs time but never changes
-the proof. Precompile members join the core batches through per-batch queues, which fix their
-transcript order.
+not run, the consumer builds the table itself. A missing producer therefore costs time but never
+changes the proof. Precompile members join the core batches through per-batch queues in the proof
+state. Before a batch writes, the prover checks its queued members against the groups of the
+batch's shape, which fixes their transcript order.
 
 ## Determinism and memory
 
@@ -145,6 +156,8 @@ bytes, and tamper with proofs to check that the verifier rejects them.
 ## In the code
 
 In `binary-jolt-prover`, the `prover` module holds `prove` and the placement trait
-`ProvingBackend`, the `plane` module holds the witness `BinaryJoltWitness`, and the `backend`
-module holds the adapter registry `BinaryJoltBackend`. The cores are in `binary-jolt-kernels`,
-and the WHIR prover is `binary-jolt-pcs`.
+`ProvingBackend`, the `plane` module holds the witness `BinaryJoltWitness`, the `backend` module
+holds the adapter registry `BinaryJoltBackend`, and the `recorder` module walks each batch's plan.
+The plans and the verifier's engine are in the `stages::wire` and `stages::engine` modules of
+`binary-jolt-verifier`. The cores are in `binary-jolt-kernels`, and the WHIR prover is
+`binary-jolt-pcs`.

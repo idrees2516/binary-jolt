@@ -40,7 +40,7 @@ pub(crate) fn check_memory_projection<S: BitsCommitmentScheme>(
     let projection =
         MemoryProjection::for_placement(descriptor, checked.role(), schedule, committed)?;
     if projection.fields + classes.iter().map(|class| class.fields).sum::<usize>()
-        != BytecodeAddressValues::elements(committed) + endpoint_fields
+        != endpoint_fields
     {
         return Err("Bytecode projection differs from verifier endpoint counts".into());
     }

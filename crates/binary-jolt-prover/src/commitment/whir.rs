@@ -2,6 +2,7 @@
 
 use super::{BitsCommitmentProver, CommitExecution, PcsDispatchError, WhirTypes};
 use crate::prover::ProverPreprocessing;
+use binary_jolt_arith::linear::LinearEquations;
 use binary_jolt_arith::BitsRow;
 use binary_jolt_pcs::{
     backend::CommitPlan,
@@ -22,7 +23,14 @@ use binary_jolt_verifier::{
         WhirBits,
     },
 };
+#[cfg(test)]
+use std::cell::Cell;
 use std::sync::Arc;
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TRACE_DEFERRALS: Cell<usize> = const { Cell::new(0) };
+}
 
 #[cfg(feature = "test-utils")]
 #[path = "selected.rs"]
@@ -57,6 +65,8 @@ impl BitsCommitmentProver for WhirBits {
     type StaticProverState = StaticProverState;
 
     fn defer_trace_codeword(mut state: Self::DispatchState) -> Self::DispatchState {
+        #[cfg(test)]
+        TRACE_DEFERRALS.set(TRACE_DEFERRALS.get() + 1);
         match &mut state {
             WhirDispatchState::Host(state) => state.defer_codeword(),
         }
@@ -89,6 +99,20 @@ impl BitsCommitmentProver for WhirBits {
         let WhirDispatchState::Host(state) = state;
         open::open_stream(state, opening, transcript, wire)
             .map_err(|error| PcsDispatchError::Scheme(Box::new(error)))
+    }
+
+    fn open_linear_dispatched_stream<T: PreparedTranscript>(
+        setup: &(),
+        state: Self::DispatchState,
+        opening: &BitsOpening<'_>,
+        equations: LinearEquations<'_>,
+        transcript: &mut T,
+        wire: &mut Output,
+    ) -> Result<(), PcsDispatchError> {
+        let WhirDispatchState::Host(host) = &state;
+        host.clear_equations(equations)
+            .map_err(|error| PcsDispatchError::Scheme(Box::new(error)))?;
+        Self::open_dispatched_stream(setup, state, opening, transcript, wire)
     }
 
     fn open_committed_dispatched_stream<T: PreparedTranscript>(

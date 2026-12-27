@@ -19,11 +19,6 @@ use binary_jolt_arith::{BitsRow, Chunk, MAX_CHUNKS, SHEET_COLUMNS};
 #[cfg(feature = "cuda")]
 use binary_jolt_prover::continuation::CompactIngressSource;
 use binary_jolt_prover::plane::CompactIngressInputs;
-use binary_jolt_prover::prover::record_warm_teardown_fault;
-#[cfg(feature = "cuda")]
-use binary_jolt_prover::prover::{
-    dispose_panic_payload, latch_warm_teardown, latch_warm_teardown_join,
-};
 use rayon::prelude::*;
 #[cfg(feature = "cuda")]
 use rayon::{ThreadPool, ThreadPoolBuilder};
@@ -967,21 +962,6 @@ enum StageAbort {
     Failed(&'static str),
 }
 
-fn record_staging_worker_fault(strict_teardown: bool, reason: &'static str) {
-    if strict_teardown {
-        record_warm_teardown_fault(|| reason.to_owned());
-    }
-}
-
-fn record_stage_abort(strict_teardown: bool, abort: StageAbort) {
-    match abort {
-        StageAbort::Cancelled => {}
-        #[cfg(feature = "cuda")]
-        StageAbort::Cuda => {}
-        StageAbort::Failed(reason) => record_staging_worker_fault(strict_teardown, reason),
-    }
-}
-
 #[derive(Clone, Debug)]
 enum StagedIngressOp {
     Fill {
@@ -1524,7 +1504,6 @@ const STAGED_INGRESS_PANIC: &str = "staged ingress worker panicked";
 pub(crate) struct PendingIngress {
     gate: Arc<ReduceGate>,
     worker: Option<JoinHandle<Option<StagedIngress>>>,
-    strict_teardown: bool,
 }
 
 #[cfg(feature = "cuda")]
@@ -1533,24 +1512,7 @@ impl PendingIngress {
         let Some(handle) = self.worker.take() else {
             return Ok(None);
         };
-        if !self.strict_teardown {
-            return Ok(handle.join().ok().flatten());
-        }
-        let join_latch = latch_warm_teardown_join();
-        match handle.join() {
-            Ok(staged) => {
-                if let Some(latch) = join_latch {
-                    latch.release();
-                }
-                Ok(staged)
-            }
-            Err(payload) => {
-                latch_warm_teardown(true);
-                record_warm_teardown_fault(|| STAGED_INGRESS_PANIC.to_owned());
-                dispose_panic_payload(payload);
-                Err(STAGED_INGRESS_PANIC)
-            }
-        }
+        handle.join().map_err(|_| STAGED_INGRESS_PANIC)
     }
 }
 
@@ -1559,71 +1521,25 @@ impl Drop for PendingIngress {
     fn drop(&mut self) {
         if let Some(handle) = self.worker.take() {
             self.gate.cancel();
-            if !self.strict_teardown {
-                let _ = handle.join();
-                return;
-            }
-            let join_latch = if thread::panicking() {
-                latch_warm_teardown(true);
-                None
-            } else {
-                latch_warm_teardown_join()
-            };
-            match handle.join() {
-                Ok(_) => {
-                    if let Some(latch) = join_latch {
-                        latch.release();
-                    }
-                }
-                Err(payload) => {
-                    latch_warm_teardown(true);
-                    record_warm_teardown_fault(|| STAGED_INGRESS_PANIC.to_owned());
-                    dispose_panic_payload(payload);
-                }
-            }
+            let _ = handle.join();
         }
     }
 }
 
 #[cfg(feature = "cuda")]
-fn report_staging_cuda_status(
-    strict_teardown: bool,
-    teardown_faulted: &AtomicBool,
-    op: &'static str,
-    status: Status,
-) -> bool {
+fn check_staging_cuda_status(device: &DeviceInner, op: &'static str, status: Status) -> bool {
     if status == SUCCESS {
         return true;
     }
-    if strict_teardown {
-        teardown_faulted.store(true, Ordering::Release);
-        record_warm_teardown_fault(|| {
-            format!(
-                "staged ingress {op} failed: {}",
-                GpuError::from_status(op, status)
-            )
-        });
-    }
+    device.record_fault(GpuError::from_status(op, status));
     false
-}
-
-#[cfg(feature = "cuda")]
-fn check_staging_cuda_status(device: &DeviceInner, op: &'static str, status: Status) -> bool {
-    report_staging_cuda_status(device.strict_teardown, &device.teardown_faulted, op, status)
 }
 
 #[cfg(feature = "cuda")]
 fn drain_staging_abort(device: &DeviceInner) {
     // SAFETY: drain partial staging transfers before dropping `device`.
     let status = unsafe { cuda_stream_synchronize(device.staging.stream) };
-    if device.strict_teardown {
-        let _ = report_staging_cuda_status(
-            true,
-            &device.teardown_faulted,
-            "cudaStreamSynchronize",
-            status,
-        );
-    }
+    let _ = check_staging_cuda_status(device, "cudaStreamSynchronize", status);
 }
 
 #[cfg(feature = "cuda")]
@@ -1668,27 +1584,6 @@ fn post_reduce_staging_pack_pool() -> Option<&'static ThreadPool> {
             build_pack_pool(cap, "bj-ingress-drain")
         })
         .as_ref()
-}
-
-#[cfg(feature = "cuda")]
-pub(crate) fn prime_staging_pack_pool() -> Result<(), &'static str> {
-    if staging_pack_pool().is_some() && post_reduce_staging_pack_pool().is_some() {
-        Ok(())
-    } else {
-        Err("failed to initialize CUDA staged ingress packing pool")
-    }
-}
-
-#[cfg(feature = "cuda")]
-pub(crate) fn broadcast_staging_pack_pool<R: Send>(op: impl Fn() -> R + Sync) -> Vec<R> {
-    let mut results = Vec::new();
-    if let Some(pool) = STAGING_PACK_POOL.get().and_then(Option::as_ref) {
-        results.extend(pool.broadcast(|_| op()));
-    }
-    if let Some(pool) = POST_REDUCE_STAGING_PACK_POOL.get().and_then(Option::as_ref) {
-        results.extend(pool.broadcast(|_| op()));
-    }
-    results
 }
 
 #[cfg(feature = "cuda")]
@@ -2264,7 +2159,6 @@ pub(crate) fn spawn_staged_ingress(
         return None;
     }
     let gate_handle = Arc::clone(&target.gate);
-    let strict_teardown = target.device.strict_teardown;
     let dispatch = tracing::dispatcher::get_default(Clone::clone);
     let worker = match Builder::new()
         .name("bj-ingress-stage".into())
@@ -2295,23 +2189,16 @@ pub(crate) fn spawn_staged_ingress(
                 let arena_addr = device.arena.addr();
                 let arena_generation = device.arena_generation();
                 let rows_weak = Arc::downgrade(source.rows());
-                let strict_drain = if strict_teardown {
-                    Some(StagingUnwindDrain {
-                        device: &device,
-                        armed: Cell::new(false),
-                    })
-                } else {
-                    None
+                let unwind_drain = StagingUnwindDrain {
+                    device: &device,
+                    armed: Cell::new(false),
                 };
-                let unwind_armed = strict_drain.as_ref().map(|drain| &drain.armed);
+                let unwind_armed = Some(&unwind_drain.armed);
                 if use_direct {
                     // Initialize on this OS thread (outside any caller expansion pool)
                     // so `rayon::current_num_threads()` sees the global pool size.
                     let Some(pool) = staging_pack_pool() else {
-                        record_staging_worker_fault(
-                            strict_teardown,
-                            "CUDA staged ingress packing pool unavailable",
-                        );
+                        tracing::debug!("CUDA staged ingress packing pool unavailable");
                         return None;
                     };
                     let wait_prior_expand = prior_expand.is_some();
@@ -2389,7 +2276,9 @@ pub(crate) fn spawn_staged_ingress(
                             return None;
                         }
                         Err(abort) => {
-                            record_stage_abort(strict_teardown, abort);
+                            if let StageAbort::Failed(reason) = abort {
+                                tracing::debug!(reason, "staged ingress aborted");
+                            }
                             drain_staging_abort(&device);
                             return None;
                         }
@@ -2399,7 +2288,9 @@ pub(crate) fn spawn_staged_ingress(
                         return None;
                     }
                     if let Err(abort) = sink.engine.record_done() {
-                        record_stage_abort(strict_teardown, abort);
+                        if let StageAbort::Failed(reason) = abort {
+                            tracing::debug!(reason, "staged ingress record_done aborted");
+                        }
                         drain_staging_abort(&device);
                         return None;
                     }
@@ -2412,7 +2303,7 @@ pub(crate) fn spawn_staged_ingress(
                     let _ = span.record("gate_wait_ms", gate_wait_ms);
                     let _ = span.record("dma_ms", 0.0_f64);
                     let _ = span.record("total_ms", total_ms);
-                    drop(strict_drain);
+                    drop(unwind_drain);
                     drop(device);
                     Some(StagedIngress {
                         arena_addr,
@@ -2432,17 +2323,11 @@ pub(crate) fn spawn_staged_ingress(
                     // Initialize on this OS thread (outside any caller expansion pool)
                     // so `rayon::current_num_threads()` sees the global pool size.
                     let Some(pack) = staging_pack_pool() else {
-                        record_staging_worker_fault(
-                            strict_teardown,
-                            "CUDA staged ingress packing pool unavailable",
-                        );
+                        tracing::debug!("CUDA staged ingress packing pool unavailable");
                         return None;
                     };
                     let Some(drain) = post_reduce_staging_pack_pool() else {
-                        record_staging_worker_fault(
-                            strict_teardown,
-                            "CUDA staged ingress packing pool unavailable",
-                        );
+                        tracing::debug!("CUDA staged ingress post-reduce packing pool unavailable");
                         return None;
                     };
                     let pools = StagingPools { pack, drain };
@@ -2479,7 +2364,9 @@ pub(crate) fn spawn_staged_ingress(
                             return None;
                         }
                         Err(abort) => {
-                            record_stage_abort(strict_teardown, abort);
+                            if let StageAbort::Failed(reason) = abort {
+                                tracing::debug!(reason, "staged ingress aborted");
+                            }
                             if sink.dma_active {
                                 drain_staging_abort(&device);
                             }
@@ -2487,7 +2374,9 @@ pub(crate) fn spawn_staged_ingress(
                         }
                     };
                     if let Err(abort) = sink.finish() {
-                        record_stage_abort(strict_teardown, abort);
+                        if let StageAbort::Failed(reason) = abort {
+                            tracing::debug!(reason, "staged ingress finish aborted");
+                        }
                         if sink.dma_active {
                             drain_staging_abort(&device);
                         }
@@ -2508,10 +2397,7 @@ pub(crate) fn spawn_staged_ingress(
                         && rebase_op_offsets(&mut meta.ops, stage_offset).is_none();
                     if stage_len == 0 || h2d_bytes == 0 || rebase_failed {
                         if rebase_failed {
-                            record_staging_worker_fault(
-                                strict_teardown,
-                                "CUDA staged ingress offset rebase underflow",
-                            );
+                            tracing::debug!("CUDA staged ingress offset rebase underflow");
                         }
                         if dma_active {
                             drain_staging_abort(&device);
@@ -2526,7 +2412,7 @@ pub(crate) fn spawn_staged_ingress(
                     let _ = span.record("gate_wait_ms", gate_wait_ms);
                     let _ = span.record("dma_ms", dma_ms);
                     let _ = span.record("total_ms", total_ms);
-                    drop(strict_drain);
+                    drop(unwind_drain);
                     drop(device);
                     Some(StagedIngress {
                         arena_addr,
@@ -2547,18 +2433,13 @@ pub(crate) fn spawn_staged_ingress(
         }) {
         Ok(worker) => worker,
         Err(error) => {
-            if strict_teardown {
-                record_warm_teardown_fault(|| {
-                    format!("failed to spawn CUDA staged ingress worker: {error}")
-                });
-            }
+            tracing::debug!(%error, "failed to spawn CUDA staged ingress worker");
             return None;
         }
     };
     Some(PendingIngress {
         gate: gate_handle,
         worker: Some(worker),
-        strict_teardown,
     })
 }
 
@@ -3703,7 +3584,7 @@ mod tests {
             let mut tiny = VecSink::new(1024, 1 << 20, 1024, None);
             assert!(matches!(
                 pack_compact_ingress_into(&with_growth, &compact, &rects, 32 << 20, &mut tiny),
-                Err(StageAbort::Failed(_))
+                Err(StageAbort::Failed(reason)) if !reason.is_empty()
             ));
         }
     }
@@ -3826,7 +3707,7 @@ mod tests {
     #[ignore = "device suite: cargo nextest run --run-ignored only -p binary-jolt-cuda"]
     fn device_staged_ingress_survives_reduce_open_traffic_and_matches_host_rows() {
         use crate::device::telemetry::{Producer, Stage};
-        use crate::device::{Shape, WarmPool, OPEN, REDUCE_CYCLES};
+        use crate::device::{DeviceHandles, Shape, OPEN, REDUCE_CYCLES};
         use crate::CudaBackend;
 
         let (_, _, witness, _) = program_words_fixture_with_facts::<WhirBits>(
@@ -3854,8 +3735,8 @@ mod tests {
         let open_id = shape_k.table::<u64>(1 << 14, OPEN..=OPEN).unwrap();
         let shape_next = Shape::new(cycles.ilog2(), 2, Vec::new());
 
-        let warm = WarmPool::for_log_t(0, cycles.ilog2() as u8).unwrap();
-        let backend = CudaBackend::new_from_warm(&warm, &shape_k).unwrap();
+        let handles = DeviceHandles::for_log_t(0, cycles.ilog2() as u8).unwrap();
+        let backend = CudaBackend::from_handles(handles, &shape_k).unwrap();
         let session_k = backend.session(&shape_k).unwrap();
         let ctx_k = session_k.context();
         let device_k = ctx_k.device_inner();
@@ -3955,7 +3836,7 @@ mod tests {
     #[test]
     #[ignore = "device suite: cargo nextest run --run-ignored only -p binary-jolt-cuda"]
     fn device_hybrid_staging_uncontended_direct_tail_matches_host_rows() {
-        use crate::device::{Shape, WarmPool, OPEN, REDUCE_CYCLES};
+        use crate::device::{DeviceHandles, Shape, OPEN, REDUCE_CYCLES};
         use crate::CudaBackend;
 
         let (_, _, witness, _) = program_words_fixture_with_facts::<WhirBits>(
@@ -3983,8 +3864,8 @@ mod tests {
         let _open_id = shape_k.table::<u64>(1 << 14, OPEN..=OPEN).unwrap();
         let shape_next = Shape::new(cycles.ilog2(), 2, Vec::new());
 
-        let warm = WarmPool::for_log_t(0, cycles.ilog2() as u8).unwrap();
-        let backend = CudaBackend::new_from_warm(&warm, &shape_k).unwrap();
+        let handles = DeviceHandles::for_log_t(0, cycles.ilog2() as u8).unwrap();
+        let backend = CudaBackend::from_handles(handles, &shape_k).unwrap();
         let session_k = backend.session(&shape_k).unwrap();
         let ctx_k = session_k.context();
         let device_k = ctx_k.device_inner();
@@ -4056,277 +3937,5 @@ mod tests {
             .whir_download(&mut [(offset, &mut got_words)])
             .unwrap();
         assert_eq!(got_words.as_chunks::<4>().0, rows.as_ref());
-    }
-
-    // keep: (b) warm pending ingress latches joins, faults on panic or CUDA error,
-    // and resets both staging pack pools; cold keeps head disposal and fallback.
-    #[cfg(feature = "cuda")]
-    #[test]
-    #[expect(
-        clippy::panic,
-        reason = "simulates unwind with panicked staging ingress worker"
-    )]
-    fn warm_pending_ingress_reports_panics_cuda_status_and_resets_pack_pool_tls() {
-        use crate::device::telemetry::DeviceTelemetry;
-        use binary_jolt_prover::prover::{WarmFaultScope, WarmRequestFault, WarmTeardownWatchdog};
-        use std::any::Any;
-        use std::panic::{catch_unwind, panic_any, AssertUnwindSafe};
-
-        struct DropFlag(Arc<AtomicBool>);
-        impl Drop for DropFlag {
-            fn drop(&mut self) {
-                self.0.store(true, Ordering::Release);
-            }
-        }
-
-        #[derive(Default)]
-        struct JoinWatchdogState {
-            next_token: u64,
-            request: Option<bool>,
-            joins: Vec<u64>,
-        }
-
-        #[derive(Default)]
-        struct JoinWatchdog {
-            state: Mutex<JoinWatchdogState>,
-            notify: Condvar,
-        }
-
-        impl WarmTeardownWatchdog for JoinWatchdog {
-            fn latch_request(&self, fault: bool) {
-                let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                let needs_arm = match state.request {
-                    None => true,
-                    Some(is_fault) => fault && !is_fault,
-                };
-                if needs_arm {
-                    state.request = Some(fault);
-                    self.notify.notify_all();
-                }
-            }
-
-            fn latch_request_join(&self) -> Option<u64> {
-                let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                state.next_token = state.next_token.wrapping_add(1);
-                let token = state.next_token;
-                state.joins.push(token);
-                self.notify.notify_all();
-                Some(token)
-            }
-
-            fn release_request_join(&self, token: u64) {
-                let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                if let Some(index) = state.joins.iter().position(|&id| id == token) {
-                    let _ = state.joins.swap_remove(index);
-                    self.notify.notify_all();
-                }
-            }
-
-            fn enter_scoped(&self, _fault: bool) -> Box<dyn Any + Send> {
-                Box::new(())
-            }
-        }
-
-        let cold_dropped = Arc::new(AtomicBool::new(false));
-        let flag = Arc::clone(&cold_dropped);
-        let cold_join = PendingIngress {
-            gate: Arc::new(ReduceGate::new()),
-            worker: Some(thread::spawn(move || -> Option<StagedIngress> {
-                panic_any(DropFlag(flag));
-            })),
-            strict_teardown: false,
-        }
-        .join();
-        assert!(matches!(cold_join, Ok(None)));
-        assert!(cold_dropped.load(Ordering::Acquire));
-
-        let watchdog = Arc::new(JoinWatchdog::default());
-        let clean_fault = Arc::new(WarmRequestFault::default());
-        let _clean_scope = WarmFaultScope::enter_with_watchdog(
-            Arc::clone(&clean_fault),
-            Arc::clone(&watchdog) as Arc<dyn WarmTeardownWatchdog>,
-        );
-        let saw_join_latch = Arc::new(AtomicBool::new(false));
-        let worker_wd = Arc::clone(&watchdog);
-        let worker_saw = Arc::clone(&saw_join_latch);
-        let clean_join = PendingIngress {
-            gate: Arc::new(ReduceGate::new()),
-            worker: Some(thread::spawn(move || -> Option<StagedIngress> {
-                let guard = worker_wd
-                    .state
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                let (guard, _) = worker_wd
-                    .notify
-                    .wait_timeout_while(guard, Duration::from_secs(2), |state| {
-                        state.joins.is_empty()
-                    })
-                    .unwrap_or_else(PoisonError::into_inner);
-                worker_saw.store(!guard.joins.is_empty(), Ordering::Release);
-                None
-            })),
-            strict_teardown: true,
-        }
-        .join();
-        assert!(matches!(clean_join, Ok(None)));
-        assert!(saw_join_latch.load(Ordering::Acquire));
-        assert_eq!(
-            watchdog
-                .state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .joins
-                .len(),
-            0
-        );
-        assert!(!clean_fault.is_faulted());
-
-        let saw_drop_latch = Arc::new(AtomicBool::new(false));
-        let clean_drop_gate = Arc::new(ReduceGate::new());
-        let worker_wd = Arc::clone(&watchdog);
-        let worker_saw = Arc::clone(&saw_drop_latch);
-        let worker_gate = Arc::clone(&clean_drop_gate);
-        drop(PendingIngress {
-            gate: clean_drop_gate,
-            worker: Some(thread::spawn(move || -> Option<StagedIngress> {
-                let guard = worker_wd
-                    .state
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                let (guard, _) = worker_wd
-                    .notify
-                    .wait_timeout_while(guard, Duration::from_secs(2), |state| {
-                        state.joins.is_empty()
-                    })
-                    .unwrap_or_else(PoisonError::into_inner);
-                worker_saw.store(
-                    !guard.joins.is_empty() && worker_gate.is_cancelled(),
-                    Ordering::Release,
-                );
-                None
-            })),
-            strict_teardown: true,
-        });
-        assert!(saw_drop_latch.load(Ordering::Acquire));
-        assert_eq!(
-            watchdog
-                .state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .joins
-                .len(),
-            0
-        );
-        assert!(!clean_fault.is_faulted());
-
-        let fault = Arc::new(WarmRequestFault::default());
-        let _scope = WarmFaultScope::enter(Arc::clone(&fault));
-        let warm_dropped = Arc::new(AtomicBool::new(false));
-        let flag = Arc::clone(&warm_dropped);
-        let drop_gate = Arc::new(ReduceGate::new());
-        let pending_gate = Arc::clone(&drop_gate);
-        let warm_unwind = catch_unwind(AssertUnwindSafe(|| {
-            let _pending = PendingIngress {
-                gate: pending_gate,
-                worker: Some(thread::spawn(move || -> Option<StagedIngress> {
-                    panic_any(DropFlag(flag));
-                })),
-                strict_teardown: true,
-            };
-            panic!("simulated warm unwind");
-        }));
-        assert!(warm_unwind.is_err());
-        assert!(drop_gate.is_cancelled());
-        assert!(!warm_dropped.load(Ordering::Acquire));
-        assert!(fault.is_faulted());
-
-        let join_wd = Arc::new(JoinWatchdog::default());
-        let join_fault = Arc::new(WarmRequestFault::default());
-        let _join_scope = WarmFaultScope::enter_with_watchdog(
-            Arc::clone(&join_fault),
-            Arc::clone(&join_wd) as Arc<dyn WarmTeardownWatchdog>,
-        );
-        let warm_join = PendingIngress {
-            gate: Arc::new(ReduceGate::new()),
-            worker: Some(thread::spawn(|| -> Option<StagedIngress> {
-                panic!("simulated staging worker panic");
-            })),
-            strict_teardown: true,
-        }
-        .join();
-        assert_eq!(warm_join.unwrap_err(), STAGED_INGRESS_PANIC);
-        assert!(join_fault.is_faulted());
-        assert_eq!(
-            join_wd
-                .state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .request,
-            Some(true)
-        );
-
-        let cold_flag = AtomicBool::new(false);
-        let status_fault = Arc::new(WarmRequestFault::default());
-        let _status_scope = WarmFaultScope::enter(Arc::clone(&status_fault));
-        assert!(!report_staging_cuda_status(
-            false,
-            &cold_flag,
-            "cudaStreamSynchronize",
-            1
-        ));
-        assert!(!cold_flag.load(Ordering::Acquire));
-        assert!(!status_fault.is_faulted());
-
-        let warm_flag = AtomicBool::new(false);
-        assert!(!report_staging_cuda_status(
-            true,
-            &warm_flag,
-            "cudaStreamSynchronize",
-            1
-        ));
-        assert!(warm_flag.load(Ordering::Acquire));
-        assert!(status_fault.is_faulted());
-
-        prime_staging_pack_pool().unwrap();
-        let expected_threads = staging_pack_pool().unwrap().current_num_threads()
-            + post_reduce_staging_pack_pool()
-                .unwrap()
-                .current_num_threads();
-        let _ = broadcast_staging_pack_pool(|| telemetry::attribute_local_h2d(64));
-        let before = broadcast_staging_pack_pool(|| DeviceTelemetry::local().h2d_bytes);
-        assert_eq!(before.len(), expected_threads);
-        assert!(before.into_iter().all(|bytes| bytes >= 64));
-        telemetry::reset_request_telemetry().unwrap();
-        let after = broadcast_staging_pack_pool(|| DeviceTelemetry::local().h2d_bytes);
-        assert_eq!(after.len(), expected_threads);
-        assert!(after.into_iter().all(|bytes| bytes == 0));
-    }
-
-    // keep: (b) strict staged ingress faults host errors while keeping cancellations clean
-    #[test]
-    fn warm_staged_ingress_faults_actual_host_errors_not_cancellations() {
-        use binary_jolt_prover::prover::{WarmFaultScope, WarmRequestFault};
-        use std::sync::Arc;
-
-        let fault = Arc::new(WarmRequestFault::default());
-        let _scope = WarmFaultScope::enter(Arc::clone(&fault));
-
-        record_stage_abort(true, StageAbort::Cancelled);
-        record_stage_abort(false, StageAbort::Failed("cold failure ignored"));
-        record_staging_worker_fault(false, "cold worker failure ignored");
-        assert!(!fault.is_faulted());
-
-        let mut top = 128;
-        let overflow = reserve_top_down(&mut top, 96, 64);
-        assert!(matches!(overflow, Err(StageAbort::Failed(_))));
-        if let Err(abort) = overflow {
-            record_stage_abort(true, abort);
-        }
-        assert!(fault.is_faulted());
-
-        let worker_fault = Arc::new(WarmRequestFault::default());
-        let _worker_scope = WarmFaultScope::enter(Arc::clone(&worker_fault));
-        record_staging_worker_fault(true, "CUDA staged ingress offset rebase underflow");
-        assert!(worker_fault.is_faulted());
     }
 }

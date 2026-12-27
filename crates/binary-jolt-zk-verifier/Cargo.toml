@@ -1,0 +1,22 @@
+[package]
+name = "binary-jolt-zk-verifier"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Zero-knowledge verifier for Binary Jolt"
+
+[lints]
+workspace = true
+
+[dependencies]
+binary-jolt-arith.workspace = true
+binary-jolt-verifier = { workspace = true, features = ["shape-replay"] }
+binary-jolt-zk-common = { path = "../binary-jolt-zk-common" }
+bytemuck.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+binary-jolt-verifier = { workspace = true, features = ["test-utils"] }
+common.workspace = true
+hex.workspace = true
+sha2.workspace = true

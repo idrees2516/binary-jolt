@@ -15,7 +15,7 @@ fn claim(value: u128) -> TensorClaim {
 // keep: (e) port claims join their kind's prefix claims, which then register once each in key order; a port group without its prefix rejects
 #[test]
 fn port_claims_complete_keccak_and_xbigint_groups_in_order() {
-    let ports = PortClaims {
+    let mut ports = PortClaims {
         keccak: vec![claim(20), claim(21)],
         bigint: vec![claim(60)],
         ..PortClaims::default()
@@ -23,7 +23,6 @@ fn port_claims_complete_keccak_and_xbigint_groups_in_order() {
     let keccak = RoutedClaims {
         claims: vec![claim(2)],
         ram: Vec::new(),
-        deferred_ports: Vec::new(),
     };
     let (keccak, bigint) = ports
         .clone()
@@ -118,7 +117,7 @@ fn port_tensor_claims_match_direct_segment_evaluation() {
             values: values.clone(),
             record,
         };
-        let claims = tensor_claims(&geometry, endpoint).unwrap();
+        let claims = tensor_claims_with(&geometry, endpoint, false, &ClearDomain).unwrap();
         assert_ne!(claims.len(), 0);
         assert_eq!(claims.len(), values.len());
         for claim in &claims {
@@ -168,14 +167,12 @@ fn tensor_claims_reject_a_word_read_outside_its_rectangle() {
             rects,
         };
         let values = vec![F128::zero(); words.len()];
-        tensor_claims(
-            &geometry,
-            PortEndpoint {
-                fields: words.clone(),
-                values,
-                record,
-            },
-        )
+        let endpoint = PortEndpoint {
+            fields: words.clone(),
+            values,
+            record,
+        };
+        tensor_claims_with(&geometry, endpoint, false, &ClearDomain)
     };
     assert_eq!(
         claims(rects.clone(), record.clone()).unwrap().len(),
@@ -389,7 +386,7 @@ fn port_word_pieces_match_dense_rank_weights() {
                 family,
                 rects: placement.rects().to_vec(),
             };
-            let claims = tensor_claims(&geometry, endpoint).unwrap();
+            let claims = tensor_claims_with(&geometry, endpoint, false, &ClearDomain).unwrap();
             assert_eq!(claims.len(), 1);
             let mut rank = 0;
             assert_eq!(claims[0].reads.len(), capacity.count_ones() as usize);
@@ -421,7 +418,7 @@ fn port_word_pieces_match_dense_rank_weights() {
                         values: vec![F128::from_raw(1)],
                         record,
                     };
-                    let claims = tensor_claims(&geometry, endpoint).unwrap();
+                    let claims = tensor_claims_with(&geometry, endpoint, false, &ClearDomain).unwrap();
                     assert_eq!(
                         claims[0].value,
                         dense[..capacity as usize].iter().copied().sum::<F128>()

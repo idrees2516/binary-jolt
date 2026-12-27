@@ -1,5 +1,6 @@
 import BinaryJoltQed.Piop.Hosted.Proofs.Statements
 import BinaryJoltQed.Piop.Integer.Bridge.Proofs.Configured
+import BinaryJoltQed.Piop.Integer.Bridge.Proofs.Coverage
 import BinaryJoltQed.Piop.Integer.Bridge.Proofs.Record
 import Mathlib.Data.List.GetD
 import ArkLib.ProofSystem.Batching.Generator
@@ -57,94 +58,16 @@ open scoped ENNReal ProbabilityTheory
 section Coverage
 
 open CoreDefinitions ProbabilityTheory
+open Stages.M (RegisterView)
 
 variable {O : OracleBundle} (view : BridgeView O) (data : O.Data)
   (values : Fin view.registration.endpointCount → F128) (point : Fin view.logRecords → F128)
-
-/-- The advice check compares the live indicator with the virtual advice bit. -/
-private def adviceError (i : Fin (2 ^ view.logRecords)) : F128 :=
-  if i.val < view.live then
-    1 - view.virtualSource view.registration.adviceSource data i ⟨0, Nat.two_pow_pos _⟩
-  else 0
-
-/-- The immediate check compares the class code with the packed virtual word. -/
-private def immediateError (i : Fin (2 ^ view.logRecords)) : F128 :=
-  if i.val < view.live then
-    rawField (view.registration.recordCode i) -
-      ∑ bit, bitPacking bit * view.virtualSource view.registration.immSource data i bit
-  else 0
 
 /-- The discrepancy of a registered claim includes its actual source and weight. -/
 private def registrationError (claim : Fin (view.registration.endpointCount + 2)) : F128 :=
   registeredValue view.registration view.live point values claim -
     virtualClaim (registeredWeight view.registration view.live point claim)
       (view.virtualSource (registeredSource view.registration claim) data)
-
-/-- Both discrepancy tables vanish exactly when every live record passes membership. -/
-private lemma membership_iff_errors_zero :
-    MembershipHolds view data ↔ adviceError view data = 0 ∧ immediateError view data = 0 := by
-  constructor
-  · intro h
-    constructor <;> funext i <;> by_cases hi : i.val < view.live
-    · simp only [adviceError, ite_eq_left hi, (h i hi).1, sub_self, Pi.zero_apply]
-    · simp [adviceError, hi]
-    · simp [immediateError, hi, (h i hi).2]
-    · simp [immediateError, hi]
-  · rintro ⟨ha, hi⟩ i h
-    have a := congrFun ha i
-    have b := congrFun hi i
-    simp only [adviceError, immediateError, ite_eq_left h, Pi.zero_apply, sub_eq_zero] at a b
-    exact ⟨a.symm, b.symm⟩
-
-/-- The advice weight selects just bit zero of each live record. -/
-private lemma advice_registration_error :
-    registrationError view data values point (Fin.natAdd view.registration.endpointCount 0) =
-      multilinearAt point (adviceError view data) := by
-  simp only [registrationError, registeredValue, registeredWeight, registeredSource,
-    Fin.append_right, Matrix.cons_val_zero, adviceMembershipValue, liveMass_eq_sum point view.live_le,
-    virtualClaim, multilinearAt, ← Finset.sum_sub_distrib]
-  refine Finset.sum_congr rfl fun i _ => ?_
-  by_cases hi : i.val < view.live
-  · rw [Fintype.sum_eq_single (⟨0, Nat.two_pow_pos _⟩ : Fin (2 ^ wordBits))]
-    · simp [adviceMembershipWeight, adviceError, hi, mul_sub]
-    · intro bit hbit
-      have hne : bit.val ≠ 0 := fun h => hbit (Fin.ext h)
-      simp [adviceMembershipWeight, hne]
-  · simp [adviceMembershipWeight, adviceError, hi]
-
-/-- The immediate weight packs each live word before combining the records. -/
-private lemma immediate_registration_error :
-    registrationError view data values point (Fin.natAdd view.registration.endpointCount 1) =
-      multilinearAt point (immediateError view data) := by
-  simp only [registrationError, registeredValue, registeredWeight, registeredSource,
-    Fin.append_right, Matrix.cons_val_one, Matrix.cons_val_zero, immMembershipValue, virtualClaim, multilinearAt,
-    ← Finset.sum_sub_distrib]
-  refine Finset.sum_congr rfl fun i _ => ?_
-  by_cases hi : i.val < view.live <;>
-    simp [immMembershipWeight, immediateError, hi, mul_sub, Finset.mul_sum, mul_assoc]
-
-/-- Endpoint discrepancies do not depend on the point. -/
-private lemma endpoint_registration_error (e : Fin view.registration.endpointCount) :
-    registrationError view data values point (Fin.castAdd 2 e) =
-      values e - virtualClaim (view.registration.endpointWeight e)
-        (view.virtualSource (view.registration.endpointSource e) data) := by
-  simp only [registrationError, registeredValue, registeredWeight, registeredSource, Fin.append_left]
-
-/-- A true input has zero discrepancy in every claim at every membership point. -/
-private lemma registration_error_zero (h : (values, data) ∈ coverageInputLanguage view) :
-    registrationError view data values point = 0 := by
-  obtain ⟨ha, hi⟩ := (membership_iff_errors_zero view data).mp h.2
-  funext claim
-  refine Fin.addCases (fun e => ?_) (fun index => ?_) claim
-  · rw [endpoint_registration_error]
-    exact sub_eq_zero.mpr (h.1 e)
-  · fin_cases index
-    · refine (advice_registration_error view data values point).trans ?_
-      rw [ha]
-      simp [multilinearAt]
-    · refine (immediate_registration_error view data values point).trans ?_
-      rw [hi]
-      simp [multilinearAt]
 
 /-- A gather has the linear combination of discrepancies from the claims of its source. -/
 private lemma gather_error (coefficients : Fin (view.registration.endpointCount + 2) → F128)
@@ -153,20 +76,14 @@ private lemma gather_error (coefficients : Fin (view.registration.endpointCount 
       virtualClaim (gatherWeight view.registration view.live point coefficients source)
         (view.virtualSource source data) =
     coefficients ⬝ᵥ (fun claim => if registeredSource view.registration claim = source then
-      registrationError view data values point claim else 0) := by
-  unfold gatherValue virtualClaim gatherWeight dotProduct
-  simp only [Finset.sum_mul]
-  conv_lhs =>
-    rhs
-    arg 2
-    ext i
-    rw [Finset.sum_comm]
-  conv_lhs => rhs; rw [Finset.sum_comm]
-  rw [← Finset.sum_sub_distrib]
-  refine Finset.sum_congr rfl fun claim _ => ?_
-  by_cases h : registeredSource view.registration claim = source
-  · simp [registrationError, h, virtualClaim, mul_sub, Finset.mul_sum, mul_assoc]
-  · simp [h]
+      registrationError view data values point claim else 0) :=
+  (RegisterView.ofBridge view).gatherValue_sub_virtualClaim data values point coefficients source
+
+/-- A false input leaves a false registered claim except with the membership-point error. -/
+private lemma membership_error_bound (hfalse : (values, data) ∉ coverageInputLanguage view) :
+    Pr{let p ← $ᵗ (Fin view.logRecords → F128)}[registrationError view data values p = 0] ≤
+      (view.logRecords : ℝ≥0∞) / Fintype.card F128 :=
+  (RegisterView.ofBridge view).prob_claimError_eq_zero_le data values hfalse
 
 /-- Coverage accepts every honest run and preserves all true claims. -/
 theorem coverage_complete : CoverageComplete := by
@@ -180,69 +97,43 @@ theorem coverage_complete : CoverageComplete := by
   obtain ⟨point, -, _, ⟨coefficients, -, rfl⟩, rfl⟩ := hobs
   refine ⟨rfl, ?_⟩
   intro source
-  refine sub_eq_zero.mp ((gather_error view data values point coefficients source).trans ?_)
-  rw [registration_error_zero view data values point h]
-  simp
-
-/-- The eq-generator bound controls the probability of a zero at a uniform point. -/
-private lemma prob_error_zero_le {n : ℕ} (t : Fin (2 ^ n) → F128) (ht : t ≠ 0) :
-    Pr{let p ← $ᵗ (Fin n → F128)}[multilinearAt p t = 0] ≤
-      (n : ℝ≥0∞) / Fintype.card F128 := by
-  have h : t ∘ finFunctionFinEquiv ≠ 0 := by
-    intro hzero
-    apply ht
-    funext i
-    simpa using congrFun hzero (finFunctionFinEquiv.symm i)
-  simp_rw [← eval_tableExtension, tableExtension_eq_MLE, ← dotProduct_eqGenerator]
-  exact prob_dotProduct_eqGenerator_eq_zero_le _ h
-
-/-- A false input leaves a false registered claim except with the membership-point error. -/
-private lemma membership_error_bound (hfalse : (values, data) ∉ coverageInputLanguage view) :
-    Pr{let p ← $ᵗ (Fin view.logRecords → F128)}[registrationError view data values p = 0] ≤
-      (view.logRecords : ℝ≥0∞) / Fintype.card F128 := by
-  by_cases ha : adviceError view data = 0
-  · by_cases hi : immediateError view data = 0
-    · refine (prEvent_mono _ _ (fun _ => False) ?_).trans (by simp)
-      intro p hzero
-      refine hfalse ⟨fun e => ?_, (membership_iff_errors_zero view data).mpr ⟨ha, hi⟩⟩
-      apply sub_eq_zero.mp
-      rw [← endpoint_registration_error view data values p e, hzero]
-      rfl
-    · refine (prEvent_mono _ _ _ ?_).trans (prob_error_zero_le _ hi)
-      intro p hzero
-      rw [← immediate_registration_error view data values p, hzero]
-      rfl
-  · refine (prEvent_mono _ _ _ ?_).trans (prob_error_zero_le _ ha)
-    intro p hzero
-    rw [← advice_registration_error view data values p, hzero]
-    rfl
+  refine sub_eq_zero.mp
+    (((RegisterView.ofBridge view).gatherValue_sub_virtualClaim data values point coefficients
+      source).trans ?_)
+  rw [((RegisterView.ofBridge view).claimsHold_iff_claimError_eq_zero data values point).mp
+    ((RegisterView.ofBridge view).claimsHold_of_endpoints_of_membership data values point h.1 h.2)]
+  simp only [Pi.zero_apply, ite_self]
+  exact dotProduct_zero _
 
 /-- A false claim makes the error vector of its own source nonzero. -/
-private lemma gather_error_bound (hfalse : registrationError view data values point ≠ 0) :
+private lemma gather_error_bound
+    (hfalse : (RegisterView.ofBridge view).claimError data values point ≠ 0) :
     Pr{let c ← $ᵗ (Fin (view.registration.endpointCount + 2) → F128)}[
       (⟨point, c, gatherValue view.registration view.live point c values⟩, data) ∈
         coverageOutputLanguage view] ≤ (Fintype.card F128 : ℝ≥0∞)⁻¹ := by
   obtain ⟨claim, hclaim⟩ := Function.ne_iff.mp hfalse
   let source := registeredSource view.registration claim
   let errors := fun e => if registeredSource view.registration e = source then
-    registrationError view data values point e else 0
+    (RegisterView.ofBridge view).claimError data values point e else 0
   have hne : errors ≠ 0 := by
     intro h
-    exact hclaim (by simpa only [errors, source, ite_true] using congrFun h claim)
+    have hzero := congrFun h claim
+    simp only [errors, source, ite_true] at hzero
+    exact hclaim hzero
   have hprob := prob_dotProduct_independentGenerator_eq_zero errors hne
   rw [one_div] at hprob
   refine (prEvent_mono _ _ _ ?_).trans hprob.le
   intro c h
-  change c ⬝ᵥ errors = 0
-  rw [← gather_error view data values point c source]
-  exact sub_eq_zero.mpr (h source)
+  exact ((RegisterView.ofBridge view).gatherValue_sub_virtualClaim data values point c
+    source).symm.trans (sub_eq_zero.mpr (h source))
 
 /-- The two challenge nodes test membership and the per-source combinations in order. -/
 theorem coverage_round_by_round_sound : CoverageRoundByRoundSound := by
   intro O view
   refine RBRSoundnessTree.oracleVerifier_rbrSoundnessUsing _ _ _ _ _ fun ⟨values, data⟩ hfalse => ?_
-  refine .oracleChallenge (fun p => registrationError view data values p = 0)
-    (fun _ => membership_error_bound view data values hfalse) fun p => ?_
+  refine .oracleChallenge (fun p => (RegisterView.ofBridge view).claimError data values p = 0)
+    (fun _ => (RegisterView.ofBridge view).prob_claimError_eq_zero_le data values hfalse)
+    fun p => ?_
   refine .oracleChallenge (C := Fin (view.registration.endpointCount + 2) → F128)
     (rest := OracleProtocolSpec.done) _ (gather_error_bound view data values p) fun c => ?_
   refine .done fun hbad hacc => hbad ?_
@@ -364,26 +255,9 @@ private theorem observe_gather {α : Type} (view : BridgeView O)
   exact hTransport _ hShape
     (prefixGatherMember view weights (Fin.cast (by simp [gatherShapes]) member))
 
-/-- A gather combines only weights that vanish outside the live prefix. -/
-private theorem gather_on_live (view : BridgeView O)
-    (point : Fin view.logRecords → F128)
-    (coefficients : Fin (view.registration.endpointCount + 2) → F128)
-    (hWeights : ∀ e, WeightsOnLive view.live (view.registration.endpointWeight e))
-    (source : Fin view.sourceCount) :
-    WeightsOnLive view.live
-      (gatherWeight view.registration view.live point coefficients source) := by
-  intro record bit hPad
-  refine Finset.sum_eq_zero fun claim _ => ?_
-  have hZero : registeredWeight view.registration view.live point claim record bit = 0 := by
-    refine Fin.addCases (fun e => ?_) (fun e => ?_) claim
-    · simp only [registeredWeight, Fin.append_left, hWeights e record bit hPad]
-    · fin_cases e <;> simp [registeredWeight, adviceMembershipWeight, immMembershipWeight,
-        not_lt.mpr hPad]
-  simp [hZero]
-
 /-- True native claims and coverage values give both groups of prefix inputs. -/
 theorem slotsPrefix_input_of_coverage : SlotsPrefixInputOfCoverage := by
-  intro O shape native view output data claims hVirtual hLive hCoverage hNative
+  intro O shape native view output data claims hVirtual _ hCoverage hNative
   let weights := gatherWeight view.registration view.live output.membershipPoint output.coefficients
   constructor
   · intro claim
@@ -399,7 +273,7 @@ theorem slotsPrefix_input_of_coverage : SlotsPrefixInputOfCoverage := by
       cubeSum (boundedPolynomial 2 (prefixGatherSummand view weights source data))
     rw [boundedPolynomial, ite_eq_left hBound,
       gather_claim_identity view weights source data hVirtual
-        (gather_on_live view _ _ hLive source)]
+        (gatherWeight_onLive view _ _ source)]
     exact hCoverage source
 
 /-- At a fixed word-bit point the prefix evaluation sums the cycle gather over the cycle cube. -/

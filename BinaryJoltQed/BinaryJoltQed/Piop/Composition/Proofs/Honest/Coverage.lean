@@ -12,7 +12,6 @@ virtual words, flags and position give exactly the record used by the front.
 namespace BinaryJoltQed.Piop.Composition
 
 open Interactive Integer Integer.Records Integer.Bridge Hosted Verifier.Transcript
-open private MachineProofs.source_eq from BinaryJoltQed.Piop.Integer.Bridge.Proofs.Bridge.Machine
 open private MachineProofs.nativeRecord MachineProofs.native_record MachineProofs.native_record_eq
   from BinaryJoltQed.Piop.Integer.Bridge.Proofs.CommittedFront
 open private tiles_eq from BinaryJoltQed.Piop.Composition.Proofs.Honest.Widths
@@ -68,7 +67,8 @@ private theorem live_record (matched : live.Matches read view) (data : bundle.Da
     change record.cycle < 2 ^ plan.logT at bound
     simp only [ConfiguredLayout.recordsOf, decoded, dite_eq_left bound]
     rfl
-  rw [MachineProofs.source_eq witness hot positions lookup source allowed bit, recordEq]
+  rw [MachineProofs.recordBit_eq_sourceBit witness hot positions lookup source allowed bit,
+    recordEq]
 
 /-- Every native endpoint is true on the registered virtual source, and membership holds. -/
 theorem LivePlan.coverage_input (matched : live.Matches read view) (data : bundle.Data)

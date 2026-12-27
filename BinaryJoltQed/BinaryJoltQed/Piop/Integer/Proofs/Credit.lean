@@ -18,8 +18,8 @@ private theorem cursor_bounds (s : PrimeSchedule) (count : ℕ) :
   | zero =>
     have bounded := s.entry_bounded
     simp only [LaneCursor.afterRawDraws, PrimeSchedule.preSampling]
-    split <;> simp [LaneCursor.absorb, LaneCursor.squeeze, grindBytes, laneRate] at bounded ⊢ <;>
-      omega
+    split <;> simp [LaneCursor.absorb, LaneCursor.squeeze, grindBytes, laneRate] at bounded ⊢
+    omega
   | succ count =>
     simp [LaneCursor.afterRawDraws, LaneCursor.squeeze, rawDrawBytes, laneRate]
     omega

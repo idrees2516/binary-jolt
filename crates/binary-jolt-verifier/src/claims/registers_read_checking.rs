@@ -1,8 +1,8 @@
 //! Symbolic registers read checking over the binary field.
 
 use crate::ids::{
-    ChallengeId, DerivedId, FamilyExpr, OpeningId, ReadCheckingDerived, RegistersReadChallenge,
-    RelationId, VirtualPolynomial,
+    ChallengeId, DerivedId, FamilyExpr, OpeningId, PolynomialId, ReadCheckingDerived,
+    RegistersReadChallenge, RelationId, VirtualPolynomial,
 };
 use binary_jolt_arith::Configuration;
 use jolt_field::{JoltField, Ring};
@@ -30,10 +30,37 @@ pub struct RegistersReadCheckingInputClaims<C> {
     pub rd_hi_pre_value: Option<C>,
 }
 
+impl<C: Clone> RegistersReadCheckingInputClaims<C> {
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "other polynomials are not register inputs"
+    )]
+    pub(crate) fn cell(&self, id: &OpeningId) -> Option<C> {
+        let PolynomialId::Virtual(polynomial) = id.polynomial else {
+            return None;
+        };
+        let (pair, value) = match polynomial {
+            VirtualPolynomial::Rs1Value => (false, Some(&self.rs1_value)),
+            VirtualPolynomial::Rs2Value => (false, Some(&self.rs2_value)),
+            VirtualPolynomial::RdPreValue => (false, Some(&self.rd_pre_value)),
+            VirtualPolynomial::Rs1HiValue => (true, self.rs1_hi_value.as_ref()),
+            VirtualPolynomial::Rs2HiValue => (true, self.rs2_hi_value.as_ref()),
+            VirtualPolynomial::RdHiPreValue => (true, self.rd_hi_pre_value.as_ref()),
+            _ => return None,
+        };
+        let relation = if pair {
+            RelationId::LinkCycleGf
+        } else {
+            RelationId::RouterCycleVariant
+        };
+        value.filter(|_| id.relation == relation).cloned()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, OutputClaims, Serialize, Deserialize)]
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 #[protocol(ids = crate::ids)]
-#[claims(crate = "jolt_protocol_traits::claims")]
+#[claims(crate = "jolt_protocol_traits::claims", map_cells)]
 pub struct RegistersReadCheckingOutputClaims<C> {
     #[opening(Rs1Ra, from = RegistersReadChecking)]
     pub rs1_ra: C,

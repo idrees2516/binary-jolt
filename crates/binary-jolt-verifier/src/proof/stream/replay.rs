@@ -4,7 +4,7 @@
 use super::{wire, GrindBits, ProofDecodeError, Read, Source, Stream};
 use crate::bitz::piop::{self, IntegerLayout};
 use binary_jolt_integer::{Modulus, ProofPrime, Residue};
-use jolt_transcript::FieldTranscript;
+use jolt_transcript::{ClearDomain, FieldTranscript};
 use std::{
     cell::{Cell, RefCell},
     hint::black_box,
@@ -84,7 +84,7 @@ impl Stream<'_> {
         layout: &IntegerLayout,
         transcript: &mut impl FieldTranscript<Residue<'q>>,
     ) -> Read<()> {
-        piop::verify_stream(fq, layout, self, transcript).map(drop)
+        piop::verify_stream(fq, layout, self, transcript, &mut ClearDomain).map(drop)
     }
 }
 
@@ -354,5 +354,25 @@ mod tests {
             replay(&bytes),
             Err(BinaryJoltVerifierError::Wire { at: 8, .. })
         ));
+    }
+
+    // keep: (d) the image input now records as a field vector; it keeps the span and replay of the field array it replaced
+    #[test]
+    #[expect(clippy::unwrap_used, reason = "valid one-field fixture")]
+    fn one_field_vector_records_the_array_span() {
+        let bytes = [0u8; 24];
+        let reads = |read: fn(&mut Stream<'_>) -> Read<()>| {
+            let reads = ProofReads::capture(|| {
+                let mut stream = Stream::new(bytes.get(8..).ok_or(ProofDecodeError::Length)?, 8);
+                read(&mut stream)?;
+                stream.finish()
+            })
+            .unwrap();
+            reads.replay(&bytes, || Ok(8)).unwrap();
+            reads.field_spans().collect::<Vec<_>>()
+        };
+        let vector = reads(|stream| stream.fields_into(1, &mut Vec::new()));
+        assert_eq!(vector, vec![8..24]);
+        assert_eq!(reads(|stream| stream.values::<1>().map(drop)), vector);
     }
 }

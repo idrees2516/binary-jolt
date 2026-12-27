@@ -12,6 +12,7 @@ use binary_jolt_verifier::bitz::piop::IntegerLayout;
 use binary_jolt_verifier::bitz::sparse::{
     MemberKind, SparseError, SparseGeometry, SparseMember, SparsePrologue, PROLOGUE_TAG,
 };
+use binary_jolt_verifier::verifier::OuterMember;
 use jolt_field::F128;
 use jolt_poly::UnivariatePoly;
 use jolt_sumcheck::{ProveRounds, SumcheckError};
@@ -146,6 +147,10 @@ impl ProveRounds<F128> for Pending {
 impl HostedProver for Pending {
     fn absorbs_input(&self) -> bool {
         false
+    }
+
+    fn outer_member(&self) -> Option<OuterMember> {
+        Some(OuterMember::Sparse(self.member.shape().clone()))
     }
 
     fn device_spec(&self) -> Option<HostedDeviceSpec<'_>> {

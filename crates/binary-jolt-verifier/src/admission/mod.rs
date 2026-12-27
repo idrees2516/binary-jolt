@@ -6,6 +6,8 @@ pub mod descriptor;
 pub mod wire_bound;
 
 pub use descriptor::admission::Admission;
+#[cfg(any(test, feature = "test-utils"))]
+use descriptor::ComponentMapError;
 use descriptor::DomainError;
 pub use descriptor::{AdmittedDescriptor, CataloguePolicy, ContinuationPolicy, DescriptorPolicy};
 
@@ -34,6 +36,9 @@ pub enum AdmissionError {
     ChunkCapExceeded { cap: u32, limit: u32 },
     #[error("descriptor names no defined route")]
     RouteUndefined,
+    #[cfg(any(test, feature = "test-utils"))]
+    #[error(transparent)]
+    ComponentMap(#[from] ComponentMapError),
 }
 
 #[cfg(all(test, feature = "test-utils"))]

@@ -38,9 +38,12 @@ also holds guest crates that serve as test fixtures and benchmarks.
 Four rules shape the dependency graph.
 
 - **The verifier owns the protocol.** Geometry, relations, transcript order, wire formats and
-  admission live in `binary-jolt-verifier`, which depends on no prover crate. The prover and the
-  WHIR prover import these definitions instead of restating them, so the two sides cannot disagree
-  about a shape or a formula.
+  admission live in `binary-jolt-verifier`, which depends on no prover crate. It also holds each
+  batch's declaration and plan ([Batch declarations](../05-layout.md#batch-declarations)). The
+  stage prover imports the relations and plans, and the WHIR prover imports the commitment
+  definitions. Neither restates them, and the two sides therefore cannot disagree about a shape or
+  a formula. `binary-jolt-transcript` defines the transcript events and the sink interface but no
+  plans, and its library does not depend on the verifier.
 - **Kernels know tables, not relations.** `binary-jolt-kernels` depends on the constraint tables
   and the transcript but not on the verifier. The prover's adapters translate each relation into
   the tables and points a kernel needs. Each kernel can therefore be tested against a dense oracle

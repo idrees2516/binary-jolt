@@ -16,14 +16,17 @@ use binary_jolt_verifier::bitz::bridge::claims::SourceId;
 use binary_jolt_verifier::bitz::bridge::coverage::{
     check_coverage, membership_phase, pointer_phase, RegisteredCoverage,
 };
+use binary_jolt_verifier::domain::Sum;
 use binary_jolt_verifier::points::equality_table;
-use binary_jolt_verifier::stages::hosted::{verify_standalone, HostSchedule, HostedMember};
+use binary_jolt_verifier::stages::engine::{Hosted, HostedOnly, Member};
+use binary_jolt_verifier::stages::hosted::HostSchedule;
 use binary_jolt_verifier::transcript::recorded_fixture;
 use binary_jolt_verifier::{
     error::BinaryJoltVerifierError,
     grinding::{PhaseTable, VectorProver},
 };
 use jolt_field::{Zero, F128};
+use jolt_transcript::ClearDomain;
 use jolt_verifier::VerifierError;
 
 const LOG_T: usize = 6;
@@ -88,33 +91,33 @@ fn placement(records: &IntegerRecords) -> RecordPlacement {
 struct CycleEquation {
     pairs: Vec<[Vec<F128>; 2]>,
     alphas: Vec<F128>,
-    input: F128,
-    outputs: Vec<F128>,
     degrees: Vec<usize>,
 }
 
-impl HostedMember for CycleEquation {
+impl Hosted<ClearDomain, F128, Vec<F128>> for CycleEquation {
     fn degrees(&self) -> &[usize] {
         &self.degrees
     }
 
-    fn input_claim(&self) -> F128 {
-        self.input
+    fn input(&self, &claim: &F128, _: &mut ClearDomain) -> Result<F128, BinaryJoltVerifierError> {
+        Ok(claim)
     }
 
-    fn output_claims(&self) -> &[F128] {
-        &self.outputs
-    }
-
-    fn expected_final_claim(&self, point: &[F128]) -> Result<F128, VerifierError> {
+    fn terminal(
+        &self,
+        _: &Vec<F128>,
+        point: &[F128],
+        _: &mut ClearDomain,
+    ) -> Result<Option<Sum<F128>>, BinaryJoltVerifierError> {
         let eq = equality_table(point).unwrap();
         let evaluate = |table: &[F128]| table.iter().zip(&eq).map(|(&v, &w)| v * w).sum::<F128>();
-        Ok(self
-            .pairs
-            .iter()
-            .zip(&self.alphas)
-            .map(|([weight, native], &alpha)| alpha * evaluate(weight) * evaluate(native))
-            .sum())
+        Ok(Some(Sum::new(
+            self.pairs
+                .iter()
+                .zip(&self.alphas)
+                .map(|([weight, native], &alpha)| alpha * evaluate(weight) * evaluate(native))
+                .sum(),
+        )))
     }
 }
 
@@ -130,8 +133,13 @@ fn membership(
     let mut transcript = recorded_fixture(b"g2-fresh-membership");
     let plan = PhaseTable::for_phases(membership_phase(&placement)).unwrap();
     let mut membership = VectorProver::for_statement(plan.planned_phases());
-    let registered =
-        RegisteredCoverage::register(&placement, &[], (&mut transcript, &mut membership)).unwrap();
+    let registered = RegisteredCoverage::register(
+        &ClearDomain,
+        &placement,
+        &[],
+        (&mut transcript, &mut membership),
+    )
+    .unwrap();
     let mut pairs = Vec::new();
     let mut targets = Vec::new();
     let pointers = super::super::committed::unified_pointers(&records, &placement).unwrap();
@@ -176,19 +184,13 @@ fn membership(
     let check = CycleEquation {
         pairs,
         alphas,
-        input,
-        outputs: outcomes[0].output_claims.clone(),
         degrees: vec![2; rounds],
     };
-    verify_standalone(
-        "router.cycles",
-        &[&check],
-        &schedule,
-        &recorded.proof,
-        &mut transcript,
-    )
-    .map(|_| ())
-    .map_err(BinaryJoltVerifierError::from)
+    let outputs = outcomes[0].output_claims.clone();
+    let member = (&check as Member<_>, input, outputs.len());
+    HostedOnly::new("router.cycles", &schedule, vec![member])
+        .verify(&mut transcript, &recorded.proof, outputs)
+        .map(|_| ())
 }
 
 fn coverage(declared: &[(u64, MOpcode, u64)]) -> Result<(), BinaryJoltVerifierError> {
@@ -198,8 +200,13 @@ fn coverage(declared: &[(u64, MOpcode, u64)]) -> Result<(), BinaryJoltVerifierEr
     let mut transcript = recorded_fixture(b"g2-fresh-coverage");
     let plan = PhaseTable::for_phases(membership_phase(&placement)).unwrap();
     let mut membership = VectorProver::for_statement(plan.planned_phases());
-    let registered =
-        RegisteredCoverage::register(&placement, &[], (&mut transcript, &mut membership)).unwrap();
+    let registered = RegisteredCoverage::register(
+        &ClearDomain,
+        &placement,
+        &[],
+        (&mut transcript, &mut membership),
+    )
+    .unwrap();
     let r_bit = vec![F128::zero(); 6];
     let r_3 = (31..31 + LOG_T as u128)
         .map(F128::from_raw)
@@ -237,13 +244,15 @@ fn coverage(declared: &[(u64, MOpcode, u64)]) -> Result<(), BinaryJoltVerifierEr
         })
         .collect::<Vec<F128>>();
     let bound = check_coverage(
+        &mut ClearDomain,
         &placement,
-        &contributions,
+        (&contributions, &contributions),
         (&advice_values(native.advice(&r_3)), None),
         &mut transcript,
     )?;
     registered
         .prepare(
+            &ClearDomain,
             &pushed,
             bound,
             &r_bit,

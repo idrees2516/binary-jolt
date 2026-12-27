@@ -86,7 +86,7 @@ theorem pointMap_isSome (adm : Admitted) (pts : List (List F128)) (k : Fin 4) {n
       Source.opening?, Option.some.injEq, reduceCtorEq, forall_eq', and_true, true_and,
       List.cons_append, List.nil_append, List.mem_range]
   repeat' apply And.intro
-  all_goals intro c hc <;> simp [pointMap, pointAt, hc]
+  all_goals (intro c hc; simp [pointMap, pointAt, hc])
 
 /-- `S.InputAgrees`: every point of the input is the field of `ctx` it names, and the folds are
 the spec's bytecode folds in `CycleWeight` order. -/

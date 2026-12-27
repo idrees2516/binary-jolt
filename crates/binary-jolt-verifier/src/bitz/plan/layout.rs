@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use binary_jolt_arith::family::capacity::{
-    BitPiece, RecordEntries, RecordEntry, RecordType, SlotSpans,
+    BitPiece, RecordType, Reservation, Reservations, SlotSpans,
 };
 
 use super::catalog::{ClassDescriptor, IntegerClass};
@@ -124,16 +124,14 @@ impl Layout {
 
     pub(in crate::bitz) fn record_entries(
         classes: impl Iterator<Item = (IntegerClass, u64)>,
-    ) -> Result<RecordEntries, PlanError> {
+    ) -> Result<Reservations, PlanError> {
         let mut entries = Vec::with_capacity(classes.size_hint().0);
         for (class, cap) in classes {
             let ty = Self::record_type(class)?;
             let capacity = u32::try_from(cap).map_err(|_| PlanError::Overflow)?;
-            entries.push(
-                RecordEntry::new(ty, capacity, Some(capacity)).map_err(|_| PlanError::Overflow)?,
-            );
+            entries.push(Reservation::new(ty, capacity).map_err(|_| PlanError::Overflow)?);
         }
-        RecordEntries::new(entries).map_err(|_| PlanError::Overflow)
+        Reservations::new(entries).map_err(|_| PlanError::Overflow)
     }
 
     pub(in crate::bitz) fn place(

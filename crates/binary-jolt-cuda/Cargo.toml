@@ -12,7 +12,7 @@ workspace = true
 default = []
 # Links the CUDA runtime on Linux. Needs a CUDA toolkit of at least 13.3; see `build.rs`.
 cuda = ["binary-jolt-cuda-test-probes/cuda-probe", "binary-jolt-keccak/prover"]
-# Host models and fixtures for device schedules, BitZ, Keccak and the stage audit.
+# Host models and fixtures for device schedules, BitZ, and Keccak.
 test-utils = [
   "binary-jolt-keccak/prover",
   "binary-jolt-kernels/test-utils",
@@ -79,12 +79,6 @@ tracing-subscriber.workspace = true
 # tests/nvcc_cache.rs includes build/nvcc_cache.rs by `#[path]`, which uses
 # sha2; machete does not follow the include.
 ignored = ["sha2"]
-
-[[example]]
-name = "gpu_stage_audit"
-path = "examples/gpu_stage_audit/main.rs"
-required-features = ["test-utils"]
-test = true
 
 [[example]]
 name = "outer_split_bench"

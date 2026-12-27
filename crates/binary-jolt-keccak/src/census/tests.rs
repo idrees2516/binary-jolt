@@ -139,20 +139,20 @@ fn source_model_is_pinned_to_the_verifier_it_counts() {
     for (bytes, digest) in [
         (
             include_bytes!("../../../binary-jolt-keccak-gkr/src/verify.rs").as_slice(),
-            "bbf133ce3a089e4eb24460ae0300cfe30c770a1515e1c4004efb8cdc67c9c07e",
+            "dae641d9d049fa20c96f70f6c761fac1c48e7356d96871d86e08add2ab5d1b22",
         ),
         (
             include_bytes!("../../../binary-jolt-keccak-gkr/src/verify/weights.rs").as_slice(),
-            "f1f9303b046a5001d703521a76933752207553e6ccbe05d646914044ea7cd8ae",
+            "99ad6a031f981016bae7c5c1d900e6585a6cc07707cf8c8228490be9561f2147",
         ),
         (
             include_bytes!("../../../binary-jolt-keccak-gkr/src/claims.rs").as_slice(),
-            "cc5faa27c9d4fe962648944e465acda0d2e777b66e026a7e709615a9256936ae",
+            "60b37549a9638c481aa9de245c6e84d4e013a0cd704e511ba5521f60e62ecd88",
         ),
         (
             include_bytes!("../../../binary-jolt-keccak-gkr/src/primitives/multilinear.rs")
                 .as_slice(),
-            "7dd21f56229152838c84f7aa964cebac1121efd5beac39630a8fb7c2c6398a71",
+            "dd45c27c03e0e3f8cc13fc2d80608465ff5e3cd98291a53fe9ddc90f1fec8447",
         ),
         (
             include_bytes!("../../../binary-jolt-keccak-gkr/src/keccak.rs").as_slice(),
@@ -160,7 +160,7 @@ fn source_model_is_pinned_to_the_verifier_it_counts() {
         ),
         (
             include_bytes!("../../../binary-jolt-keccak-gkr/src/transcript.rs").as_slice(),
-            "10dd1bc086287f86812e2e550ab83016592ef97a54d5b6f1d23c04b4c271f6cc",
+            "33a9f4b6efad5197814f3990a008f4cd69ec0244259e3aa9bde2866df3a0ed96",
         ),
     ] {
         assert_sha256(bytes, digest);

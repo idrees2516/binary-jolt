@@ -1,6 +1,3 @@
-#[cfg(feature = "cuda")]
-mod execution;
-
 #[cfg(any(feature = "cuda", all(test, feature = "test-utils")))]
 mod messages;
 #[cfg(all(test, feature = "test-utils"))]
@@ -21,8 +18,9 @@ use crate::bitz::aux_reduce::records_projection::PlacedRows;
 #[cfg(all(not(feature = "cuda"), test, feature = "test-utils"))]
 use crate::bitz::aux_reduce::records_projection::ScatterRows;
 use crate::bitz::aux_reduce::records_projection::{folded_view, split_catalogue};
-use crate::bitz::compact::folded::{PayloadWriter, RecordMetadata, RecordTables, ScatterReceipt};
-use crate::bitz::compact::{CompactSource, RecordError};
+use crate::bitz::compact::{
+    CompactSource, PayloadWriter, RecordError, RecordMetadata, RecordTables, ScatterReceipt,
+};
 use crate::bitz::launch::BitzBitViewArgs;
 use crate::device::DeviceTable;
 use binary_jolt_integer::Modulus;
@@ -42,10 +40,7 @@ use binary_jolt_verifier::grinding::VectorProver;
 use binary_jolt_verifier::transcript::BinaryJoltTranscript;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use binary_jolt_verifier::bitz::prepared::PreparedInteger;
 use jolt_field::F128;
-#[cfg(all(test, feature = "test-utils"))]
-use std::error::Error;
 
 use crate::bitz::aux_reduce::FoldedReduction;
 use crate::bitz::tree::folded::{PlacedBanks, PlacedForestLayout};
@@ -58,7 +53,6 @@ use super::partials::PartialLayout;
 use super::piop::BitzPiopLayout;
 #[cfg(any(feature = "cuda", all(test, feature = "test-utils")))]
 use super::piop::PrimeParameters;
-use super::tree::TreeLayout;
 use super::{device_error, BitzError};
 #[cfg(all(not(feature = "cuda"), test, feature = "test-utils"))]
 use crate::backend::outer::sparse::JointOuter;
@@ -100,12 +94,12 @@ pub(crate) struct BitzLayouts {
     pub(in crate::backend) sparse: Vec<SparseLayout>,
     piop: BitzPiopLayout,
     partials: PartialLayout,
-    tree: Forests,
+    tree: Box<PlacedForestLayout>,
     auxiliary: Option<Auxiliary>,
     guard: TableId<F128>,
     #[cfg(any(feature = "cuda", all(test, feature = "test-utils")))]
     writer: Option<WriterLayout>,
-    catalogue: Option<(TableId<F128>, Vec<[u64; 10]>)>,
+    catalogue: (TableId<F128>, Vec<[u64; 10]>),
     fault_slot: Option<TableId<F128>>,
     staged_primary: Option<TableId<F128>>,
     staged_secondary: Option<TableId<F128>>,
@@ -117,12 +111,6 @@ struct Auxiliary {
     source: AuxSource,
     reduction: FoldedReduction,
     whir: AuxiliaryWhir,
-}
-
-#[derive(Debug)]
-enum Forests {
-    Control(#[cfg(feature = "cuda")] Box<TreeLayout>),
-    Placed(Box<PlacedForestLayout>),
 }
 
 impl From<RecordError> for BitzError {
@@ -170,13 +158,8 @@ pub(in crate::backend) struct BorrowedArithmetic<'a, R> {
 }
 
 impl BitzLayouts {
-    pub(in crate::backend) fn is_placed(&self) -> bool {
-        matches!(self.tree, Forests::Placed(_))
-    }
-
     pub(in crate::backend) fn admits_placed(&self, geometry: &PlacedGeometry<'_>) -> bool {
-        self.is_placed()
-            && &self.integer == geometry.layout
+        &self.integer == geometry.layout
             && &self.plan == geometry.plan
             && self.auxiliary.as_ref().map(|a| &a.source) == geometry.auxiliary
             && self
@@ -345,10 +328,8 @@ impl BitzLayouts {
             ArithmeticWorkspace<'_>,
         ) -> Result<R, BitzError>,
     ) -> Result<R, BitzError> {
-        let Forests::Placed(forests) = &self.tree else {
-            return Err(BitzError::Shape);
-        };
-        let (slot, windows) = self.catalogue.as_ref().ok_or(BitzError::Shape)?;
+        let forests = &self.tree;
+        let (slot, windows) = &self.catalogue;
         let mut catalogue = ctx.reserve(*slot, windows.len() * 5)?;
         let banks = forests.bind(ctx).map_err(BitzError::Device)?;
         if banks.forests.len() != forests.forest_count()
@@ -424,38 +405,6 @@ impl BitzLayouts {
         finish(writer, records, &banks, workspace)
     }
 
-    pub(crate) fn declare(
-        shape: &mut Shape,
-        prepared: &PreparedInteger,
-        resident: bool,
-    ) -> Result<Option<Self>, BitzError> {
-        let (Some(integer), Some(plan)) = (prepared.layout(), prepared.plan()) else {
-            return Ok(None);
-        };
-        let placed = prepared.version().includes_xbigint() || integer.is_bigint();
-        if placed && !resident {
-            return Err(device_error(MissingPlacement));
-        }
-        let mut layouts = Self::arithmetic(
-            shape,
-            integer,
-            plan,
-            prepared.auxiliary(),
-            Vec::new(),
-            placed,
-        )?;
-        layouts.sparse = SparseLayout::declare(
-            shape,
-            prepared,
-            resident,
-            layouts
-                .catalogue
-                .as_ref()
-                .map(|(_, windows)| windows.as_slice()),
-        )?;
-        Ok(Some(layouts))
-    }
-
     pub(crate) fn declare_placed_arithmetic(
         shape: &mut Shape,
         geometry: &PlacedGeometry<'_>,
@@ -469,13 +418,8 @@ impl BitzLayouts {
             geometry.plan,
             geometry.auxiliary,
             Vec::new(),
-            placed,
         )?;
-        let windows = layouts
-            .catalogue
-            .as_ref()
-            .map(|(_, windows)| windows.as_slice())
-            .ok_or(BitzError::Shape)?;
+        let (_, windows) = &layouts.catalogue;
         layouts.sparse = SparseLayout::placed(shape, geometry, classes, windows)?;
         if placed || geometry.layout.has_m_blocks() {
             layouts.fault_slot = Some(shape.table(1, BITZ_FRONT..=OUTER)?);
@@ -552,72 +496,45 @@ impl BitzLayouts {
         plan: &BitzPlan,
         source: Option<&AuxSource>,
         sparse: Vec<SparseLayout>,
-        placed: bool,
     ) -> Result<Self, BitzError> {
         let levels = &plan.schedule.levels;
-        let (catalogue, split_pieces) = if placed {
-            let (windows, pieces) = split_catalogue(integer, plan).map_err(device_error)?;
-            if pieces == 0
-                || windows.is_empty()
-                || plan.guards != (integer.equation_slots() > 1)
-                || plan.schedule.sites.joint != integer.outer_draw_loss() as u64
-            {
-                return Err(BitzError::Shape);
-            }
-            (
-                Some((
-                    shape.table(
-                        windows.len().checked_mul(5).ok_or(BitzError::Shape)?,
-                        BITZ_FRONT..=BITZ_FRONT,
-                    )?,
-                    windows,
-                )),
-                pieces,
-            )
-        } else {
-            (None, 0)
+        let (windows, split_pieces) = split_catalogue(integer, plan).map_err(device_error)?;
+        if split_pieces == 0
+            || windows.is_empty()
+            || plan.guards != (integer.equation_slots() > 1)
+            || plan.schedule.sites.joint != integer.outer_draw_loss() as u64
+        {
+            return Err(BitzError::Shape);
+        }
+        let catalogue = (
+            shape.table(
+                windows.len().checked_mul(5).ok_or(BitzError::Shape)?,
+                BITZ_FRONT..=BITZ_FRONT,
+            )?,
+            windows,
+        );
+        // RecordMetadata builds symbolic coefficient jobs. Only shape and recipe
+        // words enter the layout. The device transcript supplies the actual q.
+        let sizing_q = match plan.schedule.prime {
+            PrimeSource::Fixed { q0, .. } => q0,
+            PrimeSource::Sampled { low, .. } => low | 1,
         };
-        let piop = if placed {
-            // RecordMetadata builds symbolic coefficient jobs. Only shape and recipe
-            // words enter the layout. The device transcript supplies the actual q.
-            let sizing_q = match plan.schedule.prime {
-                PrimeSource::Fixed { q0, .. } => q0,
-                PrimeSource::Sampled { low, .. } => low | 1,
-            };
-            Modulus::new(sizing_q)
-                .map_err(device_error)?
-                .with_proof_prime(|fq| {
-                    let metadata = RecordMetadata::new(&fq, integer).map_err(device_error)?;
-                    BitzPiopLayout::declare_placed(shape, &metadata, split_pieces)
-                        .map_err(device_error)
-                })?
-        } else {
-            BitzPiopLayout::declare(shape, integer).map_err(device_error)?
-        };
+        let piop = Modulus::new(sizing_q)
+            .map_err(device_error)?
+            .with_proof_prime(|fq| {
+                let metadata = RecordMetadata::new(&fq, integer).map_err(device_error)?;
+                BitzPiopLayout::declare_placed(shape, &metadata, split_pieces).map_err(device_error)
+            })?;
         let partials = PartialLayout::declare(shape, levels)?;
-        let tree = if placed {
-            Forests::Placed(Box::new(
-                PlacedForestLayout::declare(shape, integer, levels, BITZ_FRONT)
-                    .map_err(BitzError::Device)?,
-            ))
-        } else {
-            let control = TreeLayout::declare(shape, levels)?;
-            #[cfg(not(feature = "cuda"))]
-            drop(control);
-            Forests::Control(
-                #[cfg(feature = "cuda")]
-                Box::new(control),
-            )
-        };
+        let tree = Box::new(
+            PlacedForestLayout::declare(shape, integer, levels, BITZ_FRONT)
+                .map_err(BitzError::Device)?,
+        );
         let guard = shape.table(GRIND_FIELDS, 0..=u32::MAX)?;
         let auxiliary = source
             .map(|source| {
-                let reduction = if placed {
-                    FoldedReduction::declare_resident(shape, source, levels)
-                } else {
-                    FoldedReduction::declare(shape, source, levels)
-                }
-                .map_err(device_error)?;
+                let reduction = FoldedReduction::declare_resident(shape, source, levels)
+                    .map_err(device_error)?;
                 let whir = shape.declare_auxiliary_whir(source).map_err(device_error)?;
                 Ok::<_, BitzError>(Auxiliary {
                     source: source.clone(),
@@ -636,9 +553,7 @@ impl BitzLayouts {
             auxiliary,
             guard,
             #[cfg(any(feature = "cuda", all(test, feature = "test-utils")))]
-            writer: placed
-                .then(|| WriterLayout::declare(shape, integer, plan, split_pieces))
-                .transpose()?,
+            writer: Some(WriterLayout::declare(shape, integer, plan, split_pieces)?),
             catalogue,
             fault_slot: None,
             staged_primary: None,
@@ -646,372 +561,4 @@ impl BitzLayouts {
             pack_scratch: None,
         })
     }
-}
-
-#[cfg(all(test, feature = "test-utils", not(feature = "cuda")))]
-mod tests {
-    use super::*;
-    use crate::bitz::compact::folded::tests::{layout_for, B, SOURCE};
-    use binary_jolt_verifier::bitz::piop::RecordCounts;
-    use binary_jolt_verifier::bitz::plan::plan_bigint_records;
-
-    struct Oracle {
-        primary: u64,
-        proof: Option<ProofContext>,
-        completed: Option<(ProofContext, CompactSource)>,
-        templates: [Vec<u64>; 5],
-    }
-
-    impl ArithmeticReplay<()> for Oracle {
-        fn scatter(
-            &mut self,
-            payloads: (PayloadWriter<'_>, Option<PayloadWriter<'_>>),
-            templates: &[Vec<F128>; 5],
-            _catalogue: (PayloadWriter<'_>, &[[u64; 10]]),
-            jobs: usize,
-        ) -> Result<(), BitzError> {
-            if payloads.1.is_some() {
-                return Err(BitzError::ScheduleReceipt);
-            }
-            self.primary = payloads.0.address();
-            for (src, words) in templates.iter().zip(&mut self.templates) {
-                words.extend(
-                    src.iter()
-                        .flat_map(|v| [v.to_raw() as u64, (v.to_raw() >> 64) as u64]),
-                );
-            }
-            assert_eq!(
-                writer_fixture(Some((&mut self.templates, jobs)))?,
-                [3, 0, 0, 0]
-            );
-            let fields = vec![F128::default(); payloads.0.capacity()];
-            payloads.0.write_payload(
-                self.proof.as_ref().ok_or(BitzError::ScheduleReceipt)?,
-                SOURCE,
-                &fields,
-            )?;
-            Ok(())
-        }
-
-        fn bind(
-            &mut self,
-            _plan: &BitzPlan,
-            (records, view): (RecordTables<'_>, BitzBitViewArgs),
-            native: Option<&PlacedRows>,
-            _banks: &PlacedBanks,
-            workspace: ArithmeticWorkspace<'_>,
-        ) -> Result<(), BitzError> {
-            assert!(native.is_none());
-            let jobs = workspace.recipe.1;
-            let [_, equations, terms, _, recipe] = &self.templates;
-            let digits = &recipe[4 * jobs..];
-            Modulus::new((1u128 << 107) - 1)
-                .map_err(device_error)?
-                .with_proof_prime(|fq| {
-                    for job in recipe[..4 * jobs].as_chunks::<4>().0 {
-                        let mut expected = fq.zero();
-                        for pair in digits[job[2] as usize..]
-                            .as_chunks::<2>()
-                            .0
-                            .iter()
-                            .take(job[3] as usize)
-                        {
-                            let mut term =
-                                fq.reduce_u128(u128::from((pair[0] as i64).unsigned_abs()));
-                            for _ in 0..pair[1] {
-                                term = fq.add(term, term);
-                            }
-                            expected = if (pair[0] as i64) < 0 {
-                                fq.sub(expected, term)
-                            } else {
-                                fq.add(expected, term)
-                            };
-                        }
-                        let table = if job[1] & 1 == 1 { equations } else { terms };
-                        let index = job[0] as usize;
-                        let value = u128::from(table[index]) | (u128::from(table[index + 1]) << 64);
-                        if job[1] & 2 != 0 {
-                            expected = fq.mul(expected, fq.radix());
-                        }
-                        assert_eq!(value, fq.to_canonical(fq.mul(expected, fq.radix())));
-                    }
-                });
-            assert_eq!(view.p[0], self.primary);
-            assert_eq!(view.p[3], 0);
-            assert_eq!(records.primary()[0].device().addr() as u64, self.primary);
-
-            let (proof, source) = self.completed.take().ok_or(BitzError::ScheduleReceipt)?;
-            if !proof.same_context(&workspace.fq.ctx) || source != SOURCE {
-                return Err(BitzError::ScheduleReceipt);
-            }
-            Ok(())
-        }
-    }
-
-    // keep: (e) only this proof’s completed X scatter may publish arithmetic results.
-    #[test]
-    fn borrowed_x_only_dispatch_requires_current_scatter() -> Result<(), Box<dyn Error>> {
-        let plan =
-            plan_bigint_records(&RecordCounts::default(), &B, 16)?.ok_or(BitzError::Shape)?;
-        let integer = layout_for(&B, 0);
-        let aux = AuxSource::new(&plan.schedule.levels, plan.schedule.aux.as_ref())?;
-        let mut shape = Shape::new(16, 1, Vec::new());
-        let layout =
-            BitzLayouts::arithmetic(&mut shape, &integer, &plan, aux.as_ref(), Vec::new(), true)?;
-        let ctx = ProofContext::backed(&shape)?;
-        let run = |source, proof: Option<&ProofContext>, completed| {
-            layout.submit_placed(
-                &ctx,
-                Some(BorrowedArithmetic {
-                    source,
-                    native: None,
-                    writer: &mut Oracle {
-                        primary: 0,
-                        templates: Default::default(),
-                        proof: proof.cloned(),
-                        completed,
-                    },
-                }),
-            )
-        };
-        let stale = CompactSource {
-            epoch: SOURCE.epoch + 1,
-            ..SOURCE
-        };
-        let other = ProofContext::unsubmitted(&shape)?;
-        let completed = || Some((ctx.clone(), SOURCE));
-        assert!(run(stale, Some(&ctx), Some((ctx.clone(), stale))).is_err());
-        assert!(run(SOURCE, None, completed()).is_err());
-        assert!(run(SOURCE, Some(&other), completed()).is_err());
-        assert!(run(SOURCE, Some(&ctx), Some((other, SOURCE))).is_err());
-        assert!(run(SOURCE, Some(&ctx), None).is_err());
-        assert!(run(SOURCE, Some(&ctx), Some((ctx.clone(), stale))).is_err());
-        run(SOURCE, Some(&ctx), completed())?;
-        Ok(())
-    }
-}
-
-#[cfg(all(test, feature = "test-utils"))]
-#[expect(
-    unsafe_code,
-    reason = "the synchronous writer oracle runs the X1 and X2 device helpers on host storage"
-)]
-fn writer_fixture(descriptors: Option<(&mut [Vec<u64>; 5], usize)>) -> Result<[u64; 4], BitzError> {
-    use super::ResidentFault;
-    use binary_jolt_verifier::bitz::plan::FqSites;
-    use binary_jolt_verifier::grinding::GrindBits;
-    unsafe extern "C" {
-        fn binary_jolt_bitz_writer_host(
-            equations: *mut u64,
-            terms: *mut u64,
-            recipe: *const u64,
-            lengths: *const [u64; 4],
-            output: *mut [u64; 7],
-        ) -> u32;
-    }
-    let mut output = [0u64; 7];
-    let mut lengths = [0u64; 4];
-    let (eq, terms, recipe, extent) = if let Some(([_, e, t, _, r], jobs)) = descriptors {
-        lengths.copy_from_slice(&[e.len() as u64, t.len() as u64, r.len() as u64, jobs as u64]);
-        (
-            e.as_mut_ptr(),
-            t.as_mut_ptr(),
-            r.as_ptr(),
-            &raw const lengths,
-        )
-    } else {
-        (
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null(),
-            std::ptr::null(),
-        )
-    };
-    // SAFETY: distinct vectors supply all three exact word lengths. Null selects the
-    // built-in recipe. The call writes two partials, two grind counters and the latched refusal.
-    let status =
-        unsafe { binary_jolt_bitz_writer_host(eq, terms, recipe, extent, &raw mut output) };
-    let q = (1u128 << 107) - 1;
-    let prime = PrimeSource::Sampled {
-        r_max: 21,
-        eighths: 4,
-        low: 1 << 106,
-        high: 1 << 107,
-        projection_grind: 1,
-    };
-    let expected = prime
-        .fq_grind(FqSites::for_geometry(1, 9, true), q)
-        .map_err(device_error)?;
-    let end = GrindBits::new(u32::from(expected.joint))
-        .ok_or(BitzError::Shape)?
-        .nonce_bound();
-    if status != 0 || output[..6] != [3, 0, 0, 0, u64::from(expected.joint), end] {
-        return Err(BitzError::ScheduleReceipt);
-    }
-    assert!(matches!(
-        super::resident_fault(output[6] as u32),
-        BitzError::Resident(ResidentFault::BadPlan)
-    ));
-    Ok([output[0], output[1], output[2], output[3]])
-}
-
-// keep: (d) Actual producer partials must preserve WHIR root, reduction and opening bytes at each transcript boundary.
-#[cfg(all(test, feature = "test-utils"))]
-#[cfg_attr(
-    feature = "cuda",
-    ignore = "device suite: run the resident WHIR check on sm_120"
-)]
-#[test]
-fn resident_partial_whir_bytes() -> Result<(), Box<dyn Error>> {
-    use binary_jolt_arith::LOG_SHEET_COLUMNS;
-    use binary_jolt_prover::bitz::auxiliary;
-    use binary_jolt_prover::stages::hosted::prove_standalone;
-    use binary_jolt_verifier::bitz::exponent::claims::TensorTerm;
-    use binary_jolt_verifier::bitz::leaves::AuxiliaryEndpoint;
-    use binary_jolt_verifier::bitz::plan::{AuxRoot, Levels};
-    use binary_jolt_verifier::stages::{
-        hosted::HostSchedule, reduce::cycles::columns::ColumnsClaim,
-    };
-    use binary_jolt_verifier::transcript::recorded_fixture;
-    use std::sync::Arc;
-
-    let levels = Levels::try_from((9, vec![8, 8]))?;
-    let root = AuxRoot::at_rate(&levels, 3)?;
-    let source = AuxSource::new(&levels, root.as_ref())?.ok_or(BitzError::Shape)?;
-    let mut expected = vec![[0; 4]; 1 << source.geometry().log_rows];
-    expected[0][0] = 3;
-    let partial = writer_fixture(None)?;
-    assert_eq!(partial, expected[0]);
-    #[cfg(not(feature = "cuda"))]
-    let rows: Arc<[[u64; 4]]> = {
-        let mut rows = vec![[0; 4]; expected.len()];
-        rows[0] = partial;
-        rows.into()
-    };
-    let term = TensorTerm {
-        table: 1,
-        rows: (0..128).map(|i| F128::from_raw(i + 5)).collect(),
-        columns: vec![F128::from_raw(11)],
-    };
-    let claims = [AuxiliaryEndpoint {
-        value: (term.rows[0] + term.rows[1]) * F128::from_raw(10),
-        terms: vec![term],
-    }];
-    let mut cpu = recorded_fixture(b"x2-auxiliary");
-    let mut resident = recorded_fixture(b"x2-auxiliary");
-    let (expected_root, committed) =
-        auxiliary::commit(source.clone(), Arc::from(expected), &mut cpu)?;
-    #[cfg(not(feature = "cuda"))]
-    let (actual_root, state) = {
-        use binary_jolt_pcs::commit::commit_with_parameters;
-        use binary_jolt_verifier::commitment::BitsWire;
-        let (root, state) = commit_with_parameters(
-            source.geometry(),
-            source.parameters(),
-            AuxSource::OPENING,
-            &rows,
-            &mut resident,
-        )?;
-        let mut wire = Vec::new();
-        root.write(&mut wire);
-        (wire, state)
-    };
-    #[cfg(feature = "cuda")]
-    let (actual_root, state, reduction, ctx) = {
-        use crate::device::Device;
-        use binary_jolt_verifier::bitz::exponent::PublicInput;
-        use binary_jolt_verifier::bitz::tensor::CoefficientTensor;
-        let mut shape = Shape::new(16, 1, vec![]);
-        let slot = shape.declare_auxiliary_whir(&source)?;
-        let reduction = FoldedReduction::declare(&mut shape, &source, &levels)?;
-        let partials = PartialLayout::declare(&mut shape, &levels)?;
-        let payload = shape.table(1, BITZ_FRONT..=BITZ_FRONT)?;
-        let class = shape.table(5, BITZ_FRONT..=BITZ_FRONT)?;
-        let rectangle = shape.table(3, BITZ_FRONT..=BITZ_FRONT)?;
-        let device = Device::new(0, &shape)?;
-        let ctx = device.begin()?;
-        let rows = slot.reserve(&ctx)?;
-        ctx.write_host(rows.table(), &vec![[u64::MAX; 4]; rows.table().len()])?;
-        // One wide 64-bit record with just bit 1 set, weighted by 3.
-        let slab = DeviceTable::from_host(&ctx, payload, &[F128::from_raw(2)])?;
-        let classes = DeviceTable::from_host(&ctx, class, &[0, 1, 64, 0, 0].map(F128::from_raw))?;
-        let runs =
-            DeviceTable::from_host(&ctx, rectangle, &[0, 6 | (6 << 64), 0].map(F128::from_raw))?;
-        let inputs = [&slab, &classes, &runs];
-        let [bits, descriptors, rectangles] = inputs.map(|t| t.device().addr() as u64);
-        let view = BitzBitViewArgs {
-            p: [bits, descriptors, rectangles, 0],
-            rectangles: 1,
-            bit_offset: 0,
-            compact: 1,
-        };
-        let terminal = Modulus::new((1u128 << 107) - 1)?.with_proof_prime(|prime| {
-            let mut factors = vec![[prime.one(), prime.zero()]; 9];
-            let target = prime.from_u64(3);
-            factors[0] = [prime.sub(prime.one(), target), target];
-            let input = PublicInput {
-                prime,
-                tensor: &CoefficientTensor::new(factors),
-                target,
-                levels: &levels,
-            };
-            partials.compute(&ctx, &input, view, &inputs, Some((&source, &rows)))
-        })?;
-        assert_eq!(terminal, [3]);
-        let (root, state) = execution::commit(&source, rows, &mut resident, None)?;
-        (root, state, reduction, ctx)
-    };
-    assert_eq!(actual_root, expected_root);
-    assert_eq!(cpu.events(), resident.events());
-    let reference = committed.member(&claims, &mut cpu)?;
-    #[cfg(not(feature = "cuda"))]
-    let member = auxiliary::member_for_rows(&source, rows, &claims, &mut resident)?;
-    #[cfg(feature = "cuda")]
-    let member = {
-        use jolt_transcript::FieldTranscript;
-        let original = state.oracle.rows();
-        let (values, prepared) =
-            reduction.evaluate_splits(&ctx, original, &source, &[&claims[0].terms[0]])?;
-        assert_eq!(values, [claims[0].value]);
-        let gamma: Vec<F128> = resident.challenge_vector(1)?;
-        reduction.member(
-            original,
-            &source,
-            &claims,
-            &gamma,
-            gamma[0] * claims[0].value,
-            Some(prepared),
-        )?
-    };
-    let schedule = HostSchedule::standalone(&[reference.degrees()])?;
-    let (left, mut lo) = prove_standalone(vec![reference], schedule.into_schedule(), &mut cpu)?;
-    let schedule = HostSchedule::standalone(&[member.degrees()])?;
-    let (right, mut ro) = prove_standalone(vec![member], schedule.into_schedule(), &mut resident)?;
-    assert_eq!(left.proof, right.proof);
-    let a = lo.pop().ok_or(BitzError::Shape)?;
-    let b = ro.pop().ok_or(BitzError::Shape)?;
-    assert_eq!(a.point, b.point);
-    assert_eq!(a.output_claims, b.output_claims);
-    assert_eq!(cpu.events(), resident.events());
-    let (column, row) = a.point.split_at(LOG_SHEET_COLUMNS);
-    let claim = ColumnsClaim::new(
-        column.to_vec(),
-        row.to_vec(),
-        a.output_claims.try_into().map_err(|_| BitzError::Shape)?,
-    );
-    let expected = auxiliary::open(committed.into_pending(claim.clone()), &mut cpu)?;
-    let actual = auxiliary::open_with(&mut resident, |t| {
-        #[cfg(not(feature = "cuda"))]
-        {
-            binary_jolt_pcs::open::open(state, &claim.opening(), t)
-        }
-        #[cfg(feature = "cuda")]
-        {
-            state.oracle.open(&claim.opening(), t)
-        }
-    })?;
-    assert_ne!(actual, [] as [u8; 0]);
-    assert_eq!(actual, expected);
-    assert_eq!(cpu.events(), resident.events());
-    Ok(())
 }

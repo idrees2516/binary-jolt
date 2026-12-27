@@ -1,4 +1,4 @@
-//! Boundary samples for the isolated gpu_stage_audit launcher.
+//! Device VRAM boundary sampling.
 use std::collections::BTreeMap;
 
 use crate::device::schedule::receipts::VramSummary;
@@ -100,7 +100,6 @@ mod native {
     extern "C" {
         fn cudaGetDevice(ordinal: *mut i32) -> Status;
         fn cudaMemGetInfo(free: *mut usize, total: *mut usize) -> Status;
-        fn binary_jolt_preload_kernels() -> Status;
     }
 
     #[cfg(feature = "cuda")]
@@ -115,16 +114,6 @@ mod native {
     }
 
     #[cfg(feature = "cuda")]
-    fn preload_selected() -> Result<(), CudaFault> {
-        let _span = tracing::info_span!("continuation.block.pre.module_load").entered();
-        // SAFETY: query kernel attributes on the bound device before allocation.
-        let status = unsafe { binary_jolt_preload_kernels() };
-        (status == SUCCESS)
-            .then_some(())
-            .ok_or_else(|| CudaFault::new("binary_jolt_preload_kernels", status))
-    }
-
-    #[cfg(feature = "cuda")]
     fn selected() -> Option<i32> {
         let mut ordinal = 0;
         // SAFETY: the driver writes one ordinal to this local.
@@ -132,7 +121,7 @@ mod native {
     }
 
     #[cfg(not(feature = "cuda"))]
-    use fixture::{preload_selected, selected, selected_memory};
+    use fixture::{selected, selected_memory};
 
     #[cfg(not(feature = "cuda"))]
     mod fixture {
@@ -142,9 +131,6 @@ mod native {
         }
         pub(super) fn selected_memory() -> Result<(u64, u64), CudaFault> {
             Ok((0, 1024))
-        }
-        pub(super) fn preload_selected() -> Result<(), CudaFault> {
-            Ok(())
         }
     }
 
@@ -387,9 +373,6 @@ mod native {
         };
         match event {
             Call::Allocate(out, bytes) => {
-                if preload_selected().is_err() {
-                    state.invalid();
-                }
                 state.sample("baseline", 0, 0, bytes as u64);
                 let status = call();
                 if status == SUCCESS {

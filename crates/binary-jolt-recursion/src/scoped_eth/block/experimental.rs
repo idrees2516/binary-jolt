@@ -32,7 +32,7 @@ use crate::{
     },
     guest::{
         fixture::{check_identity, checked_path, BundleFiles, ChunkFrames, RunPlan},
-        CensusGuestBuilder, GuestImage,
+        GuestImage,
     },
     node::{HostNode, PcProfile, ScopedNodeGeometry},
     node_rows,
@@ -43,7 +43,7 @@ use crate::{
 
 use super::super::{
     base_row, chunk_path, expect_interval, node_path,
-    partition::{self, BasePackage, BuiltNode, NodeBuildInputs, ProducerInputs},
+    partition::{self, BasePackage, BuiltNode, NodeGuestInput, ProducerInputs},
     scoped_rows, sha256, wire_error, CheckedFixture, CheckedRoles, PinError, Role, Roles, RootPin,
 };
 use super::{
@@ -51,10 +51,6 @@ use super::{
 };
 
 mod bundle;
-#[cfg(feature = "node-row-profile")]
-mod profiles;
-#[cfg(feature = "node-row-profile")]
-pub use profiles::{profile_leaves, profile_node, LeafProfile};
 
 #[path = "../node/rss.rs"]
 mod rss;
@@ -180,7 +176,7 @@ struct ExperimentalInputs {
     #[serde(flatten)]
     producer: ProducerInputs<Partition>,
     #[serde(flatten)]
-    node: NodeBuildInputs,
+    node: NodeGuestInput,
     reference_merge: Option<ReferenceMerge>,
 }
 
@@ -324,9 +320,9 @@ pub fn census(suite: HashSuite, inputs: &Path, output: &Path) -> PipelineResult<
     let rows = scoped_rows(partition.row)?;
     let chunks = partition.files.requests(count)?;
     let requests = chunks.parse()?;
-    let node = partition::build_node(
+    let node = partition::load_node(
         &mut partition.files,
-        &mut args.node.builder(),
+        &args.node.resolve(parent),
         &rows,
         &requests,
     )?;
@@ -392,7 +388,7 @@ pub fn prove(suite: HashSuite, inputs: &Path, output: &Path) -> PipelineResult<V
         execution_plan: producer.plan,
         frame_jef: producer.frame_jef,
     };
-    let receipt = base.prove_nodes(args.node.builder(), staging.path(), started)?;
+    let receipt = base.prove_nodes(&args.node.resolve(parent), staging.path(), started)?;
     publish(staging.path(), output)?;
     Ok(receipt)
 }
@@ -416,11 +412,12 @@ pub fn prove_from(
     bundle: &Path,
 ) -> PipelineResult<Value> {
     let started = Instant::now();
-    let builder: NodeBuildInputs = serde_json::from_slice(&fs::read(inputs)?)?;
+    let node_guest: NodeGuestInput = serde_json::from_slice(&fs::read(inputs)?)?;
+    let parent = inputs.parent().ok_or(PinError::Inventory)?;
     let staging = staging_directory(output)?;
     let staged_bundle = staging.path().join("bundle");
     let base = BlockBase::load_for_nodes(suite, pins, bundle, &staged_bundle)?;
-    let receipt = base.prove_nodes(builder.builder(), staging.path(), started)?;
+    let receipt = base.prove_nodes(&node_guest.resolve(parent), staging.path(), started)?;
     publish(staging.path(), output)?;
     Ok(receipt)
 }
@@ -597,26 +594,18 @@ mod tests;
 mod children {
     use super::{eth_block, sha256, tests::block_plan, BlockBase};
     use crate::aggregator::{encode, verify_using, AdviceChild, NodeRoute, NodeScopes};
-    use crate::block_stream::CHUNK_CAP;
     use crate::continuation::{KeyRoute, Request};
     use crate::envelope::Reader;
-    use crate::guest::{CensusGuestBuilder, GuestBuilder};
-    use crate::recursion_union::{padded_blob, Phase, ADMISSION};
+    use crate::recursion_union::{padded_blob, Phase};
     use crate::scoped_eth::block::prove_base_with_policy;
     use crate::scoped_eth::{base_row, fixture::node_context, scoped_rows, Role};
     use crate::tree::{fixture_advice, node_input};
-    use crate::{CpuNodeProver, NodeProver, RecursionPolicy};
     use binary_jolt_verifier::{
-        admission::{
-            descriptor::admission::CONTINUATION_ADVICE_CHUNK_CAP, Admission, DescriptorPolicy,
-        },
-        hash_suite::HashSuite,
-        join::{group::NodeKind, union::decode_output},
-        proof::stream::list::{self, List},
+        admission::Admission, hash_suite::HashSuite, proof::stream::list::List,
     };
     use common::constants::RAM_START_ADDRESS;
     use serde_json::json;
-    use std::{env, fs, path::PathBuf};
+    use std::fs;
     use tempfile::TempDir;
 
     // keep: (e) a Keccak production base child verifies only under its own scope and context
@@ -734,236 +723,5 @@ mod children {
             assert!(!matches!(phase, Phase::Verify(_)));
         });
         assert_eq!(result.err(), Some(83));
-    }
-
-    // keep: (a) only the opt-in image verifies the block and its recursive children
-    #[test]
-    #[ignore = "run in release with LLVM_OBJDUMP set to build the guest and prove two Nodes"]
-    fn generic_release_guest_verifies_recursive_children() {
-        let directory = TempDir::new().unwrap();
-        let root = directory.path();
-        let write = |name, bytes: &[u8]| {
-            fs::write(root.join(name), bytes).unwrap();
-            sha256(bytes)
-        };
-        let mut plan = block_plan(3, 1, 8);
-        plan.expected_output = 14_u64.to_le_bytes().to_vec();
-        plan.halt_pc = RAM_START_ADDRESS + 0x210;
-        let inputs = json!({
-            "plan": plan,
-            "elf": "fixture.elf",
-            "elf_sha256": write("fixture.elf", &eth_block::partition_elf(false)),
-            "advice": "advice.bin",
-            "advice_sha256": write("advice.bin", &1_u64.to_le_bytes()),
-        });
-        let _ = write("inputs.json", &serde_json::to_vec(&inputs).unwrap());
-        let proved = prove_base_with_policy(
-            HashSuite::Sha3_256,
-            &root.join("inputs.json"),
-            &root.join("output"),
-            Role::Base.experimental_policy(),
-        )
-        .unwrap();
-        let mut base = BlockBase::from_flat(proved).unwrap();
-        base.frame().unwrap();
-        let frames = base.files.requests(3).unwrap();
-        let requests = frames.parse().unwrap();
-        let target =
-            env::var_os("CARGO_TARGET_DIR").map_or_else(|| root.to_path_buf(), PathBuf::from);
-        let mut builder = CensusGuestBuilder {
-            target: target.join("generic-release-node"),
-            build_runner: "/usr/bin/env".into(),
-            llvm_objdump: env::var_os("LLVM_OBJDUMP").unwrap().into(),
-        };
-        let mut prover = CpuNodeProver;
-        let admission = Role::Base.experimental_admission(&base.rows.base).unwrap();
-        let scopes = NodeScopes::new(&admission, &base.rows.node).unwrap();
-        {
-            let guest = builder.build().unwrap();
-            let release = prover
-                .load(guest, NodeKind::Upper, base.rows.node.clone(), None)
-                .unwrap();
-            let context = node_context(&requests[0], &base.rows.base, &release.digest).unwrap();
-            let children = frames
-                .wires(0..1)
-                .unwrap()
-                .map(AdviceChild::Base)
-                .collect::<Vec<_>>();
-            let input =
-                node_input(&context, 0..1, fixture_advice(&children, &scopes).unwrap()).unwrap();
-            assert!(
-                CpuNodeProver::prepare(&release.prepared, &input.public, &input.advice).is_err()
-            );
-            let (report, result) = release.prepared.census_scoped(&input.public, &input.advice);
-            assert!(result.is_err());
-            assert_eq!(report["guest_status"], ADMISSION, "{report}");
-            assert!(report["phases"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .all(|row| { matches!(row["phase"].as_str(), Some("None" | "Some(Setup)")) }));
-        }
-        let image = prover
-            .load(
-                builder.build_for(RecursionPolicy::Experimental).unwrap(),
-                NodeKind::Upper,
-                base.rows.node.clone(),
-                None,
-            )
-            .unwrap();
-        let context =
-            node_context(requests.first().unwrap(), &base.rows.base, &image.digest).unwrap();
-        let leaves = [0..1, 1..2].map(|interval| {
-            let children: Vec<_> = frames
-                .wires(interval.clone())
-                .unwrap()
-                .map(AdviceChild::Base)
-                .collect();
-            let first_leaf = interval.start == 0;
-            let input = node_input(
-                &context,
-                interval,
-                fixture_advice(&children, &scopes).unwrap(),
-            )
-            .unwrap();
-            if first_leaf {
-                use crate::node::HostNode;
-                use binary_jolt_isa::DecodeMode;
-                use binary_jolt_prover::prover::ProverPreprocessing;
-                use binary_jolt_verifier::{
-                    admission::descriptor::RegistrationDescriptor, whir::WhirBits,
-                };
-
-                let first = &requests[0];
-                let reject = |guest: &HostNode, public: &[u8], advice: &[u8], limit, replayed| {
-                    let mut items = List::read(advice, 0, 1, advice.len()).unwrap();
-                    let mut reader = Reader::new(items.item().unwrap().1);
-                    let _ = reader.word().unwrap();
-                    let admission = Admission::admit(
-                        DescriptorPolicy::with_continuations(limit),
-                        padded_blob(&mut reader).unwrap(),
-                    )
-                    .unwrap();
-                    let child =
-                        Request::parse_embedded(padded_blob(&mut reader).unwrap(), |_| Ok(()))
-                            .unwrap();
-                    let mut cache = None;
-                    assert_eq!(
-                        child.with_cached_parameters(
-                            &mut cache,
-                            KeyRoute::Framed(&admission),
-                            |_, _| {}
-                        ),
-                        Err(74)
-                    );
-                    // The trace exponent is checked against the row before key replay.
-                    assert_eq!(cache.is_some(), replayed);
-                    let scopes = NodeScopes::new(&admission, &base.rows.node).unwrap();
-                    let route = NodeRoute::Admitted(&scopes);
-                    let mut phases = Vec::new();
-                    assert_eq!(
-                        verify_using(public, advice, route, |phase| phases.push(phase)).err(),
-                        Some(74)
-                    );
-                    assert_eq!(phases, [Phase::Setup, Phase::Prepare(0)]);
-                    let (report, result) = guest.census_scoped(public, advice);
-                    assert!(result.is_err());
-                    assert_eq!(report["guest_status"], 74, "{report}");
-                    assert_eq!(
-                        report["phases"].as_array().unwrap().last().unwrap()["phase"],
-                        "Some(Prepare(0))",
-                        "{report}"
-                    );
-                };
-                assert_eq!(first.chunk_cap, CHUNK_CAP);
-                let capped = prover
-                    .load(
-                        builder.build_capped(CHUNK_CAP - 1).unwrap(),
-                        NodeKind::Upper,
-                        base.rows.node.clone(),
-                        None,
-                    )
-                    .unwrap();
-                let limited = node_context(first, &base.rows.base, &capped.digest).unwrap();
-                let limited = node_input(&limited, 0..1, input.advice.clone()).unwrap();
-                reject(
-                    &capped.prepared,
-                    &limited.public,
-                    &limited.advice,
-                    CHUNK_CAP - 1,
-                    true,
-                );
-
-                let [mut trace, mut ram, mut chunks, mut advice_bytes] =
-                    std::array::from_fn(|_| base.rows.base.fields().clone());
-                trace.sizes.trace_bits &= !(1 << first.log_T.get());
-                ram.sizes.ram_bits &= !(1 << first.genesis_log_ram);
-                chunks.statement_caps.chunk_count_max = first.chunk_cap - 1;
-                advice_bytes.statement_caps.advice_bytes_max =
-                    first.identity.region().byte_length() - 1;
-                for (fields, replayed) in [
-                    (trace, false),
-                    (ram, true),
-                    (chunks, true),
-                    (advice_bytes, true),
-                ] {
-                    let configuration = fields.configuration;
-                    let row = RegistrationDescriptor::new(fields).unwrap();
-                    let admission = Role::Base.experimental_admission(&row).unwrap();
-                    let (pp, _) = ProverPreprocessing::<WhirBits>::new_advice_descriptor(
-                        &eth_block::partition_elf(false),
-                        plan.memory(),
-                        DecodeMode::DataHoles,
-                        (),
-                        configuration.ap(),
-                        configuration,
-                        &admission,
-                    )
-                    .unwrap();
-                    let mut advice = input.advice.clone();
-                    let mut replace = |old: &[u8], new: &[u8]| {
-                        let start = advice
-                            .windows(old.len())
-                            .position(|bytes| bytes == old)
-                            .unwrap();
-                        advice[start..start + old.len()].copy_from_slice(new);
-                    };
-                    replace(&base.rows.base.encode(), &row.encode());
-                    replace(first.key, &pp.key().unwrap().to_bytes());
-                    replace(&base.rows.base.digest().0, &row.digest().0);
-                    reject(
-                        &image.prepared,
-                        &input.public,
-                        &advice,
-                        CONTINUATION_ADVICE_CHUNK_CAP,
-                        replayed,
-                    );
-                }
-            }
-            let request =
-                CpuNodeProver::prepare(&image.prepared, &input.public, &input.advice).unwrap();
-            let proof = prover.dispatch(&image.prepared, request).unwrap();
-            CpuNodeProver::verify(&image.prepared, proof).unwrap().frame
-        });
-        let children = leaves
-            .each_ref()
-            .map(|leaf| AdviceChild::Recursive(leaf.as_slice()));
-        let input =
-            node_input(&context, 0..2, fixture_advice(&children, &scopes).unwrap()).unwrap();
-        let mut items = List::read(&input.advice, 0, 2, input.advice.len()).unwrap();
-        let (_, first) = items.item().unwrap();
-        let (_, second) = items.item().unwrap();
-        let mut injected = first[..8].to_vec();
-        crate::recursion_union::blob(&mut injected, &base.rows.base.encode());
-        injected.extend_from_slice(&first[8..]);
-        let tampered = list::encode(&[&injected, second], 2, usize::MAX).unwrap();
-        let bad = node_input(&context, 0..2, tampered).unwrap();
-        assert!(CpuNodeProver::prepare(&image.prepared, &bad.public, &bad.advice).is_err());
-        let root = CpuNodeProver::prepare(&image.prepared, &input.public, &input.advice).unwrap();
-        let receipt = decode_output(&root.statement.device.outputs).unwrap();
-        assert_eq!(
-            (receipt.start, receipt.end, receipt.context),
-            (0, 2, context)
-        );
     }
 }

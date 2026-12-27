@@ -261,7 +261,7 @@ def blockDrawLengths (shape : SparseShape) (block : Block) : List ℕ :=
   (if block.opcode.integerClass.signExtension.isSome then [block.logCapacity, 6] else [])
 
 /-- The auxiliary coefficients come after all the per-block draws.
-`crates/binary-jolt-verifier/src/bitz/auxiliary/reduce.rs::AuxMember::draw` -/
+`crates/binary-jolt-verifier/src/bitz/auxiliary/reduce.rs::AuxDraw::new` -/
 def SparseShape.drawLengths (shape : SparseShape) : List ℕ :=
   shape.blocks.flatMap (blockDrawLengths shape) ++
     if shape.auxiliary.isSome then [shape.auxiliaryClaims] else []

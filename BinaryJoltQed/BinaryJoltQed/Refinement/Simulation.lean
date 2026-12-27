@@ -324,8 +324,9 @@ private theorem fetch_decode (hpc : σ.pc.toNat % 4 = 0) (h : Represents prog im
   simpa only [WholeRun.fetchedAt, hp0, hp2, htag, ↓reduceIte] using hfetch
 
 /-- A retiring Sail instruction advances the PC and optionally increments minstret while
-preserving the relation at the target PC. -/
-private theorem Represents.finish (h : Represents prog image w σ s) (bits : BitVec 32) (target : Word)
+preserving the relation at the target PC. Read `h.finish bits target hn` as: when nextPC holds
+`target`, Sail's `stepFinish` returns a state that represents `σ` with its PC set to `target`. -/
+theorem Represents.finish (h : Represents prog image w σ s) (bits : BitVec 32) (target : Word)
     (hn : s.regs.get? Register.nextPC = some target) :
     ∃ t, Step.stepFinish (.Step_Execute (RETIRE_SUCCESS, bits)) s = .ok false t ∧
       Represents prog image w { σ with pc := target } t := by

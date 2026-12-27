@@ -40,8 +40,6 @@ variable (view : BridgeView bundle)
   (coverage : CoverageOutput view.logRecords view.sourceCount view.registration.endpointCount)
   (record : SlotRecord view) (reads : List BridgeRead) (data : bundle.Data)
 
--- Comparing the two nested batches expands dependent projections through the empty port batch.
-set_option maxHeartbeats 600000 in
 /-- The advice opening adds no input sum, and the empty port batch adds no members. -/
 private theorem live_router_input :
     let host := gatherHost inst view placement coverage record reads
@@ -71,8 +69,6 @@ private theorem live_router_input :
   · rintro ⟨⟨⟨routers, straddles⟩, targets⟩, _⟩
     exact ⟨⟨⟨routers, empty⟩, straddles⟩, targets⟩
 
--- The output keeps the typed gather values, native router cells and occupied links in one pair.
-set_option maxHeartbeats 850000 in
 /-- The cycle host preserves the oracle and reports the native and link openings at one point. -/
 theorem gather_cycles_complete (live : LivePlan inst) {read : bundle.Data → Witness shape}
     (matched : live.Matches read view) (scope : shape.configuration.InScope = true)

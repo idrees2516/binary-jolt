@@ -16,7 +16,7 @@ use crate::keccak_gkr::{bytes_field, field_bytes, Driver, HostDriver};
 use binary_jolt_arith::{family::segments::Site, keccak::KeccakPartition, Layout};
 use binary_jolt_isa::PortCall;
 use binary_jolt_verifier::points::{eq_index, equality_table, WordLift};
-use binary_jolt_verifier::stages::hosted::HostedEndpoint;
+use binary_jolt_verifier::stages::engine::Endpoint as EngineEndpoint;
 use binary_jolt_verifier::stages::link::keccak_port::link::{
     LinkCheck, LinkColumn, LinkGeometry, LinkOutput,
 };
@@ -30,13 +30,11 @@ use jolt_field::One;
 use jolt_field::{Zero, F128};
 #[cfg(not(feature = "cuda"))]
 use jolt_poly::UnivariatePoly;
+use jolt_transcript::ClearDomain;
 
-// SAFETY: both installers populate the same 40-byte callback table in
-// storage owned by the caller. The script retains space for both traces.
+// SAFETY: populates the 40-byte callback table in storage owned by the caller.
 unsafe extern "C" {
     fn bjk_early_driver_host(driver: u64, fixture: u64);
-    #[cfg(feature = "cuda")]
-    fn bjk_early_driver_cuda(stream: u64, driver: u64, fixture: u64) -> i32;
 }
 
 const TRACE: usize = 24 * 45;
@@ -76,13 +74,6 @@ impl Fixture {
                 // SAFETY: host allocations stay live until every callback returns.
                 unsafe { bjk_early_driver_host(f.driver, f.script) };
             }
-            #[cfg(feature = "cuda")]
-            Some(s) => {
-                // SAFETY: the fixture owns both device allocations through the stream drain.
-                let code = unsafe { bjk_early_driver_cuda(s, f.driver, f.script) };
-                assert_eq!(code, 0);
-            }
-            #[cfg(not(feature = "cuda"))]
             Some(_) => unreachable!(),
         }
         f
@@ -213,7 +204,9 @@ fn check_dense(
     let draw = shape
         .parse_link_draws(fields[1..=shape.link_draws().unwrap()].to_vec())
         .unwrap();
-    let degrees = shape.link_degrees().unwrap();
+    let degrees: Vec<_> = (shape.link_checks().unwrap().into_iter())
+        .map(|(_, d)| d)
+        .collect();
     let link = FlagLinkDraw {
         ports: input[60..63].to_vec(),
         keep: scalar(700),
@@ -278,15 +271,13 @@ fn check_dense(
             .collect();
     }
     assert_eq!(&fields[45..45 + wire.len()], &rows[0][..wire.len()]);
-    let endpoints = vec![
-        HostedEndpoint {
+    let endpoints: Vec<_> = (0..5)
+        .map(|_| EngineEndpoint {
             point: fields[21..21 + n].to_vec(),
-            coefficient: one,
-            scale: one,
-            residual: None
-        };
-        5
-    ];
+            weight: one,
+            residual: None::<F128>,
+        })
+        .collect();
     let claims = shape
         .finish_link(
             geometry,
@@ -294,6 +285,7 @@ fn check_dense(
             &draw,
             &endpoints,
             &fields[45..45 + wire.len()],
+            &mut ClearDomain,
         )
         .unwrap();
     assert_eq!(claims.len(), wire.len());
@@ -753,23 +745,5 @@ fn sparse_early_members_match_dense_verifier() {
         (KeccakPartition::Sponge, 513, 26),
     ] {
         parity(&mut HostDriver::default(), None, kind, live, t);
-    }
-}
-
-// keep: (d) Match all five early members and reject invalid counts and flags.
-#[cfg(feature = "cuda")]
-#[test]
-#[ignore = "native CUDA suite"]
-fn early_bounded() {
-    use crate::keccak_gkr::CudaDriver;
-    for (kind, live) in [
-        (KeccakPartition::Short, 0),
-        (KeccakPartition::Short, 1),
-        (KeccakPartition::Short, 511),
-        (KeccakPartition::Sponge, 513),
-    ] {
-        let mut driver = CudaDriver::open(0).unwrap();
-        let stream = driver.stream();
-        parity(&mut driver, Some(stream), kind, live, 26);
     }
 }

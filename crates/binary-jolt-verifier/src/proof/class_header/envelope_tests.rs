@@ -37,7 +37,7 @@ fn one_record_block_sits_between_ram_and_final_pc() {
     };
     let decoded = layout.read(&mut cursor).unwrap();
     assert_eq!(decoded.exponents.as_ref(), exponents);
-    assert_eq!(decoded.counts, counts);
+    assert_eq!(decoded.counts, Some(counts));
     assert_eq!(decoded.final_pc, final_pc);
     assert_eq!(cursor.bytes, &[] as &[u8]);
 }

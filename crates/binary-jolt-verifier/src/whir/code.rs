@@ -12,19 +12,53 @@ use jolt_field::{Field, One, Zero};
 mod positions;
 pub(super) use positions::domain_coordinate;
 
+/// The evaluation domain `α + S_d` of a code: position `x` is the field point
+/// `α + β(x)`. Clear codes use `α = 0`. Hiding codes use `α = β_32`, which lies
+/// outside `S_32` and so outside every clear domain.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Domain {
+    #[default]
+    Clear,
+    Shifted,
+}
+
+impl Domain {
+    /// `α`, below `2^64` as a raw word.
+    pub const fn offset_bits(self) -> u64 {
+        match self {
+            Self::Clear => 0,
+            Self::Shifted => 1 << 32,
+        }
+    }
+
+    /// The field point `α + β(x)` of position `x`. The shifted domain needs
+    /// `x < 2^32`, where `β(x)` cannot cancel `β_32`, and a field wider than
+    /// 32 bits.
+    pub fn point<F: OpeningField>(self, x: usize) -> Result<F, WhirError> {
+        if self == Self::Shifted && (F::BINARY_BITS <= 32 || u32::try_from(x).is_err()) {
+            return Err(WhirError::UnsupportedDomain { domain: self });
+        }
+        Ok(F::from_raw_bits(x as u128) + F::from_raw_bits(self.offset_bits().into()))
+    }
+}
+
 /// The triangular constants `Ŵ_l(β_i)`, excluding the implicit zeroes below
-/// the diagonal and ones on it. A call owns this table; it has no cache.
+/// the diagonal and ones on it; row `l` ends with the shift `Ŵ_l(α)` of its
+/// domain. A call owns this table; it has no cache.
 #[derive(Debug)]
 pub struct DomainTable<F: OpeningField = OpeningElement> {
     c: usize,
     d: usize,
     rows: Vec<Vec<F>>,
+    domain: Domain,
 }
 
 impl<F: OpeningField> DomainTable<F> {
-    /// Builds constants for `0 <= c_0 <= d_0 <= MAX_DOMAIN_VARIABLES`; `u32` positions fit dimension 32.
-    pub fn new(c_0: usize, d_0: usize) -> Result<Self, WhirError> {
+    /// Builds constants on `domain` for `0 <= c_0 <= d_0 <= MAX_DOMAIN_VARIABLES`;
+    /// `u32` positions fit dimension 32. The shifted domain needs a field wider than 32 bits.
+    pub fn for_domain(domain: Domain, c_0: usize, d_0: usize) -> Result<Self, WhirError> {
         Self::check_dimensions(c_0, d_0)?;
+        let mut at_offset = domain.point::<F>(0)?;
         let mut rows = try_vec(WhirPart::Levels, c_0)?;
         let mut evaluations = [F::zero(); MAX_DOMAIN_VARIABLES];
         for (i, value) in evaluations.iter_mut().take(d_0).enumerate() {
@@ -41,8 +75,9 @@ impl<F: OpeningField> DomainTable<F> {
                 expected: 1,
                 actual: 0,
             })?;
-            let mut row = try_vec(WhirPart::Levels, d_0 - l - 1)?;
-            for value in evaluations.iter_mut().take(d_0).skip(l + 1) {
+            let mut row = try_vec(WhirPart::Levels, d_0 - l)?;
+            let images = evaluations.iter_mut().take(d_0).skip(l + 1);
+            for value in images.chain([&mut at_offset]) {
                 row.push(*value * inverse);
                 *value *= *value + denominator;
             }
@@ -52,7 +87,12 @@ impl<F: OpeningField> DomainTable<F> {
             c: c_0,
             d: d_0,
             rows,
+            domain,
         })
+    }
+
+    pub fn domain(&self) -> Domain {
+        self.domain
     }
 
     pub(crate) fn check_dimensions(c: usize, d: usize) -> Result<(), WhirError> {
@@ -108,10 +148,21 @@ impl<F: OpeningField> DomainTable<F> {
         self.d == MAX_DOMAIN_VARIABLES || u64::from(x) < (1u64 << self.d)
     }
 
-    /// Evaluates `Ŵ_l(x)` by linearity over `F_2`. Callers validate the level
-    /// with [`Self::validate_dimensions`]; an uncovered argument returns zero.
+    /// `Ŵ_l(α + β(x))` at position `x` of the domain, the twiddle of a block
+    /// that starts at `x`. Callers validate the level as for [`Self::w_hat`];
+    /// an uncovered argument returns zero.
+    pub fn coordinate(&self, l: usize, x: u32) -> F {
+        match self.rows.get(l).and_then(|row| row.last()) {
+            Some(&shift) if self.contains_position(x) => self.w_hat(l, x) + shift,
+            _ => F::zero(),
+        }
+    }
+
+    /// Evaluates `Ŵ_l(β(x))` by linearity over `F_2`, without the domain shift:
+    /// the difference of two coordinates. Callers validate the level with
+    /// [`Self::validate_dimensions`]; an uncovered argument returns zero.
     pub fn w_hat(&self, l: usize, x: u32) -> F {
-        let Some(row) = self.rows.get(l) else {
+        let Some((_, row)) = self.rows.get(l).and_then(|row| row.split_last()) else {
             return F::zero();
         };
         if !self.contains_position(x) {
@@ -207,10 +258,15 @@ const SUBSPACE_AT_BASIS: [u128; 32] = [
     0xb396_1d2b_903d_11cd_5716_9cef_f233_5d55,
 ];
 
-/// `Ŵ_0(x), …, Ŵ_{m−1}(x)` into `y` of length `m <= 32` at a position `x`,
-/// whose domain point is `β(x) = x`; see [`sample_coordinates`].
-pub(crate) fn coordinates(x: usize, y: &mut [OpeningElement]) {
-    sample_coordinates(OpeningElement::from_raw(x as u128), y);
+/// `Ŵ_0, …, Ŵ_{m−1}` into `y` of length `m <= 32` at position `x` of `domain`;
+/// see [`sample_coordinates`].
+pub(crate) fn coordinates(
+    domain: Domain,
+    x: usize,
+    y: &mut [OpeningElement],
+) -> Result<(), WhirError> {
+    sample_coordinates(domain.point(x)?, y);
+    Ok(())
 }
 
 /// The multilinear extensions `W~_x(q) = Π_{l<c} (1 + q_l + q_l·Ŵ_l(x))` of
@@ -280,13 +336,14 @@ impl QueryWeights {
         })
     }
 
-    /// `W~_x(q)` for the point of [`Self::new`].
-    pub(crate) fn at(&self, x: u32) -> OpeningElement {
+    /// `W~_x(q)` for the point of [`Self::new`] at position `x` of `domain`.
+    pub(crate) fn at(&self, domain: Domain, x: u32) -> OpeningElement {
         let top = usize::from(self.top);
         let Some((last, offsets)) = self.offsets.get(..top).and_then(<[_]>::split_last) else {
             return self.scale;
         };
-        let mut s = OpeningElement::from_raw(u128::from(x));
+        // `α + β(x)`: `α` lies above every bit of a `u32` position.
+        let mut s = OpeningElement::from_raw(u128::from(x) | u128::from(domain.offset_bits()));
         let mut weight = self.scale;
         let steps = offsets.iter().zip(SUBSPACE_AT_BASIS.iter());
         if self.dense {
@@ -306,9 +363,9 @@ impl QueryWeights {
     }
 }
 
-/// The code of the final message at `positions` of `S_d`, in their order, by
+/// The code of the final message at `positions` of `domain`, in their order, by
 /// the additive transform of Lin, Chung and Han pruned to the blocks that hold
-/// a position. On a coset `α + S_c`, level `l` maps a block at offset `P` by
+/// a position. On a coset `γ + S_c`, level `l` maps a block at offset `P` by
 /// `(a, b) → (a + t·b, a + t·b + b)` with `t = Ŵ_l(P)`, since `Ŵ_l` is constant
 /// on `P + S_l` and `Ŵ_l(P + β_l) = t + 1`; the half that holds `x` is
 /// `a + Ŵ_l(x)·b`. Levels run from `c − 1` down while a block holds two
@@ -324,6 +381,7 @@ impl QueryWeights {
 pub(crate) fn final_code(
     c: usize,
     d: usize,
+    domain: Domain,
     positions: &[usize],
     message: &[OpeningElement],
 ) -> Result<Vec<OpeningElement>, WhirError> {
@@ -355,8 +413,8 @@ pub(crate) fn final_code(
         })?;
     for run in positions.chunk_by(|a, b| (*a as u64 ^ *b as u64) >> c == 0 && a <= b) {
         if let Some(&first) = run.first() {
-            coordinates(first, y);
-            descend(message, run, y, &mut scratch, &mut code)?;
+            coordinates(domain, first, y)?;
+            descend(domain, message, run, y, &mut scratch, &mut code)?;
         }
     }
     Ok(code)
@@ -366,6 +424,7 @@ pub(crate) fn final_code(
 /// `run` ascend and agree above bit `m` and in their coset, and `y`, of length
 /// `m`, holds `Ŵ_l` of the first of them. `y` is overwritten.
 fn descend(
+    domain: Domain,
     values: &[OpeningElement],
     run: &[usize],
     y: &mut [OpeningElement],
@@ -394,16 +453,16 @@ fn descend(
         // Every position lies in one half, and `Ŵ_top` of the first selects it.
         let (out, rest) = scratch.split_at_mut_checked(low.len()).ok_or_else(shape)?;
         select(out, low, high, twiddle);
-        return descend(out, run, y, rest, code);
+        return descend(domain, out, run, y, rest, code);
     };
     let (out, rest) = scratch
         .split_at_mut_checked(values.len())
         .ok_or_else(shape)?;
     let (out_low, out_high) = out.split_at_mut(low.len());
     spread(out_low, out_high, low, high, twiddle);
-    descend(out_low, run_low, y, rest, code)?;
-    coordinates(run_high.first().copied().ok_or_else(shape)?, y);
-    descend(out_high, run_high, y, rest, code)
+    descend(domain, out_low, run_low, y, rest, code)?;
+    coordinates(domain, run_high.first().copied().ok_or_else(shape)?, y)?;
+    descend(domain, out_high, run_high, y, rest, code)
 }
 
 /// `a + t·b` for the half of a level of [`descend`] that holds every position.

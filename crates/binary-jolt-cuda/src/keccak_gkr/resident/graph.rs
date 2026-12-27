@@ -157,17 +157,6 @@ impl BoundPlan<'_> {
             .captured(self.generation, self.key, stream)?;
         Ok(Submission { stream, ticket })
     }
-
-    #[cfg(test)]
-    /// # Safety
-    /// Transfer sole ownership of the joint fixture's executable, captured
-    /// with this completed cursor on its recorded stream.
-    pub(in crate::keccak_gkr) unsafe fn adopt_graph(
-        self,
-        raw: *mut c_void,
-    ) -> Result<Graph, KeccakGkrError> {
-        Graph::attach(raw, self.finish_recording())
-    }
 }
 
 impl Submission {

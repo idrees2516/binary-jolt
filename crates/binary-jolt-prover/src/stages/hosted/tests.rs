@@ -1,5 +1,6 @@
 #![expect(clippy::unwrap_used, reason = "scheduler fixture setup must succeed")]
 use super::*;
+use binary_jolt_verifier::bitz::bridge::ports::prefix::ExitShape;
 use rayon::ThreadPoolBuilder;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -140,10 +141,12 @@ fn shared_tables_fold_once_per_challenge() {
 }
 
 #[cfg(not(target_os = "zkvm"))]
-// keep: (d) Inline nonces and a shared prefix exit must leave all transcript calls unchanged.
+// keep: (d) Inline nonces and a shared prefix exit must leave all transcript calls
+// unchanged, (e) and members that are not the mode's gathers are refused before the α draw.
 #[test]
 fn stream_interleaves_prefix_exit_and_rounds() {
-    use crate::recorder::ClaimRecorder;
+    use crate::recorder::{claims, ClaimRecorder, Steps, StreamRecorder};
+    use binary_jolt_transcript::event::{ClearSends, Message};
     use binary_jolt_transcript::{schedule::Output, sumcheck::BinaryDegreeSchedule};
     use binary_jolt_verifier::transcript::recorded_fixture;
     use jolt_sumcheck::{BatchMember, DegreeSchedule};
@@ -193,16 +196,32 @@ fn stream_interleaves_prefix_exit_and_rounds() {
     )
     .unwrap();
     let mut output = Output::default();
-    let mut stream = HostedRecorder::stream(
-        StreamRecorder::new(&mut output, "router.slots")
-            .send_inputs(1..2)
-            .derived_outputs(0..1),
+    let slots = "router.slots";
+    let mut steps = Steps::new(
+        slots,
+        [
+            (Action::Absorb, claims(slots, Message::Input, 0, 1)),
+            (Action::Send, claims(slots, Message::Input, 1, 1)),
+            (Action::Absorb, claims(slots, Message::Output, 0, 1)),
+        ],
+    )
+    .with_native(2);
+    let mut sends = ClearSends;
+    let mode = Mode::Prefix {
+        shape: ExitShape::from(1),
+        members: 2,
+        degrees: &[2],
+    };
+    let mut stream = HostedRecorder::new(
+        StreamRecorder::new(&mut output, &mut steps, &mut sends),
         vec![Box::new(Prefix), Box::new(Prefix)],
-    );
+    )
+    .with_mode(mode);
     let mut original = HostedRecorder::new(
         ClaimRecorder::default(),
         vec![Box::new(Prefix), Box::new(Prefix)],
-    );
+    )
+    .with_mode(mode);
     let mut transcript = recorded_fixture(b"prefix-stream");
     let mut expected = recorded_fixture(b"prefix-stream");
     let inputs = [F128::from_raw(4), F128::from_raw(5)];
@@ -210,6 +229,25 @@ fn stream_interleaves_prefix_exit_and_rounds() {
     original.absorb_input_claims(&inputs, &mut expected);
     stream.schedule(&batch, &mut transcript).unwrap();
     original.schedule(&batch, &mut expected).unwrap();
+    let one = Mode::Prefix {
+        shape: ExitShape::from(1),
+        members: 1,
+        degrees: &[2],
+    };
+    for mode in [Mode::Ordinary, one] {
+        let members: Vec<Box<dyn HostedProver>> = vec![Box::new(Prefix), Box::new(Prefix)];
+        let mut extra = HostedRecorder::new(ClaimRecorder::default(), members).with_mode(mode);
+        let mut refused = recorded_fixture(b"prefix-stream");
+        let result = extra.schedule(&batch, &mut refused);
+        assert!(
+            matches!(result, Err(SumcheckError::Backend { .. })),
+            "{mode:?}"
+        );
+        assert_eq!(
+            refused.events(),
+            recorded_fixture(b"prefix-stream").events()
+        );
+    }
     for term in [13, 29] {
         let polynomial = UnivariatePoly::new(vec![F128::from_raw(term), F128::one()]);
         assert_eq!(
@@ -222,12 +260,8 @@ fn stream_interleaves_prefix_exit_and_rounds() {
         );
     }
     let outputs = [F128::from_raw(17), F128::from_raw(23)];
-    let _ = stream
-        .finish_hosted(&outputs, None, &mut transcript)
-        .unwrap();
-    let (recorded, outcomes) = original
-        .finish_hosted(&outputs, None, &mut expected)
-        .unwrap();
+    let _ = stream.finish_hosted(&outputs, &mut transcript).unwrap();
+    let (recorded, outcomes) = original.finish_hosted(&outputs, &mut expected).unwrap();
     assert_eq!(transcript.events(), expected.events());
 
     let mut wire = Output::default();

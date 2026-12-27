@@ -1,4 +1,4 @@
-use std::{convert::Infallible, env, process::Command, thread};
+use std::{convert::Infallible, env, fs, path::PathBuf, process::Command, thread};
 
 use rayon::iter::ParallelIterator;
 
@@ -269,29 +269,10 @@ fn registered_port_call_checkpoint_replays_the_captured_record() {
     assert_eq!(reconstructed.registers[10], output);
 }
 
-// keep: (b) an unrelated decode must not change process or fresh-process disk hits.
+// keep: (e) prebuilt scout dir loads without a compiler, matches interpreter, and fails closed on tampering or mismatch
 #[test]
-fn native_segment_invmod_and_disk_cache_match_interpreter() {
-    const PHASE: &str = "BINARY_JOLT_TEST_SCOUT_PHASE";
-    let Ok(phase) = env::var(PHASE) else {
-        let dir = create_temp_dir(&env::temp_dir(), "scout-cache").unwrap();
-        let test = thread::current();
-        for phase in ["populate", "reload", "lookup"] {
-            let status = Command::new(env::current_exe().unwrap())
-                .args(["--exact", test.name().unwrap()])
-                .env("BINARY_JOLT_SCOUT_CACHE_DIR", &dir.0)
-                .env(PHASE, phase)
-                .status()
-                .unwrap();
-            assert!(status.success());
-        }
-        assert!(dir.0.read_dir().unwrap().any(|entry| entry
-            .unwrap()
-            .path()
-            .extension()
-            .is_some_and(|ext| ext == "so")));
-        return;
-    };
+fn native_segment_invmod_and_prebuilt_dir_match_interpreter() {
+    const DIR_ENV: &str = "BINARY_JOLT_TEST_PREBUILT_SCOUT_DIR";
     let mut inputs = Fixture::new().inputs;
     inputs.memory_config.heap_size = 1 << 16;
     let inv = BigintFlavour::from_slot(0, true).unwrap();
@@ -315,19 +296,12 @@ fn native_segment_invmod_and_disk_cache_match_interpreter() {
     let program =
         BinaryJoltProgram::from_elf_bytes_with_profile(elf, configuration.source_profile());
     let domains = RecordDomains::new(Vec::new(), [0; RecordType::STRADDLE_CLASSES], 1).unwrap();
-    let warm = |source: &BinaryJoltProgram| {
-        NativeSegmentProgram::warm_disk_cached(
-            source,
-            mode,
-            &registered.bytecode,
-            None,
-            &domains,
-            NativeSegmentOptions::default(),
-        )
-        .unwrap()
-    };
-    let lookup = || {
-        NativeSegmentProgram::load_disk_cached(
+
+    let Ok(prebuilt_dir) = env::var(DIR_ENV) else {
+        let root = create_temp_dir(&env::temp_dir(), "prebuilt-scout").unwrap();
+        let scout_dir = root.0.join("scout");
+        let artifact = NativeSegmentProgram::build_prebuilt_dir(
+            &scout_dir,
             &program,
             mode,
             &registered.bytecode,
@@ -335,36 +309,82 @@ fn native_segment_invmod_and_disk_cache_match_interpreter() {
             &domains,
             NativeSegmentOptions::default(),
         )
-    };
-    if phase == "populate" {
-        assert!(lookup().is_err());
-        assert_eq!(
-            std::fs::read_dir(env::var_os("BINARY_JOLT_SCOUT_CACHE_DIR").unwrap())
-                .unwrap()
-                .count(),
-            0
-        );
-        let mut other = words;
-        other[3] = immediate(0x13, 0, 5, 0, 9);
-        let profile = configuration.source_profile();
-        let image = decode_elf(&build_elf64(&other, &[], StrtabOrder::GnuLd), &profile).unwrap();
-        let mismatched = BinaryJoltProgram::from_rv64_image_with_mode(
-            program.elf_bytes().to_vec(),
-            Vec::new(),
-            image,
-            profile,
+        .unwrap();
+        assert!(artifact.manifest_path.is_file());
+        assert!(artifact.object_path.is_file());
+        assert!(artifact.object_bytes > 0);
+
+        let test = thread::current();
+        let status = Command::new(env::current_exe().unwrap())
+            .args(["--exact", test.name().unwrap()])
+            .env("PATH", "/nonexistent")
+            .env(DIR_ENV, &scout_dir)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        // Missing directory fails closed.
+        let missing = root.0.join("missing");
+        let err = NativeSegmentProgram::load_prebuilt_dir(
+            &missing,
+            &program,
             mode,
-        );
-        assert!(!warm(&mismatched).timings().compile.is_zero());
-    }
-    let native = if phase == "lookup" {
-        lookup().unwrap()
-    } else {
-        warm(&program)
+            &registered.bytecode,
+            None,
+            &domains,
+            NativeSegmentOptions::default(),
+        )
+        .err()
+        .unwrap();
+        assert!(err.to_string().contains("missing or unreadable"), "{err}");
+
+        // Domain mismatch fails closed.
+        let other_domains =
+            RecordDomains::new(Vec::new(), [0; RecordType::STRADDLE_CLASSES], 2).unwrap();
+        let err = NativeSegmentProgram::load_prebuilt_dir(
+            &scout_dir,
+            &program,
+            mode,
+            &registered.bytecode,
+            None,
+            &other_domains,
+            NativeSegmentOptions::default(),
+        )
+        .err()
+        .unwrap();
+        assert!(err.to_string().contains("capture digest mismatch"), "{err}");
+
+        // Tampered object fails closed even if already loaded in process.
+        let mut bytes = fs::read(&artifact.object_path).unwrap();
+        bytes[0] ^= 0xff;
+        fs::write(&artifact.object_path, &bytes).unwrap();
+        let err = NativeSegmentProgram::load_prebuilt_dir(
+            &scout_dir,
+            &program,
+            mode,
+            &registered.bytecode,
+            None,
+            &domains,
+            NativeSegmentOptions::default(),
+        )
+        .err()
+        .unwrap();
+        assert!(err.to_string().contains("SHA-256 mismatch"), "{err}");
+        return;
     };
-    assert!(lookup().unwrap().timings().load.is_zero());
+
+    let scout_dir = PathBuf::from(prebuilt_dir);
+    let native = NativeSegmentProgram::load_prebuilt_dir(
+        &scout_dir,
+        &program,
+        mode,
+        &registered.bytecode,
+        None,
+        &domains,
+        NativeSegmentOptions::default(),
+    )
+    .unwrap();
     assert!(native.timings().compile.is_zero());
-    assert_eq!(native.timings().load.is_zero(), phase == "populate");
     let mut native_scout = native.start(inputs.clone()).unwrap();
     assert_eq!(native_scout.producer(), ScoutProducer::Native);
     let mut interp_scout = SourceTracerBackend::for_bytecode(&registered.bytecode, mode)
@@ -392,4 +412,97 @@ fn native_segment_invmod_and_disk_cache_match_interpreter() {
     native_scout.copy_final_ram_into_zeroed(&mut zeroed);
     let expected: Vec<u64> = interp_scout.final_ram(words_len).collect();
     assert_eq!(zeroed, expected);
+}
+
+// keep: (e) prebuilt scout rejects writable or symlink paths, preserves dir mode, and binds cache to verified bytes
+#[test]
+fn prebuilt_dir_enforces_trust_and_verified_object_bytes() {
+    use sha2::{Digest, Sha256};
+    use std::{
+        fmt::Write as _,
+        fs::{DirBuilder, Permissions},
+        os::unix::fs::{symlink, DirBuilderExt, MetadataExt, PermissionsExt},
+        path::Path,
+    };
+
+    let mut inputs = Fixture::new().inputs;
+    inputs.memory_config.heap_size = 1 << 16;
+    let words = [immediate(0x13, 0, 5, 0, 7), JOLT_SUCCESS_WORD];
+    let configuration = Configuration::RV64I;
+    let mode = DecodeMode::Strict;
+    let elf = build_elf64(&words, &[], StrtabOrder::GnuLd);
+    let registered =
+        preprocess_with_configuration(&elf, inputs.memory_config, mode, configuration).unwrap();
+    let program =
+        BinaryJoltProgram::from_elf_bytes_with_profile(elf, configuration.source_profile());
+    let domains = RecordDomains::new(Vec::new(), [0; RecordType::STRADDLE_CLASSES], 1).unwrap();
+    let opts = NativeSegmentOptions::default();
+
+    let root = create_temp_dir(&env::temp_dir(), "prebuilt-trust").unwrap();
+    let scout_dir = root.0.join("scout");
+    DirBuilder::new().mode(0o700).create(&scout_dir).unwrap();
+    let artifact = NativeSegmentProgram::build_prebuilt_dir(
+        &scout_dir,
+        &program,
+        mode,
+        &registered.bytecode,
+        None,
+        &domains,
+        opts,
+    )
+    .unwrap();
+    let dir_mode = fs::symlink_metadata(&scout_dir).unwrap().mode() & 0o777;
+    assert_eq!(dir_mode, 0o700);
+
+    let load = |dir: &Path| {
+        NativeSegmentProgram::load_prebuilt_dir(
+            dir,
+            &program,
+            mode,
+            &registered.bytecode,
+            None,
+            &domains,
+            opts,
+        )
+    };
+
+    for (target, bad_mode, restore_mode) in [
+        (&scout_dir, 0o775, 0o700),
+        (&artifact.manifest_path, 0o664, 0o644),
+        (&artifact.object_path, 0o775, 0o755),
+    ] {
+        fs::set_permissions(target, Permissions::from_mode(bad_mode)).unwrap();
+        let err = load(&scout_dir).err().unwrap();
+        fs::set_permissions(target, Permissions::from_mode(restore_mode)).unwrap();
+        let msg = err.to_string();
+        assert!(msg.contains("writable by group or others"), "{msg}");
+    }
+
+    let link_dir = root.0.join("scout-link");
+    symlink(&scout_dir, &link_dir).unwrap();
+    let err = load(&link_dir).err().unwrap();
+    assert!(err.to_string().contains("not a real directory"), "{err}");
+
+    assert!(load(&scout_dir).is_ok());
+
+    let bad_dir = root.0.join("bad-object");
+    DirBuilder::new().mode(0o700).create(&bad_dir).unwrap();
+    let bad_bytes = b"not an elf shared object";
+    let bad_obj = bad_dir.join(&artifact.manifest.object);
+    fs::write(&bad_obj, bad_bytes).unwrap();
+    fs::set_permissions(&bad_obj, Permissions::from_mode(0o644)).unwrap();
+    let mut bad_sha256 = String::with_capacity(64);
+    for byte in Sha256::digest(bad_bytes) {
+        let _ = write!(bad_sha256, "{byte:02x}");
+    }
+    let bad_manifest_text = fs::read_to_string(&artifact.manifest_path)
+        .unwrap()
+        .replace(&artifact.manifest.object_sha256, &bad_sha256);
+    let bad_manifest = bad_dir.join("manifest");
+    fs::write(&bad_manifest, bad_manifest_text).unwrap();
+    fs::set_permissions(&bad_manifest, Permissions::from_mode(0o644)).unwrap();
+
+    let err = load(&bad_dir).err().unwrap();
+    let msg = err.to_string();
+    assert!(msg.contains("native library load failed"), "{msg}");
 }

@@ -10,11 +10,9 @@
 use std::{fs, path::PathBuf, time::Instant};
 
 use binary_jolt_arith::{family::capacity::RecordType, Addon, Configuration, LOG_T_MAX};
-#[cfg(feature = "cuda")]
-use binary_jolt_cuda::prefer_eager_module_loading;
 use binary_jolt_isa::{AdmittedAdviceElf, DecodeMode};
 use binary_jolt_prover::continuation::PlannedChunk;
-use binary_jolt_prover::prover::{CpuBackend, ProvingBackend};
+use binary_jolt_prover::prover::{ClearSends, CpuBackend, ProvingBackend};
 use binary_jolt_recursion::pin_host_allocator;
 use binary_jolt_recursion::{
     BlockChunkTiming, BlockChunkWire, BlockChunksRequest, PipelineResult, ETHEREUM_BLOCK_MEMORY,
@@ -29,10 +27,6 @@ use common::jolt_device::{MemoryConfig, MemoryLayout};
 use jolt_program::execution::TraceInputs;
 use rayon::ThreadPoolBuilder;
 use serde_json::{json, Value};
-
-#[cfg(feature = "cuda-plan")]
-#[path = "rv64im_block_stress/cuda.rs"]
-mod cuda;
 
 const RESULT_BYTES: usize = 72;
 
@@ -61,10 +55,6 @@ struct Args {
     expected_output: Option<PathBuf>,
     /// Scout the output, then prove and verify all chunks.
     #[arg(long, requires = "expected_output")]
-    #[cfg_attr(
-        all(feature = "cuda-plan", not(feature = "cuda")),
-        arg(conflicts_with = "cuda")
-    )]
     prove: bool,
     /// Run the source tracer without requesting continuation admission.
     #[arg(long, conflicts_with = "prove")]
@@ -72,33 +62,12 @@ struct Args {
     /// Padded execution exponent for each admitted proof.
     #[arg(long, default_value_t = 26, value_parser = clap::value_parser!(u8).range(1..=i64::from(LOG_T_MAX)))]
     log_t: u8,
-    /// Plan CUDA commitments with host control. CUDA builds also accept --prove.
-    #[cfg(feature = "cuda-plan")]
-    #[arg(long, conflicts_with = "source_only")]
-    cuda: bool,
-    /// Scout the block and check the CUDA plan without opening a device.
-    #[cfg(feature = "cuda-plan")]
-    #[arg(long, conflicts_with_all = ["source_only", "prove"])]
-    plan_only: bool,
-    /// Treat any host fallback in a CUDA prover stage as a run failure.
-    #[cfg(feature = "cuda")]
-    #[arg(long, requires_all = ["cuda", "prove"])]
-    strict_gpu: bool,
-    /// Compare every CUDA proof and seam certificate with a verified CPU baseline.
-    #[cfg(feature = "cuda")]
-    #[arg(long, requires_all = ["cuda", "prove"])]
-    verify_parity: bool,
 }
 
 fn main() -> PipelineResult<()> {
     // SAFETY: first statement of `main` in a standalone binary with no
     // library-constructor threads, before spawning any thread or calling CUDA.
     let _ = unsafe { pin_host_allocator() };
-    #[cfg(feature = "cuda")]
-    {
-        // SAFETY: before any thread or CUDA call; `pin_host_allocator` is single-threaded.
-        let _ = unsafe { prefer_eager_module_loading() };
-    }
     let args = Args::parse();
     ThreadPoolBuilder::new()
         .stack_size(16 << 20)
@@ -106,7 +75,7 @@ fn main() -> PipelineResult<()> {
     run(args, &CpuBackend).inspect_err(|error| eprintln!("{error}"))
 }
 
-fn run(args: Args, proving: &impl ProvingBackend) -> PipelineResult<()> {
+fn run(args: Args, proving: &impl ProvingBackend<Sink = ClearSends>) -> PipelineResult<()> {
     let input = fs::read(args.input)?;
     let advice = postcard::to_stdvec(input.as_slice())?;
     let expected_output = args
@@ -138,21 +107,6 @@ fn run(args: Args, proving: &impl ProvingBackend) -> PipelineResult<()> {
     }
     let row = continuation_advice_benchmark(request.configuration)?;
     let admission = Admission::admit(DescriptorPolicy::experimental(), &row.encode())?;
-    #[cfg(feature = "cuda-plan")]
-    if args.cuda || args.plan_only {
-        #[cfg(feature = "cuda")]
-        let (strict, parity) = (args.strict_gpu, args.verify_parity);
-        #[cfg(not(feature = "cuda"))]
-        let (strict, parity) = (false, false);
-        return cuda::run(
-            request,
-            &admission,
-            expected_output.as_ref(),
-            args.prove,
-            strict,
-            parity,
-        );
-    }
     if args.prove {
         // Bind the exact output length before constructing the proof statement.
         let expected = expected_output
@@ -221,7 +175,7 @@ fn chunk_proof(timing: BlockChunkTiming) -> Value {
 fn prove(
     request: BlockChunksRequest<'_>,
     admission: &Admission,
-    backend: &impl ProvingBackend,
+    backend: &impl ProvingBackend<Sink = ClearSends>,
     arena_bytes: Option<u64>,
     mut observe: impl FnMut(BlockChunkTiming, BlockChunkWire<'_>) -> PipelineResult<()>,
 ) -> PipelineResult<Value> {
@@ -319,12 +273,7 @@ mod tests {
         let expected_output = dir.path().join("expected.bin");
         fs::write(&input, [])?;
         fs::write(&expected_output, [42_u64.to_le_bytes(); 9].concat())?;
-        let modes = [(false, false, false), (true, false, false)];
-        #[cfg(feature = "cuda-plan")]
-        let modes = modes
-            .into_iter()
-            .chain([(false, true, false), (false, false, true)]);
-        for (source_only, _plan_only, _cuda) in modes {
+        for source_only in [false, true] {
             let (memory, _) = guest_profile(source_only);
             let layout = MemoryLayout::try_new(&MemoryConfig {
                 program_size: Some(0),
@@ -353,47 +302,11 @@ mod tests {
                         prove: false,
                         source_only,
                         log_t: 26,
-                        #[cfg(feature = "cuda-plan")]
-                        cuda: _cuda,
-                        #[cfg(feature = "cuda-plan")]
-                        plan_only: _plan_only,
-                        #[cfg(feature = "cuda")]
-                        strict_gpu: false,
-                        #[cfg(feature = "cuda")]
-                        verify_parity: false,
                     },
                     &CpuBackend,
                 )?;
             }
         }
-        Ok(())
-    }
-
-    // keep: (e) strict execution refuses host control before tracing or opening a device.
-    #[cfg(feature = "cuda-plan")]
-    #[test]
-    fn strict_cuda_refuses_zicclsm_control() -> PipelineResult<()> {
-        use binary_jolt_cuda::CapabilityMiss;
-
-        let (memory, configuration) = guest_profile(false);
-        let row = continuation_advice_benchmark(configuration)?;
-        let admission = Admission::admit(DescriptorPolicy::experimental(), &row.encode())?;
-        let request = BlockChunksRequest {
-            program: Vec::new(),
-            advice: &[],
-            expected_output: Vec::new(),
-            memory,
-            configuration,
-            log_T: 26,
-            ram_exponents: None,
-        };
-        let error = cuda::run(request, &admission, None, true, true, false)
-            .err()
-            .ok_or("strict GPU execution accepted host control")?;
-        assert_eq!(
-            error.downcast_ref::<CapabilityMiss>(),
-            Some(&CapabilityMiss::ZicclsmControl { configuration })
-        );
         Ok(())
     }
 
@@ -411,29 +324,5 @@ mod tests {
         output.truncate(RESULT_BYTES + 7);
         output.push(1);
         assert!(!matches_output(&output, &expected));
-    }
-
-    // keep: (a) --cuda selects planning and unavailable or conflicting modes are rejected
-    #[test]
-    fn cuda_cli_requires_a_compatible_build_and_mode() {
-        const PROVE: [&str; 3] = ["--prove", "--expected-output", "expected"];
-        let base = ["stress", "--elf", "guest", "--input", "block"];
-        let proves =
-            |flags: &[&str]| Args::try_parse_from(base.iter().chain(flags).chain(&PROVE)).is_ok();
-        let plans = |flags: &[&str]| Args::try_parse_from(base.iter().chain(flags)).is_ok();
-        assert_eq!(plans(&["--cuda"]), cfg!(feature = "cuda-plan"));
-        for flag in [
-            "--source-only",
-            "--prove",
-            "--strict-gpu",
-            "--verify-parity",
-        ] {
-            assert!(!plans(&["--cuda", flag]), "--cuda {flag}");
-        }
-        let cuda = cfg!(feature = "cuda");
-        assert_eq!(proves(&["--cuda"]), cuda);
-        assert_eq!(proves(&["--cuda", "--strict-gpu"]), cuda);
-        assert_eq!(proves(&["--cuda", "--verify-parity"]), cuda);
-        assert!(!proves(&["--verify-parity"]));
     }
 }

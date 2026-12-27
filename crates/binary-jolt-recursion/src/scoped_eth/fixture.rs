@@ -31,7 +31,7 @@ use crate::{
             checked_read, inspect_proof, inspect_verification, single_result, BundleFiles,
             CutObservation, FixtureExecution, ObservedCounts, RunPlan, SingleStatement,
         },
-        CensusGuestBuilder, GuestImage,
+        GuestImage,
     },
     node::{HostNode, ScopedNodeGeometry},
     recursion_root::{verify_root_with_replay, with_group_context_on, RootError},
@@ -42,7 +42,7 @@ use crate::{
 
 use super::{
     base_row, expect_interval, node_path,
-    partition::{self, BasePackage, NodeBuildInputs, ProducerInputs, ProvedPartition},
+    partition::{self, BasePackage, NodeGuestInput, ProducerInputs, ProvedPartition},
     scoped_rows, sha256, FixturePartition, PinError, Role, Roles, RootPin,
 };
 
@@ -101,7 +101,7 @@ struct FixtureInputs {
     #[serde(flatten)]
     block: ProducerInputs<FixturePartition>,
     #[serde(flatten)]
-    node: NodeBuildInputs,
+    node: NodeGuestInput,
     single_advice: PathBuf,
     single_advice_sha256: String,
     single_expected_output: Vec<u8>,
@@ -155,7 +155,7 @@ pub struct ProvedBase {
     flat_advised_single: Value,
     base_rows: usize,
     single_rows: usize,
-    builder: CensusGuestBuilder,
+    node_guest: PathBuf,
 }
 
 impl ProvedBase {
@@ -259,7 +259,7 @@ pub fn prove_base(suite: HashSuite, inputs: &Path, output: &Path) -> PipelineRes
         flat_advised_single,
         base_rows,
         single_rows: single_execution.rows,
-        builder: args.node.builder(),
+        node_guest: args.node.resolve(root),
     })
 }
 
@@ -275,13 +275,13 @@ pub fn prove(suite: HashSuite, inputs: &Path, output: &Path) -> PipelineResult<V
         flat_advised_single,
         base_rows,
         single_rows,
-        mut builder,
+        node_guest,
     } = prove_base(suite, inputs, output)?;
     let count = plan.chunk_count()?;
     let mut chunk_frames = files.requests(count)?;
     let node = {
         let requests = chunk_frames.parse()?;
-        partition::build_node(&mut files, &mut builder, &rows, &requests)?
+        partition::load_node(&mut files, &node_guest, &rows, &requests)?
     };
     let scopes = NodeScopes::new(base.admission(), &rows.node).map_err(super::wire_error)?;
     let [left, right] = plan.partition.leaf_intervals;
@@ -715,8 +715,7 @@ mod tests {
         let inputs = directory.path().join("inputs.json");
         let spec = json!({
             "elf": "absent", "elf_sha256": "",
-            "advice": "absent", "advice_sha256": "", "node_target": "",
-            "node_build_runner": "", "llvm_objdump": "",
+            "advice": "absent", "advice_sha256": "", "node_guest": "absent",
             "single_advice": "absent", "single_advice_sha256": "",
             "single_expected_output": [], "single_halt_pc": 0,
             "plan": {

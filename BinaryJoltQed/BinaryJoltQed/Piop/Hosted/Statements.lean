@@ -126,7 +126,7 @@ coefficient times idle scale times the part's summand at the tail of $r$ of its 
 true reported values (`TermsAgree`), the terminal check's expected value plus the deferring
 member's term is this sum (`HostTerminalValueEq`), so the check $s = e$ (or the residual
 $s - e$) tests the final claim of the rounds.
-`crates/binary-jolt-verifier/src/stages/hosted.rs::HostedRounds::check_terminal` -/
+`crates/binary-jolt-verifier/src/stages/engine.rs::verify` -/
 def HostTerminalIdentity : Prop :=
   ∀ {O : OracleBundle} {shape : NativeShape} {shapes : List MemberShape}
       (native : NativePart O shape) (members : HostedMembers O shapes)
@@ -150,7 +150,7 @@ is the host summand at $r$. Each member's term reads its view of the host (`host
 member that sends no output claim and reads the native values or another member's output claims
 is covered. With at most one deferring member, the added term is the residual of
 `hostOutputLanguage`.
-`crates/binary-jolt-verifier/src/stages/hosted.rs::HostedRounds::check_terminal` -/
+`crates/binary-jolt-verifier/src/stages/engine.rs::verify` -/
 def HostTerminalValueEq : Prop :=
   ∀ {O : OracleBundle} {shape : NativeShape} {shapes : List MemberShape}
       (native : NativePart O shape) (members : HostedMembers O shapes),
@@ -239,8 +239,8 @@ def HostKnowledgeSound : Prop :=
 
 /-- **Two deferring members are rejected.** If two or more members defer their final claim, some
 check of the verifier of `hostProtocol` fails on every input, oracle data and transcript, as
-`check_terminal` rejects them.
-`crates/binary-jolt-verifier/src/stages/hosted.rs::HostedRounds::check_terminal` -/
+the engine's terminal step rejects them.
+`crates/binary-jolt-verifier/src/stages/engine.rs::verify` -/
 def HostAtMostOneDeferral : Prop :=
   ∀ {O : OracleBundle} {shape : NativeShape} {shapes : List MemberShape}
       (native : NativePart O shape) (members : HostedMembers O shapes),

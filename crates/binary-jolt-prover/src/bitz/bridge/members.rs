@@ -7,10 +7,12 @@ use super::product::CertificateRounds;
 use crate::stages::hosted::device::{BridgeGatherSpec, HostedDeviceSpec, RecordCheckSpec};
 use crate::stages::hosted::HostedProver;
 use binary_jolt_arith::BitsRow;
+use binary_jolt_verifier::bitz::bridge::claims::SourceId;
 use binary_jolt_verifier::bitz::bridge::coverage::RecordReduction;
 #[cfg(test)]
 use binary_jolt_verifier::bitz::bridge::gather::CYCLE_DEGREE;
 use binary_jolt_verifier::bitz::bridge::slots::GATHER_DEGREES;
+use binary_jolt_verifier::stages::memory::bytecode::verify::{Family, Member};
 use jolt_field::{One, F128};
 use jolt_poly::UnivariatePoly;
 use jolt_sumcheck::{ProveRounds, SumcheckError};
@@ -33,7 +35,8 @@ pub(super) struct BridgeMember {
     degrees: Vec<usize>,
     input: F128,
     outputs: Vec<usize>,
-    exits: bool,
+    /// A gather's source; a member exits exactly when it is a gather.
+    source: Option<SourceId>,
     /// Per exit field, the pairs whose exit value is this member's share.
     #[cfg(not(target_os = "zkvm"))]
     shares: Vec<Range<usize>>,
@@ -55,7 +58,7 @@ impl BridgeMember {
             degrees: reduction.degrees().to_vec(),
             input: reduction.input_claim(),
             outputs: Vec::new(),
-            exits: false,
+            source: None,
             #[cfg(not(target_os = "zkvm"))]
             shares: Vec::new(),
         })
@@ -63,14 +66,18 @@ impl BridgeMember {
     /// One source's `router.slots` prefix member:
     /// `Σ_b Σ_k B_k(b) U_k(b)` over the six word bits, with input claim the
     /// source's combined endpoint value. It leaves at the exit with no outputs.
-    pub fn gather(tables: Vec<[Vec<F128>; 2]>, value: F128) -> Result<Self, VerifierError> {
+    pub fn gather(
+        tables: Vec<[Vec<F128>; 2]>,
+        source: SourceId,
+        value: F128,
+    ) -> Result<Self, VerifierError> {
         let coefficients = vec![F128::one(); tables.len()];
         Ok(Self {
             rounds: Rounds::Pair(PairRounds::new(tables, coefficients, GATHER_DEGREES.len())?),
             degrees: GATHER_DEGREES.to_vec(),
             input: value,
             outputs: Vec::new(),
-            exits: true,
+            source: Some(source),
             #[cfg(not(target_os = "zkvm"))]
             shares: Vec::new(),
         })
@@ -99,7 +106,7 @@ impl BridgeMember {
             degrees: vec![CYCLE_DEGREE; log_T],
             input: residual,
             outputs,
-            exits: false,
+            source: None,
             #[cfg(not(target_os = "zkvm"))]
             shares: Vec::new(),
         })
@@ -173,7 +180,11 @@ impl HostedProver for BridgeMember {
     }
 
     fn exits(&self) -> bool {
-        self.exits
+        self.source.is_some()
+    }
+
+    fn gather_source(&self) -> Option<SourceId> {
+        self.source
     }
 
     #[cfg(not(target_os = "zkvm"))]
@@ -256,6 +267,14 @@ impl HostedProver for RecordCheck {
         false
     }
 
+    fn bytecode_member(&self) -> Option<Member> {
+        Some(Member {
+            family: Family::IntegerM,
+            relation: None,
+            degrees: self.degrees().to_vec(),
+        })
+    }
+
     fn device_spec(&self) -> Option<HostedDeviceSpec<'_>> {
         Some(HostedDeviceSpec::RecordCheck(RecordCheckSpec {
             reduction: &self.reduction,
@@ -282,10 +301,8 @@ impl HostedProver for RecordCheck {
 #[cfg(all(test, not(target_os = "zkvm")))]
 mod device_tests {
     use super::*;
-    use crate::prover::backend::{
-        DeviceCompletion, DeviceMemberTerminal, DevicePrefixExit, PublishHosted,
-    };
-    use crate::state::Host;
+    use crate::prover::backend::{DeviceCompletion, DeviceMemberTerminal, DevicePrefixExit};
+    use crate::state::{Host, PublishHosted};
     use jolt_field::Zero;
     use std::error::Error;
 
@@ -306,8 +323,10 @@ mod device_tests {
             .iter()
             .map(|[a, b]| a.iter().zip(b).map(|(&a, &b)| a * b).sum::<F128>())
             .sum();
-        let mut cpu = BridgeMember::gather(tables.clone(), input)?.with_shares(vec![0..1, 1..2]);
-        let device = BridgeMember::gather(tables, input)?.with_shares(vec![0..1, 1..2]);
+        let mut cpu = BridgeMember::gather(tables.clone(), SourceId::RamPre, input)?
+            .with_shares(vec![0..1, 1..2]);
+        let device =
+            BridgeMember::gather(tables, SourceId::RamPre, input)?.with_shares(vec![0..1, 1..2]);
         let Some(HostedDeviceSpec::BridgeGather(spec)) = device.device_spec() else {
             return Err("missing gather descriptor".into());
         };

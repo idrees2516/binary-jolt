@@ -404,7 +404,7 @@ fn rejects_excessive_count_header_during_preflight() {
     };
     use binary_jolt_arith::{integer::MOpcode, Addon, Configuration, TraceExponent};
 
-    let row = rows::benchmark(Configuration::RV64I.with(Addon::M), 2).unwrap();
+    let row = rows::fixture(Configuration::RV64I.with(Addon::M), 2).unwrap();
     let counts = BigintHeader {
         counts: Default::default(),
         integer_counts: MOpcode::ALL.map(|opcode| u64::from(opcode == MOpcode::MUL) << 24),
@@ -413,7 +413,7 @@ fn rejects_excessive_count_header_during_preflight() {
     let layout = RegisteredHeaderLayout::new(&row, TraceExponent::literal::<24>());
     layout.write(&mut bytes, 5, &[0], &counts, 0).unwrap();
     let mut cursor = Cursor { bytes: &bytes };
-    assert_eq!(layout.read(&mut cursor).unwrap().counts, counts);
+    assert_eq!(layout.read(&mut cursor).unwrap().counts, Some(counts));
     let mut cursor = Cursor { bytes: &bytes };
     let smaller = RegisteredHeaderLayout::new(&row, TraceExponent::literal::<23>());
     assert!(matches!(

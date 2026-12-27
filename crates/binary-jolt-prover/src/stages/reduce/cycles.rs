@@ -8,12 +8,13 @@ use crate::optimized::mirror::ChunkMirrorPrepare;
 use crate::optimized::tail::{BitsReductionPrepare, BytecodeReadCyclePrepare, RamRaProductPrepare};
 use crate::plane::{BinaryJoltPlane, DigitWord};
 use crate::prover::backend::ReduceCyclesInputs;
-use crate::recorder::{ClaimRecorder, StreamRecorder};
+use crate::recorder::{ClaimRecorder, StepRecorder, Steps, StreamRecorder};
 use crate::stages::StageProver;
 use crate::state::BinaryProofState;
-use crate::state::Host;
+use crate::state::{Host, QueuedMembers};
+use binary_jolt_transcript::event::Sends;
 use binary_jolt_transcript::schedule::Output as Wire;
-use binary_jolt_verifier::error::BinaryJoltVerifierError;
+use binary_jolt_verifier::error::{BinaryJoltVerifierError, ProofDecodeError};
 use binary_jolt_verifier::stages::reduce::cycles::bits_reduction::BitsColumnClaim;
 use binary_jolt_verifier::stages::reduce::cycles::family::TensorClaim;
 use binary_jolt_verifier::stages::reduce::cycles::{
@@ -54,8 +55,10 @@ use binary_jolt_verifier::proof::{BatchProof, BitsColumns};
 use binary_jolt_verifier::stages::memory::bytecode::Output as MemoryBytecodeBatchOutput;
 use binary_jolt_verifier::stages::memory::read::Output as MemoryReadBatchOutput;
 use binary_jolt_verifier::stages::memory::value::Output as MemoryValueBatchOutput;
-use binary_jolt_verifier::stages::reduce::cycles::verify::{self, Inputs, Output};
+use binary_jolt_verifier::stages::engine;
+use binary_jolt_verifier::stages::reduce::cycles::verify::{self, Inputs, Output, ReductionShape};
 use binary_jolt_verifier::stages::router::cycles::Output as RouterCyclesBatchOutput;
+use binary_jolt_verifier::stages::wire::Plan;
 use binary_jolt_verifier::stages::router::slots::Output as RouterSlotsBatchOutput;
 use binary_jolt_verifier::statement::CheckedInputs;
 use jolt_sumcheck::{SequentialRounds, SumcheckRecorder};
@@ -86,7 +89,7 @@ pub fn prove<
 where
     ReduceCyclesBatchSumchecks<F128>: StageProver<F128, B, BinaryProofState<D>>,
 {
-    prove_hosting(
+    prove_reducing(
         checked,
         kernels,
         transcript,
@@ -95,13 +98,16 @@ where
         memory_read,
         memory_value,
         memory_bytecode,
-        |_, _| Ok(()),
+        None,
+        |_| Ok(Vec::new()),
+        |_, _, _| Ok(()),
     )
 }
 
-/// Proves this batch with `host` run after the native coefficient challenges and before
-/// the input claims, where the families draw their weight coefficients `γ_i` and queue
-/// the family member. The member's outcome is published under `reduce.cycles`.
+/// Proves this batch with a family member hosted: `host` runs after the native
+/// coefficient challenges and before the input claims, where the families draw their
+/// weight coefficients `γ_i` and queue the member. The member's outcome is published
+/// under `reduce.cycles`.
 #[expect(
     clippy::too_many_arguments,
     reason = "the terminal driver receives its context, five upstream outputs and the host hook"
@@ -128,16 +134,18 @@ pub fn prove_hosting<
 where
     ReduceCyclesBatchSumchecks<F128>: StageProver<F128, B, BinaryProofState<D>>,
 {
-    prove_reducing(
+    let inputs = verify::from_upstream(
         checked,
-        kernels,
-        transcript,
         router_slots,
         router_cycles,
         memory_read,
         memory_value,
         memory_bytecode,
-        None,
+    )?;
+    prove_shaped(
+        kernels,
+        transcript,
+        (inputs, ReductionShape::hosted(checked.log_T())),
         |_| Ok(Vec::new()),
         |_, transcript, kernels| host(transcript, kernels),
     )
@@ -184,13 +192,31 @@ where
         memory_bytecode,
     )?
     .with_bridge(bridge);
+    let shape = ReductionShape::new(checked)?;
+    prove_shaped(kernels, transcript, (inputs, shape), families, host)
+}
+
+fn prove_shaped<B: ?Sized, D: DigitWord, T: FieldTranscript<F128> + ProverTranscript>(
+    kernels: &mut KernelContext<'_, F128, B, BinaryJoltPlane, BinaryProofState<D>>,
+    transcript: &mut T,
+    (inputs, shape): (Inputs, ReductionShape),
+    families: impl FnOnce(&mut T) -> Result<Vec<TensorClaim>, BinaryJoltProverError>,
+    host: impl FnOnce(
+        Vec<TensorClaim>,
+        &mut T,
+        &mut KernelContext<'_, F128, B, BinaryJoltPlane, BinaryProofState<D>>,
+    ) -> Result<(), BinaryJoltProverError>,
+) -> Result<(BatchProof<BitsColumns>, Output), BinaryJoltProverError>
+where
+    ReduceCyclesBatchSumchecks<F128>: StageProver<F128, B, BinaryProofState<D>>,
+{
+    let (challenges, steps) = draw(kernels, transcript, &inputs.batch, shape, families, host)?;
     let (rounds, values, output) = run(
         kernels,
         transcript,
         inputs,
-        families,
-        host,
-        ClaimRecorder::derived_inputs(),
+        &challenges,
+        ClaimRecorder::new(steps),
     )?;
     Ok((BatchProof { rounds, values }, output))
 }
@@ -201,6 +227,7 @@ pub fn prove_stream<
     D: DigitWord,
     S: BitsCommitmentScheme,
     T: FieldTranscript<F128> + ProverTranscript,
+    E: Sends<F128>,
 >(
     checked: &CheckedInputs<'_, S>,
     kernels: &mut KernelContext<'_, F128, B, BinaryJoltPlane, BinaryProofState<D>>,
@@ -212,6 +239,7 @@ pub fn prove_stream<
         &mut T,
         &mut KernelContext<'_, F128, B, BinaryJoltPlane, BinaryProofState<D>>,
     ) -> Result<(), BinaryJoltProverError>,
+    sends: &mut E,
 ) -> Result<(BitsColumns, Output), BinaryJoltProverError>
 where
     ReduceCyclesBatchSumchecks<F128>: StageProver<F128, B, BinaryProofState<D>>,
@@ -225,16 +253,75 @@ where
         inputs.memory_bytecode,
     )?
     .with_bridge(inputs.bridge);
-    let recorder = StreamRecorder::new(wire, "reduce.cycles").derived_inputs();
-    let (_, columns, output) = run(kernels, transcript, inputs, families, host, recorder)?;
+    let shape = ReductionShape::new(checked)?;
+    let (challenges, mut steps) =
+        draw(kernels, transcript, &inputs.batch, shape, families, host)?;
+    let recorder = StreamRecorder::new(wire, &mut steps, sends);
+    let (_, columns, output) = run(kernels, transcript, inputs, &challenges, recorder)?;
     Ok((columns, output))
+}
+
+/// The verifier's plan of the batch under `shape`.
+pub fn plan(
+    shape: &ReductionShape,
+    batch: &ReduceCyclesBatchSumchecks<F128>,
+) -> Result<Plan, BinaryJoltProverError> {
+    let degrees: Vec<&[usize]> = shape.family.as_deref().into_iter().collect();
+    let parts = verify::parts(batch.bits_reduction.columns(), shape.family.is_some());
+    let native = batch.geometry().map_err(BinaryJoltVerifierError::from)?;
+    Ok(engine::plan(STAGE, &native, &degrees, parts)?)
+}
+
+/// The plan of the batch for the members queued under `shape`: none, or one
+/// family member whose rounds are the shape's. A structured caller may queue no
+/// member where `shape` has one; the batch is then planned without it.
+pub fn queued_plan<B: ?Sized, D: DigitWord>(
+    kernels: &mut KernelContext<'_, F128, B, BinaryJoltPlane, BinaryProofState<D>>,
+    shape: ReductionShape,
+    batch: &ReduceCyclesBatchSumchecks<F128>,
+) -> Result<Plan, BinaryJoltProverError> {
+    let queued = kernels.apply_state(QueuedMembers(Host::Reduction, |member| {
+        let degrees = member.degrees();
+        let family = member.reduces_family() && member.num_rounds() == degrees.len();
+        family.then(|| degrees.to_vec())
+    }));
+    match (queued.concat().as_slice(), shape.family.as_deref()) {
+        ([], _) => plan(&ReductionShape::default(), batch),
+        ([Some(degrees)], Some(declared)) if degrees == declared => plan(&shape, batch),
+        _ => Err(BinaryJoltVerifierError::from(ProofDecodeError::ProofShape).into()),
+    }
+}
+
+const STAGE: &str = "reduce.cycles";
+
+/// Draws the batch challenges around the family claims and `host`, then plans the
+/// batch for the members `host` queued.
+fn draw<B: ?Sized, D: DigitWord, T: FieldTranscript<F128> + ProverTranscript>(
+    kernels: &mut KernelContext<'_, F128, B, BinaryJoltPlane, BinaryProofState<D>>,
+    transcript: &mut T,
+    batch: &ReduceCyclesBatchSumchecks<F128>,
+    shape: ReductionShape,
+    families: impl FnOnce(&mut T) -> Result<Vec<TensorClaim>, BinaryJoltProverError>,
+    host: impl FnOnce(
+        Vec<TensorClaim>,
+        &mut T,
+        &mut KernelContext<'_, F128, B, BinaryJoltPlane, BinaryProofState<D>>,
+    ) -> Result<(), BinaryJoltProverError>,
+) -> Result<(ReduceCyclesBatchChallenges<F128>, Steps), BinaryJoltProverError> {
+    let family_claims = families(transcript)?;
+    let challenges = batch
+        .draw_challenges(transcript)
+        .map_err(BinaryJoltVerifierError::from)?;
+    host(family_claims, transcript, kernels)?;
+    let plan = queued_plan(kernels, shape, batch)?;
+    Ok((challenges, Steps::new(plan.stage(), plan.events())))
 }
 
 fn run<
     B: ?Sized,
     D: DigitWord,
     T: FieldTranscript<F128> + ProverTranscript,
-    R: SumcheckRecorder<F128>,
+    R: SumcheckRecorder<F128> + StepRecorder,
 >(
     kernels: &mut KernelContext<'_, F128, B, BinaryJoltPlane, BinaryProofState<D>>,
     transcript: &mut T,
@@ -243,29 +330,19 @@ fn run<
         claims,
         points,
     }: Inputs,
-    families: impl FnOnce(&mut T) -> Result<Vec<TensorClaim>, BinaryJoltProverError>,
-    host: impl FnOnce(
-        Vec<TensorClaim>,
-        &mut T,
-        &mut KernelContext<'_, F128, B, BinaryJoltPlane, BinaryProofState<D>>,
-    ) -> Result<(), BinaryJoltProverError>,
+    challenges: &ReduceCyclesBatchChallenges<F128>,
     recorder: R,
 ) -> Result<(R::Proof, BitsColumns, Output), BinaryJoltProverError>
 where
     ReduceCyclesBatchSumchecks<F128>: StageProver<F128, B, BinaryProofState<D>>,
 {
-    let family_claims = families(transcript)?;
-    let challenges = batch
-        .draw_challenges(transcript)
-        .map_err(BinaryJoltVerifierError::from)?;
-    host(family_claims, transcript, kernels)?;
     let self_checks = kernels.session().prover_self_checks();
     let proved = batch.prove_with_self_checks(
         kernels,
         &mut SequentialRounds,
-        &claims,
+        &claims.concrete(),
         &points,
-        &challenges,
+        challenges,
         recorder,
         transcript,
         self_checks,

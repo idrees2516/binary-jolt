@@ -1,9 +1,7 @@
-#[cfg(all(feature = "cuda-plan", feature = "test-utils"))]
-use binary_jolt_prover::prover::latch_warm_teardown;
 use binary_jolt_prover::{
     backend::BinaryJoltBackend,
     continuation::{capacity::CapacityProfile, handoff, OverlappedStream, StreamChunk},
-    prover::ProvingBackend,
+    prover::{ClearSends, ProvingBackend},
 };
 use binary_jolt_tracer::segment::{RecordDomains, Scout};
 use binary_jolt_verifier::join::{compose, FlatDecoded, NoObserver};
@@ -28,7 +26,7 @@ use super::{
     },
     BlockChunkTiming, BlockProgram, BlockSource, ChunkCut, ChunkPublication, CutPlanner,
     CutRefusal, PreparedBlock, PreparedChunk, PreparedProgram, ProgramRequest, RamPlan,
-    StreamEvent, StreamPurpose, StreamResult,
+    ScoutSource, StreamEvent, StreamPurpose, StreamResult,
 };
 
 type MarkerSink<'m> = &'m mut dyn FnMut(Value) -> Result<(), String>;
@@ -65,7 +63,7 @@ pub(super) fn prove_inner<'m>(
     request: ProgramRequest<'_>,
     prepared: Option<PreparedBlock<'_>>,
     admission: &Admission,
-    (proving, planner): (&impl ProvingBackend, &impl CutPlanner),
+    (proving, planner): (&impl ProvingBackend<Sink = ClearSends>, &impl CutPlanner),
     purpose: StreamPurpose<'_>,
     start: impl FnOnce(&BlockSource<'_>, RecordDomains, &[(u64, u64)]) -> StreamResult<Scout> + Send,
     mut publish: impl FnMut(StreamEvent<'_>) -> PipelineResult<()>,
@@ -85,10 +83,11 @@ pub(super) fn prove_inner<'m>(
         log_T,
         ram,
         replay_cuts,
+        native_scout,
     } = request;
     #[cfg(all(feature = "cuda-plan", feature = "test-utils"))]
     let prestarted;
-    let (mut owned_program, borrowed_program, plans, request_program, warm_request) =
+    let (mut owned_program, borrowed_program, plans, request_program) =
         if let Some(prepared) = prepared {
             #[cfg(all(feature = "cuda-plan", feature = "test-utils"))]
             {
@@ -101,16 +100,10 @@ pub(super) fn prove_inner<'m>(
                     None,
                     plans,
                     Some(program),
-                    false,
                 ),
                 PreparedProgram::Borrowed(admitted) => {
                     admitted.check_match(&program, memory, configuration, admission)?;
-                    (None, Some(&admitted.program), plans, Some(program), false)
-                }
-                #[cfg(all(feature = "cuda-plan", feature = "test-utils"))]
-                PreparedProgram::Bound(admitted) => {
-                    admitted.check_config_match(memory, configuration, admission)?;
-                    (None, Some(&admitted.program), plans, None, true)
+                    (None, Some(&admitted.program), plans, Some(program))
                 }
             }
         } else {
@@ -128,7 +121,6 @@ pub(super) fn prove_inner<'m>(
                 None,
                 None,
                 None,
-                false,
             )
         };
     let (mut owned_source, owned_statics, memory) = if let Some(owned) = owned_program.take() {
@@ -414,6 +406,7 @@ pub(super) fn prove_inner<'m>(
             memory,
             protected,
             advice,
+            native_scout: ScoutSource::from_dir(native_scout),
         };
         let builder = builder.with_untrusted_advice_with_backend(advice, chunk_cap, proving)?;
         let builder = if let StreamPurpose::Profiled(profile) = purpose {
@@ -431,39 +424,11 @@ pub(super) fn prove_inner<'m>(
         let prover = builder.into_prover_with_backend(&backend, proving)?;
         let (builder, mut sealer) = prover.into_overlapped_parts();
         if proving.continuation_snapshots().is_some() {
-            dropper = Some(if warm_request {
-                sealer.spawn_warm_dropper()?
-            } else {
-                sealer.spawn_dropper()?
-            });
+            dropper = Some(sealer.spawn_dropper()?);
         }
-        let mut stream = if warm_request {
-            OverlappedStream::new_warm()?
-        } else {
-            OverlappedStream::new()?
-        };
+        let mut stream = OverlappedStream::new()?;
         // A push can release the previous cut while retaining the current one.
         let mut planned = VecDeque::with_capacity(2);
-        #[cfg(all(feature = "cuda-plan", feature = "test-utils"))]
-        struct DriverTeardownWatchdog {
-            completed_ok: bool,
-        }
-        #[cfg(all(feature = "cuda-plan", feature = "test-utils"))]
-        impl Drop for DriverTeardownWatchdog {
-            fn drop(&mut self) {
-                if !self.completed_ok {
-                    latch_warm_teardown(true);
-                }
-            }
-        }
-        #[cfg(all(feature = "cuda-plan", feature = "test-utils"))]
-        let mut driver_watchdog = if warm_request {
-            Some(DriverTeardownWatchdog {
-                completed_ok: false,
-            })
-        } else {
-            None
-        };
         drop(setup);
         let mut consume = |(witness, cut, declared, plan): PreparedChunk<_>| -> StreamResult<()> {
             #[cfg(feature = "test-utils")]
@@ -515,25 +480,6 @@ pub(super) fn prove_inner<'m>(
                 expected,
                 &mut consume,
             )
-        } else if warm_request {
-            let dispatch = tracing::dispatcher::get_default(Clone::clone);
-            handoff::run_warm(
-                move |publish| {
-                    tracing::dispatcher::with_default(&dispatch, || {
-                        trace.assemble(
-                            builder,
-                            start,
-                            plans,
-                            #[cfg(all(feature = "cuda-plan", feature = "test-utils"))]
-                            prestarted,
-                            purpose,
-                            expected,
-                            publish,
-                        )
-                    })
-                },
-                consume,
-            )
         } else {
             let dispatch = tracing::dispatcher::get_default(Clone::clone);
             handoff::run(
@@ -555,10 +501,6 @@ pub(super) fn prove_inner<'m>(
             )
         };
         if let Err(error) = run {
-            #[cfg(all(feature = "cuda-plan", feature = "test-utils"))]
-            if warm_request {
-                latch_warm_teardown(true);
-            }
             stream.cancel(&mut sealer);
             return Err(error);
         }
@@ -576,10 +518,6 @@ pub(super) fn prove_inner<'m>(
                 &mut failure_cut,
                 &mut marker_state,
             ) {
-                #[cfg(all(feature = "cuda-plan", feature = "test-utils"))]
-                if warm_request {
-                    latch_warm_teardown(true);
-                }
                 stream.cancel(&mut sealer);
                 return Err(error);
             }
@@ -587,23 +525,10 @@ pub(super) fn prove_inner<'m>(
         if !planned.is_empty() {
             return Err("unpublished planned cut".into());
         }
-        #[cfg(all(feature = "cuda-plan", feature = "test-utils"))]
-        {
-            if let Some(watchdog) = driver_watchdog.as_mut() {
-                watchdog.completed_ok = true;
-            }
-            if warm_request {
-                latch_warm_teardown(false);
-            }
-        }
         tracing::info_span!("continuation.block.teardown", part = "stream")
             .in_scope(|| drop((planned, stream, sealer)));
         Ok(())
     })();
-    #[cfg(all(feature = "cuda-plan", feature = "test-utils"))]
-    if warm_request && proved.is_err() {
-        latch_warm_teardown(true);
-    }
     tracing::info_span!("continuation.block.teardown", part = "source")
         .in_scope(|| drop(owned_source.take()));
     if let Err(error) = proved.map_err(CutRefusal::from_boundary) {
@@ -620,10 +545,6 @@ pub(super) fn prove_inner<'m>(
     let release = tracing::info_span!("continuation.block.release").entered();
     drop(chunks);
     if let Err(error) = publish(StreamEvent::Released).map_err(|error| error.to_string()) {
-        #[cfg(all(feature = "cuda-plan", feature = "test-utils"))]
-        if warm_request {
-            latch_warm_teardown(true);
-        }
         if let Some(active) = marker_state.as_mut() {
             active.ledger.record_failure(
                 "continuation.block.release",
@@ -672,10 +593,6 @@ pub(super) fn prove_inner<'m>(
     });
     let join_end = Instant::now();
     if let Err(error) = joined {
-        #[cfg(all(feature = "cuda-plan", feature = "test-utils"))]
-        if warm_request {
-            latch_warm_teardown(true);
-        }
         if let Some(active) = marker_state.as_mut() {
             active.ledger.record_failure(
                 "continuation.block.join",
@@ -694,10 +611,6 @@ pub(super) fn prove_inner<'m>(
                     .record_join_and_summary(instant_range_ns(&(join_start..join_end)), active.sink)
             })
             .map_err(|error| -> Box<dyn Error + Send + Sync> { error.into() })?;
-    }
-    #[cfg(all(feature = "cuda-plan", feature = "test-utils"))]
-    if warm_request {
-        latch_warm_teardown(false);
     }
     tracing::info_span!("continuation.block.teardown", part = "preprocessing")
         .in_scope(|| drop((certificates, proofs, owned_statics)));

@@ -35,7 +35,9 @@ pub use layout::{
 };
 pub use query::{batched_claim, block_weight, block_weights};
 pub(crate) use verify::verify_stream;
-pub use verify::{draw_bits, verify, OuterChallenges, INNER_DEGREE, OUTER_DEGREE};
+pub use verify::{
+    draw_bits, require_lease, verify, OuterChallenges, PiopSend, INNER_DEGREE, OUTER_DEGREE,
+};
 pub use weight::coefficient_at;
 pub(crate) use weight::RectanglePlan;
 pub use wire::{PiopProof, SumcheckWire};
@@ -47,9 +49,9 @@ use thiserror::Error;
 /// of [`IntegerLayout::log_bits`] variables, coordinate 0 lowest. Recursive BitZ
 /// proves it; `[1 - point_i, point_i]` are its tensor factors.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LogicalBitQuery<'q> {
+pub struct LogicalBitQuery<'q, V = Residue<'q>> {
     pub point: Vec<Residue<'q>>,
-    pub value: Residue<'q>,
+    pub value: V,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
@@ -76,4 +78,6 @@ pub enum PiopError {
     InnerCheck,
     #[error("the proof bytes do not have the layout's shape")]
     Wire,
+    #[error("the thread does not lease the modulus of this proof's prime")]
+    Lease,
 }

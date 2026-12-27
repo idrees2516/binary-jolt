@@ -152,7 +152,7 @@ private theorem weight_split {R : Type} [CommRing R] {n lo hi : ℕ}
     rfl
 
 /-- Low-first interpolation over partial evaluations is the full multilinear extension. -/
-private theorem interpolate_partials {R : Type} [CommRing R] {n lo hi : ℕ}
+theorem interpolate_partials {R : Type} [CommRing R] {n lo hi : ℕ}
     (size : n = lo + hi) (point : Fin n → R) (table : ℕ → R) :
     multilinearAt (subPoint point 0 lo) (fun low =>
       multilinearAt (subPoint point lo hi) fun high => table (low.val + 2 ^ lo * high.val)) =
@@ -346,7 +346,7 @@ private theorem catalogue_block (stage : IntegerStage) (source : Fin stage.sourc
     obtain ⟨column, hc, ht⟩ := List.mem_flatten.mp ht
     have col := List.mem_of_mem_drop (List.mem_of_mem_take hc)
     exact ⟨(decoder_read _ _ col _ ht decoder).1, List.mem_map.mp
-      ((LayoutProof.class_opcodes stage.plan.admitted _).mp (List.mem_map_of_mem mem))⟩
+      ((LayoutProof.class_opcodes stage.plan.admitted.placed _).mp (List.mem_map_of_mem mem))⟩
   simp only [sourceOrder, List.mem_reverse, List.mem_dedup] at member
   split at member
   · obtain ⟨b, mem, reads⟩ := List.mem_flatMap.mp member
@@ -579,12 +579,12 @@ theorem configured_routing : ConfiguredRouting := by
     · simp [auxiliary_count]
     · intro i left right
       have live : i < stage.levels.nonterminalCount := by simpa using right
-      simp only [List.getElem_ofFn, IntegerStage.sparseInput, dite_eq_left live] <;> rfl
+      simp only [List.getElem_ofFn, IntegerStage.sparseInput, dite_eq_left live]; rfl
   · apply List.ext_getElem
     · simp [auxiliary_count]
     · intro i left right
       have live : i < stage.levels.nonterminalCount := by simpa using right
-      simp only [List.getElem_ofFn, IntegerStage.sparseInput, dite_eq_left live] <;> rfl
+      simp only [List.getElem_ofFn, IntegerStage.sparseInput, dite_eq_left live]
   · intro claim mem
     simp only [IntegerStage.claims, LeafBinding.claims, splitDecoder, normalizeEndpoints,
       List.mem_append, List.mem_filter, List.mem_ofFn] at mem
@@ -678,7 +678,7 @@ private theorem decoder_iff :
       DecoderPair stage (stage.claims split).decoder[i]
         (input.piece ⟨i, len ▸ hi⟩, input.decoderValues ⟨i, len ▸ hi⟩) := by
     have pair := pairs.get hi (by rw [← pairs.length_eq]; exact hi)
-    simp only [List.get_eq_getElem, List.getElem_finRange, Fin.getElem_fin, Fin.val_cast] at pair
+    simp only [List.get_eq_getElem, List.getElem_finRange] at pair
     exact pair
   constructor
   · intro claims j

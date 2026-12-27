@@ -81,7 +81,6 @@ structure OtherOpenings (n : Bytecode.NativeConfiguration a) (b : BitTable a)
 private theorem added_eq (present : Bool) (x : F128) (h : present = true) :
     (addedClaim present x).value = x := by subst present; rfl
 
-set_option maxHeartbeats 600000 in
 theorem Reduced.other {out : Bytecode.ConfiguredOutput a native occ}
     {bridge integer ports opening}
     (red : Reduced claims out bridge integer ports opening d)

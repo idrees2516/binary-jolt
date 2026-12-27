@@ -142,8 +142,6 @@ theorem withoutGather_input {geometry : PortGeometry}
 
 open private link_terminal_without_advice from BinaryJoltQed.Piop.Composition.Proofs.Honest.Slots
 
--- The terminal and output proofs project through the dependent pair of native and link reports.
-set_option maxHeartbeats 600000 in
 /-- The five native openings and the occupied straddle openings use the same cycle point. -/
 theorem withoutGather_complete (native : Memory.Bytecode.NativeConfiguration admitted)
     (trace : bundle.Data → BitTable admitted) (scope : shape.configuration.InScope = true)

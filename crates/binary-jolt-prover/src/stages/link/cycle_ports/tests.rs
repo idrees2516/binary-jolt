@@ -9,15 +9,20 @@ mod trace;
 use crate::prover::backend::HostedDeviceSpec;
 use crate::stages::hosted::{prove_standalone, HostedProver};
 use binary_jolt_verifier::claims::router_cycle::ports::PortCells;
+use binary_jolt_verifier::error::BinaryJoltVerifierError;
 use binary_jolt_verifier::points::lift;
 use binary_jolt_verifier::proof::RouterCycleValues;
-use binary_jolt_verifier::stages::hosted::{verify_standalone, HostSchedule, HostedMember};
+use binary_jolt_verifier::stages::append_output_values;
+use binary_jolt_verifier::stages::hosted::HostSchedule;
 use binary_jolt_verifier::stages::router::cycles::ports::{
     check_port_advice_coverage, ClassLinkValues, FlagLinkValues, PortLinkValues, PortLinks,
 };
+use binary_jolt_verifier::stages::router::cycles::verify_alone;
 use binary_jolt_verifier::transcript::{recorded_fixture, RecordedTranscript};
 use jolt_field::{One, Zero, F128};
+use jolt_transcript::ClearDomain;
 use jolt_verifier::VerifierError;
+use std::convert::identity;
 use trace::{
     draws, f, links, r_bit, record_sums, trace_sums, Case, CLASS_CYCLES, KECCAK_CYCLES, LOG_T,
 };
@@ -29,7 +34,8 @@ struct Run {
     outputs: Vec<Vec<F128>>,
     router: RouterCycleValues,
     values: PortLinkValues,
-    verified: Result<(), VerifierError>,
+    verified: Result<(), BinaryJoltVerifierError>,
+    verifier: RecordedTranscript,
 }
 
 impl Run {
@@ -91,7 +97,6 @@ impl Run {
             branch: F128::zero(),
             should_branch: F128::zero(),
             exit: None,
-            common_inc_link: None,
             ports: PortLinkValues::default(),
         };
         let values = PortLinkValues {
@@ -117,17 +122,11 @@ impl Run {
         router.ports = values.clone();
         let verified = links
             .members(&draws, &values, &router, LOG_T, &r_bit())
+            .map_err(BinaryJoltVerifierError::from)
             .and_then(|members| {
-                let members: Vec<&dyn HostedMember> =
-                    members.iter().map(|m| m as &dyn HostedMember).collect();
-                verify_standalone(
-                    "router.cycles",
-                    &members,
-                    &schedule,
-                    &recorded.proof,
-                    &mut transcript,
-                )
-                .map(|_| ())
+                let actions = links.actions(true);
+                let members: Vec<_> = members.iter().zip(actions).collect();
+                verify_alone(&members, &recorded.proof, &mut transcript).map(|_| ())
             });
         Self {
             claims,
@@ -135,11 +134,13 @@ impl Run {
             router,
             values,
             verified,
+            verifier: transcript,
         }
     }
 
-    fn coverage(&self) -> Result<(), VerifierError> {
-        check_port_advice_coverage(&self.router, F128::zero(), None)
+    fn coverage(&self) -> Result<(), BinaryJoltVerifierError> {
+        let values = (&self.router, F128::zero());
+        check_port_advice_coverage(&mut ClearDomain, values, None, identity)
     }
 }
 
@@ -152,9 +153,9 @@ fn sent(values: &PortLinkValues) -> Vec<F128> {
         .collect()
 }
 
-fn assert_rejected(result: &Result<(), VerifierError>, expected: &str) {
+fn assert_rejected(result: &Result<(), BinaryJoltVerifierError>, expected: &str) {
     assert!(
-        matches!(result, Err(VerifierError::StageClaimSumcheckFailed { reason, .. }) if reason == expected),
+        matches!(result, Err(BinaryJoltVerifierError::Verifier(VerifierError::StageClaimSumcheckFailed { reason, .. })) if reason == expected),
         "{result:?}"
     );
 }
@@ -185,6 +186,11 @@ fn class_link_uses_one_weight_and_no_advice_terms() {
     assert_eq!(sent(&run.values), targets);
     assert_eq!(run.outputs[0].len(), 2 + links.classes[0].registers.len());
     assert_eq!(run.values.inc_link, Some(run.outputs[0][1]));
+    // The only class owns Inc: it binds [weight, Inc] after the rounds, not its registers.
+    let mut bound = recorded_fixture(b"port-links");
+    let start = bound.events().len();
+    append_output_values(&mut bound, &run.outputs[0][..2]);
+    assert!(run.verifier.events().ends_with(&bound.events()[start..]));
     for &j in &CLASS_CYCLES {
         case.cycles[j].advice = F128::zero();
         case.cycles[j].imm = f(77);

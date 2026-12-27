@@ -8,10 +8,12 @@ use binary_jolt_isa::PortCall;
 use binary_jolt_prover::backend::BinaryJoltBackend;
 use binary_jolt_prover::commitment::transparent::TransparentBits;
 use binary_jolt_prover::prover::prove;
+use jolt_transcript::ClearDomain;
 
 use binary_jolt_verifier::program::ProgramMode;
 use binary_jolt_verifier::proof::inspect;
 use binary_jolt_verifier::stages::link::pointer::PointerLayout;
+use binary_jolt_verifier::stages::memory::read::verify::ReadInputs;
 use binary_jolt_verifier::stages::memory::read::Output as MemoryReadOutput;
 use binary_jolt_verifier::stages::memory::read::RamPortPlan;
 use binary_jolt_verifier::stages::memory::value::Output as MemoryValueOutput;
@@ -270,7 +272,7 @@ impl Key {
         )
         .unwrap();
         let mut router = read_router::<_, RecordedTranscript>(&plain, &header, None, &[]).unwrap();
-        let router_cycles_output = router.read_cycles(&plain).unwrap().output;
+        let router_cycles_output = router.read_cycles(&plain, &mut ClearDomain).unwrap().output;
         let router_slots_output = router.slots;
         let channel = &mut router.channel;
         let memory_read = read::verify::verify_stream(
@@ -279,12 +281,20 @@ impl Key {
             &mut router.phases,
             &router_slots_output,
             &router_cycles_output,
+            ReadInputs::upstream(&router_slots_output, &router_cycles_output),
+            &mut ClearDomain,
         )
         .unwrap()
         .output;
         let memory_image_output = plain.static_geometry().is_some().then(|| {
-            image::verify::verify_stream(&plain, channel, &router_slots_output, &memory_read)
-                .unwrap()
+            image::verify::verify_stream(
+                &plain,
+                channel,
+                &router_slots_output,
+                &memory_read,
+                &mut ClearDomain,
+            )
+            .unwrap()
         });
         let memory_value = value::verify::verify_stream(
             &plain,
@@ -295,6 +305,7 @@ impl Key {
             &Default::default(),
             Default::default(),
             |_, _| None,
+            &mut ClearDomain,
         )
         .unwrap();
         let inputs = bytecode::verify::from_upstream(
@@ -306,7 +317,16 @@ impl Key {
             None,
         )
         .unwrap();
-        let _ = inputs.verify_native_stream(checked, channel).unwrap();
+        let draws =
+            bytecode::verify::draw_host_challenges(checked, &inputs.batch, &mut channel.transcript);
+        let _ = bytecode::verify::verify(
+            checked,
+            inputs.view(),
+            &draws.unwrap(),
+            &Default::default(),
+            (channel, &mut ClearDomain),
+        )
+        .unwrap();
         Replayed {
             memory_read,
             memory_value,

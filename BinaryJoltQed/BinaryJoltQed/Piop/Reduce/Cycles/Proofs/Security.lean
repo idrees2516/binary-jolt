@@ -14,6 +14,7 @@ import BinaryJoltQed.Piop.Reduce.Cycles.Proofs.PathError
 
 * `reduceCycles_summands_within_degree`: proof of `ReduceCyclesSummandsWithinDegree`.
 * `reduceCycles_host_premises`: proof of `ReduceCyclesHostPremises`.
+* `reduceCycles_honest_run`: the honest run accepts, gives true claims and keeps the table.
 * `reduceCycles_complete`: proof of `ReduceCyclesComplete`.
 * `reduceCycles_round_by_round_sound`: proof of `ReduceCyclesRoundByRoundSound`.
 * `reduceCycles_knowledge_sound`: proof of `ReduceCyclesKnowledgeSound`, from round-by-round
@@ -87,6 +88,51 @@ private theorem honest_host (input : ConfiguredInput view shape) (data : O.Data)
   rw [he]
   exact ⟨rfl, (output_iff input c data _).mp hout⟩
 
+/-- Every run of the host keeps the committed table, whatever the claims. -/
+private theorem host_keeps (input : ConfiguredInput view shape) (data : O.Data)
+    (c : MemberCoefficients shape) :
+    ∀ o ∈ support (((runHost input c).bind (projectHost input c)).jointRunAux () data true),
+      o.2.1.1.2 = data := by
+  intro o ho
+  obtain ⟨first, hf, last, hl, he⟩ := Choreo.support_jointRunAux_bindPath
+    (p₂ := fun _ => OracleProtocolSpec.done) (runHost input c) (fun _ => projectHost input c)
+    () data true o ho
+  unfold runHost hostedBatch at hf
+  rw [Choreo.jointRunAux_mapBundle] at hf
+  let d : (HostOracle view (familySize shape)).Data := (data, input.family, c.2.2.2.2)
+  let native := nativePart view shape input c
+  let members := familyMembers view shape
+  let claims := hostClaims view shape input c
+  have horacle : first.2.1.1.2 = d := by
+    rw [Choreo.jointRunAux_claim_eq_evalClaim (hostProtocol native members claims) () d true
+      first hf]
+    exact host_data native members claims d first.1
+  rw [horacle, projectHost, Choreo.withInputOracles, Choreo.jointRunAux_finish,
+    mem_support_pure_iff] at hl
+  subst last
+  rw [he]
+  rfl
+
+/-- **The honest run of the final cycle reduction accepts, is true and keeps the table.** On every
+outcome of the joint run of `reduceCycles view shape` from claims that hold of the committed
+table, the verifier accepts the prover's output claim, the claim is in the output language, and
+its oracle data is the input table: the batch commits nothing and passes the trace table to the
+next stage unchanged. `ReduceCyclesComplete` states the first two; the third is what a stage of
+the full verifier needs to run the next stage on the same table.
+`crates/binary-jolt-verifier/src/stages/reduce/cycles/verify.rs::verify_stream` -/
+theorem reduceCycles_honest_run (input : ConfiguredInput view shape) (data : O.Data)
+    (h : InputClaimsHold view shape input data) :
+    ∀ o ∈ support (Choreo.jointRun (reduceCycles view shape) input data ()),
+      o.2.2 = some o.2.1.1 ∧ o.2.1.1 ∈ outputLanguage view shape ∧ o.2.1.1.2 = data := by
+  intro o ho
+  change o ∈ support ((Choreo.challenge (MemberCoefficients shape)
+    (fun c => (runHost input c).bind (projectHost input c))).jointRunAux () data true) at ho
+  simp only [Choreo.jointRunAux_challenge, mem_support_bind_iff,
+    Choreo.support_simulateQ_liftChalChallenge, mem_support_pure_iff] at ho
+  obtain ⟨c, _, res, hr, rfl⟩ := ho
+  exact ⟨(honest_host input data h c res hr).1, (honest_host input data h c res hr).2,
+    host_keeps input data c res hr⟩
+
 /-- The final cycle reduction is complete with error 0. -/
 theorem reduceCycles_complete : ReduceCyclesComplete := by
   intro admitted O view shape oracle
@@ -136,7 +182,7 @@ theorem reduceCycles_round_by_round_sound : ReduceCyclesRoundByRoundSound := by
   have hostSound (x : ConfiguredInput view shape × O.Data) :=
     host_round_by_round_sound (nativePart view shape x.1 c) (familyMembers view shape)
       (reduceCycles_host_premises view shape x.1 c).2.2
-  simp only [Choreo.rbrSoundness_iff_uniformDraw, OracleVerifier.rbrSoundnessUsing_iff] at hostSound
+  simp only [OracleVerifier.rbrSoundnessUsing_iff] at hostSound
   refine sound_project hostSound (fun x =>
     (hostClaims view shape x.1 c, x.2, x.1.family, c.2.2.2.2)) _ ?_
   rintro ⟨input, data⟩ tr h

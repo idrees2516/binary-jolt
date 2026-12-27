@@ -15,7 +15,7 @@ leaves and sibling digests without touching the transcript. Only then can it ent
 next level or start the closing rounds.
 `crates/binary-jolt-verifier/src/whir/verify/body/ordered.rs::Messages::record`,
 `crates/binary-jolt-verifier/src/whir/verify/body/ordered.rs::Messages::enter`,
-`crates/binary-jolt-verifier/src/whir/verify/body/ordered.rs::Messages::complete`,
+`crates/binary-jolt-verifier/src/whir/verify/body/close.rs::Private::complete`,
 `crates/binary-jolt-verifier/src/whir/verify/body/ordered.rs::Messages::hints`,
 `crates/binary-jolt-verifier/src/whir/verify/body/ordered.rs::Messages::run`
 

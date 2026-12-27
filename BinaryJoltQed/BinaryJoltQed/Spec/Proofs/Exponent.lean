@@ -1,5 +1,4 @@
 import BinaryJoltQed.Spec.Statements.Exponent
-import Batteries.Tactic.OpenPrivate
 
 /-!
 # Recovery of the selected exponent schedule
@@ -17,8 +16,7 @@ namespace BinaryJoltQed.Spec
 
 open Piop.Integer
 open Piop.Integer.Records (MLayout)
-open private checkedSchedule levelChains Candidate Candidate.plan priceSchedule bestSchedule
-  from BinaryJoltQed.Spec.Defs.Plan
+open BitzPlanner
 
 /-- Conversion recovers the levels and prime rank stored in the plan. -/
 private def RecoversSchedule (plan : BitzPlan) : Prop :=

@@ -22,11 +22,13 @@ variable {R S : Type} [CommRing R] [CommRing S] [CharP R 2] [CharP S 2] (φ : R 
   {T : ℕ} (widths : ChunkWidths) (bits : Fin T → Fin 256 → R)
   (records : List StraddleRecord) (pub : PublicRows (logKRam widths) (logKBytecode widths))
 
+omit [CharP R 2] [CharP S 2] in
 /-- The additional record increments are sums of embedded bits. -/
 private theorem increment_map (k : Fin (2 ^ logKRam widths)) (i : Fin 64) (j : Fin T) :
     φ (recordIncrement widths records k i j) = recordIncrement widths records k i j := by
   simp only [recordIncrement, map_list_sum, List.map_map, Function.comp_def, Tables.map_ofBool]
 
+omit [CharP R 2] [CharP S 2] in
 /-- Mapping the RAM history commutes with the prefix sum of record increments. -/
 private theorem read_map (i : Fin 64) (j : Fin T) :
     ramRead widths (Tables.mapTable φ bits) records pub i j =
@@ -34,6 +36,7 @@ private theorem read_map (i : Fin 64) (j : Fin T) :
   simp only [ramRead, ramVal, map_sum, map_mul, map_add, Tables.ramRa_map, Tables.ramVal_map,
     Tables.map_indicator, increment_map]
 
+omit [CharP R 2] [CharP S 2] in
 /-- The configured sources commute with a change of characteristic-two field. -/
 private theorem source_map (z occ : Bool) (r : LaneRouter)
     (s : Fin (2 ^ Constraints.Run.sourceBits z r)) (j : Fin T) :

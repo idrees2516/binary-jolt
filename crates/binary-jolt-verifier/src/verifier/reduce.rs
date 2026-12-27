@@ -1,42 +1,42 @@
 use super::{memory::Memory, CycleSession, RouterSession};
 use crate::commitment::BitsCommitmentScheme;
+use crate::domain::StageDomain;
 use crate::error::{BinaryJoltVerifierError, ProofDecodeError};
 use crate::stages::{
     link::keccak::framework::KeccakChain,
     reduce::{
         cycles::{
             family::{FamilyClaims, TensorClaim},
-            verify::{self as reduce_cycles, FamilyClosure},
+            verify::{self as reduce_cycles, Reduced},
         },
         ports::{PortClaims, PortEndpoint},
     },
 };
 use crate::statement::CheckedInputs;
 use crate::transcript::SessionTranscript;
-use jolt_field::F128;
 use jolt_verifier::VerifierError;
 
-pub(super) fn verify_stream<S: BitsCommitmentScheme, T: SessionTranscript>(
+pub(super) fn verify_stream<S: BitsCommitmentScheme, T: SessionTranscript, D: StageDomain>(
     checked: &CheckedInputs<'_, S>,
-    router: &mut RouterSession<'_, '_, T, S::VerifierState>,
-    cycles: CycleSession,
-    memory: &mut Memory,
-    integer_claims: Option<Vec<TensorClaim>>,
-) -> Result<(reduce_cycles::Output, Option<FamilyClosure>, Vec<F128>), BinaryJoltVerifierError> {
+    router: &mut RouterSession<'_, '_, T, S::VerifierState, D::Value>,
+    cycles: CycleSession<D::Value>,
+    memory: &mut Memory<D::Value>,
+    integer_claims: Option<Vec<TensorClaim<D::Value>>>,
+    domain: &mut D,
+) -> Result<Reduced<D::Value>, BinaryJoltVerifierError> {
     let binary = memory.binary.take();
     let mut ports = memory.ports.take();
     let mut ports_ran = false;
     let reduction = reduce_cycles::verify_stream(
         checked,
         &mut router.channel,
-        &mut router.phases,
         &router.slots,
         &cycles.output,
         &memory.read,
         &memory.value,
         &memory.bytecode,
         cycles.columns,
-        |_| {
+        |_, domain| {
             ports_ran = ports.is_some();
             family_claims(
                 checked,
@@ -46,8 +46,10 @@ pub(super) fn verify_stream<S: BitsCommitmentScheme, T: SessionTranscript>(
                 router.keccak.take(),
                 router.bigint_claims.take(),
                 ports.take().map(|p| (p, router.straddles.claims())),
+                domain,
             )
         },
+        domain,
     )
     .map_err(|error| in_batch(error, "reduce.cycles"))?;
     if checked.ports_present() != ports_ran {
@@ -69,16 +71,23 @@ pub(super) fn in_batch(
     }
 }
 
-fn family_claims<S: BitsCommitmentScheme>(
+/// The family claims as domain values.
+#[expect(
+    clippy::type_complexity,
+    clippy::too_many_arguments,
+    reason = "each family's claims as its stage hands them over, and the domain"
+)]
+fn family_claims<S: BitsCommitmentScheme, D: StageDomain>(
     checked: &CheckedInputs<'_, S>,
-    integer_claims: Option<Vec<TensorClaim>>,
-    arithmetic_claims: Option<Vec<TensorClaim>>,
-    binary_claims: Option<Vec<TensorClaim>>,
-    keccak_chain: Option<KeccakChain<'_>>,
-    bigint: Option<Vec<TensorClaim>>,
-    port_endpoints: Option<(Vec<PortEndpoint>, Vec<TensorClaim>)>,
-) -> Result<Option<FamilyClaims>, BinaryJoltVerifierError> {
-    let mut claims = None::<FamilyClaims>;
+    integer_claims: Option<Vec<TensorClaim<D::Value>>>,
+    arithmetic_claims: Option<Vec<TensorClaim<D::Value>>>,
+    binary_claims: Option<Vec<TensorClaim<D::Value>>>,
+    keccak_chain: Option<KeccakChain<'_, D::Value>>,
+    bigint: Option<Vec<TensorClaim<D::Value>>>,
+    port_endpoints: Option<(Vec<PortEndpoint<D::Value>>, Vec<TensorClaim<D::Value>>)>,
+    domain: &D,
+) -> Result<Option<FamilyClaims<D::Value>>, BinaryJoltVerifierError> {
+    let mut claims = None::<FamilyClaims<D::Value>>;
     if let Some(integer_claims) = integer_claims.filter(|claims| !claims.is_empty()) {
         claims.get_or_insert_default().extend_integer(
             checked
@@ -99,20 +108,18 @@ fn family_claims<S: BitsCommitmentScheme>(
             .extend_binary(checked.families(), extra)?;
     }
     let keccak = keccak_chain.map(KeccakChain::finish).transpose()?;
-    let ports = port_endpoints
+    let mut ports = port_endpoints
         .map(|(endpoints, delta)| {
-            PortClaims::new_fused(checked.port_families().families(), endpoints)
-                .map(|p| (p, delta))
-                .map_err(VerifierError::from)
+            let families = checked.port_families().families();
+            let mut ports =
+                PortClaims::new_fused(families, endpoints, domain).map_err(VerifierError::from)?;
+            let straddles = ports.take_straddles(delta);
+            claims.get_or_insert_default().extend_straddles(straddles);
+            Ok::<_, BinaryJoltVerifierError>(ports)
         })
         .transpose()?;
-    let (keccak, bigint) = match ports {
-        Some((mut ports, delta)) => {
-            claims
-                .get_or_insert_default()
-                .extend_straddles(ports.take_straddles(delta));
-            ports.join(keccak, bigint)?
-        }
+    let (keccak, bigint) = match ports.as_mut() {
+        Some(ports) => ports.join(keccak, bigint)?,
         None => (keccak, bigint),
     };
     if let Some(extra) = keccak {
@@ -120,6 +127,11 @@ fn family_claims<S: BitsCommitmentScheme>(
     }
     if let Some(bigint) = bigint {
         claims.get_or_insert_default().extend_bigint(bigint)?;
+    }
+    if let Some(ports) = ports {
+        claims
+            .get_or_insert_default()
+            .extend_deferred(ports.deferred);
     }
     Ok(claims)
 }

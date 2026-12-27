@@ -2,19 +2,23 @@
 
 use super::port_link::{
     address_share, drawn_provers, finish_link, open_link_stream, prove_link_shards_with,
-    resident_link_provers, CpuShards, DeviceShards, PortPartition, ShardBackend, ShardDraws,
+    resident_link_provers, DeviceShards, PortPartition, ShardBackend, ShardDraws,
 };
 use super::{failure, KeccakProverError};
-use crate::bitz::exponent::Messages;
+use crate::bitz::exponent::{lent, Messages};
 use crate::error::BinaryJoltProverError;
 use crate::plane::{BinaryJoltPlane, DigitWord};
 use crate::prover::ProvingBackend;
 use crate::state::{BinaryProofState, HostMembers, MemberGroup, TakeHostedOutcomes};
 use binary_jolt_keccak::{ProveError, ProverBackend, ProvingClaim, Shape};
 use binary_jolt_kernels::memory::RamPortEvents;
+use binary_jolt_transcript::event::{ClearSends, Sends};
 use binary_jolt_transcript::schedule::Output;
 use binary_jolt_verifier::bitz::bridge::ports::{OffsetGather, PortGeometry};
-use binary_jolt_verifier::bitz::{exponent::proof::ProofWriter, front::FrontError};
+use binary_jolt_verifier::bitz::{
+    exponent::proof::{ExponentSend, ProofWriter},
+    front::FrontError,
+};
 use binary_jolt_verifier::chains::Chains;
 use binary_jolt_verifier::error::BinaryJoltVerifierError;
 use binary_jolt_verifier::grinding::{VectorChallenges, VectorProver};
@@ -28,7 +32,7 @@ use binary_jolt_verifier::stages::reduce::cycles::family::TensorClaim;
 use binary_jolt_verifier::transcript::{BinaryJoltTranscript, PreparedTranscript};
 use jolt_field::F128;
 use jolt_kernels::KernelContext;
-use jolt_transcript::FieldTranscript;
+use jolt_transcript::{ClearDomain, FieldTranscript};
 
 use binary_jolt_arith::keccak::KeccakNative;
 use binary_jolt_isa::PortCall;
@@ -104,13 +108,18 @@ struct PartitionHost<'a> {
     completed: Option<(KeccakPortRecordProof, Vec<TensorClaim>)>,
 }
 
-/// Stateful driver for the 12 Keccak GKR layers inside `KeccakChain::prove_ticked_resident`.
+/// What a deferred driver runs on its chain and the stage sink it lends.
+type DeferredRun<'r> =
+    dyn FnMut(&mut KeccakChain<'_>, &mut dyn Sends<F128>) -> Result<(), BinaryJoltProverError> + 'r;
+
+/// Stateful driver for the 12 Keccak GKR layers inside `KeccakChain::resident_layers`.
 ///
 /// Advances both unshared layers (`prove_layer`) and shared ticked layers
 /// (`tick_prologue` / `tick_round` / `bind_tick_terminal` / `tick_terminals` / `tick_beta`)
 /// so `prove_ticked_tail` always receives a completed depth-12 claim.
 pub trait SharedKeccakDriver {
-    fn wire(&mut self) -> Option<&mut Output> {
+    /// The execution stream and stage sink of a wired tick.
+    fn stream(&mut self) -> Option<(&mut Output, &mut dyn Sends<F128>)> {
         None
     }
     fn plan(&self) -> Chains<'_>;
@@ -142,29 +151,20 @@ pub trait SharedKeccakDriver {
         &mut self,
         transcript: &mut BinaryJoltTranscript,
     ) -> Result<(), BinaryJoltProverError>;
-    fn write_tick_values(&mut self, values: &[F128]);
+    fn write_tick_values(&mut self, message: ExponentSend, values: &[F128]);
     fn write_tick_nonce(
         &mut self,
         bits: u32,
         nonce: Option<u64>,
     ) -> Result<(), BinaryJoltProverError>;
-    /// Lend the pending chain once, after the BitZ forest head has been bound.
+    /// Lend the pending chain and the stage sink once, after the BitZ forest
+    /// head has been bound.
     fn with_deferred_chain(
         &mut self,
-        _run: &mut dyn FnMut(&mut KeccakChain<'_>) -> Result<(), BinaryJoltProverError>,
+        _run: &mut DeferredRun<'_>,
     ) -> Result<(), BinaryJoltProverError> {
         Err(failure("shared Keccak ticked envelope already entered"))
     }
-    fn with_ticked_envelope(
-        &mut self,
-        transcript: &mut BinaryJoltTranscript,
-        vectors: &mut VectorProver,
-        wire: &mut Output,
-        body: &mut dyn FnMut(
-            &mut BinaryJoltTranscript,
-            &mut dyn SharedKeccakDriver,
-        ) -> Result<(), BinaryJoltProverError>,
-    ) -> Result<(), BinaryJoltProverError>;
 }
 
 struct SharedKeccakStep<'p, 'c, 'a, B: ProverBackend> {
@@ -175,8 +175,8 @@ struct SharedKeccakStep<'p, 'c, 'a, B: ProverBackend> {
 }
 
 impl<B: ProverBackend<Error = ProveError>> SharedKeccakDriver for SharedKeccakStep<'_, '_, '_, B> {
-    fn wire(&mut self) -> Option<&mut Output> {
-        self.claim.wire()
+    fn stream(&mut self) -> Option<(&mut Output, &mut dyn Sends<F128>)> {
+        self.claim.stream()
     }
 
     fn plan(&self) -> Chains<'_> {
@@ -249,8 +249,10 @@ impl<B: ProverBackend<Error = ProveError>> SharedKeccakDriver for SharedKeccakSt
             .map_err(binary_jolt_keccak::cpu_error)?)
     }
 
-    fn write_tick_values(&mut self, values: &[F128]) {
-        Messages::new(self.ticks, self.claim.wire()).fields("bitz.keccak.round", values);
+    fn write_tick_values(&mut self, message: ExponentSend, values: &[F128]) {
+        let mut standalone = ClearSends;
+        let (out, sends) = lent(self.claim.stream(), &mut standalone);
+        let _ = Messages::new(self.ticks, out, sends).send(message, values);
     }
 
     fn write_tick_nonce(
@@ -258,28 +260,18 @@ impl<B: ProverBackend<Error = ProveError>> SharedKeccakDriver for SharedKeccakSt
         bits: u32,
         nonce: Option<u64>,
     ) -> Result<(), BinaryJoltProverError> {
-        Messages::new(self.ticks, self.claim.wire())
+        let mut standalone = ClearSends;
+        let (out, sends) = lent(self.claim.stream(), &mut standalone);
+        Messages::new(self.ticks, out, sends)
             .nonce(bits, nonce)
             .map_err(|error| BinaryJoltVerifierError::from(FrontError::from(error)))?;
         Ok(())
-    }
-
-    fn with_ticked_envelope(
-        &mut self,
-        transcript: &mut BinaryJoltTranscript,
-        _vectors: &mut VectorProver,
-        _wire: &mut Output,
-        body: &mut dyn FnMut(
-            &mut BinaryJoltTranscript,
-            &mut dyn SharedKeccakDriver,
-        ) -> Result<(), BinaryJoltProverError>,
-    ) -> Result<(), BinaryJoltProverError> {
-        body(transcript, self)
     }
 }
 
 struct DeferredKeccakDriver<'a, 'c> {
     chain: &'a mut KeccakChain<'c>,
+    sends: &'a mut dyn Sends<F128>,
     entered: bool,
 }
 
@@ -340,7 +332,7 @@ impl SharedKeccakDriver for DeferredKeccakDriver<'_, '_> {
         Err(failure("shared Keccak ticked envelope not entered"))
     }
 
-    fn write_tick_values(&mut self, _values: &[F128]) {}
+    fn write_tick_values(&mut self, _message: ExponentSend, _values: &[F128]) {}
 
     fn write_tick_nonce(
         &mut self,
@@ -352,30 +344,13 @@ impl SharedKeccakDriver for DeferredKeccakDriver<'_, '_> {
 
     fn with_deferred_chain(
         &mut self,
-        run: &mut dyn FnMut(&mut KeccakChain<'_>) -> Result<(), BinaryJoltProverError>,
+        run: &mut DeferredRun<'_>,
     ) -> Result<(), BinaryJoltProverError> {
         if self.entered {
             return Err(failure("shared Keccak ticked envelope already entered"));
         }
         self.entered = true;
-        run(self.chain)
-    }
-
-    fn with_ticked_envelope(
-        &mut self,
-        transcript: &mut BinaryJoltTranscript,
-        vectors: &mut VectorProver,
-        wire: &mut Output,
-        body: &mut dyn FnMut(
-            &mut BinaryJoltTranscript,
-            &mut dyn SharedKeccakDriver,
-        ) -> Result<(), BinaryJoltProverError>,
-    ) -> Result<(), BinaryJoltProverError> {
-        self.with_deferred_chain(&mut |chain| {
-            chain.prove_ticked_resident((transcript, vectors), Some(wire), |transcript, step| {
-                body(transcript, step)
-            })
-        })
+        run(self.chain, self.sends)
     }
 }
 
@@ -459,11 +434,12 @@ impl<'a> KeccakChain<'a> {
         Ok(())
     }
 
-    pub fn prove_native_stream<T: PreparedTranscript>(
+    pub fn prove_native_stream<T: PreparedTranscript, B: ProvingBackend>(
         &mut self,
         channels: (&mut T, &mut VectorProver),
-        proving: &impl ProvingBackend,
+        proving: &B,
         wire: &mut Output,
+        sends: &mut B::Sink,
     ) -> Result<(), BinaryJoltProverError> {
         if self.native.is_none() {
             let partitions = self
@@ -476,6 +452,7 @@ impl<'a> KeccakChain<'a> {
                 self.events,
                 channels,
                 wire,
+                sends,
             )?);
         }
         Ok(())
@@ -484,7 +461,7 @@ impl<'a> KeccakChain<'a> {
     pub(crate) fn prove_ticked<T: PreparedTranscript, R, S: ShardBackend>(
         &mut self,
         (transcript, vectors): (&mut T, &mut VectorProver),
-        output: Option<&mut Output>,
+        stream: Option<(&mut Output, &mut dyn Sends<F128>)>,
         shards: S,
         run: impl FnOnce(
             &mut T,
@@ -506,8 +483,8 @@ impl<'a> KeccakChain<'a> {
             self.events,
             (
                 transcript,
-                match output {
-                    Some(out) => ShardDraws::Stream(vectors, out),
+                match stream {
+                    Some((out, sends)) => ShardDraws::Stream(vectors, out, sends),
                     None => ShardDraws::Component(vectors),
                 },
             ),
@@ -531,24 +508,11 @@ impl<'a> KeccakChain<'a> {
         Ok(result)
     }
 
-    /// Runs a resident bigint arithmetic closure inside the shared-Keccak ticked
-    /// head/tail envelope, stepping all remaining unshared layers and verifying
-    /// depth-12 completion before `prove_ticked_tail` so K6 split values and
-    /// vector draws are recorded before Xbigint registration.
-    pub(crate) fn prove_ticked_resident<T: PreparedTranscript, R>(
-        &mut self,
-        channels: (&mut T, &mut VectorProver),
-        output: Option<&mut Output>,
-        run: impl FnOnce(&mut T, &mut dyn SharedKeccakDriver) -> Result<R, BinaryJoltProverError>,
-    ) -> Result<R, BinaryJoltProverError> {
-        self.resident_layers(channels, output, CpuShards, run)
-    }
-
     /// Use the supplied device kernels for both the shared and the standalone layers.
     pub fn prove_ticked_device<B: ProverBackend<Error = ProveError>, R>(
         &mut self,
         channels: (&mut BinaryJoltTranscript, &mut VectorProver),
-        output: &mut Output,
+        stream: (&mut Output, &mut dyn Sends<F128>),
         seed: impl FnOnce(
             Shape,
             &[&[[u64; 25]]],
@@ -559,19 +523,22 @@ impl<'a> KeccakChain<'a> {
             &mut dyn SharedKeccakDriver,
         ) -> Result<R, BinaryJoltProverError>,
     ) -> Result<R, BinaryJoltProverError> {
-        self.resident_layers(channels, Some(output), DeviceShards(seed), run)
+        self.resident_layers(channels, Some(stream), DeviceShards(seed), run)
     }
 
-    fn resident_layers<T: PreparedTranscript, R, S: ShardBackend>(
+    /// Runs a resident closure inside the shared-Keccak ticked head/tail
+    /// envelope, stepping all remaining unshared layers and verifying depth-12
+    /// completion before `prove_ticked_tail`.
+    pub(crate) fn resident_layers<T: PreparedTranscript, R, S: ShardBackend>(
         &mut self,
         channels: (&mut T, &mut VectorProver),
-        output: Option<&mut Output>,
+        stream: Option<(&mut Output, &mut dyn Sends<F128>)>,
         shards: S,
         run: impl FnOnce(&mut T, &mut dyn SharedKeccakDriver) -> Result<R, BinaryJoltProverError>,
     ) -> Result<R, BinaryJoltProverError> {
         self.prove_ticked(
             channels,
-            output,
+            stream,
             shards,
             |transcript, plan, claim, ticks, depth| {
                 let ticked = plan.ticked_keccak();
@@ -609,9 +576,11 @@ impl<'a> KeccakChain<'a> {
             &mut VectorProver,
             &mut dyn SharedKeccakDriver,
         ) -> Result<R, BinaryJoltProverError>,
+        sends: &mut dyn Sends<F128>,
     ) -> Result<R, BinaryJoltProverError> {
         let mut driver = DeferredKeccakDriver {
             chain: self,
+            sends,
             entered: false,
         };
         let result = run(transcript, vectors, &mut driver)?;
@@ -629,7 +598,7 @@ impl<'a> KeccakChain<'a> {
             .native
             .as_mut()
             .ok_or_else(|| failure("Keccak GKR proof missing"))?;
-        Ok(native.register_ram(transcript)?)
+        Ok(native.register_ram(&ClearDomain, transcript)?)
     }
 
     pub(crate) fn gather_providers(&self) -> impl Iterator<Item = (PortGeometry, Vec<usize>)> + '_ {
@@ -665,11 +634,17 @@ impl<'a> KeccakChain<'a> {
         links: &[EarlyLink<'_>],
         (r_bit, r_3): (&[F128], &[F128]),
         resident: Option<&[(F128, usize)]>,
-        (transcript, vectors, wire): (&mut T, &mut VectorProver, &mut Output),
+        (transcript, vectors, wire, sends): (
+            &mut T,
+            &mut VectorProver,
+            &mut Output,
+            &mut impl Sends<F128>,
+        ),
         kernels: &mut KernelContext<'_, F128, B, BinaryJoltPlane, BinaryProofState<D>>,
     ) -> Result<(), BinaryJoltProverError> {
         self.prepare_host_with(links, (r_bit, r_3), resident, kernels, |shape, address| {
-            open_link_stream(shape, address, transcript, vectors, wire)
+            let sink = (&mut *wire, &mut *sends);
+            open_link_stream(shape, address, transcript, vectors, sink)
         })
     }
 

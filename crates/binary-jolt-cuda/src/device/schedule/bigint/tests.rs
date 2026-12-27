@@ -41,7 +41,6 @@ use binary_jolt_verifier::grinding::{PhaseTable, VectorProver};
 use binary_jolt_verifier::points::{eq_index, WordLift};
 use binary_jolt_verifier::program::ProgramMode;
 use binary_jolt_verifier::proof::RouterCycleValues;
-use binary_jolt_verifier::stages::hosted::HostedMember;
 use binary_jolt_verifier::stages::link::pointer::MirrorCoefficients;
 use binary_jolt_verifier::stages::link::record::RecordRelation;
 use binary_jolt_verifier::stages::memory::read::ports::RamPortFields;
@@ -59,12 +58,12 @@ use common::constants::RAM_START_ADDRESS;
 use jolt_field::{Field, One, Zero, F128};
 use jolt_poly::UnivariatePoly;
 use jolt_sumcheck::{ProveRounds, RoundGroupKey, SumcheckError};
-use jolt_transcript::{FieldTranscript, Transcript};
+use jolt_transcript::{ClearDomain, FieldTranscript, Transcript};
 
 use super::bridge::{
     assemble_port_exit, build_prefix_packet, eval_class_prefix, eval_class_ram_claims,
-    verify_advice_coverage, verify_class_link_outputs, ClassLinkScratchLayout, ResidentArithmetic,
-    ResidentBridge, ResidentBridgeRun,
+    verify_advice_coverage, ClassLinkScratchLayout, ResidentArithmetic, ResidentBridge,
+    ResidentBridgeRun,
 };
 use super::bytecode::{
     close_bigint_claims, eval_committed_indicators, expected_bigint_port_relations,
@@ -81,7 +80,7 @@ use super::{
 };
 use crate::device::schedule::bytecode::projection::{Family, Group, ResidentProjection};
 use crate::device::schedule::hosted_records::ports::{
-    expected_port_relations, CompactPortFamilyImage, PortProjectionPlan, PortSourceBinding,
+    CompactPortFamilyImage, PortProjectionPlan, PortSourceBinding,
 };
 use crate::device::schedule::ram::ports::history::HistoryIdentity;
 use crate::device::schedule::ram::ports::indexed::FamilyHistory;
@@ -263,8 +262,13 @@ fn registration_handoffs_match_verifier_across_all_paths() {
     let (tok, receipt) = gate
         .register_bigint(tok, placement, &endpoints, &mut t_gpu, &mut v_gpu)
         .expect("x reg");
-    let expected = RegisteredBigint::register(placement, &endpoints, (&mut t_ref, &mut v_ref))
-        .expect("ref reg");
+    let expected = RegisteredBigint::register(
+        &ClearDomain,
+        placement,
+        &endpoints,
+        (&mut t_ref, &mut v_ref),
+    )
+    .expect("ref reg");
     assert_eq!(
         EndState::capture(&t_gpu).expect("gpu"),
         EndState::capture(&t_ref).expect("ref")
@@ -715,6 +719,7 @@ fn malformed_exits_keccak_prefix_join_binding_and_device_faults() {
     let mut t = fresh_transcript(14);
     let mut v = reg_vectors(placement);
     let reg = RegisteredBigint::register(
+        &ClearDomain,
         placement,
         &sample_native_endpoints(placement),
         (&mut t, &mut v),

@@ -42,7 +42,7 @@ variable {admitted : Admitted} {O : OracleBundle}
 /-- **The endpoint of the joint family member under growth**, which `open.columns` closes: the
 tensor claims and their coefficients, the member's weight (its batching coefficient times its
 idle scale) and the residual of the host.
-`crates/binary-jolt-verifier/src/stages/reduce/cycles/family/hosted.rs::Closure` -/
+`crates/binary-jolt-verifier/src/stages/reduce/cycles/family/hosted.rs::Deferred` -/
 structure FamilyEndpoint (view : TableView admitted O) (count : ℕ) where
   /-- The tensor claims. -/
   claims : Fin count → TensorClaim view
@@ -65,7 +65,7 @@ structure CyclesOutput (view : TableView admitted O) (shape : BatchShape admitte
 
 /-- The family endpoint from the host's output: present when the host returns a residual, with
 the weight of the deferring member times its idle scale at the host's point.
-`crates/binary-jolt-verifier/src/stages/reduce/cycles/family/hosted.rs::FamilyMember::closure` -/
+`crates/binary-jolt-verifier/src/stages/reduce/cycles/family/hosted.rs::FamilyMember::defer` -/
 def familyEndpointOf {view : TableView admitted O} {shape : BatchShape admitted}
     {native : NativeShape}
     (context : FamilyContext view (familySize shape))

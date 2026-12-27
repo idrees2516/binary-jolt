@@ -21,10 +21,11 @@ use crate::prover::backend::{
     AdvisedRam, LinkWitness, MemoryReadInputs, MemoryValueInputs, ReduceCyclesInputs,
 };
 use crate::public_tables::{bytecode_index, bytecode_tables, BytecodeMembership};
-use crate::recorder::StreamRecorder;
+use crate::recorder::{Steps, StreamRecorder};
 use crate::stages::hosted::{HostedOutcome, HostedProver, HostedRecorder};
 use binary_jolt_arith::SHEET_COLUMNS;
 use binary_jolt_kernels::memory::{CycleWeights, RowWeight};
+use binary_jolt_transcript::event::ClearSends;
 use binary_jolt_transcript::schedule::Output;
 use binary_jolt_verifier::bitz::bigint::BigintHeader;
 use binary_jolt_verifier::grinding::VectorProver;

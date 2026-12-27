@@ -1,10 +1,13 @@
 use super::{FIELD_WORDS, PARTIALS, ROUND_BLOCKS, ROUND_FIELDS, SYMBOL_LOG, THREADS};
+#[cfg(all(test, feature = "cuda"))]
 use crate::device::encoding::limbs;
 use crate::error::CudaError;
 #[cfg(all(test, feature = "cuda"))]
 use binary_jolt_arith::lift::BitLinearMap;
 use binary_jolt_kernels::packed::BytePlan;
+#[cfg(all(test, feature = "cuda"))]
 use binary_jolt_verifier::points::equality_table;
+#[cfg(all(test, feature = "cuda"))]
 use jolt_field::F128;
 
 pub(super) const DESCRIPTOR_WORDS: usize = 6;
@@ -171,19 +174,6 @@ impl Plan {
 fn round_geometry(active: usize) -> (usize, usize) {
     let pairs = active / 2;
     (pairs, pairs.div_ceil(THREADS).clamp(1, ROUND_BLOCKS))
-}
-
-pub(super) fn extend_split(out: &mut Vec<u64>, point: &[F128]) -> Result<usize, CudaError> {
-    let (low, high) = point.split_at(point.len() / 2);
-    for half in [low, high] {
-        out.extend(
-            equality_table(half)
-                .map_err(|_| CudaError::LaunchGeometry)?
-                .into_iter()
-                .flat_map(limbs),
-        );
-    }
-    Ok(1 << low.len())
 }
 
 #[cfg(all(test, feature = "cuda"))]

@@ -6,7 +6,7 @@ use binary_jolt_arith::{Addon, Configuration};
 use binary_jolt_pcs::backend::CheckedCommitShape;
 use binary_jolt_prover::backend::BinaryJoltBackend;
 use binary_jolt_prover::optimized::source::SourcePreparation;
-use binary_jolt_prover::prover::{prove_admitted_in, CpuBackend, ProvingBackend};
+use binary_jolt_prover::prover::{prove_admitted_in, ClearSends, CpuBackend, ProvingBackend};
 use binary_jolt_prover::test_programs::asm;
 use binary_jolt_verifier::commitment::BitsGeometry;
 use binary_jolt_verifier::statement::CheckedInputs;
@@ -19,7 +19,7 @@ use tracing_subscriber::registry::LookupSpan;
 
 use super::FamilyCapacity;
 use crate::device::{ExpandCapacity, Shape};
-use crate::stage_audit_fixture::{prepare_elf, Fixture};
+use crate::test_fixture::{prepare_elf, Fixture};
 use crate::CudaBackend;
 
 #[derive(Clone, Default)]
@@ -50,7 +50,10 @@ impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for Reduction {
     }
 }
 
-fn prove(fixture: &Fixture, backend: &impl ProvingBackend) -> Result<Vec<u8>, Box<dyn Error>> {
+fn prove(
+    fixture: &Fixture,
+    backend: &impl ProvingBackend<Sink = ClearSends>,
+) -> Result<Vec<u8>, Box<dyn Error>> {
     let proof = prove_admitted_in(
         &fixture.preprocessing,
         &fixture.statement,

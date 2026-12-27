@@ -7,7 +7,7 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches-ignore: [feat/binary-jolt, 'epoch/**']
+    branches-ignore: [main]
 
 env:
   RUSTFLAGS: -D warnings
@@ -134,6 +134,7 @@ jobs:
       - name: Clippy Binary Jolt with allocation profiling
         run: >
           cargo clippy --locked --all-targets -p binary-jolt-prover -p binary-jolt-verifier -p binary-jolt-kernels
+          -p binary-jolt-zk-common -p binary-jolt-zk-prover -p binary-jolt-zk-tests -p binary-jolt-zk-verifier
           --features binary-jolt-prover/allocative,binary-jolt-prover/test-utils
       - name: Clippy Binary Jolt without default features
         run: >
@@ -151,6 +152,8 @@ jobs:
           --features prover-grinding,test-codecs,jolt-transcript/solinas
       - name: Clippy Binary Jolt verifier-only build
         run: cargo clippy --locked -p binary-jolt-verifier --lib
+      - name: Clippy Binary Jolt ZK verifier-only build
+        run: cargo clippy --locked -p binary-jolt-zk-common -p binary-jolt-zk-verifier --lib
       - name: Check provider verifier features
         run: |
           scripts/ci/checkout-jolt.sh "$RUNNER_TEMP/locked-jolt"
@@ -216,7 +219,7 @@ jobs:
             crates/binary-jolt-trace/tests/gf128 -> ../../../../target/gf128-contract
             crates/binary-jolt-trace/tests/gf128/guest -> ../../../../../target/gf128-contract
           save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
-      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2
+      - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2
         with:
           tool: nextest
       - name: Build GF128 guests
@@ -313,7 +316,7 @@ jobs:
           shared-key: dev-tests-binary-jolt
           save-if: false
       - name: Install nextest
-        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2
+        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2
         with:
           tool: nextest
       - name: Compile local Binary Jolt consumer tests
@@ -526,7 +529,7 @@ jobs:
           shared-key: dev-tests-binary-jolt
           save-if: ${{ matrix.shard == 0 && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
       - name: Install nextest
-        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2
+        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2
         with:
           tool: nextest
       - name: Archive the regular prover test binaries
@@ -584,7 +587,7 @@ jobs:
         with:
           cache: false
       - name: Install nextest
-        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2
+        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2
         with:
           tool: nextest
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -650,7 +653,7 @@ jobs:
           shared-key: dev-tests-binary-jolt
           save-if: false
       - name: Install nextest
-        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2
+        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2
         with:
           tool: nextest
       # Nextest runs one test per process, but libtest with more than one
@@ -687,7 +690,7 @@ jobs:
           shared-key: dev-tests-binary-jolt
           save-if: false
       - name: Install nextest
-        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2
+        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2
         with:
           tool: nextest
       - name: Check Keccak kernel licences
@@ -828,7 +831,7 @@ jobs:
           cache: false
       - name: Install nextest
         if: steps.cpu.outputs.mode != 'skip' || steps.cpu.outputs.plain_neon == 'true'
-        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2
+        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2
         with:
           tool: nextest
       # Same pinned SDE as field-portability.yml. Ice Lake (-icx) has every x86 flag above.
@@ -965,7 +968,7 @@ jobs:
           components: rust-src
           cache: false
       - name: Install nextest
-        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2
+        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2
         with:
           tool: nextest
       - name: Run tracer tests
@@ -999,7 +1002,7 @@ jobs:
           shared-key: dev-tests-binary-jolt
           save-if: false
       - name: Install nextest
-        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2
+        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2
         with:
           tool: nextest
       - name: Prepare the locked upstream workspace

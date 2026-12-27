@@ -1,17 +1,19 @@
 import BinaryJoltQed.Piop.Memory.Bytecode.Defs.Mirror
 import BinaryJoltQed.Piop.Straddle.Defs.Columns
+import BinaryJoltQed.Protocol.Bytecode.Configured
 
 /-!
 # The bytecode read-address batch for a native configuration
 
 Under mask 3, batch `memory.bytecode` reads the configured public rows and has more native claims
-and coefficients than on RV64I (`docs/executable-layer/mask3-events.md`). The variant lanes
-follow `Configuration::variants`: mask 3 has `ADVICE` at selector 44 and `SUCCESS` at 45, and
-`Configured.variantCount` is $45 + \mathrm{adv}$. The `Advice` consumer is present whenever M is
-configured (`Configuration::adv`), and a straddle coefficient follows when some straddle family is
-occupied. Each adds a term to the input claim and a term to the router fold, which the router cycle
-weight $\mathrm{eq}(r_3, j)$ multiplies. The `Advice` coefficient is drawn even when the `Advice`
-family is empty; its claim is then absent and counts as zero.
+and coefficients than on RV64I (`docs/arklib-model/epoch1-events.md`, section "Public bytecode and
+hosted records"). The variant lanes follow `Configuration::variants`: mask 3 has `ADVICE` at
+selector 44 and `SUCCESS` at 45, and `Configured.variantCount` is $45 + \mathrm{adv}$. The `Advice`
+consumer is present whenever M is configured (`Configuration::adv`), and a straddle coefficient
+follows when some straddle family is occupied. Each adds a term to the input claim and a term to the
+router fold, which the router cycle weight $\mathrm{eq}(r_3, j)$ multiplies. The `Advice`
+coefficient is drawn even when the `Advice` family is empty; its claim is then absent and counts as
+zero.
 
 `configuredProtocol` is the batch for a native configuration `native` (the configuration and its
 encoded public rows) and a family occupancy `occupancy`. The input statement holds each added claim
@@ -28,11 +30,13 @@ cannot be equal by `rfl`.
 
 ## Main definitions
 
-* `NativeConfiguration`, `Occupancy`, `AddedClaim`: the native configuration, the family occupancy
-  and the claims present exactly when their producers are.
+* `NativeConfiguration`, `Occupancy`, `AddedClaim` (in `Protocol/Bytecode/Configured.lean`): the
+  native configuration, the family occupancy and the claims present exactly when their producers
+  are.
 * `ConfiguredInput`, `ConfiguredOutput`: the input and output statements with the added claims and
   coefficients.
-* `rowVariant`, `adviceRowTable`, `straddleRowTable`: the row values of the added consumers.
+* `straddleRowTable` and, in `Protocol/Bytecode/Configured.lean`, `rowVariant` and
+  `adviceRowTable`: the row values of the added consumers.
 * `configuredHaltCheck`, `configuredFoldTable`, `configuredLaneSumTable`: the halt check, the folds
   and the membership lane sum on the configured rows.
 * `configuredInputClaim`, `configuredSummand`, `configuredTerminalValue`: the native claim, summand
@@ -58,80 +62,6 @@ open Interactive Interaction Sumcheck
 open BinaryJoltQed.Protocol BinaryJoltQed.Verifier BinaryJoltQed.Verifier.Transcript
 open BinaryJoltQed.Bytecode (Configuration Variant)
 open Protocol.Tables (BytecodeGroup)
-
--- CHECK: crates/binary-jolt-verifier/src/statement.rs::CheckedInputs::entry_pc obtains
--- the initial PC from the same program as the bytecode rows.
-/-- The configured bytecode fields with the admitted program's PC base and entry PC
-and the header's final PC. Only the row arrays vary with the codec. In particular, the selectors
-may differ from RV64I even when the row names the same instruction.
-`crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs::batch_from_points` -/
-def configuredRows (admitted : Admitted) (rows : BytecodeRows) :
-    Tables.PublicRows admitted.logKRam admitted.logKBytecode :=
-  { (rows.withRam admitted.program.pcBase #[] default admitted.program.entryPc
-      admitted.header.finalPc).toRows admitted.logKRam admitted.logKBytecode with
-    initialRam := admitted.initialRam, ioMask := admitted.ioMask, valIo := admitted.valIo }
-
-/-- The public bytecode table for the configured codec. Its size and PC range fix the address
-domain on which the verifier checks the final row.
-`crates/binary-jolt-verifier/src/stages/memory/bytecode/bytecode_read.rs::BytecodeReadAddress::new` -/
-structure NativeConfiguration (admitted : Admitted) where
-  /-- The configuration of the codec. -/
-  configuration : Configuration
-  /-- The program's bytecode fields in the configured encoding. -/
-  rows : BytecodeRows
-  /-- Each array covers the admitted bytecode domain. -/
-  sized : rows.Sized admitted.program.logKBytecode
-  /-- The rows satisfy the packed-row identities of `configuration`. -/
-  encoded : Protocol.Configured.RowsEncoded configuration admitted.lowestAddress.toBitVec
-    (configuredRows admitted rows)
-  /-- The PC base is aligned and the address range does not wrap. -/
-  pcRange : (configuredRows admitted rows).PcRangeFits
-
-/-- The public rows that the halt check, input claim and packed columns all read. -/
-def NativeConfiguration.pub {admitted : Admitted} (native : NativeConfiguration admitted) :
-    Tables.PublicRows admitted.logKRam admitted.logKBytecode :=
-  configuredRows admitted native.rows
-
-/-- The base native configuration uses the admitted RV64I arrays. -/
-def NativeConfiguration.base (admitted : Admitted) : NativeConfiguration admitted :=
-  ⟨.rv64i, admitted.program.rows, admitted.program.sized,
-    (Protocol.rowsEncoded_iff _ _).mp admitted.encoded, admitted.pcRange⟩
-
-/-- The family occupancy that this batch reads.
-`crates/binary-jolt-verifier/src/claims/bytecode_read.rs::FamilyOccupancy` -/
-structure Occupancy where
-  /-- Some advice family has a record, so `router.cycles` makes the `Advice` claim. -/
-  advice : Bool
-  /-- Some straddle family is occupied, so `router.cycles` makes the shared straddle cells and
-  the straddle coefficient is drawn. -/
-  straddle : Bool
-
-/-- The base occupancy: every family empty. -/
-def Occupancy.base : Occupancy := ⟨false, false⟩
-
-/-- A claim that is present exactly when `present` holds: a field element, or nothing. -/
-def AddedClaim : Bool → Type
-  | true => F128
-  | false => Unit
-
-/-- The value of an added claim, zero when it is absent, as Rust omits the term. -/
-def AddedClaim.value : {present : Bool} → AddedClaim present → F128
-  | true, value => value
-  | false, _ => 0
-
-/-- Whether the `Advice` claim is present: the family is occupied and the consumer exists
-(`Configuration::adv`).
-`crates/binary-jolt-verifier/src/claims/bytecode_read.rs::BytecodeConsumer::present` -/
-def advicePresent {admitted : Admitted} (native : NativeConfiguration admitted)
-    (occupancy : Occupancy) : Bool :=
-  occupancy.advice && native.configuration.adv
-
-/-- The number of coefficients drawn after the 17 native ones: the `Advice` coefficient when the
-consumer exists, then the straddle coefficient when some straddle family is occupied.
-`crates/binary-jolt-verifier/src/claims/bytecode_read.rs::BytecodeReadAddressChallenges` -/
-def addedDraws {admitted : Admitted} (native : NativeConfiguration admitted)
-    (occupancy : Occupancy) : ℕ :=
-  native.configuration.adv.toNat + occupancy.straddle.toNat
 
 /-- The input statement of the configured batch: the base input statement and the added claims,
 each present exactly when its producer is.
@@ -178,20 +108,6 @@ def straddleCoefficient {admitted : Admitted} (native : NativeConfiguration admi
     (occupancy : Occupancy) (coefficients : Fin (17 + addedDraws native occupancy) → F128) :
     F128 :=
   if occupancy.straddle then addedCoefficient coefficients native.configuration.adv.toNat else 0
-
-/-- The variant of bytecode row `k`: the configured variant at the first set selector, none on a
-row with no set selector (an invalid row, by `Configured.RowsEncoded.invalid`). -/
-def rowVariant {admitted : Admitted} (native : NativeConfiguration admitted)
-    (k : Fin (2 ^ admitted.logKBytecode)) : Option Variant :=
-  (List.finRange (2 ^ 6)).findSome? fun q =>
-    if native.pub.variant k q then Protocol.Configured.variantAt native.configuration q.val
-    else none
-
-/-- The `Advice` row value at row `k`: one when the row's variant is `ADVICE`, zero elsewhere.
-`crates/binary-jolt-verifier/src/claims/bytecode_read.rs::BytecodeConsumer::row_value` -/
-def adviceRowTable {admitted : Admitted} (native : NativeConfiguration admitted) :
-    Fin (2 ^ admitted.logKBytecode) → F128 :=
-  fun k => Tables.ofBool (decide (rowVariant native k = some .ADVICE))
 
 /-- The field tag of a variant's straddle kind, zero for a nonstraddling kind or an invalid row.
 The row lookup and the reconstruction from variant columns use the router's `Straddle.kindCodeField`.
@@ -362,8 +278,8 @@ The moves are those of `protocol`:
 This is the specialization without hosted members. The host draws one joint coefficient
 vector after preparing the ports.
 `crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs::draw_host_challenges`,
-`crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs::Inputs::reduce_stream`,
-`crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs::Inputs::finish_stream` -/
+`crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs::verify`,
+`crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs::finish` -/
 def configuredProtocol (admitted : Admitted) (native : NativeConfiguration admitted)
     (occupancy : Occupancy) :
     Choreo.OracleScript (ConfiguredInput admitted native occupancy) (bitsOracle admitted)

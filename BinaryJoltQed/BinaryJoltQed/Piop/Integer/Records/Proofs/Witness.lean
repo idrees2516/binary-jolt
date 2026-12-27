@@ -50,7 +50,7 @@ theorem configured_integer_records : ConfiguredIntegerRecords := by
   exact integer_of_checks
 
 open Constraints.Run (mRecordsAt)
-open private rank_record rank_none opcode_mem from BinaryJoltQed.Piop.Integer.Records.Proofs.Bridge
+open private rank_record rank_none from BinaryJoltQed.Piop.Integer.Records.Proofs.Bridge
 
 /-- The operation-specific lists preserve the order of the records in the execution. -/
 private abbrev byOpcode (integer : List Constraints.Run.MRecord) (op : MOpcode) :=
@@ -84,7 +84,7 @@ private theorem count_by_opcode (xs : List Constraints.Run.MRecord) :
     have nd : MOpcode.all.Nodup := by decide
     simp only [step, List.length_cons]
     rw [← List.sum_toFinset _ nd, Finset.sum_add_distrib, List.sum_toFinset _ nd, ih,
-      Finset.sum_ite_eq, ite_eq_left (List.mem_toFinset.mpr (opcode_mem r.op))]
+      Finset.sum_ite_eq, ite_eq_left (List.mem_toFinset.mpr (MOpcode.mem_all r.op))]
 
 /-- The pointers in a placed list count exactly the records of each cycle. -/
 private theorem placed_count (p : RecordPlacement) (w : p.Witness)

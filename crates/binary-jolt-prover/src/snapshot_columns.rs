@@ -1,6 +1,5 @@
 //! Column evaluations of the witness RAM at a continuation cut.
 use crate::{
-    commitment::BitsCommitmentProver,
     continuation::{ContinuationSnapshots, SnapshotSlotSide},
     error::BinaryJoltProverError,
     plane::InitialRam,
@@ -8,7 +7,8 @@ use crate::{
 use binary_jolt_arith::SHEET_COLUMNS;
 use binary_jolt_kernels::column_pass::ColumnPassPlan;
 use binary_jolt_verifier::{
-    proof::SnapshotValues, snapshot::SnapshotIdentity, statement::CheckedInputs,
+    commitment::BitsCommitmentScheme, proof::SnapshotValues, snapshot::SnapshotIdentity,
+    statement::CheckedInputs,
 };
 use jolt_field::{Zero, F128};
 
@@ -90,7 +90,7 @@ fn initial_columns(
         .map_err(|_| BinaryJoltProverError::SnapshotWitnessMismatch)
 }
 
-pub(crate) fn values<S: BitsCommitmentProver>(
+pub(crate) fn values<S: BitsCommitmentScheme>(
     checked: &CheckedInputs<'_, S>,
     (initial, final_ram): (InitialRam<'_>, &[u64]),
     address: &[F128],
@@ -100,7 +100,7 @@ pub(crate) fn values<S: BitsCommitmentProver>(
         .in_scope(|| snapshot_values(checked, initial, final_ram, address, resident))
 }
 
-fn snapshot_values<S: BitsCommitmentProver>(
+fn snapshot_values<S: BitsCommitmentScheme>(
     checked: &CheckedInputs<'_, S>,
     initial: InitialRam<'_>,
     final_ram: &[u64],

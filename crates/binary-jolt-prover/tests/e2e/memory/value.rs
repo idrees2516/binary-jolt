@@ -2,6 +2,7 @@
 
 use super::read::evaluate;
 use super::read_checking_support::{basis, point, word};
+use crate::memory_verify::verify_value;
 use crate::{execute::run_in_pool, support};
 use binary_jolt_arith::{Bytecode, Layout};
 use binary_jolt_prover::commitment::transparent::TransparentBits;
@@ -10,7 +11,7 @@ use binary_jolt_prover::plane::{BinaryJoltPlane, BinaryJoltWitness};
 use binary_jolt_prover::prover::ProverPreprocessing;
 use binary_jolt_prover::recorder::ClaimRecorder;
 use binary_jolt_prover::stages::memory::value::{
-    evaluate_words, MemoryValueBatchKernels, MemoryValueBatchSumchecks,
+    evaluate_words, steps, MemoryValueBatchKernels, MemoryValueBatchSumchecks,
 };
 use binary_jolt_prover::stages::{Proved, StageProver};
 use binary_jolt_prover::state::BinaryProofState;
@@ -20,21 +21,20 @@ use binary_jolt_verifier::claims::val_evaluation::{
 };
 use binary_jolt_verifier::error::BinaryJoltVerifierError;
 use binary_jolt_verifier::program::MachineConfig;
-use binary_jolt_verifier::proof::{BatchProof, ReadCheckingValues};
+use binary_jolt_verifier::proof::ReadCheckingValues;
 use binary_jolt_verifier::public::ram_init;
 use binary_jolt_verifier::stages::memory::read::{
-    MemoryReadBatchOutputClaims, MemoryReadBatchOutputPoints, MemoryReadBatchSumchecks,
-    Output as MemoryReadBatchOutput,
+    MemoryReadBatchOutputPoints, MemoryReadBatchSumchecks, Output as MemoryReadBatchOutput,
+    ReadClaims,
 };
 use binary_jolt_verifier::stages::memory::value::{
-    verify::{self, Output},
+    verify::{self, Inputs, Output},
     MemoryValueBatchInputClaims, MemoryValueBatchInputPoints,
 };
 use binary_jolt_verifier::stages::router::slots::{
     Output as RouterSlotsBatchOutput, RouterShortOutputClaims, RouterSlotsBatchOutputClaims,
 };
 use binary_jolt_verifier::statement::{CheckedInputs, Statement};
-use binary_jolt_verifier::sumcheck::RoundEvidence;
 use binary_jolt_verifier::transcript::recorded_fixture;
 use common::jolt_device::{MemoryConfig, MemoryLayout};
 use jolt_field::{One, Ring, Zero, F128};
@@ -42,10 +42,11 @@ use jolt_kernels::KernelContext;
 use jolt_sumcheck::{CompressedSumcheckProof, SequentialRounds};
 use jolt_transcript::FieldTranscript;
 use jolt_verifier::stages::relations::ConcreteSumcheck;
+use jolt_verifier::VerifierError;
 use rand::{rngs::StdRng, SeedableRng};
 use std::sync::Arc;
 use support::replay::{self, State};
-use support::{narrow, RecordedTranscript};
+use support::{narrow, Program, RecordedTranscript};
 
 type StageProof = Proved<F128, MemoryValueBatchSumchecks<F128>, CompressedSumcheckProof<F128>>;
 
@@ -134,7 +135,7 @@ fn read_output(
     let ram_point: Vec<_> = a_ram.iter().chain(r_4).copied().collect();
     MemoryReadBatchOutput {
         log_K_ram: a_ram.len(),
-        claims: MemoryReadBatchOutputClaims::from_wire(values),
+        claims: ReadClaims::from_wire(values),
         points: MemoryReadBatchOutputPoints {
             registers_read_checking: relations
                 .registers_read_checking
@@ -171,7 +172,8 @@ fn router_slots(x: Vec<F128>) -> RouterSlotsBatchOutput {
                 compare: zero,
                 branch: zero,
             },
-        },
+        }
+        .into(),
         #[cfg(not(target_os = "zkvm"))]
         memory: None,
     }
@@ -218,7 +220,10 @@ struct Fixture {
 }
 impl Fixture {
     fn new() -> Self {
-        let (mut statement, preprocessing, source) = support::counting_loop();
+        Self::of(Program::CountingLoop)
+    }
+    fn of(program: Program) -> Self {
+        let (mut statement, preprocessing, source) = support::program_fixture(program, 6);
         statement.device.memory_layout = memory_layout(&statement.device.memory_layout, 8, 512);
         let layout = Layout::new(
             source.layout().log_K_bytecode(),
@@ -335,6 +340,9 @@ impl Fixture {
     }
     /// The batch's input claims as the verifier derives them from upstream.
     fn inputs(&self) -> MemoryValueBatchInputClaims<F128> {
+        self.declared().claims.concrete()
+    }
+    fn declared(&self) -> Inputs {
         let checked = self.checked();
         verify::from_upstream(
             &checked,
@@ -346,7 +354,6 @@ impl Fixture {
             ram_init::evaluate_words,
         )
         .unwrap()
-        .claims
     }
     fn batch(&self) -> MemoryValueBatchSumchecks<F128> {
         MemoryValueBatchSumchecks::new(&self.checked(), &self.source()).unwrap()
@@ -355,6 +362,13 @@ impl Fixture {
         let batch = self.batch();
         let mut transcript = transcript();
         let challenges = batch.draw_ordered_challenges(&mut transcript).unwrap();
+        let declared = self.declared();
+        let steps = steps(
+            &declared,
+            &challenges,
+            &Default::default(),
+            Default::default(),
+        );
         let proof = batch
             .prove(
                 &mut KernelContext::<_, _, BinaryJoltPlane, _>::with_plane(
@@ -366,7 +380,7 @@ impl Fixture {
                 &self.inputs(),
                 &batch.input_points(),
                 &challenges,
-                ClaimRecorder::derived_inputs(),
+                ClaimRecorder::new(steps.unwrap()),
                 &mut transcript,
             )
             .unwrap();
@@ -378,21 +392,16 @@ impl Fixture {
         transcript: &mut RecordedTranscript,
     ) -> Result<Output, BinaryJoltVerifierError> {
         let checked = self.checked();
-        let wire = BatchProof {
-            rounds: proof.recorded.proof.clone(),
-            values: proof.output_claims.clone().into_wire(),
-        };
-        verify::verify_with_advice(
+        verify_value(
             &checked,
-            &wire.values,
-            RoundEvidence::Owned(&wire.rounds),
+            &proof.output_claims,
+            &proof.recorded.proof,
             transcript,
             &router_slots(self.r_bit.clone()),
             &self.memory_read(&checked),
             None,
             &Default::default(),
             Default::default(),
-            |_, _| None,
         )
     }
 }
@@ -450,13 +459,13 @@ fn value_batch_proves_the_replayed_state_and_cube_definitions() {
     let mut verifier_transcript = transcript();
     let output = fixture.verify(&proof, &mut verifier_transcript).unwrap();
     assert_eq!(output.points, proof.output_points);
-    assert_eq!(output.claims, proof.output_claims);
+    assert_eq!(output.claims, proof.output_claims.clone().into());
     assert_eq!(prover_transcript.state(), verifier_transcript.state());
 
     let r_5 = output.r_5();
     let [rd, ra, store, inc, less] = [&fixture.rd, &fixture.ra, &fixture.store, &fixture.inc, &lt]
         .map(|table| evaluate(table, r_5));
-    let wire = proof.output_claims.clone().into_wire();
+    let wire = output.claims.clone().into_wire();
     assert_eq!(
         [wire.rd_wa, wire.ram_ra, wire.store, wire.inc],
         [rd, ra, store, inc]
@@ -509,28 +518,14 @@ fn value_batch_rejects_inconsistent_points_aliases_and_initial_ram() {
         point[0] += F128::one();
         assert!(MemoryValueBatchSumchecks::new(&fixture.checked(), &source).is_err());
     }
-    let batch = fixture.batch();
     for alias in 0..2 {
-        let mut claims = proof.output_claims.clone();
+        let (mut proof, _) = fixture.prove();
         let value = match alias {
-            0 => &mut claims.ram_val_evaluation.store,
-            _ => &mut claims.ram_val_evaluation.inc,
+            0 => &mut proof.output_claims.ram_val_evaluation.store,
+            _ => &mut proof.output_claims.ram_val_evaluation.inc,
         };
         *value += F128::one();
-        let mut transcript = transcript();
-        let challenges = batch.draw_ordered_challenges(&mut transcript).unwrap();
-        assert!(batch
-            .verify_hosted(
-                &fixture.inputs(),
-                &fixture.source(),
-                &challenges,
-                &claims,
-                &proof.recorded.proof,
-                &[],
-                &mut transcript,
-                &[],
-            )
-            .is_err());
+        assert!(fixture.verify(&proof, &mut transcript()).is_err());
     }
     let initial = |fixture: &Fixture| {
         ram_init::evaluate(&fixture.checked(), &fixture.a_ram, &fixture.r_bit).unwrap()
@@ -670,4 +665,51 @@ fn ram_initial_input_parallel_fold_selects_literal_words_across_chunk_boundaries
             );
         }
     }
+}
+
+// keep: (e) a structured proof with a wrong port length and a malformed round
+// reports the eager port error, and with a conflicting alias copy the round
+// error, or without the malformed round the alias error before the terminal;
+// an unplanned pair holding the original RAM address keeps the terminal error
+#[test]
+fn structured_value_double_fault_reports_the_first_check() {
+    let fixture = Fixture::new();
+    let error = |ports: bool, round: bool| {
+        let (mut proof, _) = fixture.prove();
+        if round {
+            let _ = proof.recorded.proof.round_polynomials.pop();
+        }
+        let claims = &mut proof.output_claims;
+        if ports {
+            claims.ram_val_evaluation.port_wa.push(F128::one());
+        } else {
+            claims.registers_val_evaluation.store += F128::one();
+        }
+        let error = fixture.verify(&proof, &mut transcript()).err().unwrap();
+        format!("{error:?}")
+    };
+    let failed = |reason: &str| {
+        let stage = "memory.value".to_owned();
+        let reason = reason.to_owned();
+        let error = VerifierError::StageClaimSumcheckFailed { stage, reason };
+        format!("{:?}", BinaryJoltVerifierError::from(error))
+    };
+    let ports = failed("port values differ from the plan's section");
+    assert_eq!(error(true, true), ports);
+    let rounds = failed("expected 5 rounds, proof contains 4");
+    assert_eq!(error(false, true), rounds);
+    assert!(error(false, false).contains("StageClaimOpeningMismatch"));
+    let stores = Fixture::of(Program::ByteCopy);
+    let (mut proof, _) = stores.prove();
+    let ram_ra = proof.output_claims.ram_val_evaluation.ram_ra;
+    proof.output_claims.ram_val_evaluation.ram_ra += F128::one();
+    let terminal = stores.verify(&proof, &mut transcript()).err().unwrap();
+    assert!(matches!(
+        terminal,
+        BinaryJoltVerifierError::TerminalMismatch { .. }
+    ));
+    let registers = &mut proof.output_claims.registers_val_evaluation;
+    (registers.rd_reflected, registers.inc_hi) = (Some(ram_ra), Some(F128::zero()));
+    let error = stores.verify(&proof, &mut transcript()).err().unwrap();
+    assert_eq!(format!("{error:?}"), format!("{terminal:?}"));
 }

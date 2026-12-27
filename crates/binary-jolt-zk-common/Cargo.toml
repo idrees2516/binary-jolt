@@ -1,0 +1,15 @@
+[package]
+name = "binary-jolt-zk-common"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Shared zero-knowledge layout and row types for Binary Jolt"
+
+[lints]
+workspace = true
+
+[dependencies]
+binary-jolt-transcript.workspace = true
+jolt-field = { workspace = true, features = ["binary"] }
+jolt-zk.workspace = true
+thiserror.workspace = true

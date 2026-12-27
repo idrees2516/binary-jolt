@@ -6,6 +6,11 @@ import BinaryJoltQed.Piop.Integer.Records.Proofs.RecordTests
 
 A false sparse relation implies a failed member check, which bounds the soundness error by the
 largest individual loss divided by the field size.
+
+## Main results
+
+* `SparseShape.relations_of_checks`: when each decoder piece has a class block with a decoder,
+  the record checks give the sparse relations for some prologue input.
 -/
 
 noncomputable section
@@ -258,3 +263,33 @@ theorem relations (wf : s.WellFormed) :
   exact (members s u r get).and (signs s r get)
 
 end BinaryJoltQed.Piop.Integer.Records.DrawProof
+
+namespace BinaryJoltQed.Piop.Integer.Records.SparseShape
+
+/-- **Record checks give the sparse relations.** Take a shape whose decoder pieces each have
+a class block with a decoder. The claimed values can be the honest projections, and the
+auxiliary values can be zero sums. The premise `owners` is needed because the relations ask each
+decoder piece for such a block.
+`crates/binary-jolt-verifier/src/bitz/sparse.rs::SparsePrologue::draw` -/
+theorem relations_of_checks {shape : SparseShape}
+    (owners : ∀ d ∈ shape.decoderPieces,
+      SparseShape.hasDecoder d.opcode ∧ ∃ b ∈ shape.blocks, b.opcode = d.opcode)
+    {sources : SparseSources shape} (checks : shape.RecordChecksHold sources) :
+    ∃ input : PrologueInput shape, shape.SparseRelationsHold input sources := by
+  have found : ∀ j : Fin shape.decoderPieces.length, ∃ (index : ℕ) (block : Records.Block),
+      shape.blocks[index]? = some block ∧ block.opcode = shape.decoderPieces[j].opcode ∧
+        SparseShape.hasDecoder block.opcode := by
+    intro j
+    obtain ⟨decoder, b, mem, op⟩ := owners _ (List.getElem_mem _)
+    obtain ⟨index, get⟩ := List.mem_iff_getElem?.mp mem
+    exact ⟨index, b, get, op, op ▸ decoder⟩
+  choose index block get op decoder using found
+  let base : PrologueInput shape := ⟨fun _ => 0, fun _ => 0, fun _ _ _ => 0, fun _ _ => 0⟩
+  let values := fun j => decoderProjection (block j).opcode (block j).logCapacity
+    (sources.records (index j)) (base.piece j)
+  refine ⟨⟨values, fun _ => 0, fun _ _ _ => 0, fun _ _ => 0⟩, checks,
+    fun j => ⟨index j, block j, get j, op j, decoder j, rfl⟩, ?_⟩
+  intro _ _ _
+  simp
+
+end BinaryJoltQed.Piop.Integer.Records.SparseShape

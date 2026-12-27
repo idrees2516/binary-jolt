@@ -97,8 +97,7 @@ members. It does not depend on the members.
 * `values data point` are the honest native values at the native point.
 * `term point values claim` is the value of native claim `claim` that the terminal check
   computes from the native point and the reported values (the Rust `native_terms`).
-`crates/binary-jolt-verifier/src/stages/hosted.rs::reduce`,
-`crates/binary-jolt-verifier/src/stages/hosted.rs::HostedRounds::check_terminal` -/
+`crates/binary-jolt-verifier/src/stages/engine.rs::verify` -/
 structure NativePart (O : OracleBundle) (shape : NativeShape) where
   /-- The summand of each native claim, a polynomial in the native window's variables. -/
   summand : Fin shape.claimCount → O.Data → MvPolynomial (Fin shape.rounds) F128
@@ -114,13 +113,14 @@ structure NativePart (O : OracleBundle) (shape : NativeShape) where
 /-- **The shape of a hosted member**: what fixes its messages and the terminal check's use of it.
 * It runs in the last `windowLength` rounds of the host, its tail window, which may be empty.
 * `degrees round` is its degree in each round of the window, the Rust
-  `HostedMember::degrees`; every degree is positive (`degrees_pos`), as Rust requires
+  `Hosted::degrees`; every degree is positive (`degrees_pos`), as Rust requires
   (`crates/binary-jolt-verifier/src/stages/hosted.rs::HostSchedule::merge_widths`).
 * After the rounds, the prover sends `outputCount` output claims for it.
-* `defers` says that the member defers its final claim to a continuation, the Rust
-  `HostedMember::defers`: the terminal check then does not read its expected final claim, and
-  the residual becomes an output claim of the host.
-`crates/binary-jolt-verifier/src/stages/hosted.rs::HostedMember` -/
+* `defers` says that the member defers its final claim to a continuation, as a Rust member
+  does when `Hosted::terminal` returns `None`
+  (`crates/binary-jolt-verifier/src/stages/engine.rs::Hosted`): the terminal check then does
+  not read its expected final claim, and the residual becomes an output claim of the host.
+`crates/binary-jolt-verifier/src/stages/engine.rs::Hosted` -/
 structure MemberShape where
   /-- The number of rounds of the member's tail window. -/
   windowLength : ℕ
@@ -142,7 +142,7 @@ rounds and which sends `outputCount` output claims:
 * `memberOutputs`, the output claims of every member of the host, in member order.
 The prover sends each reported value once and every member may read it, as Rust does: the
 hosted family member sends no output claim and reads the native values
-(`crates/binary-jolt-verifier/src/stages/reduce/cycles/family/hosted.rs::HostedFamily`), and
+(`crates/binary-jolt-verifier/src/stages/reduce/cycles/verify.rs::FamilyHost`), and
 of the carrier members of a port batch, one sends the shared endpoint values and the others
 read them (`crates/binary-jolt-verifier/src/stages/reduce/ports/batch/carrier.rs::FamilyCheck`).
 The host's values are lists, since a member is defined before the host that runs it. -/
@@ -162,20 +162,20 @@ structure HostView (windowLength outputCount : ℕ) where
 window of its rounds.
 * `summand data` is its summand, a polynomial in the variables of its window, of degree at most
   `shape.degrees round` in each variable (`degreeOf_summand_le`). The member's input claim, the
-  Rust `HostedMember::input_claim`, is the claimed sum of this summand over the Boolean cube; it
+  Rust `Hosted::input`, is the claimed sum of this summand over the Boolean cube; it
   is part of the host's input statement (`hostInputLanguage`), as ArkLib's
   `Batching.combineClaims` takes the targets of its claims.
-* `outputs data point` are its honest output claims at its point, the Rust
-  `HostedMember::output_claims`.
+* `outputs data point` are its honest output claims at its point, which the Rust batch decodes
+  for it (`crates/binary-jolt-verifier/src/stages/engine.rs::Wire::decode`).
 * `expectedFinalClaim view` is the value of the summand that the terminal check computes from
   the member's view of the host (`HostView`): its point, its reported output claims and the
-  values that the host reports, the Rust `HostedMember::expected_final_claim`.
+  values that the host reports, the Rust `Hosted::terminal`.
 
-Members that *join* (the Rust `HostedMember::joins`) send one joint value in place of their
-terms. No member joins today and every host passes no joint value
-(`crates/binary-jolt-verifier/src/stages/hosted.rs::HostedRounds::check_terminal` with `joint`
-equal to `None`), so joins are left out.
-`crates/binary-jolt-verifier/src/stages/hosted.rs::HostedMember` -/
+Each term of a member's terminal comes from its view: its own outputs, or the values shared
+through the host as `HostView` describes.
+`crates/binary-jolt-verifier/src/stages/engine.rs::verify` takes no joint value in their place,
+so joint values are left out.
+`crates/binary-jolt-verifier/src/stages/engine.rs::Hosted` -/
 structure HostedMember (O : OracleBundle) (shape : MemberShape) where
   /-- The member's summand, a polynomial in the variables of its window. -/
   summand : O.Data → MvPolynomial (Fin shape.windowLength) F128
@@ -229,7 +229,7 @@ def hostDegreeBound (shape : NativeShape) (shapes : List MemberShape) : ℕ :=
 
 /-- **The idle selector** of a part whose window starts at round `offset` of a host with
 `total` rounds: the product of $1 - X_j$ over the rounds $j$ before the window.
-`crates/binary-jolt-verifier/src/stages/hosted.rs::idle_selector` -/
+`crates/binary-jolt-verifier/src/stages/engine.rs::verify` -/
 def idleSelector (total offset : ℕ) : MvPolynomial (Fin total) F128 :=
   ∏ round ∈ Finset.univ.filter (fun round : Fin total => (round : ℕ) < offset),
     (1 - MvPolynomial.X round)
@@ -237,8 +237,8 @@ def idleSelector (total offset : ℕ) : MvPolynomial (Fin total) F128 :=
 /-- **The idle scale** of a part whose window starts at round `offset`: the product of
 $1 - r_j$ over the challenges $r_j$ of the rounds $j$ before the window, the idle selector at the
 point `point`.
-`crates/binary-jolt-verifier/src/stages/hosted.rs::HostedEndpoint`,
-`crates/binary-jolt-verifier/src/stages/hosted.rs::HostedRounds::check_terminal` -/
+`crates/binary-jolt-verifier/src/stages/engine.rs::Endpoint`,
+`crates/binary-jolt-verifier/src/stages/engine.rs::verify` -/
 def idleScale {total : ℕ} (offset : ℕ) (point : Fin total → F128) : F128 :=
   ∏ round ∈ Finset.univ.filter (fun round : Fin total => (round : ℕ) < offset),
     (1 - point round)
@@ -258,7 +258,7 @@ def tailEmbed (total windowLength : ℕ) (polynomial : MvPolynomial (Fin windowL
 
 /-- The point of a tail window of `windowLength` rounds: the last `windowLength` coordinates of
 the host's point `point`.
-`crates/binary-jolt-verifier/src/stages/hosted.rs::HostedRounds::check_terminal` -/
+`crates/binary-jolt-verifier/src/stages/engine.rs::verify` -/
 def tailPoint {total : ℕ} (windowLength : ℕ) (point : Fin total → F128) :
     Fin windowLength → F128 :=
   fun coordinate =>
@@ -287,7 +287,7 @@ placed on the tail of the host's rounds, each member's summand on its own tail w
 is multiplied by its weight and by its idle selector:
 $$\sum_i w_i \prod_{j < o_i} (1 - X_j) \, f_i(X_{o_i}, \ldots, X_{n-1}),$$
 where $o_i$ is the first round of part $i$'s window and $n$ the number of host rounds.
-`crates/binary-jolt-verifier/src/stages/hosted.rs::reduce` -/
+`crates/binary-jolt-verifier/src/stages/engine.rs::verify` -/
 def hostPolynomial (native : NativePart O shape) (members : HostedMembers O shapes)
     (weights : Fin (shape.claimCount + shapes.length) → F128) (data : O.Data) :
     MvPolynomial (Fin (hostRounds shape shapes)) F128 :=
@@ -389,7 +389,7 @@ def honestMemberOutputs (shape : NativeShape) (members : HostedMembers O shapes)
 reported native values and the members' reported output claims: the sum of
 `weight · idleScale · term` over the native claims and the members that do not defer. Each
 member's term reads its view of the host (`hostView`).
-`crates/binary-jolt-verifier/src/stages/hosted.rs::HostedRounds::check_terminal` -/
+`crates/binary-jolt-verifier/src/stages/engine.rs::verify` -/
 def expectedFinalValue (native : NativePart O shape) (members : HostedMembers O shapes)
     (weights : Fin (shape.claimCount + shapes.length) → F128)
     (point : Fin (hostRounds shape shapes) → F128) (nativeValues : Fin shape.valueCount → F128)
@@ -411,7 +411,7 @@ def deferralCount (shapes : List MemberShape) : ℕ :=
   (shapes.filter (·.defers)).length
 
 /-- The first member that defers its final claim, if any.
-`crates/binary-jolt-verifier/src/stages/hosted.rs::HostedRounds::check_terminal` -/
+`crates/binary-jolt-verifier/src/stages/engine.rs::verify` -/
 def deferredMember (shapes : List MemberShape) : Option (Fin shapes.length) :=
   (List.finRange shapes.length).find? fun member => (shapes.get member).defers
 

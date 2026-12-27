@@ -103,7 +103,7 @@ private theorem weight_sum (claim : CyclesOutput view shape) (data : O.Data)
     ∑ v, columnWeight claim δ v * committedValuesAt view claim.point data (committedColumn view v)
       = mixedValue claim data δ := by
   let e := finCongr (show 2 ^ columnRounds view = view.committedColumns by
-    simp [columnRounds, TableView.committedColumns, pow_add])
+    simp [columnRounds, Reduce.Cycles.SizedTable.committedColumns, pow_add])
   unfold columnWeight mixedValue
   simp only [add_mul, Finset.sum_add_distrib]
   congr 1

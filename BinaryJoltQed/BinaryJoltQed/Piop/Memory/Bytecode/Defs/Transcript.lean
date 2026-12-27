@@ -42,7 +42,7 @@ def quadraticRoundTranscript : (n : ℕ) → (Fin n → CompressedRound 2) → (
 `draws`: the 17 coefficients, the batching coefficient $\beta$, the compressed round messages
 paired with the round challenges, and the address claim.
 `crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs::draw_host_challenges`,
-`crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs::Inputs::reduce_stream` -/
+`crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs::verify` -/
 def bytecodeTranscript {logKBytecode : ℕ} (message : Msg logKBytecode)
     (draws : Draws logKBytecode) : OracleTranscript (bytecodeProtocolSpec logKBytecode) :=
   Generic.Transcript.append coefficientProtocolSpec

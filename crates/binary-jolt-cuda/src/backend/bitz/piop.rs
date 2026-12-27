@@ -1,38 +1,11 @@
-use crate::device::ExpandedTrace;
-use binary_jolt_arith::integer::placement::RecordPlacement;
-use binary_jolt_integer::{ProofPrime, Residue};
-use binary_jolt_pcs::backend::PcsExecutionError;
-use binary_jolt_prover::bitz::piop::{
-    self, InnerResult, OuterResult, PiopTranscript, Proved, ProverError,
-};
-use binary_jolt_prover::plane::BinaryJoltWitness;
-use binary_jolt_transcript::schedule::{
-    BatchClaim, Channel, EndState, FieldSource, Op, Output, RoundEncoding, RoundForm, RoundMessage,
-    RunRecords, Schedule, ValueRange, Values,
-};
-use binary_jolt_verifier::bitz::bridge::weights::Omega;
-use binary_jolt_verifier::bitz::leaves::PieceClass;
-use binary_jolt_verifier::bitz::piop::{
-    block_weights, coefficient_at, draw_bits, IntegerLayout, LogicalBitQuery, PiopError,
-    SumcheckWire, INNER_DEGREE, OUTER_DEGREE,
-};
-use binary_jolt_verifier::transcript::{bind_derived_clear_hook, BinaryJoltTranscript};
 use jolt_field::F128;
-use jolt_poly::{eval_round_wire, WireFormat};
 use thiserror::Error;
 
-use crate::bitz::compact::folded::{
-    FoldedZerocheckLayout, RecordMetadata, ZerocheckError, ZerocheckProducer,
+use crate::bitz::compact::{
+    CompactLayout, FoldedRecordLayout, Geometry, RecordError, RecordMetadata,
 };
-use crate::bitz::compact::{CompactLayout, FoldedRecordLayout, Geometry, RecordError};
-use crate::bitz::query::folded::{FoldedQueryLayout, QueryError, QueryProducer};
 use crate::bitz::query::QueryGeometry;
-use crate::device::schedule::{Producer, ScheduleError, SchedulePlan, TailMode};
-use crate::device::whir::FoldedWhirError;
-use crate::device::{DeviceTable, TableId, BITZ_FRONT};
-use crate::device::{ProofContext, Shape};
-
-pub(crate) use crate::bitz::compact::FoldedRecords as BitzPiopRecords;
+use crate::device::{DeviceTable, ProofContext, Shape, TableId, BITZ_FRONT};
 
 #[derive(Debug, Error)]
 pub(crate) enum BitzPiopError {
@@ -40,51 +13,16 @@ pub(crate) enum BitzPiopError {
     Receipt,
     #[error(transparent)]
     Records(#[from] RecordError),
-    #[error(transparent)]
-    Zerocheck(#[from] ZerocheckError),
-    #[error(transparent)]
-    Query(#[from] QueryError),
-    #[error(transparent)]
-    Schedule(#[from] ScheduleError),
-    #[error(transparent)]
-    Grind(#[from] PcsExecutionError<FoldedWhirError>),
-    #[error(transparent)]
-    Prove(#[from] ProverError),
-    #[error(transparent)]
-    Piop(#[from] PiopError),
 }
 
 #[derive(Debug)]
 pub(crate) struct BitzPiopLayout {
-    layout: IntegerLayout,
     pub(super) records: FoldedRecordLayout,
-    phases: Phases,
-}
-
-#[derive(Debug)]
-enum Phases {
-    Placed(TableId<F128>, usize),
-    Control(Box<Control>),
-}
-
-#[derive(Debug)]
-struct Control {
-    zerocheck: FoldedZerocheckLayout,
-    query: FoldedQueryLayout,
-    outer: Phase,
-    inner: Phase,
+    arena: TableId<F128>,
+    words: usize,
 }
 
 impl BitzPiopLayout {
-    pub(crate) fn declare(
-        shape: &mut Shape,
-        layout: &IntegerLayout,
-    ) -> Result<Self, BitzPiopError> {
-        let records = FoldedRecordLayout::declare(shape, layout)?;
-        let zerocheck = FoldedZerocheckLayout::declare(shape, layout, &records)?;
-        Self::finish_declaration(shape, layout, records, zerocheck)
-    }
-
     pub(super) fn declare_placed(
         shape: &mut Shape,
         metadata: &RecordMetadata,
@@ -108,325 +46,21 @@ impl BitzPiopLayout {
             .table(words, BITZ_FRONT..=BITZ_FRONT)
             .map_err(RecordError::from)?;
         Ok(Self {
-            layout: layout.clone(),
             records,
-            phases: Phases::Placed(arena, words),
+            arena,
+            words,
         })
     }
 
     pub(super) fn bind(&self, ctx: &ProofContext) -> Result<DeviceTable<F128>, BitzPiopError> {
-        let Phases::Placed(id, len) = &self.phases else {
-            return Err(BitzPiopError::Receipt);
-        };
-        ctx.reserve(*id, *len)
+        ctx.reserve(self.arena, self.words)
             .map_err(RecordError::from)
             .map_err(Into::into)
-    }
-
-    fn finish_declaration(
-        shape: &mut Shape,
-        layout: &IntegerLayout,
-        records: FoldedRecordLayout,
-        zerocheck: FoldedZerocheckLayout,
-    ) -> Result<Self, BitzPiopError> {
-        let query = FoldedQueryLayout::declare(shape, layout, &records.compact)?;
-        let outer = Phase::declare(shape, true, layout.log_slots(), layout.equation_slots() * 3)?;
-        let inner = Phase::declare(shape, false, layout.log_bits(), 1)?;
-        Ok(Self {
-            layout: layout.clone(),
-            records,
-            phases: Phases::Control(Box::new(Control {
-                zerocheck,
-                query,
-                outer,
-                inner,
-            })),
-        })
     }
 
     pub(crate) fn compact(&self) -> &CompactLayout {
         &self.records.compact
     }
-
-    pub(crate) fn stage(
-        &self,
-        ctx: &ProofContext,
-        fq: &ProofPrime<'_>,
-        witness: &BinaryJoltWitness,
-        placement: &RecordPlacement,
-        expanded: Option<&ExpandedTrace>,
-    ) -> Result<BitzPiopRecords, BitzPiopError> {
-        Ok(self.records.stage(ctx, fq, placement, witness, expanded)?)
-    }
-
-    pub(crate) fn splits(
-        &self,
-        records: &BitzPiopRecords,
-        jobs: &[(PieceClass, &Omega)],
-    ) -> Result<Vec<F128>, BitzPiopError> {
-        Ok(self.records.splits(records, jobs)?)
-    }
-
-    pub(crate) fn prove<'q>(
-        &self,
-        fq: &ProofPrime<'q>,
-        records: &BitzPiopRecords,
-        transcript: PiopTranscript<'_, BinaryJoltTranscript, BitzPiopError>,
-    ) -> Result<Proved<'q>, BitzPiopError> {
-        let Phases::Control(control) = &self.phases else {
-            return Err(BitzPiopError::Receipt);
-        };
-        let ctx = &records.payload.ctx;
-        let layout = &self.layout;
-        piop::prove_phases(
-            fq,
-            layout,
-            true,
-            transcript,
-            |challenges, transcript| {
-                let kernel =
-                    control
-                        .zerocheck
-                        .stage(ctx, fq, records, &self.records, challenges)?;
-                let producer = ZerocheckProducer(&kernel, kernel.tables());
-                let reduction = control.outer.run(
-                    ctx,
-                    fq,
-                    transcript.parts(),
-                    &producer,
-                    fq.zero(),
-                    &challenges.tau,
-                )?;
-                challenges.check_residual(
-                    fq,
-                    layout.equation_slots(),
-                    &reduction.terminals,
-                    reduction.claim,
-                )?;
-                Ok(OuterResult {
-                    wire: reduction.wire,
-                    point: reduction.point,
-                    claims: reduction.terminals,
-                })
-            },
-            |rho, lambdas, claim, transcript| {
-                let kernel = control.query.stage(ctx, fq, records, rho, lambdas, claim)?;
-                let producer = QueryProducer(&kernel, kernel.tables());
-                let reduction =
-                    control
-                        .inner
-                        .run(ctx, fq, transcript.parts(), &producer, claim, &[])?;
-                let [value] = reduction.terminals.as_slice() else {
-                    return Err(BitzPiopError::Receipt);
-                };
-                let weights = block_weights(fq, layout, rho);
-                let weight = coefficient_at(fq, layout, &weights, rho, lambdas, &reduction.point);
-                if reduction.claim != fq.mul(weight, *value) {
-                    return Err(PiopError::InnerCheck.into());
-                }
-                Ok(InnerResult {
-                    wire: reduction.wire,
-                    query: LogicalBitQuery {
-                        point: reduction.point,
-                        value: *value,
-                    },
-                })
-            },
-        )
-    }
-}
-
-#[derive(Debug)]
-struct Phase {
-    template: SchedulePlan,
-    outer: bool,
-    rounds: u32,
-    terminals: u32,
-}
-
-struct Reduction<'q> {
-    wire: SumcheckWire,
-    point: Vec<Residue<'q>>,
-    claim: Residue<'q>,
-    terminals: Vec<Residue<'q>>,
-}
-
-impl Phase {
-    fn declare(
-        shape: &mut Shape,
-        outer: bool,
-        rounds: usize,
-        terminals: usize,
-    ) -> Result<Self, BitzPiopError> {
-        let rounds = u32::try_from(rounds).map_err(|_| BitzPiopError::Receipt)?;
-        let terminals = u32::try_from(terminals).map_err(|_| BitzPiopError::Receipt)?;
-        let template =
-            SchedulePlan::declare_fq(shape, phase_schedule(outer, rounds, terminals, 1)?)?;
-        Ok(Self {
-            template,
-            outer,
-            rounds,
-            terminals,
-        })
-    }
-
-    fn run<'q>(
-        &self,
-        ctx: &ProofContext,
-        fq: &ProofPrime<'q>,
-        (transcript, output): (&mut BinaryJoltTranscript, Option<&mut Output>),
-        producer: &impl Producer,
-        input: Residue<'q>,
-        tau: &[Residue<'q>],
-    ) -> Result<Reduction<'q>, BitzPiopError> {
-        let degree = if self.outer {
-            OUTER_DEGREE
-        } else {
-            INNER_DEGREE
-        };
-        let bits = draw_bits::<BinaryJoltTranscript>(degree)?;
-        let schedule = phase_schedule(self.outer, self.rounds, self.terminals, bits)?;
-        let plan = self.template.bind_fq(schedule, *fq.modulus())?;
-        let prepared = plan.prepare(ctx)?;
-        bind_derived_clear_hook(transcript, &input);
-        let start = EndState::capture(transcript).map_err(|_| BitzPiopError::Receipt)?;
-        let mut slots = vec![None; phase_slots(self.rounds, self.terminals) as usize];
-        slots[0] = Some(raw(fq, input));
-        slots[1] = Some(raw(fq, fq.one()));
-        let values = Values::new(slots, Vec::new());
-        let run = prepared.run(&start, &values, producer, TailMode::Graph)?;
-        let records = &run.records;
-        if records.rounds.len() != self.rounds as usize
-            || records.squeezed.len() != self.rounds as usize
-            || records.nonces.len() != self.rounds as usize
-            || records.computed.len() != self.terminals as usize
-        {
-            return Err(BitzPiopError::Receipt);
-        }
-        let mut checked = RunRecords {
-            computed: records.computed.clone(),
-            ..RunRecords::default()
-        };
-        let mut rounds = Vec::with_capacity(records.rounds.len());
-        let decode = |word: F128| {
-            fq.from_canonical(word.to_raw())
-                .map_err(|_| BitzPiopError::Receipt)
-        };
-        let point = records
-            .squeezed
-            .iter()
-            .copied()
-            .map(decode)
-            .collect::<Result<Vec<_>, _>>()?;
-        let terminals = records
-            .computed
-            .iter()
-            .copied()
-            .map(decode)
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut claim = input;
-        for (i, (round, &r)) in records.rounds.iter().zip(&point).enumerate() {
-            let &[a, b] = round.compressed.as_slice() else {
-                return Err(BitzPiopError::Receipt);
-            };
-            let coefficients = [decode(a)?, decode(b)?];
-            let format = match tau.get(i) {
-                Some(&tau) => WireFormat::EqFactored { tau },
-                None if !self.outer => WireFormat::Compressed,
-                None => return Err(BitzPiopError::Receipt),
-            };
-            let omitted = match format {
-                WireFormat::EqFactored { .. } => {
-                    eval_round_wire(format, &coefficients, claim, fq.zero())
-                }
-                WireFormat::Compressed => fq.sub(
-                    fq.sub(
-                        eval_round_wire(format, &coefficients, claim, fq.one()),
-                        coefficients[0],
-                    ),
-                    coefficients[1],
-                ),
-            };
-            claim = eval_round_wire(format, &coefficients, claim, r);
-            checked.rounds.push(RoundMessage {
-                compressed: vec![a, b],
-                omitted: raw(fq, omitted),
-            });
-            rounds.push([a.to_raw(), b.to_raw()]);
-        }
-        plan.replay_fq(transcript, fq, &values, &checked, &run, output)?;
-        Ok(Reduction {
-            wire: SumcheckWire {
-                rounds,
-                pow_nonces: records.nonces.iter().flatten().copied().collect(),
-            },
-            point,
-            claim,
-            terminals,
-        })
-    }
-}
-
-fn raw<'q>(fq: &ProofPrime<'q>, residue: Residue<'q>) -> F128 {
-    F128::from_raw(fq.to_canonical(residue))
-}
-
-fn phase_slots(rounds: u32, terminals: u32) -> u32 {
-    2 + rounds.max(terminals)
-}
-
-fn phase_schedule(
-    outer: bool,
-    rounds: u32,
-    terminals: u32,
-    bits: u32,
-) -> Result<Schedule, BitzPiopError> {
-    let mut builder = Schedule::builder(phase_slots(rounds, terminals), 0, rounds);
-    let invalid = |_| BitzPiopError::Receipt;
-    let claim = ValueRange { start: 0, len: 1 };
-    for round in 0..rounds {
-        let form = if outer {
-            RoundForm::EqualityFactored {
-                coordinate: 2 + round,
-            }
-        } else {
-            RoundForm::Plain {
-                degree: INNER_DEGREE,
-            }
-        };
-        builder
-            .push(Op::AbsorbRound {
-                round,
-                form,
-                encoding: RoundEncoding::Private,
-            })
-            .map_err(invalid)?;
-        builder
-            .push(Op::Grind { bits, nonce: round })
-            .map_err(invalid)?;
-        builder
-            .push(Op::Squeeze {
-                into: ValueRange { start: 1, len: 1 },
-            })
-            .map_err(invalid)?;
-    }
-    builder
-        .push(Op::Absorb {
-            channel: Channel::Public,
-            values: ValueRange {
-                start: 2,
-                len: terminals,
-            },
-            source: FieldSource::Computed,
-        })
-        .map_err(invalid)?;
-    let input = BatchClaim {
-        inputs: claim,
-        coefficients: ValueRange { start: 1, len: 1 },
-    };
-    builder
-        .build((rounds != 0).then_some(input))
-        .map_err(invalid)
 }
 
 use super::BitzError;

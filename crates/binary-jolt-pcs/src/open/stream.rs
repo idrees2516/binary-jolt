@@ -148,7 +148,14 @@ mod tests {
         test_support::{Recorded, RecordedExt},
     };
     use binary_jolt_verifier::{
-        commitment::{BitsCommitmentScheme, OpeningRequest, StaticGeometry},
+        commitment::{
+            linear::{
+                Coefficients, Declared, Domain, EquationError, LinearEquation, LinearEquations,
+                Term, Unsupported,
+            },
+            BitsCommitmentScheme, LinearOpeningRequest, OpeningRequest, StaticGeometry,
+        },
+        error::BinaryJoltVerifierError,
         proof::stream::Stream,
         whir::{
             join::JoinContext,
@@ -158,6 +165,7 @@ mod tests {
             WhirBits,
         },
     };
+    use jolt_field::One;
 
     // keep: (d) Deferred hints must fill the same bytes and ranges as immediate hints.
     #[test]
@@ -180,7 +188,8 @@ mod tests {
         assert_eq!(bytes, deferred.into_bytes());
     }
 
-    // keep: (d) All three opening grammars preserve transcript order and end at the next word.
+    // keep: (d) All three opening grammars preserve transcript order and end at the next word,
+    // and a non-empty linear list is rejected before any event, write or read.
     #[test]
     fn streamed_openings_match_transcripts_and_boundaries() {
         let (t, bs) = (2..=14)
@@ -196,7 +205,9 @@ mod tests {
                 )
             })
             .unwrap();
-        for (fixture, committed) in std::iter::once_with(|| (Fixture::new(12, 3), false))
+        let public = [1, 2, 12].map(|t| (Fixture::new(t, 3), false));
+        for (fixture, committed) in public
+            .into_iter()
             .chain(std::iter::once_with(|| (Fixture::new(t, bs), true)))
             .chain(
                 [false, true]
@@ -218,6 +229,38 @@ mod tests {
                 &mut prover,
             )
             .unwrap();
+            let domain = Domain::clear(fixture.geometry.log_rows + 1);
+            let (root, one) = (commitment.root, [F128::one()]);
+            let declared = [Declared { root, domain }];
+            let terms = [Term {
+                root,
+                domain,
+                coefficients: Coefficients::Dense {
+                    start: 0,
+                    weights: &one,
+                },
+            }];
+            let equations = [LinearEquation {
+                target: F128::zero(),
+                terms: &terms,
+            }];
+            let unsupported = if committed {
+                Unsupported::StaticJoin
+            } else {
+                Unsupported::Scheme
+            };
+            let lists = [
+                (&equations[..], EquationError::Unsupported(unsupported)),
+                (&[], EquationError::NoEquations),
+            ];
+            let lists = &lists[..2 - usize::from(committed)];
+            let list = |equations| LinearEquations {
+                declared: &declared,
+                equations,
+            };
+            for &(equations, expected) in lists.iter().filter(|_| !committed) {
+                assert_eq!(state.clear_equations(list(equations)), Err(expected));
+            }
             let mut output = Output::logged();
             if let Some(statics) = &request.statics {
                 open_committed_stream(
@@ -254,6 +297,34 @@ mod tests {
             )
             .unwrap();
             let statics = committed.then(|| fixture.static_state());
+            let events = verifier.events().len();
+            for &(equations, expected) in lists {
+                let rejected = WhirBits::verify_commit(
+                    &(),
+                    HashSuite::Sha3_256,
+                    fixture.geometry,
+                    mode,
+                    &commitment,
+                    &mut Recorded::new(b"stream"),
+                )
+                .unwrap();
+                let linear = LinearOpeningRequest {
+                    request: &request,
+                    equations: list(equations),
+                };
+                let error = WhirBits::verify_linear_trace_stream(
+                    &(),
+                    rejected,
+                    statics.as_ref(),
+                    &linear,
+                    &mut input,
+                    (&mut verifier, &mut MerkleScratch::default()),
+                )
+                .unwrap_err();
+                assert!(matches!(&error, BinaryJoltVerifierError::Opening(error)
+                    if error.downcast_ref() == Some(&expected)));
+                assert_eq!((input.position(), verifier.events().len()), (64, events));
+            }
             WhirBits::verify_trace_stream(
                 &(),
                 state,

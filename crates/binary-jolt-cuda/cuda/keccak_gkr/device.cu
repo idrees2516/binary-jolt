@@ -562,4 +562,3 @@ extern "C" int binary_jolt_preload_keccak_gkr() {
 #ifdef BJK_TEST_UTILS
 #include "keccak_gkr/records/scatter_fixture.cuh"
 #endif
-#include "bitz/tree/ticks_device.cuh"

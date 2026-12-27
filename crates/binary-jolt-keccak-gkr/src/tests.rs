@@ -10,6 +10,7 @@ use crate::{
     *,
 };
 use jolt_field::{CanonicalBytes, One, Zero};
+use jolt_transcript::ClearDomain;
 use std::vec::IntoIter;
 
 #[path = "../tests/support/transcript.rs"]
@@ -501,7 +502,7 @@ fn absent_segment_group_matches_verifier_and_commitment() {
 
 #[test]
 fn word_tail_matches_each_basis_bit() {
-    let opening = claims::word_claim(Vec::new(), F128::one());
+    let opening = claims::word_claim(&ClearDomain, Vec::new(), &F128::one());
     let weights = eq_table(&opening.point);
     let gamma = F128::from_raw(u128::from(u64::MAX));
     for (z, weight) in weights.into_iter().enumerate() {
@@ -862,7 +863,7 @@ fn equality_rounds_send_the_unscaled_cofactor() {
     let messages = &messages[ProofLayout::new(shape).product(0)..];
     let (segment, draws) = ch.samples.split_at(shape.seg_log());
     let (lane, draws) = draws.split_at(LANE_VARS);
-    let claim = first(shape, &output, segment, lane);
+    let claim = first(shape, &output.instance, &output.lanes, segment, lane);
     let (s, rho) = (draws[0], draws[1]);
 
     // T[y][j]: bit j of every instance of pack y before chi, embedded at s.

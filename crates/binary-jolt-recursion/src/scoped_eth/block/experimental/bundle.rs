@@ -161,7 +161,7 @@ impl BlockBase {
 
     pub(super) fn prove_nodes(
         mut self,
-        mut builder: CensusGuestBuilder,
+        node_guest: &Path,
         output: &Path,
         started: Instant,
     ) -> PipelineResult<Value> {
@@ -179,7 +179,7 @@ impl BlockBase {
                 &self.execution_plan.expected_output,
                 self.plan.expected_output.len(),
             )?;
-            let node = partition::build_node(&mut self.files, &mut builder, &self.rows, &requests)?;
+            let node = partition::load_node(&mut self.files, node_guest, &self.rows, &requests)?;
             (output_hex, node)
         };
         let mut nodes = self.prove_tree(&steps, chunks, &node)?;

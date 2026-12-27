@@ -1,20 +1,7 @@
-#[cfg(all(test, feature = "test-utils", not(feature = "cuda")))]
-use std::collections::BTreeMap;
-
-#[cfg(all(test, feature = "test-utils", not(feature = "cuda")))]
-use binary_jolt_prover::plane::BinaryWitnessView;
-#[cfg(all(test, feature = "test-utils", not(feature = "cuda")))]
-use binary_jolt_prover::state::PortReplayState;
 use binary_jolt_prover::state::ProofScope;
-#[cfg(all(test, feature = "test-utils", not(feature = "cuda")))]
-use binary_jolt_verifier::commitment::BitsCommitmentScheme;
 use binary_jolt_verifier::stages::memory::read::RamPortPlan;
 use binary_jolt_verifier::stages::reduce::ports::PortFamilies;
-#[cfg(all(test, feature = "test-utils", not(feature = "cuda")))]
-use binary_jolt_verifier::statement::CheckedInputs;
 use binary_jolt_verifier::statement::FamilyDescriptor;
-#[cfg(all(test, feature = "test-utils", not(feature = "cuda")))]
-use jolt_field::F128;
 
 use super::super::MemoryLayouts;
 use super::{
@@ -22,8 +9,6 @@ use super::{
     DeviceTable, DigitWord, MemoryReadInputs, PortLayout, RamPortCounts, ReadLayout, ResidentPorts,
     ScheduleError, Shape, TableId, BATCH, MEMORY_READ,
 };
-#[cfg(all(test, feature = "test-utils", not(feature = "cuda")))]
-use crate::device::schedule::hosted_records::ports::HostPortSource;
 use crate::device::schedule::ram::ports::{
     CompactPortIdentity, CompactPortIngress, CompactPortLease, PortLease, Prefix,
 };
@@ -230,121 +215,6 @@ impl MemoryLayouts {
     }
 }
 
-#[cfg(all(test, feature = "test-utils", not(feature = "cuda")))]
-type AuditPortSources = (BTreeMap<usize, HostPortSource>, Option<Vec<F128>>);
-
-#[cfg(all(test, feature = "test-utils", not(feature = "cuda")))]
-pub(in crate::backend::memory) fn emit_compact_for_audit<S: BitsCommitmentScheme, D: DigitWord>(
-    checked: &CheckedInputs<'_, S>,
-    kernels: &CpuKernels<'_, D>,
-    witness: BinaryWitnessView<'_>,
-    port_replay: Option<&PortReplayState>,
-) -> Result<AuditPortSources, BinaryJoltProverError> {
-    use crate::device::schedule::hosted_records::ports::compact::PortHeaderKind;
-    use crate::device::schedule::ram::ports::host_compact::{emit_compact, rules_for_test};
-    use crate::device::schedule::ram::ports::{
-        compact_family_capacity, validate_compact_meta, CompactPortKind, CompactSlotSpec,
-    };
-
-    const STORE_BIT: u64 = 1 << 63;
-
-    let plan = checked.port_plan();
-    let ports = checked.port_families();
-    let encoded = events::encode(kernels, witness, plan)?;
-    let reader = kernels
-        .session()
-        .cycle_reader(witness)
-        .map_err(device_error)?;
-    let log_t = checked.log_T() as u32;
-    let cycles = 1usize << log_t;
-    let mut trace_words = vec![0u64; cycles];
-    let mut inc_words = vec![0u64; cycles];
-    let mut rd_pre_words = vec![0u64; cycles];
-    for c in 0..cycles {
-        let parts = reader.parts(c).map_err(device_error)?;
-        let addr = parts.sources.ram_index;
-        let store = parts.variant.is_store();
-        let (inc, _, _, rd_pre) = reader
-            .link_words(c)
-            .ok_or_else(|| device_error(shape_error()))?;
-        trace_words[c] = addr | if store { STORE_BIT } else { 0 };
-        inc_words[c] = inc;
-        rd_pre_words[c] = rd_pre;
-    }
-
-    let rules = rules_for_test(plan, ports).map_err(device_error)?;
-    let slot_count = plan.families().len();
-    let mut specs = Vec::new();
-    for (slot, (family, geometry)) in plan.families().iter().zip(ports.families()).enumerate() {
-        let Some(kind) = CompactPortKind::for_family(family).map_err(device_error)? else {
-            continue;
-        };
-        let cap = compact_family_capacity(geometry, log_t).map_err(device_error)?;
-        specs.push(CompactSlotSpec {
-            slot,
-            family_id: family.id,
-            kind,
-            record_bits: geometry.family.records,
-            capacity: cap,
-        });
-    }
-    let emitted = emit_compact(
-        &encoded.records,
-        &encoded.deltas,
-        &trace_words,
-        &inc_words,
-        &rd_pre_words,
-        &rules,
-        log_t,
-        checked.log_K_ram() as u32,
-        slot_count,
-        &specs,
-        1,
-        1,
-    )
-    .map_err(|_| device_error(shape_error()))?;
-    let live_counts =
-        validate_compact_meta(&emitted.meta, slot_count, 1, 1, &specs).map_err(device_error)?;
-
-    let prefix_fields = port_replay
-        .and_then(|r| r.prefix.as_ref())
-        .map(|owned| {
-            Prefix::new(plan, &owned.as_prefix())
-                .map(|p| p.fields().to_vec())
-                .map_err(device_error)
-        })
-        .transpose()?;
-
-    let mut map = BTreeMap::new();
-    for ((spec, slot_out), live) in specs.into_iter().zip(emitted.slots).zip(live_counts) {
-        let crossing = spec.kind.is_crossing();
-        let word_stride = spec.kind.word_stride() as u32;
-        let header_kind = if crossing {
-            PortHeaderKind::Key64
-        } else {
-            PortHeaderKind::Call4
-        };
-        let _ = map.insert(
-            spec.family_id,
-            HostPortSource {
-                header_kind,
-                live,
-                capacity: spec.capacity,
-                flavour_base: 0,
-                flavour_count: spec.kind.max_local_flavours() as u32,
-                word_stride,
-                word_offset: 0,
-                word_count: word_stride,
-                headers_u32: (!crossing).then_some(slot_out.headers),
-                keys_u64: crossing.then_some(slot_out.keys),
-                words_u64: Some(slot_out.words),
-                prefix: prefix_fields.clone(),
-            },
-        );
-    }
-    Ok((map, prefix_fields))
-}
-
 #[cfg(all(test, feature = "test-utils"))]
 mod tests {
     use std::cell::{Cell, OnceCell};
@@ -367,7 +237,7 @@ mod tests {
     use binary_jolt_prover::optimized::source::SourcePreparation;
     use binary_jolt_prover::plane::BinaryJoltWitness;
     use binary_jolt_prover::prover::{
-        prove_admitted_in, CpuBackend, ProverPreprocessing, ProvingBackend, TraceRows,
+        prove_admitted_in, ClearSends, CpuBackend, ProverPreprocessing, ProvingBackend, TraceRows,
     };
     use binary_jolt_prover::stages::link::keccak::port_record::port_records;
     use binary_jolt_prover::test_programs::asm;
@@ -652,6 +522,7 @@ mod tests {
 
     #[expect(clippy::unwrap_used, reason = "fixed valid RV64I test programs")]
     impl ProvingBackend for CompactProbe<'_> {
+        type Sink = ClearSends;
         type Oracle<S: BitsCommitmentProver> = S::DispatchState;
         type Resident = ();
 
@@ -680,6 +551,7 @@ mod tests {
             kernels: &mut CpuKernels<'_, D>,
             channels: (&mut T, &mut VectorProver, &mut WireOutput),
             inputs: MemoryReadInputs<'_>,
+            sends: &mut Self::Sink,
         ) -> Result<Output, BinaryJoltProverError> {
             let witness = inputs.witness;
             let (plan, _links, ports) = checked.families().staged_ports().unwrap();
@@ -874,7 +746,8 @@ mod tests {
             }
 
             self.checked.set(true);
-            let output = CpuBackend.memory_read_stream(checked, kernels, channels, inputs)?;
+            let output =
+                CpuBackend.memory_read_stream(checked, kernels, channels, inputs, sends)?;
             if self.live == 0 {
                 // Reserved writers bind q, but passing it to an empty projection is invalid.
                 let bits = checked.log_K_ram();

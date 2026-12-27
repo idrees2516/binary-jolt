@@ -116,7 +116,7 @@ def summand (statement : host.Statement) : Sumcheck.Summand F128 3 :=
 
 /-- The gather in the router's Sum-check representation. The router permits degree five
 and fixes the same cycle coordinates as the sum of products.
-`crates/binary-jolt-verifier/src/bitz/bridge/gather.rs::CycleGather` -/
+`crates/binary-jolt-verifier/src/bitz/bridge/gather.rs::cycle_pairs` -/
 def cycleMember (statement : host.Statement) : CycleMember host.view.admitted O where
   poly fixed data := ((host.summand statement).poly fixed data).val
   degreeOf_le fixed data index :=

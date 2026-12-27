@@ -9,6 +9,15 @@ import BinaryJoltQed.Piop.Memory.Read.Proofs.DrawBounds
 At the equality challenge the native sum is the multilinear evaluation of the packed
 lane residuals. The slot protocol certifies its three factors. The sparse members can
 use physical columns in their summands since their terminal functions are unchanged.
+
+## Main definitions
+
+* `Lanes`: every packed lane residual is zero.
+
+## Main results
+
+* `hostProtocol_deferred_none`: without deferred members the host defers no claim.
+* `proves_outer`: the outer check proves that every lane residual is zero.
 -/
 
 noncomputable section
@@ -23,6 +32,8 @@ open private eval_vertex from BinaryJoltQed.Piop.Reduce.Cycles.Proofs.Host
 variable {dom : TraceDomain} {o : MachineOracles dom} (tables : MachineTables o)
   (load : Bool) (d : o.bundle.Data) {ss : List MemberShape} {s : Spec.Shape}
 
+/-- Every packed lane residual of the machine tables is zero. `Lanes tables load d` reads the
+residual at each lane `i` and cycle `j` of the witness at the datum `d`. -/
 def Lanes := ∀ i j, Tables.laneResidual Encoding.theta (tables.witness load d) i j = 0
 
 private def laneTable : Fin (2 ^ (6 + dom.logT)) → F128 :=
@@ -79,7 +90,10 @@ private theorem first_draw :
 
 variable {B : OracleBundle} {shape : NativeShape}
 
-private theorem host_last (native : NativePart B shape) (ms : HostedMembers B ss)
+/-- The hosted protocol reports no deferred member claim when no member defers. The last output
+component of the host is then `none` on every transcript. The premise `none` says that the member
+shapes `ss` have no deferred member. -/
+theorem hostProtocol_deferred_none (native : NativePart B shape) (ms : HostedMembers B ss)
     (claims : Fin (shape.claimCount + ss.length) → F128)
     (data : B.Data) (tr : OracleTranscript (hostProtocolSpec shape ss))
     (none : deferredMember ss = .none) :
@@ -124,7 +138,12 @@ private theorem factors (tau : Fin (6 + dom.logT) → F128)
   · exact congrArg (fun t => t.2.2) ok
 
 
-set_option maxHeartbeats 600000 in
+/-- The outer check proves that every lane residual is zero, together with the claim `P`. The
+check draws an equality point and runs the hosted sum-check over the native lane term. The
+premises `same` and `terms` let the members `ms` stand in for `members`. The premise `off` rules
+out deferred members. The premises `time` and `deg` match the host's dimensions and degrees with
+the ledger. The premise `tail` asks that the rest proves its slot input, the member outputs and
+`P`. -/
 theorem proves_outer (members ms : HostedMembers o.bundle ss) (targets : Fin ss.length → F128)
     (same : ∀ i, (ms i).expectedFinalClaim = (members i).expectedFinalClaim)
     (terms : ∀ tau, MemberTermsAgree (outerNative tables load tau) ms)
@@ -157,7 +176,7 @@ theorem proves_outer (members ms : HostedMembers o.bundle ss) (targets : Fin ss.
     rintro ⟨valid, reports, extra⟩
     refine ⟨⟨factors tables load d tau _ valid, reports, ?_⟩,extra⟩
     rw [absent]
-    exact host_last _ _ _ _ _ absent
+    exact hostProtocol_deferred_none _ _ _ _ _ absent
   apply Batches.Proves.and
   · refine Batches.proves_step (M := fun tr =>
       (script.eval d tr).2 ∈ hostOutputLanguage (outerNative tables load tr.1) ms) ?_

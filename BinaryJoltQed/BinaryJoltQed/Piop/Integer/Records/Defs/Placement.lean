@@ -1,5 +1,5 @@
 import BinaryJoltQed.Constraints.Run.Defs.Honest
-import BinaryJoltQed.Piop.Integer.Records.Defs.Layout
+import BinaryJoltQed.Piop.Integer.Records.Defs.Spans
 import BinaryJoltQed.Spec.Defs.Admission
 
 /-!
@@ -55,25 +55,6 @@ structure RecordPlacement where
   /-- The shared advice rectangles, any separate upper segment and the pointer rectangles,
   in order. The upper segment has one rectangle per dyadic span of the reserved wide records. -/
   rectangles : List Spec.Rect
-
-/-- One power-of-two range of ranks and one of cells within each rank.
-`crates/binary-jolt-arith/src/family/pointer/packed.rs::RecordSpan` -/
-structure RecordSpan where
-  /-- First rank in the rectangle. -/
-  first : ℕ
-  /-- Logarithm of the number of ranks. -/
-  logRecords : ℕ
-  /-- First cell within a rank. -/
-  offset : ℕ
-  /-- Logarithm of the cells per rank. -/
-  logWidth : ℕ
-
-/-- The spans of a packed table, in decreasing width and then decreasing height.
-`crates/binary-jolt-arith/src/family/pointer/packed.rs::RecordRects::new` -/
-def recordSpans (ranks cells : ℕ) : List RecordSpan :=
-  (dyadicExponents cells).flatMap fun logWidth =>
-    (dyadicExponents ranks).map fun logRecords =>
-      ⟨dyadicStart ranks logRecords, logRecords, dyadicStart cells logWidth, logWidth⟩
 
 namespace RecordPlacement
 

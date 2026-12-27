@@ -14,6 +14,7 @@ use binary_jolt_verifier::{
     verifier::{replay_chunk_bytes, verify, Chunk, VerifyRequest},
     whir::params::TERMINAL_CLOSING_BITS,
 };
+use jolt_transcript::ClearDomain;
 use jolt_transcript::{TranscriptEvent, WORD_BYTES};
 use std::cell::Cell;
 mod history;
@@ -78,12 +79,15 @@ fn check_run(traced: &Traced, run: &Run) {
         let mut tape = None;
         let reads = ProofReads::capture(|| {
             tape = Some(with_recorded_init_observer(observe_initialization, || {
-                replay_chunk_bytes::<RecordedTranscript, _>(VerifyRequest::chunk_bytes(
-                    preprocessing,
-                    &chunk.statement,
-                    &chunk.proof,
-                    Chunk(Some(&run.common)),
-                ))
+                replay_chunk_bytes::<RecordedTranscript, _, _>(
+                    VerifyRequest::chunk_bytes(
+                        preprocessing,
+                        &chunk.statement,
+                        &chunk.proof,
+                        Chunk(Some(&run.common)),
+                    ),
+                    &mut ClearDomain,
+                )
             })?);
             Ok(())
         })

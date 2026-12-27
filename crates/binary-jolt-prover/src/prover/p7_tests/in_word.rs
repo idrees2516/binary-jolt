@@ -1,5 +1,5 @@
 use super::super::execution::bridged::prove_integer_checked;
-use super::super::CpuBackend;
+use super::super::{ClearSends, CpuBackend};
 use super::{
     advice_population, rejects_committed_edit, root_bit, set, Prepared, WitnessAdmission, MUL, MULW,
 };
@@ -30,14 +30,14 @@ fn prove_rows(
         )
         .unwrap();
     let params = prepared.preprocessing.registered_parameters().unwrap();
-    prove_integer_checked::<_, BinaryJoltTranscript, _>(
+    prove_integer_checked::<_, BinaryJoltTranscript, _, _>(
         &prepared.preprocessing,
         checked,
         &prepared.witness,
         admission.trace(&prepared.witness).unwrap(),
         Some((family, Some(rows))),
         &BinaryJoltBackend::optimized(),
-        &CpuBackend,
+        (&CpuBackend, &mut ClearSends),
         &params,
         |_| {},
     )

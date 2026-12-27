@@ -21,6 +21,7 @@ HOST_PACKAGES = {'jolt-host', 'jolt-profiling', 'tracing-subscriber', 'tracing-c
 FORBIDDEN_FEATURES = {
     'test', 'test-utils', 'prover', 'prover-grinding', 'prover-entropy',
     'emulator', 'trace-timing', 'arch-check', 'cuda', 'cuda-runtime',
+    'shape-replay',
 }
 FORBIDDEN_FEATURE_WORD = re.compile(r'(?:^|[-_])(?:prover|cuda|test|testing|emulator)(?:$|[-_])')
 FORBIDDEN_SYMBOLS = (

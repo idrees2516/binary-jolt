@@ -1785,7 +1785,7 @@ pub struct ResidentRowLease {
 }
 
 /// Scoped device-resident replay state retained across WHIR commitment after
-/// moving [`ClaimedRows`] into [`ResidentTraceLease`](crate::backend::front::commit::ResidentTraceLease).
+/// moving [`ClaimedRows`] into [`ResidentTraceLease`](crate::backend::resident::ResidentTraceLease).
 pub(crate) struct ResidentRowRetention {
     _replayed: Replayed,
     _failure_latch: DeviceTable<u32>,
@@ -1817,10 +1817,6 @@ impl ResidentRowLease {
 
     pub(crate) fn share_rows(&self) -> RowsClaim {
         self.claimed.share()
-    }
-
-    pub(crate) fn claimed_rows(&self) -> usize {
-        self.claimed.rows()
     }
 
     pub(crate) fn into_trace_parts(self) -> (ClaimedRows, ResidentRowRetention) {

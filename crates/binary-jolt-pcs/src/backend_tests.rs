@@ -20,7 +20,7 @@ use binary_jolt_verifier::transcript::PreparedTranscript;
 use binary_jolt_verifier::{
     commitment::{BitsGeometry, StaticGeometry, StaticOpening},
     whir::{
-        code::DomainTable,
+        code::{Domain, DomainTable},
         error::{WhirError, WhirPart},
         params::{ParameterSet, Queries, Schedule, TraceOpening},
         wire::{WhirCommitment, WhirOpeningProof},
@@ -310,7 +310,7 @@ fn layer_bases_sum_to_the_run_twiddles() {
     let (request, _) = input.issue();
     let bases = request.layer_bases().unwrap();
     let (c, d) = (plan.message_log(), plan.code_log());
-    let table = DomainTable::<F128>::new(c, d).unwrap();
+    let table = DomainTable::<F128>::for_domain(Domain::Clear, c, d).unwrap();
     assert_eq!(bases.len(), c);
     for (layer, basis) in bases.iter().enumerate() {
         assert_eq!(basis.len(), d - layer - 1);

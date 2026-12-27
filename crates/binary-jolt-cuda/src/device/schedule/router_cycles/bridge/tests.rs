@@ -334,7 +334,7 @@ fn sparse_gap_and_compact_weighted_packing_parity() {
     }
 }
 
-// keep: (a) L2-1 owner-set pricing, canonical handoff order, and quadratic straddle/port link compilation
+// keep: (a) L2-1 owner-set pricing and quadratic straddle/port link compilation
 #[test]
 fn l2_pricing_handoff_and_quadratic_link_programs() {
     // 25694235/6 & /7: MUL, MULHU, DIVU have w=8,8,9 at R=11 -> 3*(8+8+4)=60 original rows.
@@ -346,18 +346,6 @@ fn l2_pricing_handoff_and_quadratic_link_programs() {
     assert_eq!(PrefixOwnerPlan::shared_dyadic_rows(50, 11, 8), 8 + (50 % 8));
     assert!(PrefixOwnerPlan::check_capacity(578, 30_688_082).is_ok());
     assert!(PrefixOwnerPlan::check_capacity(PREFIX_CATALOGUE_PAIRS_BOUND + 1, 0).is_err());
-
-    assert!(RouterBridgeHandoff::check_member_order(&[
-        HostedMemberKind::PortLink,
-        HostedMemberKind::BridgeGather,
-        HostedMemberKind::StraddleLink,
-    ])
-    .is_ok());
-    assert!(RouterBridgeHandoff::check_member_order(&[
-        HostedMemberKind::StraddleLink,
-        HostedMemberKind::PortLink,
-    ])
-    .is_err());
 
     let layout = Layout::new_with_configuration(4, 12, 0x1000, Configuration::ALL_ON)
         .expect("zicclsm layout");
@@ -410,9 +398,6 @@ fn l2_pricing_handoff_and_quadratic_link_programs() {
     )
     .expect("straddle store capacity");
     assert_eq!(cap_store.wire_fields, 3);
-    let bridge_member = ResidentLinkBridge::new(HostedMemberKind::StraddleLink, cap_s);
-    assert_eq!(bridge_member.wire_fields(), 3);
-    assert_eq!(bridge_member.member_kind(), HostedMemberKind::StraddleLink);
     let prefix_member = ResidentPrefixMember::new(4, vec![0..2, 2..4], 1024).unwrap();
     let providers: [&dyn ResidentPrefixProvider; 1] = [&prefix_member];
     let plan = ResidentGatherPlan::from_providers(&providers).expect("resident gather plan");

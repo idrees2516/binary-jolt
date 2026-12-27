@@ -16,6 +16,7 @@ use crate::public::routes::Factor;
 use binary_jolt_arith::bytecode::ApertureError;
 use binary_jolt_arith::{BitLinearMap, BitsRow, Chunk, Configuration, NibbleLinearMap};
 use jolt_field::{JoltField, F128};
+use jolt_transcript::{ClaimDomain, ClearDomain};
 /// Opens a register selector at its reflected low address bit.
 pub fn reflect_register<F: JoltField>(address: &[F], cycle: &[F]) -> Vec<F> {
     let mut point = Vec::with_capacity(address.len() + cycle.len());
@@ -648,51 +649,54 @@ impl<F: JoltField> ChunkWeights<F> {
 
     /// Reconstructs digit zero from the stored indicators; missing columns return an error.
     pub fn evaluate(&self, columns: &[F]) -> Result<F, PointsError> {
-        let variables = usize::from(self.descriptor.bits());
-        let zero = self.weights.first().copied().ok_or(PointsError::Index {
-            index: 0,
-            variables,
-        })?;
-        (1..=self.descriptor.indicators()).try_fold(zero, |sum, digit| {
-            let column = usize::from(self.descriptor.start()) + digit - 1;
-            let value = columns
-                .get(column)
-                .ok_or(PointsError::MissingColumn { column })?;
-            let weight = self.weights.get(digit).copied().ok_or(PointsError::Index {
-                index: digit,
-                variables,
-            })?;
-            Ok(sum + weight * *value)
-        })
+        self.evaluate_in(&ClearDomain, columns, false)
     }
 
-    /// Evaluates the selector at the complemented point `1 + a` from this table:
-    /// over characteristic two `eq(1 + a, d) = eq(a, d XOR (2^w - 1))`, so the
-    /// complemented table is this one read at complemented digits.
+    /// Evaluates the selector at the complemented point `1 + a` from this table.
     pub fn evaluate_complement(&self, columns: &[F]) -> Result<F, PointsError> {
+        self.evaluate_in(&ClearDomain, columns, true)
+    }
+
+    /// The selector as an affine combination of the stored indicator columns
+    /// over any value domain. Over characteristic two
+    /// `eq(1 + a, d) = eq(a, d XOR (2^w - 1))`, so the complement reads this
+    /// table at complemented digits.
+    pub fn evaluate_in<D: ClaimDomain<F>>(
+        &self,
+        domain: &D,
+        columns: &[D::Value],
+        complement: bool,
+    ) -> Result<D::Value, PointsError> {
         let variables = usize::from(self.descriptor.bits());
         let mask = self.descriptor.indicators();
-        // `weights[d] - weights[0]` for `d > 0`, and zero for `d = 0`.
-        let difference = |digit: usize| -> Result<F, PointsError> {
-            match digit {
-                0 => Ok(F::zero()),
-                _ => self.weights.get(digit).copied().ok_or(PointsError::Index {
-                    index: digit,
-                    variables,
-                }),
-            }
+        let weight = |digit: usize| {
+            self.weights.get(digit).copied().ok_or(PointsError::Index {
+                index: digit,
+                variables,
+            })
         };
-        let zero = self.weights.first().copied().ok_or(PointsError::Index {
-            index: 0,
-            variables,
-        })?;
-        let flipped_zero = difference(mask)?;
-        (1..=mask).try_fold(zero + flipped_zero, |sum, digit| {
+        // `weights[d] - weights[0]` for `d > 0`, and zero for `d = 0`.
+        let difference = |digit: usize| match digit {
+            0 => Ok(F::zero()),
+            _ => weight(digit),
+        };
+        let zero = weight(0)?;
+        let flipped_zero = if complement {
+            difference(mask)?
+        } else {
+            F::zero()
+        };
+        (1..=mask).try_fold(domain.constant(zero + flipped_zero), |sum, digit| {
             let column = usize::from(self.descriptor.start()) + digit - 1;
             let value = columns
                 .get(column)
                 .ok_or(PointsError::MissingColumn { column })?;
-            Ok(sum + (difference(digit ^ mask)? - flipped_zero) * *value)
+            let weight = if complement {
+                difference(digit ^ mask)? - flipped_zero
+            } else {
+                weight(digit)?
+            };
+            Ok(domain.add(&sum, &domain.scale(value, weight)))
         })
     }
 }

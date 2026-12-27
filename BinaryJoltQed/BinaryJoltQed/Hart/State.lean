@@ -51,8 +51,6 @@ The sections below keep the names, statements and proofs of jolt-qed.
 
 section
 
-set_option autoImplicit false
-
 namespace JoltISA
 
 -- Rust: jolt/common/src/constants.rs::RAM_START_ADDRESS
@@ -275,12 +273,9 @@ section
 
 open LeanRV64D
 
-set_option linter.unusedVariables false
 set_option match.ignoreUnusedAlts true
 
 open Sail Sail.ConcurrencyInterfaceV1 Sail.ConcurrencyInterfaceV1.PreSail LeanRV64D LeanRV64D.Functions
-
-set_option autoImplicit true
 
 noncomputable section
 
@@ -500,8 +495,6 @@ open LeanRV64D
 
 open Sail Sail.ConcurrencyInterfaceV1 Sail.ConcurrencyInterfaceV1.PreSail LeanRV64D LeanRV64D.Functions
 
-set_option autoImplicit true
-
 noncomputable section
 
 namespace System
@@ -545,12 +538,8 @@ section
 
 open LeanRV64D
 
-set_option linter.unusedVariables false
-
 open Sail Sail.ConcurrencyInterfaceV1 Sail.ConcurrencyInterfaceV1.PreSail LeanRV64D LeanRV64D.Functions
 open virtaddr MemoryAccessType mem_payload
-
-set_option autoImplicit true
 
 noncomputable section
 

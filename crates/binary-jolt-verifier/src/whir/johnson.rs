@@ -257,7 +257,7 @@ pub(super) mod tests {
             // exist while d <= 32: every t up to 32 for rates 1-4, and 36 - rate beyond.
             let last = match set.role() {
                 SetRole::Trace if set.log_inverse_rate() <= 4 => 32,
-                _ => 36 - usize::from(set.log_inverse_rate()),
+                SetRole::Trace | SetRole::Auxiliary => 36 - usize::from(set.log_inverse_rate()),
             };
             for t in 1..=32 {
                 let actual = Schedule::public_trace(BitsGeometry { log_rows: t }, set);

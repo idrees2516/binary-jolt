@@ -538,36 +538,11 @@ mod device {
     }
 }
 
-// keep: (a) Lowering refuses occupied Keccak links before inspecting the device kernel.
-#[test]
-fn occupied_keccak_links_are_refused_before_lowering() {
-    let column = ColumnTable {
-        values: vec![ZERO, ZERO],
-        variables: vec![true],
-    };
-    let kernel = RecordKernel::new(1, vec![column], vec![]).unwrap();
-    for (partition, short, sponge) in [
-        (KeccakPartition::Short, true, false),
-        (KeccakPartition::Sponge, false, true),
-    ] {
-        let spec = HostedDeviceSpec::KeccakLink(KeccakLinkSpec {
-            partition: Some(partition),
-            kernel: &kernel,
-            outputs: &[],
-            check: None,
-        });
-        assert_eq!(
-            RecordImage::lower(&spec, &[]).unwrap_err(),
-            HostedRecordError::Capability(CapabilityMiss::KeccakLink { short, sponge }),
-        );
-    }
-}
-
 // keep: (b) Declared hosted record arena caps match RecordImage::lower_strict across every verifier record family (Keccak sponge/short and binary, all senders and non-senders).
 #[test]
 fn declared_hosted_record_caps_cover_every_verifier_record_family() {
     use super::projection::HostedRecordProjectionPlan;
-    use crate::device::schedule::bytecode::projection::{Family, Group};
+    use crate::device::schedule::bytecode::projection::{hosted_groups_for, Family};
     use binary_jolt_arith::family::binary::{CarrylessRecord, GfRecord};
     use binary_jolt_arith::{Addon, Configuration, FamilyKind, Layout};
     use binary_jolt_prover::stages::link::binary::{gf, BinaryRecordTable};
@@ -597,9 +572,9 @@ fn declared_hosted_record_caps_cover_every_verifier_record_family() {
             .map(|(entry, _)| exponent.max(entry.n_min() + 1))
             .collect();
         let descriptor = FamilyDescriptor::new(&layout, log_t, &entries, &exponents).unwrap();
-        let (_, links, ports) = descriptor.staged_ports().unwrap();
+        let (_, _, ports) = descriptor.staged_ports().unwrap();
         let hosting = Hosting::for_staged_descriptor(&descriptor).unwrap();
-        let groups = Group::for_descriptor(&descriptor, &hosting, &ports, &links).unwrap();
+        let groups = hosted_groups_for(&descriptor, &hosting, &ports).unwrap();
         let r_3 = fields(4, log_t);
         let r_5 = fields(5, log_t);
 

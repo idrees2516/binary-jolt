@@ -35,13 +35,6 @@ struct BitzResidentColumnArgs {
 };
 static_assert(sizeof(BitzResidentColumnArgs) == 104, "resident column ABI");
 
-struct BitzZeroRowsArgs {
-  uint64_t* output;
-  uint64_t offset, words;
-  uint32_t blocks, reserved;
-};
-static_assert(sizeof(BitzZeroRowsArgs) == 32, "zero rows ABI");
-
 namespace bjc {
 
 // One rectangle with the class fields a read needs: view offset, `log_size | log_width << 8 |

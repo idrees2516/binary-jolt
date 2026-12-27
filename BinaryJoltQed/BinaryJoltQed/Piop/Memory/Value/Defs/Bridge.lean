@@ -44,7 +44,7 @@ def quarticRoundTranscript : (n : ℕ) → (Fin n → CompressedRound 4) → (Fi
 verifier's message `message` and draws `draws`: the pair $(\gamma_v, \gamma_f)$, the pair
 $(\beta_R, \beta_M)$, the compressed rounds paired with the round challenges, the four native
 values and the empty port write message.
-`crates/binary-jolt-verifier/src/stages/memory/value/verify.rs::verify_with_advice` -/
+`crates/binary-jolt-verifier/src/stages/memory/value/verify.rs::verify_stream` -/
 def valueTranscript {logCycles : ℕ} (message : Verifier.Stages.Memory.Value.Msg logCycles)
     (draws : Verifier.Stages.Memory.Value.Draws logCycles) :
     OracleTranscript (valueEvaluationProtocolSpec logCycles 0) :=

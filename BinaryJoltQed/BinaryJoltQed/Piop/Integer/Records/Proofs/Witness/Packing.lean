@@ -12,9 +12,6 @@ namespace BinaryJoltQed.Piop.Integer.Records
 
 open Protocol.Layout (usedColumns indicators)
 
-open private dyadic_ranges balanced_sum digits_injective opcode_mem from
-  BinaryJoltQed.Piop.Integer.Records.Proofs.Bridge
-
 namespace Packing
 
 /-- The global row and column lie in this rectangle. -/
@@ -184,7 +181,7 @@ private theorem covered_span {rank cell ranks cells : ℕ} (hr : rank < ranks) (
   have cover (n x : ℕ) (hx : x < n) :
       ∃ j ∈ dyadicExponents n, dyadicStart n j ≤ x ∧ x < dyadicStart n j + 2 ^ j := by
     have mem := List.mem_range.mpr hx
-    rw [← dyadic_ranges] at mem
+    rw [← LayoutProof.flatMap_dyadicExponents_eq_range] at mem
     obtain ⟨j, hj, hmem⟩ := List.mem_flatMap.mp mem
     obtain ⟨k, hk, rfl⟩ := List.mem_map.mp hmem
     exact ⟨j, hj, Nat.le_add_right _ _, Nat.add_lt_add_left (List.mem_range.mp hk) _⟩
@@ -317,9 +314,9 @@ private theorem unique_target (p : RecordPlacement) (h : p.Admitted) (w : p.Witn
     (hx : p.PointsTo w rank x) (hy : p.PointsTo w rank y) : x = y := by
   have chunks := h.2.2.2.2.2.2.1.2.2.2.1
   rw [ite_eq_right (by omega : p.ranks ≠ 0)] at chunks
-  have total : p.pointerWidths.sum = p.logT := balanced_sum _ _ chunks.1
+  have total : p.pointerWidths.sum = p.logT := Protocol.Layout.balancedWidths_sum _ _ chunks.1
   apply Fin.ext
-  refine digits_injective p.pointerWidths (by rw [total]; exact x.isLt)
+  refine eq_of_mixedRadixDigits_eq p.pointerWidths (by rw [total]; exact x.isLt)
     (by rw [total]; exact y.isLt) ?_
   intro i
   let digit := fun z : ℕ => z / 2 ^ (p.pointerWidths.take i.val).sum % 2 ^ p.pointerWidths[i]
@@ -347,7 +344,7 @@ private theorem positive_wide {p : RecordPlacement} (h : p.Admitted)
     (op : MOpcode) (i : ℕ) (hi : i < p.counts op) (wide : op.width = 64) :
     p.wideCount ≠ 0 := by
   have mem : op ∈ MOpcode.all.filter (fun a => a.width == 64) :=
-    List.mem_filter.mpr ⟨opcode_mem _, by simp [wide]⟩
+    List.mem_filter.mpr ⟨MOpcode.mem_all _, by simp [wide]⟩
   have le : p.capacity op ≤ p.wideCount := List.le_sum_of_mem (List.mem_map_of_mem mem)
   exact Nat.ne_zero_of_lt (hi.trans_le ((h.2.2.2.2.2.2.1.1 op).trans le))
 

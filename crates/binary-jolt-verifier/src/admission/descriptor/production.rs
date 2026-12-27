@@ -14,11 +14,6 @@ use crate::{
 };
 use binary_jolt_arith::{Addon, Configuration};
 
-#[cfg(feature = "test-utils")]
-pub(super) const TRACE_MAX: u8 = 28;
-// Placement can double the committed sheets of a full trace.
-#[cfg(feature = "test-utils")]
-pub(super) const COMMITTED_ROWS_MAX: u8 = TRACE_MAX + 1;
 use crate::snapshot::SNAPSHOT_BITS_MAX;
 #[cfg(any(test, feature = "test-utils"))]
 pub(super) const GF128_CYCLES: u8 = 1;
@@ -90,14 +85,14 @@ impl StatementCaps {
 }
 
 impl RegistrationDescriptor {
-    pub(crate) fn validate_horizon(&self, n_max: u32) -> Result<(), DomainError> {
+    pub fn validate_horizon(&self, n_max: u32) -> Result<(), DomainError> {
         if !(1..=self.fields().statement_caps.chunk_count_max).contains(&n_max) {
             return Err(DomainError::Resource("execution horizon"));
         }
         Ok(())
     }
 
-    pub(crate) fn validate_statement_caps(
+    pub fn validate_statement_caps(
         &self,
         statement: &Statement,
         advice_bytes: Option<u64>,

@@ -3,7 +3,7 @@
 
 use binary_jolt_integer::{ProofPrime, Residue};
 use binary_jolt_verifier::bitz::bridge::weights::dummy_mass;
-use binary_jolt_verifier::bitz::piop::{IntegerLayout, Rectangle};
+use binary_jolt_verifier::bitz::piop::{require_lease, IntegerLayout, Rectangle};
 use jolt_sumcheck::ConstantTail;
 
 use super::ops::{eq_table, SplitEq};
@@ -39,6 +39,7 @@ impl<'q> Kernels<'q> {
         layout: &IntegerLayout,
         witness: &Witness,
     ) -> Result<Self, ProverError> {
+        require_lease(fq)?;
         if layout.shared_width().is_some() {
             return Err(ProverError::Shape);
         }

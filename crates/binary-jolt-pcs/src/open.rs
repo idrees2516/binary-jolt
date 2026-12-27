@@ -36,6 +36,7 @@ mod body;
 mod closing;
 mod engine;
 mod numeric;
+mod private;
 mod schedule;
 mod sink;
 mod stream;
@@ -55,6 +56,7 @@ use sink::test_closing;
 
 #[cfg(feature = "test-utils")]
 pub use crate::rounds::{affine_level, AffineFolds, AffineResponse};
+pub use private::{open_private, FreshLevel};
 
 /// Builds the common host and retained-oracle opening schedule.
 pub fn open_schedule(schedule: &Schedule) -> Result<TranscriptSchedule, WhirError> {
@@ -188,6 +190,7 @@ impl CommitCore<CommitRows> {
             rows,
             suite: self.suite,
             sample_points: self.sample_points,
+            pads: self.pads,
             geometry: self.geometry,
             context: self.context,
         })
@@ -225,6 +228,7 @@ fn open_host<T: PreparedTranscript, D: Destination>(
         core,
         codeword,
         tree,
+        private: _,
     } = state;
     let oracle = Current::Host(Oracle::level_zero(&core, codeword, tree)?);
     Ok(open_impl(
@@ -268,6 +272,8 @@ fn trace_source<'a>(
     oracle: Current<'a>,
     opening: &BitsOpening<'_>,
 ) -> Result<Source<'a>, WhirError> {
+    // An override schedule must not open a private commitment either.
+    core.context.schedule().check_clear_opening()?;
     let point = trace_point(core.geometry, opening)?;
     let schedule = context.schedule();
     let _ = schedule.validate_geometry(core.geometry)?;
@@ -324,7 +330,7 @@ fn opening_table(schedule: &Schedule) -> Result<DomainTable, WhirError> {
         expected: 1,
         actual: 0,
     })?;
-    let table = DomainTable::new(first.c, first.d)?;
+    let table = DomainTable::for_domain(schedule.domain(), first.c, first.d)?;
     for level in schedule.levels() {
         table.validate_dimensions(level.c, level.d)?;
     }
@@ -435,28 +441,38 @@ impl Oracle<'_> {
             OracleValues::Shared(values) => *values,
             OracleValues::Deferred(rows) => return rows.leaves(plan),
         };
+        Self::encode_leaves(values, plan.positions(), plan.leaf_bytes())
+    }
+
+    /// The `leaf_bytes`-byte leaves of `values` at `positions`, as the
+    /// little-endian lanes of their canonical bytes.
+    fn encode_leaves(
+        values: &[F128],
+        positions: impl ExactSizeIterator<Item = usize>,
+        leaf_bytes: usize,
+    ) -> Result<Leaves, WhirError> {
         let mut lanes = try_vec(
             WhirPart::Leaves,
-            checked_product(WhirPart::Leaves, &[plan.queries(), plan.leaf_bytes() >> 3])?,
+            checked_product(WhirPart::Leaves, &[positions.len(), leaf_bytes >> 3])?,
         )?;
-        let mut leaf = try_vec(WhirPart::Leaves, plan.leaf_bytes())?;
-        leaf.resize(plan.leaf_bytes(), 0);
-        for position in plan.positions() {
+        let mut leaf = try_vec(WhirPart::Leaves, leaf_bytes)?;
+        leaf.resize(leaf_bytes, 0);
+        for position in positions {
             Self::encode_leaf(values, position, &mut leaf)?;
             let (words, rest) = leaf.as_chunks::<8>();
             if !rest.is_empty() {
                 return Err(WhirError::Shape {
                     part: WhirPart::Leaves,
-                    expected: plan.leaf_bytes().next_multiple_of(8),
-                    actual: plan.leaf_bytes(),
+                    expected: leaf_bytes.next_multiple_of(8),
+                    actual: leaf_bytes,
                 });
             }
             lanes.extend(words.iter().map(|word| u64::from_le_bytes(*word)));
         }
-        Leaves::new(lanes, plan.leaf_bytes() >> 3).ok_or(WhirError::Shape {
+        Leaves::new(lanes, leaf_bytes >> 3).ok_or(WhirError::Shape {
             part: WhirPart::Leaves,
             expected: 8,
-            actual: plan.leaf_bytes(),
+            actual: leaf_bytes,
         })
     }
 

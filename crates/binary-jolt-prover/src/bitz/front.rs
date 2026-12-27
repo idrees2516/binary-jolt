@@ -2,7 +2,7 @@
 
 mod arithmetic;
 mod outer;
-use binary_jolt_transcript::schedule::Output;
+use binary_jolt_transcript::{event::ClearSends, schedule::Output};
 
 #[cfg(not(target_os = "zkvm"))]
 use crate::stages::link::keccak::framework::KeccakChain;
@@ -14,7 +14,7 @@ pub(crate) type ChainInput<'a, 'p> = Option<(&'a mut KeccakChain<'p>, &'a mut Ve
 
 use super::auxiliary::reduce::{evaluate_terms, ReductionPlan};
 use super::auxiliary::{self, AuxProverCommitted, AuxProverPending};
-use super::exponent::{self, BitzProof, BitzWitness};
+use super::exponent::{self, BitzProof, BitzWitness, Messages, Stream};
 use super::piop;
 use super::sparse;
 use super::witness::source::{NativeRecords, RecordSource};
@@ -38,6 +38,7 @@ use binary_jolt_verifier::bitz::auxiliary::AuxSource;
 use binary_jolt_verifier::bitz::bridge::weights::Omega;
 use binary_jolt_verifier::bitz::bridge::weights::TableBits;
 use binary_jolt_verifier::bitz::exponent::claims::TensorTerm;
+use binary_jolt_verifier::bitz::exponent::proof::{ExponentSend, ProofWriter};
 use binary_jolt_verifier::bitz::exponent::PublicInput;
 use binary_jolt_verifier::bitz::leaves::{
     combine, query_tensor, AuxiliaryEndpoint, BoundLeaves, BoundPiece, CompiledLeaves,
@@ -55,7 +56,9 @@ use binary_jolt_verifier::transcript::PreparedTranscript;
 use binary_jolt_verifier::whir::wire::{WhirCommitment, WhirOpeningProof};
 use binary_jolt_verifier::{commitment::BitsCommitmentScheme, statement::CheckedInputs};
 use jolt_field::F128;
+use jolt_transcript::ClearDomain;
 use std::any::Any;
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::error::Error;
 use std::fmt::{Debug, Formatter, Result as FmtResult};
@@ -501,15 +504,21 @@ impl BoundArithmetic {
         exponent: BitzProof,
         split: impl FnOnce(&CompiledLeaves) -> Result<(Vec<F128>, R), BinaryJoltProverError>,
         transcript: &mut T,
-        output: Option<&mut Output>,
+        (output, sends): Stream<'_>,
     ) -> Result<(Self, R), BinaryJoltProverError> {
         let compiled =
             combine(layout, &plan.schedule.levels, &exponent.claims, transcript).map_err(error)?;
         let (splits, state) = split(&compiled)?;
-        if let Some(out) = output.filter(|_| !splits.is_empty()) {
-            out.fields("bitz.splits", &splits);
-        }
-        let bound = compiled.bind(&splits, transcript).map_err(error)?;
+        let mut component = ProofWriter::default();
+        let sent = match output {
+            Some(out) => {
+                Messages::new(&mut component, Some(out), sends).send(ExponentSend::Splits, &splits)
+            }
+            None => Cow::Borrowed(splits.as_slice()),
+        };
+        let bound = compiled
+            .bind_sent(&mut ClearDomain, (&splits, &sent), transcript)
+            .map_err(error)?;
         Ok((
             Self {
                 exponent: exponent.bytes,
@@ -616,7 +625,7 @@ impl IntegerRun {
         piop: PiopProof,
         exponent: BitzProof,
         split: impl FnOnce(&CompiledLeaves) -> Result<SplitMessages, BinaryJoltProverError>,
-        (transcript, output): (&mut T, Option<&mut Output>),
+        (transcript, output): (&mut T, Stream<'_>),
     ) -> Result<Self, BinaryJoltProverError> {
         let (bound, (partials, auxiliary)) = BoundArithmetic::bind(
             prepared.layout().ok_or_else(shape)?,

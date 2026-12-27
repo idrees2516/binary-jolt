@@ -25,7 +25,6 @@ use std::{
     mem::{size_of, MaybeUninit},
     path::PathBuf,
     sync::Arc,
-    thread::{self, Builder},
     time::{Duration, Instant},
 };
 use thiserror::Error;
@@ -57,11 +56,9 @@ pub use base_packets::{
     NativeBaseBinary, NativeBaseBoundary, NativeBaseCheckpoint, NativeBaseCutCursor,
     NativeBaseExecution, NativeBasePacket, NativeBasePlan, NativeBasePreload, NativeBaseProgram,
     NativeBaseSecondWord, NativeSegmentOptimization, NativeSegmentOptions, NativeSegmentProgram,
-    PreparedSegmentKey,
+    PrebuiltScoutArtifact, PrebuiltScoutManifest,
 };
-use compile::{
-    create_temp_dir, persist_library, CaptureAbi, CaptureBuild, Library, PrebuiltBinary,
-};
+use compile::{create_temp_dir, persist_library, CaptureAbi, CaptureBuild, Library};
 pub use node::{
     compile_node_binary, execute_fresh_node, execute_node, preload_node_binary,
     preload_node_binary_with_memory, NativeNodeBinary, NativeNodeCalibration, NativeNodeCheckpoint,
@@ -97,16 +94,6 @@ pub struct RunTimings {
     pub setup: Duration,
     pub execute: Duration,
     pub finalize: Duration,
-}
-
-fn combine_preloaded_prepare<D, L>(
-    decoded: Result<D, TranspileError>,
-    loaded: Result<L, TranspileError>,
-) -> Result<(D, Option<L>), TranspileError> {
-    if let Err(error @ TranspileError::WorkerPanicked(_)) = loaded {
-        return Err(error);
-    }
-    Ok((decoded?, Some(loaded?)))
 }
 
 #[derive(Debug, Error)]
@@ -442,14 +429,7 @@ impl TranspiledProgram {
         protected_words: Option<ProtectedWords>,
         binary: &[u8],
     ) -> Result<Self, TranspileError> {
-        Self::prepare_execution(
-            program,
-            mode,
-            bytecode,
-            protected_words,
-            Some(PrebuiltBinary::Bytes(binary)),
-            None,
-        )
+        Self::prepare_execution(program, mode, bytecode, protected_words, Some(binary), None)
     }
 
     /// Returns the native binary to package in an authenticated release.
@@ -470,7 +450,7 @@ impl TranspiledProgram {
         mode: DecodeMode,
         plan: impl Into<NativeBasePlan<'a>>,
         protected_words: Option<ProtectedWords>,
-        binary: Option<PrebuiltBinary<'_>>,
+        binary: Option<&[u8]>,
         capture: Option<CaptureBuild<'_>>,
     ) -> Result<Self, TranspileError> {
         let plan = plan.into();
@@ -507,7 +487,7 @@ impl TranspiledProgram {
         straddles: Option<StraddleRows>,
         execution_plan: Option<&SourceTracerBackend>,
         protected_words: Option<ProtectedWords>,
-        binary: Option<PrebuiltBinary<'_>>,
+        binary: Option<&[u8]>,
         capture: Option<CaptureBuild<'_>>,
     ) -> Result<Self, TranspileError> {
         let started = Instant::now();
@@ -603,102 +583,51 @@ impl TranspiledProgram {
             let decoded = Arc::new(SourceProgram::from_decoded(decoded_instructions, table));
             Ok((decoded, memory_init, program_end, entry, has_tohost, source))
         };
-        let ((decoded, memory_init, program_end, entry, has_tohost, source), preloaded) =
-            if let Some(PrebuiltBinary::Path(path)) = binary {
-                let execution_only = execution_plan.is_some();
-                let (decoded, loaded) = thread::scope(|scope| {
-                    let lib_handle = Builder::new()
-                        .name("jolt-so-load".into())
-                        .spawn_scoped(scope, move || {
-                            let started = Instant::now();
-                            Library::load(path, execution_only, None, memory_fn)
-                                .map(|lib| (lib, started.elapsed()))
-                        })
-                        .ok();
-                    let decoded = build_decoded();
-                    let loaded = lib_handle.map_or_else(
-                        || {
-                            let started = Instant::now();
-                            Library::load(path, execution_only, None, memory_fn)
-                                .map(|lib| (lib, started.elapsed()))
-                        },
-                        |handle| {
-                            handle.join().unwrap_or_else(|payload| {
-                                const LOADER_PANIC: &str =
-                                    "native scout library loader thread panicked";
-                                crate::dispose_panic_payload(payload);
-                                crate::record_worker_panic(LOADER_PANIC);
-                                Err(TranspileError::WorkerPanicked(LOADER_PANIC))
-                            })
-                        },
-                    );
-                    (decoded, loaded)
-                });
-                combine_preloaded_prepare(decoded, loaded)?
-            } else {
-                (build_decoded()?, None)
-            };
+        let (decoded, memory_init, program_end, entry, has_tohost, source) = build_decoded()?;
         let generate = started.elapsed();
-        let (library, compile, load) = if let Some((library, load)) = preloaded {
-            (library, Duration::ZERO, load)
+        let persist_to = capture.as_ref().and_then(|build| build.persist_to);
+        let (directory, library_path, compile) = if let Some(bytes) = binary {
+            let dir = create_temp_dir(&std::env::temp_dir(), "jolt-transpile")?;
+            let path = dir.0.join("guest.so");
+            fs::write(&path, bytes)?;
+            (Some(dir), path, Duration::ZERO)
         } else {
-            let persist_to = capture.as_ref().and_then(|build| build.persist_to);
-            let (directory, library_path, compile) = match binary {
-                Some(PrebuiltBinary::Path(path)) => (None, path.to_path_buf(), Duration::ZERO),
-                Some(PrebuiltBinary::Bytes(bytes)) => {
-                    let dir = create_temp_dir(&std::env::temp_dir(), "jolt-transpile")?;
-                    let path = dir.0.join("guest.so");
-                    fs::write(&path, bytes)?;
-                    (Some(dir), path, Duration::ZERO)
-                }
-                None => {
-                    let parent = persist_to
-                        .and_then(|dest| dest.parent())
-                        .filter(|p| !p.as_os_str().is_empty())
-                        .map_or_else(std::env::temp_dir, PathBuf::from);
-                    let dir = create_temp_dir(&parent, ".jolt-transpile")?;
-                    let built = dir.0.join("guest.so");
-                    let started = Instant::now();
-                    let optimization = capture
-                        .as_ref()
-                        .map_or(Optimization::O3, |build| build.optimization);
-                    let hot_regions = capture.as_ref().map_or(&[][..], |build| build.hot_regions);
-                    let native_tuning = capture.as_ref().is_none_or(|build| build.native_tuning);
-                    if let Some(source) = source {
-                        source.compile(
-                            &built,
-                            optimization,
-                            hot_regions,
-                            native_tuning,
-                            is_segment,
-                        )?;
-                    }
-                    let compile = started.elapsed();
-                    if let Some(dest) = persist_to {
-                        if let Ok(persisted) = persist_library(&built, dest) {
-                            drop(dir);
-                            (None, persisted, compile)
-                        } else {
-                            (Some(dir), built, compile)
-                        }
-                    } else {
-                        (Some(dir), built, compile)
-                    }
-                }
-            };
+            let parent = persist_to
+                .and_then(|dest| dest.parent())
+                .filter(|p| !p.as_os_str().is_empty())
+                .map_or_else(std::env::temp_dir, PathBuf::from);
+            let dir = create_temp_dir(&parent, ".jolt-transpile")?;
+            let built = dir.0.join("guest.so");
             let started = Instant::now();
-            let retain_dir = capture.is_none_or(|build| build.retain_binary);
-            let mut library = Library::load(
-                &library_path,
-                execution_plan.is_some(),
-                directory,
-                memory_fn,
-            )?;
-            if !retain_dir {
-                library.directory = None;
+            let optimization = capture
+                .as_ref()
+                .map_or(Optimization::O3, |build| build.optimization);
+            let hot_regions = capture.as_ref().map_or(&[][..], |build| build.hot_regions);
+            let native_tuning = capture.as_ref().is_none_or(|build| build.native_tuning);
+            if let Some(source) = source {
+                source.compile(&built, optimization, hot_regions, native_tuning, is_segment)?;
             }
-            (library, compile, started.elapsed())
+            let compile = started.elapsed();
+            if let Some(dest) = persist_to {
+                let persisted = persist_library(&built, dest)?;
+                drop(dir);
+                (None, persisted, compile)
+            } else {
+                (Some(dir), built, compile)
+            }
         };
+        let started = Instant::now();
+        let retain_dir = capture.is_none_or(|build| build.retain_binary);
+        let mut library = Library::load(
+            &library_path,
+            execution_plan.is_some(),
+            directory,
+            memory_fn,
+        )?;
+        if !retain_dir {
+            library.directory = None;
+        }
+        let load = started.elapsed();
         Ok(Self {
             mode,
             profile: program.profile(),
@@ -1041,20 +970,3 @@ fn emit_interpreter(
 const _: () = assert!(size_of::<NativeState>() == 272);
 const _: () = assert!(size_of::<NativeStraddle>() == 48);
 const _: () = assert!(size_of::<SourceTraceRow>() == 80);
-
-#[cfg(test)]
-mod prepare_tests {
-    use super::{combine_preloaded_prepare, TranspileError};
-
-    // keep: (a) preloaded prepare surfaces loader worker panic even when decode also fails
-    #[test]
-    fn preloaded_prepare_prioritizes_loader_worker_panic_over_decode_error() {
-        const PANIC: &str = "native scout library loader thread panicked";
-        let error = combine_preloaded_prepare::<(), ()>(
-            Err(TranspileError::Identity),
-            Err(TranspileError::WorkerPanicked(PANIC)),
-        )
-        .unwrap_err();
-        assert!(matches!(error, TranspileError::WorkerPanicked(PANIC)));
-    }
-}

@@ -6,8 +6,8 @@
 )]
 
 use super::{
-    admit, prove_in_execution, prove_with_integer, prove_with_integer_transcript, ProofExecution,
-    SourcePreparation,
+    admit, prove_in_execution, prove_with_integer, prove_with_integer_transcript, ClearSends,
+    ProofExecution, SourcePreparation,
 };
 use crate::backend::BinaryJoltBackend;
 use crate::bitz::auxiliary::{self, AuxProverCommitted};
@@ -111,6 +111,7 @@ struct CountingBitz {
 }
 
 impl ProvingBackend for CountingBitz {
+    type Sink = ClearSends;
     type Oracle<S: BitsCommitmentProver> = S::DispatchState;
     type Resident = ();
 
@@ -130,13 +131,14 @@ impl ProvingBackend for CountingBitz {
         input: BitzInput<'_>,
         transcript: &mut T,
         wire: &mut Output,
+        sends: &mut Self::Sink,
     ) -> Result<IntegerRun, BinaryJoltProverError> {
         assert_eq!(matches!(input, BitzInput::Bigint { .. }), self.bigint);
         if let BitzInput::Prepared(slot) = &input {
             assert!(slot.built.borrow().is_none());
         }
         self.calls.set(self.calls.get() + 1);
-        CpuBackend.prove_bitz_stream(checked, input, transcript, wire)
+        CpuBackend.prove_bitz_stream(checked, input, transcript, wire, sends)
     }
 
     fn open_bitz_auxiliary<T: PreparedTranscript>(
@@ -524,14 +526,14 @@ fn prove_with_false_arithmetic(
     });
     execution.run(|execution| {
         let backend = BinaryJoltBackend::optimized();
-        let (native, _) = prove_in_execution::<WhirBits, BinaryJoltTranscript, u64>(
+        let (native, _) = prove_in_execution::<WhirBits, BinaryJoltTranscript, u64, _>(
             &prepared.preprocessing,
             checked,
             log_K_ram,
             trace,
             family.as_ref().map(|family| (family, None)),
             &backend,
-            &CpuBackend,
+            (&CpuBackend, &mut ClearSends),
             &prepared.preprocessing.registered_parameters()?,
             execution,
             None,

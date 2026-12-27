@@ -583,13 +583,7 @@ impl CudaSession<'_> {
         let mut registry = lock(&self.snapshots.state);
         loop {
             let reserved = match registry.stream.as_mut() {
-                Some(stream) => stream.reserve(shape.clone(), |slot| {
-                    if self.context.is_strict_teardown() {
-                        Device::new_strict(0, slot)
-                    } else {
-                        Device::new(0, slot)
-                    }
-                }),
+                Some(stream) => stream.reserve(shape.clone(), |slot| Device::new(0, slot)),
                 None => self
                     .shape
                     .continuation_snapshot_slots()
@@ -821,11 +815,7 @@ impl CudaSession<'_> {
 
 impl ContinuationSnapshots for CudaSession<'_> {
     fn on_trace_expanded(&self, index: usize, witness: &BinaryJoltWitness) {
-        let fallback = self
-            .stream
-            .as_ref()
-            .zip(self.shape.expand_layout())
-            .map(|(stream, layout)| (stream, layout, self.context.is_strict_teardown()));
+        let fallback = self.stream.as_ref().zip(self.shape.expand_layout());
         EarlyPrebuildSlot::start_from_trace(&self.early_prebuild, index, witness, fallback);
     }
 

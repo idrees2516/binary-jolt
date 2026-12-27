@@ -518,7 +518,6 @@ private def discrepancy (data : O.Data) (γ : Fin batch.coefficientCount → F12
     cubeSum ((batch.native input γ).summand ⟨0, Nat.zero_lt_one⟩ data)
 
 -- Expand the five bytecode groups and normalize the coefficient identity in each one.
-set_option maxHeartbeats 600000 in
 /-- Both sides of the native identity are linear in every coefficient, including added draws. -/
 private lemma discrepancy_linear (data : O.Data) (x y : Fin batch.coefficientCount → F128)
     (t : F128) :

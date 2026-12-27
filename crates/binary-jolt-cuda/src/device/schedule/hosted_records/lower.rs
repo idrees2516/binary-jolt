@@ -20,7 +20,6 @@ use jolt_field::F128;
 use jolt_sumcheck::ProveRounds;
 
 use super::{HostedRecordError, GROUP, INDICATOR_BLOCKS, MAX_BLOCKS};
-use crate::capability::keccak_partitions_capability;
 
 const ZERO: F128 = F128::from_raw(0);
 /// The widest round message a device round writes, in coefficients.
@@ -406,9 +405,6 @@ impl RecordImage {
         spec: &HostedDeviceSpec<'_>,
         degrees: &[usize],
     ) -> Result<Self, HostedRecordError> {
-        if let HostedDeviceSpec::KeccakLink(spec) = spec {
-            keccak_partitions_capability(spec.partition)?;
-        }
         Self::lower_strict(spec, degrees)
     }
 

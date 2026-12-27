@@ -20,8 +20,8 @@ use binary_jolt_verifier::stages::memory::bytecode::{
     BytecodeReadAddress, MemoryBytecodeBatchSumchecks,
 };
 use binary_jolt_verifier::stages::memory::read::{
-    MemoryReadBatchOutputClaims, MemoryReadBatchOutputPoints, MemoryReadBatchSumchecks, Output,
-    RamOutputCheck, RamReadChecking, RegistersReadChecking,
+    MemoryReadBatchOutputPoints, MemoryReadBatchSumchecks, Output, RamOutputCheck, RamReadChecking,
+    ReadClaims, RegistersReadChecking,
 };
 use binary_jolt_verifier::stages::memory::value::{RamValEvaluation, RegistersValEvaluation};
 use binary_jolt_verifier::stages::reduce::cycles::{
@@ -500,7 +500,7 @@ fn opening_projection(
     let zero = F128::zero();
     let read_output = Output {
         log_K_ram: layout.log_K_ram(),
-        claims: MemoryReadBatchOutputClaims::from_wire(&ReadCheckingValues {
+        claims: ReadClaims::from_wire(&ReadCheckingValues {
             rs1_ra: zero,
             rs2_ra: zero,
             rd_wa: zero,

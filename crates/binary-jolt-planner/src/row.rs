@@ -4,6 +4,7 @@ use std::fmt::{Display, Formatter, Result as FmtResult};
 
 use std::sync::Arc;
 
+use binary_jolt_verifier::whir::lanes::private_trace_mu;
 use binary_jolt_verifier::whir::params::{ParameterSet, SetRole};
 
 use crate::cost::Seconds;
@@ -65,12 +66,21 @@ pub enum RowId {
         t: u32,
         rate: u32,
     },
+    /// A planner-only private (zero-knowledge) trace candidate at logical size `t` with
+    /// `carry` fields after the trace at level 0, on the first trace set's rate and
+    /// shrink `(1, 2)`. It names no verifier set.
+    Private {
+        t: u32,
+        carry: u64,
+    },
 }
 
 impl RowId {
     pub fn role(self) -> Role {
         match self {
-            RowId::Trace { .. } | RowId::AuxiliaryPricing { .. } => Role::Trace,
+            RowId::Trace { .. } | RowId::AuxiliaryPricing { .. } | RowId::Private { .. } => {
+                Role::Trace
+            }
             RowId::Static { .. } => Role::Static,
             RowId::Snapshot { .. } => Role::Snapshot,
         }
@@ -83,15 +93,18 @@ impl RowId {
             RowId::Trace { set, .. } if set.role() == SetRole::Auxiliary => "auxiliary",
             RowId::Trace { .. } => "traces",
             RowId::AuxiliaryPricing { .. } => "auxiliary_pricing",
+            RowId::Private { .. } => "private",
             RowId::Static { .. } => "statics",
             RowId::Snapshot { .. } => "snapshots",
         }
     }
 
-    /// `mu`, the opening's variable count.
+    /// `mu`, the opening's variable count. A private trace below `2^16` cycles is
+    /// zero-extended to `2^16` (the version-1 trace cutoff `t_enc = max(log T, 16)`).
     pub(crate) fn mu(self) -> u32 {
         match self {
             RowId::Trace { t, .. } | RowId::AuxiliaryPricing { t, .. } => t + 1,
+            RowId::Private { t, .. } => private_trace_mu(t),
             RowId::Static { b_s } => b_s + 1,
             RowId::Snapshot { s } => s + 1,
         }
@@ -103,6 +116,7 @@ impl Display for RowId {
         match self {
             RowId::Trace { t, set } => write!(f, "trace t={t} {}", set.name()),
             RowId::AuxiliaryPricing { t, rate } => write!(f, "auxiliary price t={t} r{rate}-s1"),
+            RowId::Private { t, carry } => write!(f, "private trace t={t} carry={carry}"),
             RowId::Static { b_s } => write!(f, "static b_s={b_s}"),
             RowId::Snapshot { s } => write!(f, "snapshot s={s}"),
         }
@@ -117,8 +131,9 @@ pub struct Row {
     pub(crate) closing_g: Vec<u32>,
     pub(crate) bytes: Bytes,
     pub(crate) seconds: Seconds,
-    /// Modelled prover picoseconds of the opening and the trace commit samples.
-    pub(crate) ps: u128,
+    /// Modelled prover picoseconds of the opening and the trace commit samples, `None` on a
+    /// private row, whose lanes the model does not price.
+    pub(crate) ps: Option<u128>,
     pub(crate) commit_sample_bytes: u64,
 }
 

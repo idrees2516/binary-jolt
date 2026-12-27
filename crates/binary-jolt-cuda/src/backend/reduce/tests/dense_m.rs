@@ -15,10 +15,6 @@ use super::super::layout::scratch_transcript;
 use crate::device::schedule::reduce_family::{BankInput, FamilyCapacity, FamilyProgram};
 use crate::device::Shape;
 
-#[path = "../../../../examples/gpu_stage_audit/reducer.rs"]
-mod reducer;
-use reducer::{declare_reducer, AuditFamily};
-
 const LOG_T: u8 = 26;
 
 fn family_program() -> Result<FamilyProgram, Box<dyn Error>> {
@@ -100,31 +96,7 @@ fn real_dense_m_t26_admits_device_reduce_cycles() -> Result<(), Box<dyn Error>> 
     let sheets = usize::try_from(placement.geometry().committed_sheets())?;
     let row_fields = sheets * ((size_of::<BitsRow>() / size_of::<F128>()) << LOG_T);
     let mut shape = Shape::new(LOG_T.into(), 1, vec![22]);
-    assert!(
-        declare_reducer(
-            &mut shape,
-            &layout,
-            AuditFamily::RealWorkload {
-                has_records: true,
-                measured: None,
-            },
-        )
-        .is_err(),
-        "an occupied real workload must supply its measured family capacity"
-    );
-    let selected = declare_reducer(
-        &mut shape,
-        &layout,
-        AuditFamily::RealWorkload {
-            has_records: true,
-            measured: Some(measured),
-        },
-    )?
-    .ok_or("missing planned dense-M family capacity")?;
-    assert!(
-        selected.job_fields >= 101_272,
-        "dense-M T26 cycle-family reservation is too small: {selected:?}"
-    );
+    shape.reduce_cycles(&layout, Some(measured))?;
     let declared = shape
         .reduce_layouts()
         .cycles
@@ -138,9 +110,12 @@ fn real_dense_m_t26_admits_device_reduce_cycles() -> Result<(), Box<dyn Error>> 
     assert!(family.tables.admits(&program, row_fields));
 
     let mut reference_shape = Shape::new(LOG_T.into(), 1, vec![22]);
-    let reference = declare_reducer(&mut reference_shape, &layout, AuditFamily::Reference)?
-        .ok_or("missing planned reference capacity")?;
-    assert_eq!(reference.job_fields, 65_536);
+    let reference = FamilyCapacity {
+        job_fields: 1 << 16,
+        const_fields: 196_090,
+        work_fields: 101_961_872 + 196_090,
+    };
+    reference_shape.reduce_cycles(&layout, Some(reference))?;
     let reference_family = reference_shape
         .reduce_layouts()
         .cycles
@@ -168,7 +143,8 @@ fn real_dense_m_t26_admits_device_reduce_cycles() -> Result<(), Box<dyn Error>> 
             },
             bits_reduction: Default::default(),
             chunk_mirror: Default::default(),
-        },
+        }
+        .into(),
     }
     .with_bridge(Some(BitsColumnClaim {
         support: vec![(0, F128::from_raw(1))],

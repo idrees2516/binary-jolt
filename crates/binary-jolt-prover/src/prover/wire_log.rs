@@ -1,9 +1,13 @@
 //! Collect completed proof ranges for byte-level compatibility and rejection tests.
 
-use binary_jolt_transcript::schedule::{Item, Output};
+pub use binary_jolt_transcript::schedule::Item;
+use binary_jolt_transcript::schedule::Output;
 use binary_jolt_verifier::bitz::bridge::bigint_record::BigintRecordReduction;
 use std::sync::Arc;
 use std::{cell::RefCell, thread::LocalKey};
+
+/// The wire item kinds that carry stage fields.
+pub const FIELD_KINDS: [&str; 5] = ["fields", "output", "input", "exit", "address"];
 
 thread_local! {
     static BIGINT: RefCell<Option<Vec<Arc<BigintRecordReduction>>>> = const { RefCell::new(None) };

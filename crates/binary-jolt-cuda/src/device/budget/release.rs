@@ -33,7 +33,7 @@ use binary_jolt_verifier::HashSuite;
 use super::continuation::ContinuationLayouts;
 use super::reduce::placed_reduce_capacity;
 use super::router::family_prefix_shares;
-use super::{fits, Refusal, Rv64iPlanError, Shape, Storage, WhirExtents, BITZ_FRONT, EXPAND};
+use super::{fits, ExpandRefusal, Refusal, Shape, Storage, WhirExtents, BITZ_FRONT, EXPAND};
 use crate::backend::bitz::{check_whir_close, AdmittedArithmetic, BitzError};
 use crate::capability::strict_release_proof_capability;
 use crate::continuation_plan::bridge::IntegerBridgeCapacity;
@@ -41,8 +41,30 @@ use crate::device::schedule::ram::ports::Prefix;
 use crate::device::schedule::reduce_family::FamilyCapacity;
 use crate::device::schedule::router_cycles::bridge::BridgeProjectionCapacity;
 use crate::device::schedule::router_cycles::HostedCyclesCapacity;
+use crate::device::schedule::ScheduleError;
 use crate::device::{keccak, whir, ExpandCapacity};
 use crate::CapabilityMiss;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum Rv64iPlanError {
+    #[error(transparent)]
+    Capability(#[from] CapabilityMiss),
+    #[error("Trace, program and WHIR commitment geometries disagree")]
+    Geometry,
+    #[error(transparent)]
+    Capacity(#[from] Refusal),
+    #[error(transparent)]
+    Expand(#[from] ExpandRefusal),
+    #[error(transparent)]
+    Schedule(#[from] ScheduleError),
+    #[error(transparent)]
+    Bitz(#[from] BitzError),
+    #[error("invalid RV64IM bridge geometry: {0}")]
+    Bridge(String),
+    #[error(transparent)]
+    Verifier(#[from] BinaryJoltVerifierError),
+}
 
 /// Checked router and `reduce_family` capacities for [`Shape::strict_release`].
 #[derive(Clone, Debug, Default)]
@@ -57,7 +79,7 @@ pub struct StrictReleaseCapacities {
 
 impl StrictReleaseCapacities {
     /// Derives verifier-owned router (`Host::Slots` prefix gathers and
-    /// `Host::Cycles` `PortLinks -> Gather -> Straddles` members) and
+    /// `router.cycles` members: port links, the gather, straddles) and
     /// `reduce_family` capacities from `families`, `bytecode_rows`, and `port_links`.
     pub fn from_descriptor(
         families: &FamilyDescriptor,
@@ -70,7 +92,7 @@ impl StrictReleaseCapacities {
         let bridge = IntegerBridgeCapacity::for_families(families)
             .map_err(|error| Rv64iPlanError::Bridge(error.to_string()))?;
 
-        // `Host::Cycles` order: `PortLinks` (flags then classes), `Gather`, `Straddles`.
+        // `router.cycles` hosting order: port links (flags then classes), the gather, straddles.
         let mut hosted_cycles = Vec::new();
         for flag in &port_links.flags {
             let bits = u32::try_from(flag.record_bits.min(log_t)).map_err(|_| Refusal::Overflow)?;
@@ -158,7 +180,7 @@ impl StrictReleaseCapacities {
     }
 
     /// Derives strict router and `reduce_family` capacities from `checked`.
-    /// Populates `Host::Cycles` (`PortLinks`, `Gather`, `Straddles`) and
+    /// Populates the `router.cycles` members (port links, the gather, straddles) and
     /// `Host::Slots` prefix capacities across M-only and mixed mask-63 panels.
     pub fn from_checked(checked: &CheckedInputs<'_, WhirBits>) -> Result<Self, Rv64iPlanError> {
         let rows = Self::bytecode_rows(checked.layout().log_K_bytecode())?;
@@ -339,12 +361,6 @@ impl Shape {
         let committed = preprocessing.key().is_some();
         let admitted =
             AdmittedArithmetic::from_checked(checked).map_err(|_| Rv64iPlanError::Geometry)?;
-        let prepared_integer = if families.integer_placement().is_some() && !configuration.xbigint()
-        {
-            Some(PreparedInteger::new(families).map_err(|_| Rv64iPlanError::Geometry)?)
-        } else {
-            None
-        };
         let aux_source = admitted.auxiliary();
         let opening = if committed {
             TraceOpening::Committed { statics }
@@ -378,11 +394,9 @@ impl Shape {
         shape.declare_outer_products(
             families,
             admitted.placed_geometry().map(|geometry| geometry.sparse),
-            prepared_integer.is_none(),
+            true,
         )?;
-        if let Some(prepared) = prepared_integer.as_ref() {
-            shape.declare_bitz(prepared, true)?;
-        } else if let Some(geometry) = admitted.placed_geometry() {
+        if let Some(geometry) = admitted.placed_geometry() {
             shape.declare_bigint_bitz(
                 &geometry,
                 admitted.piece_classes(),
@@ -438,12 +452,8 @@ impl Shape {
         shape.memory_value(layout)?;
         shape.memory_bytecode(layout.log_K_bytecode())?;
         let hosting = checked.hosting().map_err(|_| Rv64iPlanError::Geometry)?;
-        let bigint_bytecode = shape.hosted_bytecode_for_descriptor(
-            families,
-            &hosting,
-            checked.port_families(),
-            checked.port_links(),
-        )?;
+        let bigint_bytecode =
+            shape.hosted_bytecode_for_descriptor(families, &hosting, checked.port_families())?;
         if let Some(bytecode_plans) = bigint_bytecode {
             shape.declare_bigint_ports_for_descriptor(
                 families,
@@ -557,27 +567,22 @@ impl Shape {
             StrictReleaseCapacities::from_descriptor(families, bytecode.rows().len(), &links)?;
 
         let aux_source = arith.and_then(|a| a.auxiliary());
-        let placed = layout.configuration().xbigint() || families.has_bigint_records();
-        self.declare_outer_products(families, arith.map(|a| &a.sparse), placed)?;
+        self.declare_outer_products(families, arith.map(|a| &a.sparse), true)?;
         if let Some(shape_arith) = arith {
-            if placed {
-                let placed = PlacedGeometry {
-                    layout: shape_arith.layout(),
-                    plan: shape_arith.plan(),
-                    sparse: &shape_arith.sparse,
-                    auxiliary: aux_source,
-                };
-                self.declare_bigint_bitz(
-                    &placed,
-                    &shape_arith.leaves.combined_classes,
-                    bytecode.rows().len(),
-                    true,
-                )?;
-            } else if let Some(prepared_int) = prepared.as_ref() {
-                self.declare_bitz(prepared_int, true)?;
-            } else if let Some(source) = aux_source {
-                let _ = self.declare_auxiliary_whir(source)?;
-            }
+            let placed = PlacedGeometry {
+                layout: shape_arith.layout(),
+                plan: shape_arith.plan(),
+                sparse: &shape_arith.sparse,
+                auxiliary: aux_source,
+            };
+            self.declare_bigint_bitz(
+                &placed,
+                &shape_arith.leaves.combined_classes,
+                bytecode.rows().len(),
+                true,
+            )?;
+        } else if let Some(source) = aux_source {
+            let _ = self.declare_auxiliary_whir(source)?;
         }
 
         self.memory_read_for_families(
@@ -588,8 +593,7 @@ impl Shape {
         )?;
         self.memory_value(layout)?;
         self.memory_bytecode(layout.log_K_bytecode())?;
-        let bigint_bytecode =
-            self.hosted_bytecode_for_descriptor(families, &hosting, &ports, &links)?;
+        let bigint_bytecode = self.hosted_bytecode_for_descriptor(families, &hosting, &ports)?;
         if let Some(bytecode_plans) = bigint_bytecode {
             self.declare_bigint_ports_for_descriptor(
                 families,
@@ -614,7 +618,6 @@ impl Shape {
         let layouts = ContinuationLayouts {
             outer_products: self.outer_products.take(),
             families: families.clone(),
-            late_expansion: None,
             memory: mem::take(&mut self.memory),
             routers: mem::take(&mut self.routers),
             reduce: mem::take(&mut self.reduce),
@@ -633,6 +636,21 @@ impl Shape {
     /// Whether this shape carries a validated Stage A strict release binding.
     pub fn is_strict_release(&self) -> bool {
         self.release.is_some()
+    }
+
+    pub(crate) fn requires_device(&self) -> bool {
+        self.release.is_some()
+    }
+
+    pub(crate) fn check_binding<S: BitsCommitmentScheme>(
+        &self,
+        checked: &CheckedInputs<'_, S>,
+    ) -> Result<(), CapabilityMiss> {
+        if self.release.is_some() {
+            self.check_strict_release_binding(checked)
+        } else {
+            Ok(())
+        }
     }
 
     /// Configuration bound into a strict release shape, if any.

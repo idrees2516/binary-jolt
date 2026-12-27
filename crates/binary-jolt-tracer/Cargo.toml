@@ -10,7 +10,7 @@ workspace = true
 
 [features]
 trace-timing = []
-transpile-experimental = ["dep:blake3", "dep:jolt-field"]
+transpile-experimental = ["dep:blake3", "dep:jolt-field", "dep:sha2"]
 test-utils = ["tracer/test-utils"]
 
 [dependencies]
@@ -23,6 +23,7 @@ jolt-program = { workspace = true, features = ["image"] }
 jolt-riscv.workspace = true
 num-bigint.workspace = true
 rayon.workspace = true
+sha2 = { workspace = true, optional = true }
 thiserror.workspace = true
 tracer = { workspace = true, features = ["std"] }
 tracing.workspace = true

@@ -20,7 +20,7 @@ use binary_jolt_verifier::stages::link::binary::{
 };
 use binary_jolt_verifier::statement::FamilyDescriptor;
 use jolt_field::{One, Zero, F128};
-use jolt_transcript::{protocol_tag, prover_transcript, Keccak};
+use jolt_transcript::{protocol_tag, prover_transcript, ClearDomain, Keccak};
 use rayon::ThreadPoolBuilder;
 
 #[cfg(feature = "test-utils")]
@@ -260,7 +260,15 @@ fn zero_call_dimension_keeps_product_checks_including_cl_bit_127() {
             ])
             .unwrap();
         let rects = &f.descriptor.binary()[0].rects;
-        let claim = packed_claim(&f.shape, rects, &[], F128::zero(), &records).unwrap();
+        let claim = packed_claim(
+            &mut ClearDomain,
+            &f.shape,
+            rects,
+            &[],
+            F128::zero(),
+            &records,
+        )
+        .unwrap();
         for column in [0, 63] {
             let (x, y) = rects[0].cell(column);
             assert_eq!(
@@ -324,10 +332,26 @@ fn unused_zbc_words_are_inert_but_gf_increments_are_ungated() {
             ])
             .unwrap();
         let rects = &f.descriptor.binary()[0].rects;
-        let claim = packed_claim(&f.shape, rects, &[], F128::zero(), &records).unwrap();
+        let claim = packed_claim(
+            &mut ClearDomain,
+            &f.shape,
+            rects,
+            &[],
+            F128::zero(),
+            &records,
+        )
+        .unwrap();
         let (x, y) = rects[0].cell(63);
         assert_eq!(claim.lifted_at_cell(x, y), F128::zero());
-        assert!(packed_claim(&f.shape, rects, &[], F128::one(), &records).is_err());
+        assert!(packed_claim(
+            &mut ClearDomain,
+            &f.shape,
+            rects,
+            &[],
+            F128::one(),
+            &records
+        )
+        .is_err());
     }
 }
 
@@ -515,8 +539,8 @@ mod empty_family {
     use jolt_poly::UnivariatePoly;
     use jolt_protocol_traits::claims::SumcheckChallenges;
     use jolt_sumcheck::{ClearSumcheckRecorder, SumcheckProof, SumcheckRecorder};
-    use jolt_transcript::NoCommitment;
     use jolt_transcript::{protocol_tag, prover_transcript, Keccak};
+    use jolt_transcript::{ClearDomain, NoCommitment};
     use jolt_verifier::VerifierError;
     use tracer::emulator::elf_analyzer::test_elf::{build_elf64, StrtabOrder};
 
@@ -565,7 +589,7 @@ mod empty_family {
                     checked.log_K_bytecode(),
                     points.clone(),
                     prepared.preprocessing.program().metadata().entry_pc,
-                    witness.final_pc(),
+                    Some(witness.final_pc()),
                     configuration,
                     witness.bytecode().extent(),
                 )
@@ -665,9 +689,15 @@ mod empty_family {
                     })
                     .collect::<Vec<_>>();
                 let outputs = ReduceCyclesBatchOutputClaims {
-                    bytecode_read_cycle: batch.bytecode_read_cycle.project(&columns).unwrap(),
-                    ram_ra_product: batch.ram_ra_product.project(&columns).unwrap(),
-                    chunk_mirror: batch.chunk_mirror.project(&columns).unwrap(),
+                    bytecode_read_cycle: batch
+                        .bytecode_read_cycle
+                        .project(&ClearDomain, &columns)
+                        .unwrap(),
+                    ram_ra_product: batch
+                        .ram_ra_product
+                        .project(&ClearDomain, &columns)
+                        .unwrap(),
+                    chunk_mirror: batch.chunk_mirror.project(&ClearDomain, &columns).unwrap(),
                     bits_reduction: BitsReductionOutputClaims { columns },
                 };
                 let recorded = recorder.finish(&[], &mut prover).unwrap();

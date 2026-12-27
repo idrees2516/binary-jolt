@@ -8,8 +8,9 @@
 //! `Ψ(z) = c_F Ω(r_6, z) + Σ_y δ_y eq(z_y, z)` and `h = u + Σ_y δ_y C[y]`. Its
 //! endpoint is the single trace `BitsClaim`; it replaces `rho`.
 
-use super::family::FamilyMember;
+use super::family::{Deferred, FamilyMember};
 use crate::commitment::{BitsGeometry, BitsOpening};
+use crate::domain::{StageDomain, Sum};
 use crate::error::BinaryJoltVerifierError;
 use crate::field::{add_product, horner_step};
 use crate::points::{equality_table, PointsError};
@@ -17,10 +18,9 @@ use crate::proof::stream::ProofChannel;
 use crate::stages::append_output_values;
 use binary_jolt_arith::{LOG_SHEET_COLUMNS, SHEET_COLUMNS};
 use jolt_field::{One, Zero, F128};
-use jolt_sumcheck::{
-    BooleanHypercube, CompressedSumcheckProof, DegreeSchedule, EvaluationClaim, SumcheckVerifier,
-};
-use jolt_transcript::FieldTranscript;
+use binary_jolt_transcript::event::{Action, Encoding, EventId, Message};
+use jolt_sumcheck::CompressedSumcheckProof;
+use jolt_transcript::{ClaimDomain, ClearDomain, FieldTranscript};
 use jolt_verifier::VerifierError;
 use std::cmp::Ordering;
 
@@ -30,13 +30,15 @@ pub const COLUMNS_DEGREE: usize = 2;
 /// Partials sent at the endpoint, one per low column half.
 pub const PARTIALS: usize = SHEET_COLUMNS / 2;
 
+const STAGE: &str = "open.columns";
+
 pub(crate) fn round_count(log_committed_sheets: usize) -> usize {
     LOG_SHEET_COLUMNS + log_committed_sheets
 }
 
 fn failure(reason: impl Into<String>) -> BinaryJoltVerifierError {
     VerifierError::StageClaimSumcheckFailed {
-        stage: "open.columns".to_owned(),
+        stage: STAGE.to_owned(),
         reason: reason.into(),
     }
     .into()
@@ -51,26 +53,40 @@ pub struct ColumnsProof {
 
 /// The continuation's trace claim at `q = q_column ++ q_sheet`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ColumnsClaim {
+pub struct ColumnsClaim<V = F128> {
     /// `q_column`, eight in-sheet column coordinates, low first.
     pub column_point: Vec<F128>,
     /// `r_6 ++ q_sheet`, low first.
     pub row_point: Vec<F128>,
-    pub partials: [F128; PARTIALS],
-    columns: Vec<F128>,
+    pub partials: [V; PARTIALS],
+    pub(crate) columns: Vec<V>,
 }
 
-impl ColumnsClaim {
+impl<V: Clone> ColumnsClaim<V> {
     /// The claim at `column_point = q_column` and `row_point = r_6 ++ q_sheet`.
-    pub fn new(column_point: Vec<F128>, row_point: Vec<F128>, partials: [F128; PARTIALS]) -> Self {
+    pub fn new(column_point: Vec<F128>, row_point: Vec<F128>, partials: [V; PARTIALS]) -> Self {
         Self {
             column_point,
             row_point,
+            columns: partials.iter().chain(&partials).cloned().collect(),
             partials,
-            columns: partials.iter().chain(&partials).copied().collect(),
         }
     }
 
+    /// The claim at the column phase's point `q = q_column ++ q_sheet` from the family
+    /// endpoint `r_6`.
+    pub fn at(r_6: &[F128], q: &[F128], partials: [V; PARTIALS]) -> Self {
+        let (q_column, q_sheet) = q.split_at(q.len().min(LOG_SHEET_COLUMNS));
+        Self::new(
+            q_column.to_vec(),
+            r_6.iter().chain(q_sheet).copied().collect(),
+            partials,
+        )
+    }
+
+}
+
+impl ColumnsClaim {
     /// `column_point_high = q_column[7]`.
     pub fn column_point_high(&self) -> F128 {
         self.column_point.last().copied().unwrap_or_default()
@@ -96,43 +112,55 @@ pub fn bits_at(
     column_point: &[F128],
     partials: &[F128; PARTIALS],
 ) -> Result<F128, BinaryJoltVerifierError> {
+    bits_at_in(&ClearDomain, column_point, partials)
+}
+
+pub(crate) fn bits_at_in<D: StageDomain>(
+    domain: &D,
+    column_point: &[F128],
+    partials: &[D::Value; PARTIALS],
+) -> Result<D::Value, BinaryJoltVerifierError> {
     let low = column_point
         .get(..LOG_SHEET_COLUMNS - 1)
         .ok_or_else(|| failure("column point is shorter than eight coordinates"))?;
-    let mut scratch = *partials;
+    let mut scratch = partials.clone();
     let mut active = scratch.as_mut_slice();
     for &coordinate in low.iter().rev() {
         let (lo, hi) = active.split_at_mut(active.len() / 2);
-        for (a, &b) in lo.iter_mut().zip(hi.iter()) {
-            *a = add_product(*a, coordinate, *a + b);
+        for (a, b) in lo.iter_mut().zip(hi.iter()) {
+            *a = domain.add_scaled(a, &domain.add(a, b), coordinate);
         }
         active = lo;
     }
-    Ok(active.first().copied().unwrap_or_default())
+    active
+        .first()
+        .cloned()
+        .ok_or_else(|| failure("missing column partial"))
 }
 
 /// Column mixing after the cycle batch has absorbed `C` and fixed the residual.
-pub struct ColumnMix {
+pub struct ColumnMix<V = F128> {
     pub deltas: Vec<F128>,
-    pub input: F128,
+    pub input: V,
     pub coefficient: F128,
 }
 
-impl ColumnMix {
-    pub fn draw<T: FieldTranscript<F128>>(
-        member: &FamilyMember,
-        columns: &[F128],
-        residual: F128,
+impl<V> ColumnMix<V> {
+    pub fn draw<T: FieldTranscript<F128>, D: ClaimDomain<F128, Value = V>>(
+        member: &FamilyMember<V>,
+        columns: &[V],
+        residual: V,
         transcript: &mut T,
+        domain: &D,
     ) -> Result<Self, BinaryJoltVerifierError> {
         if columns.len() != member.trace_columns() {
             return Err(failure("the column vector has the wrong length"));
         }
         let mut input = residual;
         let mut deltas = Vec::with_capacity(columns.len());
-        for &column in columns {
+        for column in columns {
             let delta = transcript.challenge()?;
-            input = add_product(input, delta, column);
+            input = domain.add(&input, &domain.scale(column, delta));
             deltas.push(delta);
         }
         let coefficient = transcript.challenge()?;
@@ -225,57 +253,33 @@ pub fn append_partials(transcript: &mut impl FieldTranscript<F128>, partials: &[
     append_output_values(transcript, partials);
 }
 
-/// Verifies `open.columns` from the residual `u` the family member left at `r_6`, with the
-/// trace column vector `C` already absorbed, and returns the trace claim for the opening.
-/// `coefficient` is the member's weight in its host batch, `c_F` times its idle factor.
-pub fn verify<T: FieldTranscript<F128>>(
-    member: &FamilyMember,
-    point: &[F128],
-    columns: &[F128],
-    coefficient: F128,
-    residual: F128,
-    proof: &ColumnsProof,
-    transcript: &mut T,
-) -> Result<ColumnsClaim, BinaryJoltVerifierError> {
-    let schedule = schedule(member, point, columns)?;
-    SumcheckVerifier::validate_compressed_scheduled::<F128, T>(&schedule, &proof.rounds)
-        .map_err(|error| failure(error.to_string()))?;
-    let mix = ColumnMix::draw(member, columns, residual, transcript)?;
-    let reduction = SumcheckVerifier::verify_compressed_scheduled(
-        mix.coefficient * mix.input,
-        &schedule,
-        &proof.rounds,
-        BooleanHypercube,
-        transcript,
-    )
-    .map_err(|error| failure(error.to_string()))?;
-    append_partials(transcript, &proof.partials);
-    finish(member, point, coefficient, mix, reduction, &proof.partials)
+/// The partials, sent after the column rounds and bound before the final check.
+pub fn column_partials_event() -> (Action, EventId<'static>) {
+    let event = EventId {
+        stage: STAGE,
+        message: Message::Output,
+        member: 0,
+        occurrence: 0,
+        encoding: Encoding::Claims,
+        width: PARTIALS,
+    };
+    (Action::Send, event)
 }
 
-pub(crate) fn verify_stream<T: FieldTranscript<F128>>(
-    member: &FamilyMember,
-    point: &[F128],
-    columns: &[F128],
-    coefficient: F128,
-    residual: F128,
+/// Verifies `open.columns` from the family's deferred terminal, with the trace column
+/// vector `C` already absorbed, and returns the column point `q` and the partials.
+pub fn verify_stream<T: FieldTranscript<F128>, D: StageDomain>(
+    deferred: &Deferred<D::Value>,
+    columns: &[D::Value],
     channel: &mut ProofChannel<'_, T>,
-) -> Result<ColumnsClaim, BinaryJoltVerifierError> {
-    let schedule = schedule(member, point, columns)?;
-    let mix = ColumnMix::draw(member, columns, residual, &mut channel.transcript)?;
-    let reduction =
-        channel.reduce_rounds("open.columns", &schedule, mix.coefficient * mix.input)?;
-    let mut partials = [F128::default(); PARTIALS];
-    channel.stream.values_into(&mut partials)?;
-    append_partials(&mut channel.transcript, &partials);
-    finish(member, point, coefficient, mix, reduction, &partials)
-}
-
-fn schedule(
-    member: &FamilyMember,
-    point: &[F128],
-    columns: &[F128],
-) -> Result<DegreeSchedule, BinaryJoltVerifierError> {
+    domain: &mut D,
+) -> Result<(Vec<F128>, [D::Value; PARTIALS]), BinaryJoltVerifierError> {
+    let Deferred {
+        member,
+        point,
+        weight,
+        residual,
+    } = deferred;
     if !member.defers_columns() {
         return Err(failure("the hosting policy has no column continuation"));
     }
@@ -285,32 +289,37 @@ fn schedule(
         ));
     }
     let variables = round_count(member.log_committed_sheets());
-    crate::sumcheck::degree_schedule(&vec![COLUMNS_DEGREE; variables])
-        .map_err(|error| failure(error.to_string()))
-}
-
-fn finish(
-    member: &FamilyMember,
-    point: &[F128],
-    coefficient: F128,
-    mix: ColumnMix,
-    reduction: EvaluationClaim<F128>,
-    partials: &[F128; PARTIALS],
-) -> Result<ColumnsClaim, BinaryJoltVerifierError> {
-    let q = reduction.point;
-    let (q_column, q_sheet) = q.split_at(LOG_SHEET_COLUMNS);
+    let schedule = crate::sumcheck::degree_schedule(&vec![COLUMNS_DEGREE; variables])
+        .map_err(|error| failure(error.to_string()))?;
+    let mix = ColumnMix::draw(
+        member,
+        columns,
+        residual.clone(),
+        &mut channel.transcript,
+        domain,
+    )?;
+    let input = domain.scale(&mix.input, mix.coefficient);
+    let (q, value) = channel.reduce_rounds_in(STAGE, &schedule, input, domain)?;
+    let mut sent = [F128::default(); PARTIALS];
+    channel.stream.values_into(&mut sent)?;
+    domain.receive(&column_partials_event().1);
+    let partials = domain.private_array(sent)?;
+    append_partials(&mut channel.transcript, &sent);
+    let q_column = q
+        .get(..LOG_SHEET_COLUMNS)
+        .ok_or_else(|| failure("column point is shorter than eight coordinates"))?;
     let factors = ColumnEquality::new(&q, member.committed_columns())?;
     let omega = member.evaluate_column_weights(point, &factors.columns, &factors.sheets)?;
-    let psi = factors.psi(omega, &mix.deltas, coefficient);
-    let expected = mix.coefficient * psi * bits_at(q_column, partials)?;
-    if reduction.value != expected {
-        return Err(failure("the column endpoint disagrees with the partials"));
-    }
-    Ok(ColumnsClaim::new(
-        q_column.to_vec(),
-        point.iter().chain(q_sheet).copied().collect(),
-        *partials,
-    ))
+    let psi = factors.psi(omega, &mix.deltas, *weight);
+    let bits = bits_at_in(domain, q_column, &partials)?;
+    Sum::new(domain.scale(&bits, mix.coefficient * psi))
+        .check(domain, &value)
+        .map_err(|error| {
+            D::error(error, || {
+                failure("the column endpoint disagrees with the partials")
+            })
+        })?;
+    Ok((q, partials))
 }
 
 #[cfg(test)]
@@ -356,7 +365,7 @@ mod tests {
         let mut prover = recorded_fixture(b"open-columns");
         let mut bytes = Vec::new();
         let mut point = Vec::new();
-        let _mix = ColumnMix::draw(&member, &columns, zero, &mut prover).unwrap();
+        let _mix = ColumnMix::draw(&member, &columns, zero, &mut prover, &ClearDomain).unwrap();
         for round in 0..round_count(1) {
             bytes.extend([0; 16 * COLUMNS_DEGREE]);
             append_scheduled_round(&mut prover, &[zero; COLUMNS_DEGREE]);
@@ -377,15 +386,18 @@ mod tests {
                 stream: Stream::new(bytes, 72),
                 transcript: recorded_fixture(b"open-columns"),
             };
-            let claim = verify_stream(&member, &[zero], &columns, F128::one(), zero, &mut channel)?;
+            let deferred = Deferred {
+                member: member.clone(),
+                point: vec![zero],
+                weight: F128::one(),
+                residual: zero,
+            };
+            let (q, _) = verify_stream(&deferred, &columns, &mut channel, &mut ClearDomain)?;
             channel.stream.finish()?;
             assert_eq!(channel.transcript.events(), prover.events());
-            Ok::<_, BinaryJoltVerifierError>(claim)
+            Ok::<_, BinaryJoltVerifierError>(q)
         };
-        let claim = read(&bytes).unwrap();
-        let (column, sheet) = point.split_at(LOG_SHEET_COLUMNS);
-        assert_eq!(claim.column_point, column);
-        assert_eq!(claim.row_point, [&[zero][..], sheet].concat());
+        assert_eq!(read(&bytes).unwrap(), point);
         let _ = bytes.pop();
         assert!(matches!(read(&bytes), Err(BinaryJoltVerifierError::Wire {
             at: offset, error: ProofDecodeError::Truncated,

@@ -6,14 +6,14 @@
     reason = "fixture setup and fixed-length test vectors"
 )]
 
-use super::{field_count, read_exit, PortExit};
+use super::{ExitShape, PortExit};
 use crate::bitz::bigint::{BigintClassPlacement, BigintPlacement, BigintPortTiles};
 use crate::bitz::bridge::bigint::{BigintBridgeProof, BigintCycleValues};
 use crate::bitz::exponent::claims::{BitClaim, ClaimKind, TensorTerm};
 use crate::bitz::leaves::compile;
 use crate::bitz::piop::{BigintCounts, IntegerLayout};
 use crate::bitz::plan::{BitzVersion, IntegerClass, Layout, Levels};
-use crate::bitz::proof::wire::{write_values, Reader};
+use crate::bitz::proof::wire::write_values;
 use crate::points::{equality_table, lift};
 use crate::proof::stream::{Channel, Stream};
 use crate::stages::hosted::PrefixExit;
@@ -24,7 +24,7 @@ use binary_jolt_arith::family::segments::Rect;
 use binary_jolt_transcript::sumcheck::append_scheduled_round;
 use jolt_field::F128;
 use jolt_sumcheck::grind_round;
-use jolt_transcript::{Encoding, FieldTranscript, Transcript, TranscriptEvent};
+use jolt_transcript::{ClearDomain, Encoding, FieldTranscript, Transcript, TranscriptEvent};
 
 const EXIT: u128 = 0x1357_9bdf_2468_ace0_0fed_cba9_8765_4321;
 const MEMORY: u128 = 0x0f0f_1234_5678_9abc_def0_1122_3344_5566;
@@ -89,11 +89,13 @@ fn c_trace_is_c_gather_plus_memory_plus_deltas() {
     let gather = 0x5a5a_0000_ffff_1234_8765_0000_1111_2222;
     let ported = proof(Some(MEMORY), &DELTAS);
     assert_eq!(
-        ported.port_exit.trace(F128::from_raw(gather)),
+        ported.port_exit.trace(&ClearDomain, F128::from_raw(gather)),
         F128::from_raw(gather ^ MEMORY ^ DELTAS[0] ^ DELTAS[1])
     );
     assert_eq!(
-        proof(None, &[]).port_exit.trace(F128::from_raw(gather)),
+        proof(None, &[])
+            .port_exit
+            .trace(&ClearDomain, F128::from_raw(gather)),
         F128::from_raw(gather)
     );
 }
@@ -101,32 +103,40 @@ fn c_trace_is_c_gather_plus_memory_plus_deltas() {
 // keep: (d) a placement without port tiles reads and writes no port exit field
 #[test]
 fn admitted_bridge_proofs_send_no_port_exit_fields() {
-    let admitted = placement(&[false, false]).ported().count();
-    assert_eq!(field_count(admitted), 0);
-    assert!(proof(None, &[]).port_exit.check(admitted).is_ok());
-    assert!(proof(Some(MEMORY), &[]).port_exit.check(admitted).is_err());
-    assert_eq!(proof(None, &[]).port_exit.port_exit_fields(), []);
-    let mut bytes = Vec::new();
-    write_values(&mut bytes, &[F128::from_raw(EXIT)]);
-    let mut input = Reader::new(&bytes);
-    assert_eq!(
-        read_exit(admitted, |count| input.values(count)).unwrap(),
-        PortExit::default()
-    );
-    assert_eq!(input.values(1).unwrap(), [F128::from_raw(EXIT)]);
+    let schedule = PrefixExit::new(9, 2, &[&[2; 6]]).unwrap();
+    for (ported, sent) in [
+        (&[false, false][..], proof(None, &[])),
+        (&[true, false, true], proof(Some(MEMORY), &DELTAS)),
+    ] {
+        let shape = ExitShape::from(placement(ported).ported().count());
+        let fields = exit_fields(&sent);
+        assert_eq!(fields.len(), shape.width());
+        let rounds = ground_rounds(&schedule, &fields, b"bigint-prefix-exit");
+        let mut channel = Channel {
+            stream: Stream::new(&rounds, 0),
+            transcript: recorded_fixture(b"bigint-prefix-exit"),
+        };
+        let reduced = (channel.reduce_prefix_in(
+            "router.slots",
+            &schedule,
+            F128::default(),
+            shape,
+            &mut ClearDomain,
+        ))
+        .unwrap();
+        channel.stream.finish().unwrap();
+        assert_eq!(reduced.port_exit, sent.port_exit);
+    }
+}
 
-    let mixed = placement(&[true, false, true]).ported().count();
-    assert_eq!(field_count(mixed), 3);
-    let sent = proof(Some(MEMORY), &DELTAS);
-    assert!(sent.port_exit.check(mixed).is_ok());
-    assert!(proof(Some(MEMORY), &DELTAS[..1])
-        .port_exit
-        .check(mixed)
-        .is_err());
-    let mut bytes = Vec::new();
-    write_values(&mut bytes, &sent.port_exit.port_exit_fields());
-    let exit = read_exit(mixed, |count| Reader::new(&bytes).values(count)).unwrap();
-    assert_eq!(exit, sent.port_exit);
+/// `c_native`, then `c_mem` and the increments.
+fn exit_fields(sent: &BigintBridgeProof) -> Vec<F128> {
+    let memory = sent.port_exit.memory.into_iter();
+    [sent.exit]
+        .into_iter()
+        .chain(memory)
+        .chain(sent.port_exit.deltas.iter().copied())
+        .collect()
 }
 
 /// Zero round polynomials for `schedule`, with nonces ground on a fixture
@@ -190,16 +200,16 @@ fn prefix_parts_match_literal_record_and_lane_sums() {
         },
         ..proof(None, &[])
     };
-    assert_eq!(sent.port_exit.trace(post + native), native);
-    assert_ne!(sent.port_exit.trace(post), post);
+    assert_eq!(sent.port_exit.trace(&ClearDomain, post + native), native);
+    assert_ne!(sent.port_exit.trace(&ClearDomain, post), post);
 
     let mut read = RamReadPorts::new(RamPortPlan::default());
     read.memory = Some(RamMemoryRead {
         fold: F128::from_raw(0x9e37),
-        target: memory,
+        target: Some(memory),
         words: Vec::new(),
     });
-    assert_eq!(read.targets(), F128::from_raw(0x9e37) * memory);
+    assert_eq!(read.targets(), Some(F128::from_raw(0x9e37) * memory));
 }
 
 // keep: (d) after the prefix rounds the transcript absorbs c_native, then c_mem, then each c_{Δ,c} in class order
@@ -207,19 +217,18 @@ fn prefix_parts_match_literal_record_and_lane_sums() {
 fn exit_fields_absorb_native_then_memory_then_class_deltas() {
     let schedule = PrefixExit::new(9, 2, &[&[2; 6]]).unwrap();
     let sent = proof(Some(MEMORY), &DELTAS);
-    let fields = sent.port_exit.port_exit_fields();
-    let mut native = vec![sent.exit];
-    native.extend_from_slice(&fields);
-    let rounds = ground_rounds(&schedule, &native, b"bigint-prefix-exit");
+    let rounds = ground_rounds(&schedule, &exit_fields(&sent), b"bigint-prefix-exit");
     let mut channel = Channel {
         stream: Stream::new(&rounds, 0),
         transcript: recorded_fixture(b"bigint-prefix-exit"),
     };
-    let reduced = channel.reduce_prefix(
+    let shape = ExitShape::from(sent.port_exit.deltas.len());
+    let reduced = channel.reduce_prefix_in(
         "router.slots",
         &schedule,
         F128::default(),
-        sent.port_exit.deltas.len(),
+        shape,
+        &mut ClearDomain,
     );
     let events = channel.transcript.events();
     let expected = [EXIT, MEMORY, DELTAS[0], DELTAS[1]]

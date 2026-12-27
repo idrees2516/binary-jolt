@@ -118,7 +118,7 @@ theorem unchanged (low : BitVec 64) (c : Fin 448) (r : LaneRouter)
     unfold Routes.Configured.form form
     refine List.flatMap_congr fun w _ => ?_
     unfold Routes.Configured.wire wire Routes.Configured.sources sources
-    cases r <;> first | contradiction | rfl | simp [Routes.Configured.routerWord_of_ne_memory cfg hm]
+    cases r <;> first | contradiction | rfl
   have ht : Routes.Configured.laneToggles cfg ⟨widths, low.toNat⟩ r =
       laneToggles ⟨widths, low.toNat⟩ r := by
     cases r <;> first | contradiction | simp only [Routes.Configured.laneToggles, laneToggles,

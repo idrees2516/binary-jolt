@@ -9,110 +9,10 @@ use binary_jolt_prover::plane::{CompactIngressInputs, CycleReader};
 use binary_jolt_prover::prover::backend::{
     KeccakNativeProof, KeccakProverError, PortPartition, RoutedClaims,
 };
-use binary_jolt_prover::prover::{
-    dispose_panic_payload, latch_warm_teardown, latch_warm_teardown_join,
-    record_warm_teardown_fault,
-};
-use binary_jolt_prover::stages::link::keccak::port_link::{self, ShardDraws};
+use binary_jolt_prover::stages::link::keccak::port_link::ShardDraws;
 use binary_jolt_verifier::grinding::VectorChallenges;
 use std::io::Result as IoResult;
 use std::thread::ScopedJoinHandle;
-
-const OVERLAP_PREBUILD_PANIC: &str = "expansion prebuild overlap worker panicked";
-
-fn join_overlap_prebuild(
-    worker: ScopedJoinHandle<'_, ()>,
-    strict_teardown: bool,
-) -> Result<(), &'static str> {
-    if !strict_teardown {
-        let _ = worker.join();
-        return Ok(());
-    }
-    let join_latch = latch_warm_teardown_join();
-    match worker.join() {
-        Ok(()) => {
-            if let Some(latch) = join_latch {
-                latch.release();
-            }
-            Ok(())
-        }
-        Err(payload) => {
-            latch_warm_teardown(true);
-            record_warm_teardown_fault(|| OVERLAP_PREBUILD_PANIC.to_owned());
-            dispose_panic_payload(payload);
-            Err(OVERLAP_PREBUILD_PANIC)
-        }
-    }
-}
-
-pub(super) type OverlapPrebuildSlot<T> = Arc<Mutex<Option<T>>>;
-pub(super) type OverlapPrebuildJob<'s, T> = (ScopedJoinHandle<'s, ()>, OverlapPrebuildSlot<T>);
-
-pub(super) struct OverlapPrebuildGuard<'s, T> {
-    worker: Option<ScopedJoinHandle<'s, ()>>,
-    ready: Option<OverlapPrebuildSlot<T>>,
-    strict_teardown: bool,
-}
-
-impl<'s, T> OverlapPrebuildGuard<'s, T> {
-    pub(super) fn new(strict_teardown: bool) -> Self {
-        Self {
-            worker: None,
-            ready: None,
-            strict_teardown,
-        }
-    }
-
-    pub(super) fn set(&mut self, job: Option<OverlapPrebuildJob<'s, T>>) {
-        if let Some((worker, ready)) = job {
-            self.worker = Some(worker);
-            self.ready = Some(ready);
-        } else {
-            self.worker = None;
-            self.ready = None;
-        }
-    }
-
-    pub(super) fn is_some(&self) -> bool {
-        self.worker.is_some()
-    }
-
-    pub(super) fn try_take_ready(&self) -> Option<T> {
-        self.ready
-            .as_ref()?
-            .try_lock()
-            .ok()
-            .and_then(|mut slot| slot.take())
-    }
-
-    pub(super) fn finish(&mut self) -> Result<Option<T>, &'static str> {
-        let Some(worker) = self.worker.take() else {
-            return Ok(None);
-        };
-        let ready = self.ready.take();
-        if !self.strict_teardown {
-            return Ok(worker.join().ok().and_then(|()| {
-                ready.and_then(|slot| slot.lock().unwrap_or_else(PoisonError::into_inner).take())
-            }));
-        }
-        let joined = join_overlap_prebuild(worker, true);
-        let prebuilt =
-            ready.and_then(|slot| slot.lock().unwrap_or_else(PoisonError::into_inner).take());
-        joined.map(|()| prebuilt)
-    }
-}
-
-impl<T> Drop for OverlapPrebuildGuard<'_, T> {
-    fn drop(&mut self) {
-        if !self.strict_teardown {
-            return;
-        }
-        if let Some(worker) = self.worker.take() {
-            latch_warm_teardown(true);
-            let _ = join_overlap_prebuild(worker, true);
-        }
-    }
-}
 
 pub(super) fn spawn_prebuild<'s, T>(
     spawn: impl FnOnce() -> IoResult<ScopedJoinHandle<'s, T>>,
@@ -134,6 +34,7 @@ impl CudaSession<'_> {
         #[cfg(any(feature = "cuda", all(test, feature = "test-utils")))]
         {
             use super::bitz::shared::Kernels;
+            use binary_jolt_prover::stages::link::keccak::port_link;
             let mut receipt = None;
             let proof = port_link::prove_device_shards(
                 partitions,
@@ -159,6 +60,7 @@ impl CudaSession<'_> {
 }
 
 impl ProvingBackend for CudaSession<'_> {
+    type Sink = ClearSends;
     fn continuation_snapshots(&self) -> Option<&dyn ContinuationSnapshots> {
         if let Some(oracles) = self.oracles {
             return oracles.continuation_snapshots();
@@ -272,7 +174,7 @@ impl ProvingBackend for CudaSession<'_> {
         self.release_completions
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .record_cut_started(lease.generation().0, checked.families().clone(), None);
+            .record_cut_started(lease.generation().0, checked.families().clone());
         let mut lease = ResidentTraceLease::from_row_lease(
             &self.context,
             &self.resident_session_binding(),
@@ -393,9 +295,6 @@ impl ProvingBackend for CudaSession<'_> {
         events: &RamPortEvents,
         (transcript, vectors): (&mut T, &mut impl VectorChallenges<T>),
     ) -> Result<(KeccakNativeProof, RoutedClaims), KeccakProverError> {
-        if !self.is_strict() {
-            return port_link::prove_link_shards(partitions, events, (transcript, vectors));
-        }
         self.device_shards(
             partitions,
             events,
@@ -409,21 +308,14 @@ impl ProvingBackend for CudaSession<'_> {
         events: &RamPortEvents,
         (transcript, vectors): (&mut T, &mut VectorProver),
         wire: &mut WireOutput,
+        sends: &mut Self::Sink,
     ) -> Result<(KeccakNativeProof, RoutedClaims), KeccakProverError> {
-        if !self.is_strict() {
-            return port_link::prove_link_shards_stream(
-                partitions,
-                events,
-                (transcript, vectors),
-                wire,
-            );
-        }
         self.device_shards(
             partitions,
             events,
             (
                 transcript,
-                ShardDraws::<VectorProver>::Stream(vectors, wire),
+                ShardDraws::<VectorProver>::Stream(vectors, wire, sends),
             ),
         )
     }
@@ -483,7 +375,13 @@ impl ProvingBackend for CudaSession<'_> {
         input: BitzInput<'_>,
         transcript: &mut T,
     ) -> Result<IntegerRun, BinaryJoltProverError> {
-        self.prove_bitz_stream(checked, input, transcript, &mut WireOutput::default())
+        self.prove_bitz_stream(
+            checked,
+            input,
+            transcript,
+            &mut WireOutput::default(),
+            &mut ClearSends,
+        )
     }
 
     fn prove_bitz_stream<S: BitsCommitmentScheme, T: PreparedTranscript>(
@@ -492,28 +390,27 @@ impl ProvingBackend for CudaSession<'_> {
         input: BitzInput<'_>,
         transcript: &mut T,
         wire: &mut WireOutput,
+        sends: &mut Self::Sink,
     ) -> Result<IntegerRun, BinaryJoltProverError> {
         let admitted = AdmittedArithmetic::from_checked(checked).map_err(device)?;
         let strict = self.is_strict();
         let joint = admitted.is_bigint_route();
         let bigint_input = matches!(&input, BitzInput::Bigint { .. });
-        let placed_layout = self
-            .shape
-            .bitz_layouts_for(checked.families())
-            .filter(|layouts| layouts.is_placed());
+        let placed_layout = self.shape.bitz_layouts_for(checked.families());
         // `prove_strict_bigint_with_keccak` records the stage for live shared ticks.
         let tracked_by_ticks = admitted.has_live_arithmetic()
             && self.has_strict_bigint()
             && matches!(&input, BitzInput::Shared(adapter)
                 if adapter.resident_handle().is_none() && adapter.has_shared_ticks());
         let prove = |session: &CudaSession<'_>| {
-            let input = if let BitzInput::Shared(adapter) = input {
-                if let Some(handle) = adapter.resident_handle() {
-                    return session.prove_resident_bitz(checked, handle);
+            if let BitzInput::Shared(adapter) = input {
+                if adapter.resident_handle().is_some() {
+                    return Err(session.fail_device_stage("bitz.resident_front"));
                 }
                 if adapter.has_shared_ticks() && session.has_strict_bigint() {
                     return adapter.with_shared_keccak(
                         transcript,
+                        sends,
                         |transcript, vectors, keccak| {
                             session.prove_strict_bigint_with_keccak(
                                 checked,
@@ -527,12 +424,9 @@ impl ProvingBackend for CudaSession<'_> {
                     );
                 }
                 if adapter.has_shared_ticks() {
-                    session.allow_host("keccak.shared")?;
+                    return Err(session.fail_device_stage("keccak.shared"));
                 }
-                BitzInput::Shared(adapter)
-            } else {
-                input
-            };
+            }
             match session.prove_strict_bigint(checked, &admitted, transcript, None, None, wire)? {
                 StrictDispatch::Completed(run) => return Ok(*run),
                 StrictDispatch::NotInstalled => {}
@@ -543,26 +437,11 @@ impl ProvingBackend for CudaSession<'_> {
                 }
                 bitz::check_placement(true, joint || placed_layout.is_some(), bigint_input)?;
             }
-            bitz::check_placement(strict, joint, bigint_input)?;
-            #[cfg(feature = "cuda")]
-            {
-                if !session.shape.has_bitz_layouts() && session.shape.auxiliary_slots().is_some() {
-                    if joint || bigint_input {
-                        bitz::check_placement(true, joint, bigint_input)?;
-                    }
-                    session.allow_host("bitz.arithmetic")?;
-                    return HostBitzWithDeviceAuxiliary(session)
-                        .prove_bitz_stream(checked, input, transcript, wire);
-                }
-                session.prove_integer(checked, &admitted, input, transcript, wire)
+            bitz::check_placement(true, joint, bigint_input)?;
+            if !admitted.has_live_arithmetic() {
+                return Ok(IntegerRun::empty());
             }
-            #[cfg(not(feature = "cuda"))]
-            {
-                if admitted.has_live_arithmetic() {
-                    session.allow_host("bitz.arithmetic")?;
-                }
-                CpuBackend.prove_bitz_stream(checked, input, transcript, wire)
-            }
+            Err(session.fail_device_stage("bitz.arithmetic"))
         };
         if tracked_by_ticks {
             prove(self)
@@ -655,7 +534,7 @@ impl ProvingBackend for CudaSession<'_> {
         &self,
         _checked: &CheckedInputs<'_, S>,
     ) -> Result<(), BinaryJoltProverError> {
-        self.allow_host("bigint.register")
+        Err(self.fail_device_stage("bigint.register"))
     }
 
     fn register_bigint_resident<S: BitsCommitmentScheme, T: PreparedTranscript>(
@@ -717,41 +596,19 @@ impl ProvingBackend for CudaSession<'_> {
         &self,
         configuration: Configuration,
     ) -> Result<(), BinaryJoltProverError> {
-        if self.shape.is_strict_release() {
-            if self.shape.strict_release_configuration() != Some(configuration) {
-                return Err(device(CudaError::Capability(
-                    CapabilityMiss::Configuration { configuration },
-                )));
-            }
-            return strict_release_configuration_capability(configuration)
-                .map_err(|miss| device(CudaError::Capability(miss)));
+        if self.shape.is_strict_release()
+            && self.shape.strict_release_configuration() != Some(configuration)
+        {
+            return Err(device(CudaError::Capability(
+                CapabilityMiss::Configuration { configuration },
+            )));
         }
-        if self.shape.has_z3_router_configuration(configuration) {
-            return Ok(());
-        }
-        session_configuration_capability(
-            configuration,
-            self.shape.memory_layouts().declared_hosted_ports(),
-        )
-        .map_err(|miss| device(CudaError::Capability(miss)))
+        strict_release_configuration_capability(configuration)
+            .map_err(|miss| device(CudaError::Capability(miss)))
     }
 
     fn check_program(&self, program: &Bytecode) -> Result<(), BinaryJoltProverError> {
-        if self.shape.is_strict_release() {
-            let configuration = program.configuration();
-            if self.shape.strict_release_configuration() != Some(configuration) {
-                return Err(device(CudaError::Capability(
-                    CapabilityMiss::Configuration { configuration },
-                )));
-            }
-            return strict_release_configuration_capability(configuration)
-                .map_err(|miss| device(CudaError::Capability(miss)));
-        }
-        if self.shape.has_z3_router_program(program) {
-            return Ok(());
-        }
-        session_program_capability(program, self.shape.memory_layouts().declared_hosted_ports())
-            .map_err(|miss| device(CudaError::Capability(miss)))
+        self.check_configuration(program.configuration())
     }
 
     fn commit_advice<T: PreparedTranscript>(
@@ -801,8 +658,9 @@ impl ProvingBackend for CudaSession<'_> {
         request: AdviceReductionRequest<'_>,
         transcript: &mut T,
         wire: &mut WireOutput,
+        sends: &mut Self::Sink,
     ) -> Result<(F128, ColumnsClaim), BinaryJoltProverError> {
-        self.reduce_advice_stream_for_generation(state, None, request, transcript, wire)
+        self.reduce_advice_stream_for_generation(state, None, request, transcript, wire, sends)
     }
 
     fn reduce_advice_stream_for_generation<T: PreparedTranscript>(
@@ -812,6 +670,7 @@ impl ProvingBackend for CudaSession<'_> {
         request: AdviceReductionRequest<'_>,
         transcript: &mut T,
         wire: &mut WireOutput,
+        _sends: &mut Self::Sink,
     ) -> Result<(F128, ColumnsClaim), BinaryJoltProverError> {
         self.run_in_session_mode(|| {
             let _observation = Observation::isolate();
@@ -855,8 +714,9 @@ impl ProvingBackend for CudaSession<'_> {
         opening: &BitsOpening<'_>,
         transcript: &mut T,
         wire: &mut WireOutput,
+        sends: &mut Self::Sink,
     ) -> Result<(), BinaryJoltProverError> {
-        self.open_advice_stream_for_generation(state, None, opening, transcript, wire)
+        self.open_advice_stream_for_generation(state, None, opening, transcript, wire, sends)
     }
 
     fn open_advice_stream_for_generation<T: PreparedTranscript>(
@@ -866,6 +726,7 @@ impl ProvingBackend for CudaSession<'_> {
         opening: &BitsOpening<'_>,
         transcript: &mut T,
         wire: &mut WireOutput,
+        _sends: &mut Self::Sink,
     ) -> Result<(), BinaryJoltProverError> {
         self.oracles.unwrap_or(self).open_session_advice_stream(
             state,
@@ -878,30 +739,11 @@ impl ProvingBackend for CudaSession<'_> {
 
     fn commit_bitz_auxiliary<T: PreparedTranscript>(
         &self,
-        source: &AuxSource,
-        rows: Arc<[[u64; 4]]>,
-        transcript: &mut T,
+        _source: &AuxSource,
+        _rows: Arc<[[u64; 4]]>,
+        _transcript: &mut T,
     ) -> Result<AuxiliaryCommitted, BinaryJoltProverError> {
-        self.allow_host("bitz.auxiliary.host_rows")?;
-        let auxiliary = self
-            .shape
-            .auxiliary_slots()
-            .ok_or_else(|| device(FoldedWhirError::MissingAuxiliary))?
-            .iter()
-            .find(|slot| slot.matches_source(source))
-            .ok_or_else(|| device(FoldedWhirError::Binding))?;
-        let populated = auxiliary
-            .reserve(&self.context)
-            .and_then(|slot| slot.upload(&rows))
-            .map_err(device)?;
-        let (commitment, state) =
-            CudaAuxiliaryCommitted::commit(source, populated, transcript, None)?;
-        self.record_auxiliary_commitment(source, commitment.clone())?;
-        Ok(AuxiliaryCommitted::Device {
-            commitment,
-            rows,
-            state: Box::new(state),
-        })
+        Err(self.fail_device_stage("bitz.auxiliary.host_rows"))
     }
 
     fn open_bitz_auxiliary<T: PreparedTranscript>(
@@ -923,6 +765,7 @@ impl ProvingBackend for CudaSession<'_> {
         claim: &ColumnsClaim,
         transcript: &mut T,
         wire: &mut WireOutput,
+        _sends: &mut Self::Sink,
     ) -> Result<(), BinaryJoltProverError> {
         self.open_auxiliary_checked(state, |oracle| {
             oracle
@@ -990,8 +833,6 @@ impl ProvingBackend for CudaSession<'_> {
                 self.commit_resident_handle(commit, lease, Arc::clone(&binding), transcript)
             })
         })?;
-        #[cfg(feature = "cuda")]
-        self.bind_bitz_trace(&committed.1, transcript);
         Ok(committed)
     }
 
@@ -1012,6 +853,7 @@ impl ProvingBackend for CudaSession<'_> {
         request: TraceOpeningRequest<'_, '_, S>,
         transcript: &mut T,
         wire: &mut WireOutput,
+        _sends: &mut Self::Sink,
     ) -> Result<(), PcsDispatchError> {
         let scope = self.oracle_proof_scope(&oracle);
         self.check_strict_bigint_whir_close(oracle.device_shape(), scope)
@@ -1037,6 +879,7 @@ impl ProvingBackend for CudaSession<'_> {
         transcript: &mut T,
         vectors: &mut VectorProver,
         wire: &mut WireOutput,
+        sends: &mut Self::Sink,
     ) -> Result<Output, BinaryJoltProverError> {
         let mut slot = self.expanded.lock().unwrap_or_else(PoisonError::into_inner);
         let proof = self.for_proof(checked)?;
@@ -1063,7 +906,7 @@ impl ProvingBackend for CudaSession<'_> {
                     _ => Ok(None),
                 })?;
                 if expanded.is_none() {
-                    self.allow_host("trace.expand")?;
+                    return Err(self.fail_device_stage("trace.expand"));
                 }
                 Ok::<_, BinaryJoltProverError>(expanded)
             })?
@@ -1071,7 +914,7 @@ impl ProvingBackend for CudaSession<'_> {
         let proved = proof.track(Stage::Outer, || {
             self.measure(3, || {
                 if early && expanded.is_none() {
-                    self.allow_host("trace.expand")?;
+                    return Err(self.fail_device_stage("trace.expand"));
                 }
                 proof.prove_outer(
                     checked,
@@ -1081,6 +924,7 @@ impl ProvingBackend for CudaSession<'_> {
                     vectors,
                     expanded.as_ref(),
                     wire,
+                    sends,
                 )
             })
         })?;
@@ -1102,13 +946,14 @@ impl ProvingBackend for CudaSession<'_> {
         transcript: &mut T,
         outer: &Output,
         out: &mut WireOutput,
+        sends: &mut Self::Sink,
     ) -> Result<RouterSlotsBatchOutput, BinaryJoltProverError> {
         let proof = self.for_proof(checked)?;
         proof.track(Stage::Slots, || {
             let scope = kernels.session().proof_scope();
             proof.bind_scope(scope)?;
             let result =
-                proof.prove_router_slots(checked, kernels, witness, transcript, outer, out);
+                proof.prove_router_slots(checked, kernels, witness, transcript, outer, out, sends);
             drop(proof.take_resident_slots_prefix(scope));
             result.inspect_err(|_| proof.clear_attached_bigint(Some(scope)))
         })
@@ -1122,13 +967,14 @@ impl ProvingBackend for CudaSession<'_> {
         transcript: (&mut T, &mut VectorProver, &mut WireOutput),
         outer: &Output,
         slots: &RouterSlotsBatchOutput,
+        sends: &mut Self::Sink,
     ) -> Result<(RouterCycleValues, RouterCyclesBatchOutput), BinaryJoltProverError> {
         let proof = self.for_proof(checked)?;
         let proved = proof.track(Stage::Cycles, || {
             let scope = kernels.session().proof_scope();
             proof.bind_scope(scope)?;
-            let result =
-                proof.prove_router_cycles(checked, kernels, witness, transcript, outer, slots);
+            let result = proof
+                .prove_router_cycles(checked, kernels, witness, transcript, outer, slots, sends);
             drop(proof.take_resident_cycles(scope));
             result.inspect_err(|_| proof.clear_attached_bigint(Some(scope)))
         });
@@ -1142,12 +988,14 @@ impl ProvingBackend for CudaSession<'_> {
         kernels: &mut CpuKernels<'_, D>,
         (transcript, vectors, wire): (&mut T, &mut VectorProver, &mut WireOutput),
         inputs: MemoryReadInputs<'_>,
+        sends: &mut Self::Sink,
     ) -> Result<MemoryReadBatchOutput, BinaryJoltProverError> {
         self.for_proof(checked)?.prove_memory_read(
             checked,
             kernels,
             (transcript, vectors, wire),
             inputs,
+            sends,
         )
     }
 
@@ -1159,9 +1007,10 @@ impl ProvingBackend for CudaSession<'_> {
         channels: (&mut T, &mut WireOutput),
         slots: &RouterSlotsBatchOutput,
         read: &MemoryReadBatchOutput,
+        sends: &mut Self::Sink,
     ) -> Result<MemoryImageBatchOutput, BinaryJoltProverError> {
         self.for_proof(checked)?
-            .prove_memory_image(checked, kernels, witness, channels, slots, read)
+            .prove_memory_image(checked, kernels, witness, channels, slots, read, sends)
     }
 
     fn memory_value_stream<S: BitsCommitmentProver, T: PreparedTranscript, D: DigitWord>(
@@ -1170,9 +1019,10 @@ impl ProvingBackend for CudaSession<'_> {
         kernels: &mut CpuKernels<'_, D>,
         channels: (&mut T, &mut WireOutput),
         inputs: MemoryValueInputs<'_>,
+        sends: &mut Self::Sink,
     ) -> Result<MemoryValueBatchOutput, BinaryJoltProverError> {
         self.for_proof(checked)?
-            .prove_memory_value(checked, kernels, channels, inputs)
+            .prove_memory_value(checked, kernels, channels, inputs, sends)
     }
 
     fn memory_bytecode_stream<S: BitsCommitmentScheme, T: PreparedTranscript, D: DigitWord>(
@@ -1185,10 +1035,12 @@ impl ProvingBackend for CudaSession<'_> {
             &mut T,
             &mut CpuKernels<'_, D>,
             &mut WireOutput,
+            &mut Self::Sink,
         ) -> Result<(), BinaryJoltProverError>,
+        sends: &mut Self::Sink,
     ) -> Result<MemoryBytecodeBatchOutput, BinaryJoltProverError> {
         self.for_proof(checked)?
-            .prove_memory_bytecode(checked, kernels, channels, inputs, host)
+            .prove_memory_bytecode(checked, kernels, channels, inputs, host, sends)
     }
 
     fn reduce_cycles_stream<S: BitsCommitmentScheme, T: PreparedTranscript, D: DigitWord>(
@@ -1203,6 +1055,7 @@ impl ProvingBackend for CudaSession<'_> {
             &mut T,
             &mut CpuKernels<'_, D>,
         ) -> Result<(), BinaryJoltProverError>,
+        sends: &mut Self::Sink,
     ) -> Result<(BitsColumns, ReduceCyclesBatchOutput), BinaryJoltProverError> {
         let proof = self.for_proof(checked)?;
         let result = proof.track(Stage::Reduce, || {
@@ -1210,7 +1063,7 @@ impl ProvingBackend for CudaSession<'_> {
             let _slab = proof
                 .placed_for_reduction(kernels.session().proof_scope())
                 .map_err(device)?;
-            proof.prove_reduce_cycles(checked, kernels, transcript, inputs, families, host)
+            proof.prove_reduce_cycles(checked, kernels, transcript, inputs, families, host, sends)
         });
         #[cfg(feature = "cuda")]
         if let Some(gate) = self
@@ -1239,8 +1092,16 @@ impl ProvingBackend for CudaSession<'_> {
         coefficient: F128,
         residual: F128,
         transcript: (&mut T, &mut WireOutput),
+        sends: &mut Self::Sink,
     ) -> Result<Option<ColumnsClaim>, BinaryJoltProverError> {
-        self.prove_reduce_columns(member, point, columns, coefficient, residual, transcript)
+        self.prove_reduce_columns(
+            member,
+            point,
+            columns,
+            (coefficient, residual),
+            transcript,
+            sends,
+        )
     }
 }
 
@@ -1255,26 +1116,17 @@ impl CudaSession<'_> {
         }
         let digest = *checked.preprocessing().program().binding_digest();
         self.track_ingress(checked, || {
-            let chains = checked
-                .chains()
-                .map_err(BinaryJoltVerifierError::ProofShape)?;
-            let hosted_ports = self
+            let _hosted_ports = self
                 .shape
                 .memory_layouts_for(checked.families())
                 .check_hosted_port_capability(checked)
                 .inspect_err(|_| telemetry::decline("ingress.capability", true))
                 .map_err(device)?;
-            let z3_authorized = !chains.has_shared_ticks()
-                && self
-                    .shape
-                    .router_layouts_for(checked.families())
-                    .covers_z3_routers(checked);
-            if !self.shape.is_strict_release() && !z3_authorized {
-                session_ingress_capability(checked, chains, hosted_ports)
-                    .inspect_err(|_| telemetry::decline("ingress.capability", true))
-                    .map_err(device)?;
-            }
-            if self.is_strict() && self.shape.outer_products_for(checked.families()).is_none() {
+            let configuration = checked.layout().configuration();
+            strict_release_configuration_capability(configuration)
+                .inspect_err(|_| telemetry::decline("ingress.capability", true))
+                .map_err(device)?;
+            if self.shape.outer_products_for(checked.families()).is_none() {
                 virtual_operand_capability(checked.families())
                     .inspect_err(|_| telemetry::decline("ingress.capability", true))
                     .map_err(device)?;
@@ -1283,7 +1135,6 @@ impl CudaSession<'_> {
                 .check_binding(checked)
                 .inspect_err(|_| telemetry::decline("ingress.binding", true))
                 .map_err(device)?;
-            let configuration = checked.layout().configuration();
             if configuration.zbc()
                 && !self
                     .shape
@@ -1348,53 +1199,5 @@ impl CudaSession<'_> {
             let _ = self.verify_strict_release_completions().map_err(device)?;
         }
         opened
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::panic::{catch_unwind, panic_any, AssertUnwindSafe};
-    use std::sync::{Arc, Mutex};
-    use std::thread::scope;
-
-    use binary_jolt_prover::prover::{WarmFaultScope, WarmRequestFault};
-
-    use super::{join_overlap_prebuild, OverlapPrebuildGuard};
-
-    // keep: (b) scoped overlap panic latches warm fault while cold matches ordinary join disposal.
-    #[test]
-    #[expect(clippy::panic, reason = "simulates a panicked scoped prebuild worker")]
-    fn overlap_prebuild_panic_latches_warm_fault() {
-        let cold = scope(|threads| {
-            let handle = threads.spawn(|| panic!("simulated overlap panic"));
-            join_overlap_prebuild(handle, false)
-        });
-        assert_eq!(cold, Ok(()));
-
-        struct DropPanic;
-        impl Drop for DropPanic {
-            fn drop(&mut self) {
-                panic!("simulated payload drop panic");
-            }
-        }
-        let cold_drop_panic = catch_unwind(AssertUnwindSafe(|| {
-            let _ = scope(|threads| {
-                let handle = threads.spawn(|| panic_any(DropPanic));
-                join_overlap_prebuild(handle, false)
-            });
-        }));
-        assert!(cold_drop_panic.is_err());
-
-        let fault = Arc::new(WarmRequestFault::default());
-        let _scope = WarmFaultScope::enter(Arc::clone(&fault));
-        let warm: Result<Option<u8>, _> = scope(|threads| {
-            let handle = threads.spawn(|| panic!("simulated overlap panic"));
-            let ready = Arc::new(Mutex::new(None));
-            let mut guard = OverlapPrebuildGuard::new(true);
-            guard.set(Some((handle, ready)));
-            guard.finish()
-        });
-        assert!(warm.is_err());
-        assert!(fault.is_faulted());
     }
 }

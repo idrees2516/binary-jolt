@@ -31,9 +31,13 @@ mod arch;
 #[forbid(unsafe_code)]
 pub mod backend;
 #[forbid(unsafe_code)]
+mod base;
+#[forbid(unsafe_code)]
 pub mod bridge;
 #[forbid(unsafe_code)]
 pub mod commit;
+#[forbid(unsafe_code)]
+pub mod entry;
 #[forbid(unsafe_code)]
 mod induce;
 #[forbid(unsafe_code)]

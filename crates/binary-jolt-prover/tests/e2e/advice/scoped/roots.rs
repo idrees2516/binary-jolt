@@ -15,6 +15,7 @@ use binary_jolt_verifier::{
     },
     whir::WhirBits,
 };
+use jolt_transcript::ClearDomain;
 
 fn static_key(v: &VerifierPreprocessing<WhirBits>, sessions: &mut Vec<(String, Recorded)>) {
     if let Some(key) = v.key() {
@@ -56,7 +57,7 @@ fn advised_sessions_end_at_most_three_merkle_roots_per_rate_block() {
             VerifyRequest::chunk_bytes(v, &chunk.statement, &chunk.proof, Chunk(Some(&run.common)))
         };
         receipts.push(verify(request()).unwrap());
-        let replay = || replay_chunk_bytes::<RecordedTranscript, _>(request());
+        let replay = || replay_chunk_bytes::<RecordedTranscript, _, _>(request(), &mut ClearDomain);
         let role = format!("{:?}", block.role());
         sessions.push((role, Recorded::record(replay).unwrap()));
         if let Some(snapshot) = block.snapshot_out() {

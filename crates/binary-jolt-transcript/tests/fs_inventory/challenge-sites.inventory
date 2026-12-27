@@ -2,4 +2,4 @@
 #   --test fs_obligations --features fs-audit`.
 # Review changes; this inventories identities, not transcript values.
 binary-jolt-transcript::schedule/execute.rs::Exchange<'_,'r,T>::draw_field::challenge#0
-binary-jolt-transcript::schedule/execute.rs::execute_ops::challenge#11
+binary-jolt-transcript::schedule/execute.rs::execute_ops::challenge#12

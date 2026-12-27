@@ -72,7 +72,6 @@ private theorem affine_polynomial (r : (Fin 6 → F128) → F128) (affine : Cube
     simp only [Equiv.apply_symm_apply]
     exact CubeAffine.interpolate affine (slot ∘ ix) rfl
 
-set_option maxHeartbeats 500000 in
 /-- A bad link identity leaves a nonzero residual at the common slot challenge. -/
 theorem failed_link_residual (native : Bytecode.NativeConfiguration a)
     (placement : PortPlacement g v) (trace : B.Data → BitTable a)

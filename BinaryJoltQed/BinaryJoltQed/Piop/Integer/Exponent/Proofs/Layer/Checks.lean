@@ -18,7 +18,7 @@ local notation "F" => ConcreteBF128Ghash
 
 attribute [local instance] fieldComparison lawfulFieldComparison
 
-variable (s : LeafSources) (a : ExponentSchedule s.system.logBits) {q : ℕ}
+variable (s : SplitSources) (a : ExponentSchedule s.system.logBits) {q : ℕ}
     (p : Fin s.system.logBits → ZMod q)
 
 local notation "B" => exponentOracles s a

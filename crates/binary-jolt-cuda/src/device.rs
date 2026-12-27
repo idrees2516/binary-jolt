@@ -27,19 +27,20 @@ pub(crate) use telemetry::called as resident_launch_called;
 mod upload;
 pub mod whir;
 
-#[cfg(all(test, not(feature = "cuda")))]
+#[cfg(test)]
+pub(crate) use budget::mixed;
+#[cfg(test)]
 pub(crate) use budget::placed_reduce_program;
 pub use budget::{
     advice_identity_bytes, advice_slot_bytes, check_rule49_fit, fits, fits_rule49,
     role_external_ingress_bound, scheduled_identity_bytes, snapshot_identity_bytes,
-    snapshot_slot_bytes, ContinuationCapacity, ContinuationCut, ContinuationPlanError,
-    ExpandRefusal, Refusal, Rule49Bounds, Rule49Fit, Rv64iPlanError, Shape, StreamFitReceipt,
-    StrictReleaseCapacities, ADVICE_SLOT_BYTES, ARENA_RESERVE_BYTES, DEVICE_BYTES,
-    FORECAST_PROXY_BYTES, MAX_CHECKPOINTS_PER_CUT, MAX_SOURCE_COPY_NODES,
-    RAM25_SNAPSHOT_SLOT_BYTES, SOURCE_EXTENSION_BYTES, WARM_CONTROL_CAP_BYTES, WORKER_AUTH_BYTES,
-    X_WARM_CONTROL_SHARE_BYTES,
+    snapshot_slot_bytes, ContinuationPlanError, ExpandRefusal, Refusal, Rule49Bounds, Rule49Fit,
+    Rv64iPlanError, Shape, StreamFitReceipt, StrictReleaseCapacities, ADVICE_SLOT_BYTES,
+    ARENA_RESERVE_BYTES, DEVICE_BYTES, FORECAST_PROXY_BYTES, MAX_CHECKPOINTS_PER_CUT,
+    MAX_SOURCE_COPY_NODES, RAM25_SNAPSHOT_SLOT_BYTES, SOURCE_EXTENSION_BYTES,
+    WARM_CONTROL_CAP_BYTES, WORKER_AUTH_BYTES, X_WARM_CONTROL_SHARE_BYTES,
 };
-pub(crate) use budget::{family_prefix_shares, fits_regenerating, mixed, BITZ_FRONT};
+pub(crate) use budget::{family_prefix_shares, fits_regenerating, BITZ_FRONT};
 pub(crate) use budget::{
     MEMORY_BYTECODE, MEMORY_READ, MEMORY_VALUE, OUTER, ROUTER_CYCLES, ROUTER_SLOTS,
 };
@@ -48,15 +49,13 @@ pub(crate) use budget::{OPEN, REDUCE_CYCLES};
 pub use context::ProofContext;
 pub(crate) use context::RegionLease;
 pub use error::{CudaFault, GpuError, OpError};
-#[cfg(feature = "test-utils")]
-pub use expand::expansion_prebuild_pool_threads;
 #[cfg(all(test, feature = "cuda"))]
 pub(crate) use expand::CpuWords;
 pub(crate) use expand::{
-    expand, ConstantSuffix, EarlyPrebuildSlot, ExpandSource, HostScratch, PendingPrebuild,
-    Prebuilt, ProgramStatics, RamDigest, ReadPortScratch, StreamInputs,
+    expand, ConstantSuffix, EarlyPrebuildSlot, ExpandSource, HostScratch, ProgramStatics,
+    RamDigest, ReadPortScratch, StreamInputs,
 };
-pub use expand::{prime_expansion_prebuild_pool, ExpandCapacity, ExpandedTrace};
+pub use expand::{ExpandCapacity, ExpandedTrace};
 pub use ffi::prefer_eager_module_loading;
 pub(crate) use ffi::{Handle, Status};
 pub use ops::{add, bind, bind_round, eq, mul, round, split_eq, sum, Scalar};
@@ -69,7 +68,6 @@ pub(crate) use table::bytes_of;
 pub use table::{DeviceCopy, DeviceTable};
 pub use telemetry::DeviceTelemetry;
 pub use upload::{PinnedUpload, StagedUpload};
-pub use whir::prime_staging_pack_pool;
 
 /// Running device memory peaks captured when the isolated VRAM audit is active.
 #[cfg(any(test, feature = "test-utils"))]
@@ -84,14 +82,11 @@ pub fn vram_summary() -> Option<VramSummary> {
     }
 }
 
-use binary_jolt_prover::prover::record_warm_teardown_fault;
-use rayon::prelude::{ParallelIterator, ParallelSliceMut};
 #[cfg(all(test, feature = "test-utils", not(feature = "cuda")))]
 use std::cell::{Cell, UnsafeCell};
 use std::ffi::c_int;
 use std::mem;
 use std::ptr;
-use std::slice;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -105,6 +100,7 @@ use ffi::{
     DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, ERROR_MEMORY_ALLOCATION, EVENT_DISABLE_TIMING,
     HOST_ALLOC_DEFAULT, STREAM_NON_BLOCKING, SUCCESS,
 };
+use upload::UploadLock;
 use whir::{AUX_CODEWORD, CODEWORD};
 
 #[cfg(all(test, feature = "test-utils", not(feature = "cuda")))]
@@ -112,26 +108,13 @@ thread_local! {
     pub(crate) static HOST_ARENA_ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
 }
 
-/// Pre-initialized CUDA context, streams, events, and pinned upload slabs for
-/// one proving request. Drops every handle when the request finishes so no
-/// block-derived or device state survives across requests.
-#[derive(Clone, Debug)]
-pub struct WarmPool {
-    inner: Arc<WarmPoolInner>,
-}
-
+/// Single-use pre-initialized CUDA context, streams, events, and pinned upload
+/// slabs for one block's working [`Device`]. Built on a background thread while
+/// CPU admission runs, then moved once into [`Device::from_handles`].
 #[derive(Debug)]
-struct WarmPoolInner {
+pub struct DeviceHandles {
     ordinal: c_int,
     multiprocessors: u32,
-    handles: Mutex<Option<WarmHandles>>,
-    strict_teardown: bool,
-    faulted: AtomicBool,
-}
-
-#[derive(Debug)]
-struct WarmHandles {
-    ordinal: c_int,
     compute: Handle,
     copy: Handle,
     before_copy: Handle,
@@ -139,14 +122,13 @@ struct WarmHandles {
     upload_bytes: [usize; 2],
     #[cfg(feature = "cuda")]
     staging: IngressStaging,
-    strict_teardown: bool,
 }
 
 // SAFETY: CUDA owns the objects behind these handles and allows transferring
 // them across host threads once bound to `ordinal`.
-unsafe impl Send for WarmHandles {}
+unsafe impl Send for DeviceHandles {}
 
-impl WarmHandles {
+impl DeviceHandles {
     fn has_handles(&self) -> bool {
         #[cfg(feature = "cuda")]
         if self.staging.has_handles() {
@@ -161,142 +143,10 @@ impl WarmHandles {
                 .any(|slot| !slot.done.is_null() || !slot.host.is_null())
     }
 
-    fn release_checked(&mut self) -> Result<(), GpuError> {
-        if !self.has_handles() {
-            return Ok(());
-        }
-        let mut first_error = None;
-        // SAFETY: every non-null handle was created on `self.ordinal` and is
-        // no longer owned by any live `DeviceInner`.
-        unsafe {
-            let selected = cuda_set_device(self.ordinal);
-            if selected != SUCCESS {
-                let _ = first_error
-                    .get_or_insert_with(|| GpuError::from_status("cudaSetDevice", selected));
-            }
-            #[cfg(feature = "cuda")]
-            {
-                let (_, error) = self.staging.destroy_checked(None);
-                if let Some(error) = error {
-                    let _ = first_error.get_or_insert(error);
-                }
-            }
-            for slot in &mut self.uploads {
-                if !slot.done.is_null() {
-                    let status = cuda_event_destroy(slot.done);
-                    slot.done = ptr::null_mut();
-                    if status != SUCCESS {
-                        let _ = first_error.get_or_insert_with(|| {
-                            GpuError::from_status("cudaEventDestroy", status)
-                        });
-                    }
-                }
-                if !slot.host.is_null() {
-                    let status = cuda_free_host(slot.host);
-                    slot.host = ptr::null_mut();
-                    if status != SUCCESS {
-                        let _ = first_error
-                            .get_or_insert_with(|| GpuError::from_status("cudaFreeHost", status));
-                    }
-                }
-            }
-            if !self.before_copy.is_null() {
-                let status = cuda_event_destroy(self.before_copy);
-                self.before_copy = ptr::null_mut();
-                if status != SUCCESS {
-                    let _ = first_error
-                        .get_or_insert_with(|| GpuError::from_status("cudaEventDestroy", status));
-                }
-            }
-            if !self.copy.is_null() {
-                let status = cuda_stream_destroy(self.copy);
-                self.copy = ptr::null_mut();
-                if status != SUCCESS {
-                    let _ = first_error
-                        .get_or_insert_with(|| GpuError::from_status("cudaStreamDestroy", status));
-                }
-            }
-            if !self.compute.is_null() {
-                let status = cuda_stream_destroy(self.compute);
-                self.compute = ptr::null_mut();
-                if status != SUCCESS {
-                    let _ = first_error
-                        .get_or_insert_with(|| GpuError::from_status("cudaStreamDestroy", status));
-                }
-            }
-        }
-        match first_error {
-            None => Ok(()),
-            Some(error) => Err(error),
-        }
-    }
-}
-
-impl Drop for WarmHandles {
-    fn drop(&mut self) {
-        if self.strict_teardown {
-            if let Err(error) = self.release_checked() {
-                record_warm_teardown_fault(|| format!("warm handle teardown failed: {error}"));
-            }
-            return;
-        }
-        // SAFETY: every non-null handle was created on `self.ordinal` and is
-        // no longer owned by any live `DeviceInner`.
-        unsafe {
-            let _ = cuda_set_device(self.ordinal);
-            #[cfg(feature = "cuda")]
-            self.staging.destroy(false);
-            for slot in &mut self.uploads {
-                if !slot.done.is_null() {
-                    let _ = cuda_event_destroy(slot.done);
-                    slot.done = ptr::null_mut();
-                }
-                if !slot.host.is_null() {
-                    let _ = cuda_free_host(slot.host);
-                    slot.host = ptr::null_mut();
-                }
-            }
-            if !self.before_copy.is_null() {
-                let _ = cuda_event_destroy(self.before_copy);
-                self.before_copy = ptr::null_mut();
-            }
-            if !self.copy.is_null() {
-                let _ = cuda_stream_destroy(self.copy);
-                self.copy = ptr::null_mut();
-            }
-            if !self.compute.is_null() {
-                let _ = cuda_stream_destroy(self.compute);
-                self.compute = ptr::null_mut();
-            }
-        }
-    }
-}
-
-/// Maximum bytes per pinned copy-stream upload slot (two slots of 16 MiB each).
-pub(crate) const UPLOAD_SLOT_CAP_BYTES: usize = 16 << 20;
-/// Maximum bytes for the compute-stream WHIR staging sub-slab in slot 0.
-const WHIR_TRANSFER_CAP_BYTES: usize = 16 << 20;
-/// Pinned slab size pre-allocated per slot in [`WarmPool`] (64 MiB total).
-const WARM_UPLOAD_SLAB_BYTES: usize = 32 << 20;
-
-/// Pinned upload slot hint for a `2^log_t`-cycle trace so background warmup
-/// avoids reallocation when the cut plan arrives.
-pub fn warm_upload_hint(_log_t: u8) -> (usize, usize) {
-    (WARM_UPLOAD_SLAB_BYTES, WARM_UPLOAD_SLAB_BYTES)
-}
-
-impl WarmPool {
     /// Initializes device `ordinal`, checks its compute capability, and
-    /// pre-allocates streams, events, and optional zeroed pinned upload slabs.
-    pub fn new(ordinal: usize, upload_hint: Option<(usize, usize)>) -> Result<Self, GpuError> {
-        Self::create(ordinal, upload_hint, false)
-    }
-
-    fn create(
-        ordinal: usize,
-        upload_hint: Option<(usize, usize)>,
-        strict_teardown: bool,
-    ) -> Result<Self, GpuError> {
+    /// pre-allocates streams, events, and zeroed pinned upload slabs sized for
+    /// a `2^log_t`-cycle trace.
+    pub fn for_log_t(ordinal: usize, _log_t: u8) -> Result<Self, GpuError> {
         let ordinal = if cfg!(feature = "cuda") {
             c_int::try_from(ordinal).map_err(|_| OpError::Ordinal { ordinal })?
         } else {
@@ -315,8 +165,9 @@ impl WarmPool {
         let multiprocessors = device_attribute(ordinal, DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)?;
         drop(context);
 
-        let mut handles = WarmHandles {
+        let mut handles = Self {
             ordinal,
+            multiprocessors,
             compute: ptr::null_mut(),
             copy: ptr::null_mut(),
             before_copy: ptr::null_mut(),
@@ -324,9 +175,8 @@ impl WarmPool {
             upload_bytes: [0, 0],
             #[cfg(feature = "cuda")]
             staging: IngressStaging::default(),
-            strict_teardown,
         };
-        // SAFETY: all out parameters are writable; `WarmHandles::drop` frees
+        // SAFETY: all out parameters are writable; `DeviceHandles::drop` frees
         // any partial allocations if a subsequent setup call fails.
         unsafe {
             let _span = tracing::info_span!("continuation.block.pre.streams").entered();
@@ -353,7 +203,6 @@ impl WarmPool {
                 "cudaEventCreateWithFlags",
                 cuda_event_create_with_flags(&raw mut handles.before_copy, EVENT_DISABLE_TIMING),
             )?;
-            let hints = upload_hint.map_or([0, 0], |(s0, s1)| [s0, s1]);
             for (index, slot) in handles.uploads.iter_mut().enumerate() {
                 let _slot =
                     tracing::info_span!("continuation.block.pre.upload_slot", index).entered();
@@ -361,23 +210,24 @@ impl WarmPool {
                     "cudaEventCreateWithFlags",
                     cuda_event_create_with_flags(&raw mut slot.done, EVENT_DISABLE_TIMING),
                 )?;
-                let bytes = hints[index];
-                if bytes != 0 {
-                    let mut host = ptr::null_mut();
-                    setup(
-                        "cudaHostAlloc",
-                        cuda_host_alloc(&raw mut host, bytes, HOST_ALLOC_DEFAULT),
-                    )?;
-                    if !host.is_null() {
-                        // SAFETY: the allocation above succeeded and nothing else can reach it yet.
-                        ptr::write_bytes(host.cast::<u8>(), 0, bytes);
-                    }
-                    slot.host = host;
-                    handles.upload_bytes[index] = bytes;
+                let mut host = ptr::null_mut();
+                setup(
+                    "cudaHostAlloc",
+                    cuda_host_alloc(
+                        &raw mut host,
+                        PREALLOC_UPLOAD_SLAB_BYTES,
+                        HOST_ALLOC_DEFAULT,
+                    ),
+                )?;
+                if !host.is_null() {
+                    // SAFETY: the allocation above succeeded and nothing else can reach it yet.
+                    ptr::write_bytes(host.cast::<u8>(), 0, PREALLOC_UPLOAD_SLAB_BYTES);
                 }
+                slot.host = host;
+                handles.upload_bytes[index] = PREALLOC_UPLOAD_SLAB_BYTES;
             }
             #[cfg(feature = "cuda")]
-            if upload_hint.is_some() {
+            {
                 setup(
                     "cudaStreamCreateWithPriority",
                     cuda_stream_create_with_priority(
@@ -433,217 +283,82 @@ impl WarmPool {
                 handles.staging.slot_bytes = INGRESS_STAGING_SLOT_BYTES;
             }
         }
-        Ok(Self {
-            inner: Arc::new(WarmPoolInner {
-                ordinal,
-                multiprocessors,
-                handles: Mutex::new(Some(handles)),
-                strict_teardown,
-                faulted: AtomicBool::new(false),
-            }),
-        })
+        Ok(handles)
     }
+}
 
-    // A working arena holds a pool reference until its final context has drained.
-    pub(crate) fn require_idle(&mut self) -> Result<(), GpuError> {
-        let ordinal = self.inner.ordinal as usize;
-        let inner = Arc::get_mut(&mut self.inner).ok_or(GpuError::Busy { ordinal })?;
-        if inner.strict_teardown && inner.faulted.load(Ordering::Acquire) {
-            return Err(GpuError::Busy { ordinal });
+impl Drop for DeviceHandles {
+    fn drop(&mut self) {
+        if !self.has_handles() {
+            return;
         }
-        let handles = inner
-            .handles
-            .get_mut()
-            .map_err(|_| GpuError::Busy { ordinal })?;
-        if handles.is_none() {
-            if inner.strict_teardown {
-                return Err(GpuError::Busy { ordinal });
+        // SAFETY: every non-null handle was created on `self.ordinal` and was
+        // never moved into a `DeviceInner`.
+        unsafe {
+            let _ = cuda_set_device(self.ordinal);
+            #[cfg(feature = "cuda")]
+            {
+                let _ = self.staging.destroy_checked();
             }
-            // A failed fence prevents the last device from returning its handles.
-            *self = Self::new(ordinal, None)?;
-        }
-        Ok(())
-    }
-
-    /// Warms device `ordinal` with upload slot sizes matching `log_t`.
-    pub fn for_log_t(ordinal: usize, log_t: u8) -> Result<Self, GpuError> {
-        Self::new(ordinal, Some(warm_upload_hint(log_t)))
-    }
-
-    /// Warms device `ordinal` for a persistent warm runner with fail-closed
-    /// teardown and recycling checks.
-    pub fn for_warm_runner(ordinal: usize, log_t: u8) -> Result<Self, GpuError> {
-        Self::create(ordinal, Some(warm_upload_hint(log_t)), true)
-    }
-
-    /// Verifies that no live device holds a pool reference and that the last
-    /// device drained cleanly, restores both pinned upload slabs to the
-    /// program-only `warm_upload_hint(log_t)` sizes, and zeroes every byte so
-    /// no data from a preceding block survives.
-    pub fn scrub_for_reuse(&mut self, log_t: u8) -> Result<(), GpuError> {
-        let ordinal = self.inner.ordinal as usize;
-        let inner = Arc::get_mut(&mut self.inner).ok_or(GpuError::Busy { ordinal })?;
-        if inner.faulted.load(Ordering::Acquire) {
-            return Err(GpuError::Busy { ordinal });
-        }
-        let handles = inner
-            .handles
-            .get_mut()
-            .map_err(|_| GpuError::Busy { ordinal })?
-            .as_mut()
-            .ok_or(GpuError::Busy { ordinal })?;
-        let (slot0, slot1) = warm_upload_hint(log_t);
-        let hints = [slot0, slot1];
-        // SAFETY: bind the warmed device before freeing or reallocating any slab.
-        if let Err(error) = setup("cudaSetDevice", unsafe { cuda_set_device(handles.ordinal) }) {
-            inner.faulted.store(true, Ordering::Release);
-            record_warm_teardown_fault(|| format!("warm pool scrub failed: {error}"));
-            return Err(error);
-        }
-        for ((slot, capacity), target) in handles
-            .uploads
-            .iter_mut()
-            .zip(handles.upload_bytes.iter_mut())
-            .zip(hints)
-        {
-            if !slot.host.is_null() && *capacity == target {
-                if target != 0 {
-                    // SAFETY: `Arc::get_mut` guarantees exclusive ownership of
-                    // `WarmHandles`, and the previous device fenced both streams
-                    // before returning its slabs to the pool.
-                    let bytes =
-                        unsafe { slice::from_raw_parts_mut(slot.host.cast::<u8>(), target) };
-                    bytes
-                        .par_chunks_mut(16 << 20)
-                        .for_each(|chunk| chunk.fill(0));
+            for slot in &mut self.uploads {
+                if !slot.done.is_null() {
+                    let _ = cuda_event_destroy(slot.done);
+                    slot.done = ptr::null_mut();
                 }
-                continue;
-            }
-            if !slot.host.is_null() {
-                // SAFETY: `slot.host` came from `cudaHostAlloc` on `handles.ordinal`
-                // and no device context can reach it while `Arc::get_mut` holds.
-                let status = unsafe { cuda_free_host(slot.host) };
-                slot.host = ptr::null_mut();
-                *capacity = 0;
-                if let Err(error) = setup("cudaFreeHost", status) {
-                    inner.faulted.store(true, Ordering::Release);
-                    record_warm_teardown_fault(|| format!("warm pool scrub free failed: {error}"));
-                    return Err(error);
-                }
-            }
-            if target != 0 {
-                let mut host = ptr::null_mut();
-                // SAFETY: `host` is writable and owned by `handles` on success.
-                unsafe {
-                    setup(
-                        "cudaHostAlloc",
-                        cuda_host_alloc(&raw mut host, target, HOST_ALLOC_DEFAULT),
-                    )?;
-                    if !host.is_null() {
-                        ptr::write_bytes(host.cast::<u8>(), 0, target);
-                    }
-                }
-                slot.host = host;
-                *capacity = target;
-            }
-        }
-        #[cfg(feature = "cuda")]
-        if handles.staging.slot_bytes != 0 {
-            let slot_bytes = handles.staging.slot_bytes;
-            for slot in &mut handles.staging.slots {
                 if !slot.host.is_null() {
-                    // SAFETY: `Arc::get_mut` guarantees exclusive ownership of
-                    // `WarmHandles`, and the previous device fenced its staging
-                    // stream before returning its slabs to the pool.
-                    let bytes =
-                        unsafe { slice::from_raw_parts_mut(slot.host.cast::<u8>(), slot_bytes) };
-                    bytes
-                        .par_chunks_mut(16 << 20)
-                        .for_each(|chunk| chunk.fill(0));
+                    let _ = cuda_free_host(slot.host);
+                    slot.host = ptr::null_mut();
                 }
             }
+            if !self.before_copy.is_null() {
+                let _ = cuda_event_destroy(self.before_copy);
+                self.before_copy = ptr::null_mut();
+            }
+            if !self.copy.is_null() {
+                let _ = cuda_stream_destroy(self.copy);
+                self.copy = ptr::null_mut();
+            }
+            if !self.compute.is_null() {
+                let _ = cuda_stream_destroy(self.compute);
+                self.compute = ptr::null_mut();
+            }
         }
-        Ok(())
+    }
+}
+
+/// Maximum bytes per pinned copy-stream upload slot (two slots of 16 MiB each).
+pub(crate) const UPLOAD_SLOT_CAP_BYTES: usize = 16 << 20;
+/// Maximum bytes for the compute-stream WHIR staging sub-slab in slot 0.
+const WHIR_TRANSFER_CAP_BYTES: usize = 16 << 20;
+/// Pinned slab size pre-allocated per slot in [`DeviceHandles`] (64 MiB total).
+const PREALLOC_UPLOAD_SLAB_BYTES: usize = 32 << 20;
+
+/// Per-device typed fault latch. First device error wins and poisons this device.
+#[derive(Debug, Default)]
+struct DeviceFaultLatch {
+    faulted: AtomicBool,
+    error: Mutex<Option<GpuError>>,
+}
+
+impl DeviceFaultLatch {
+    fn record(&self, error: GpuError) {
+        let mut slot = self.error.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = slot.get_or_insert(error);
+        self.faulted.store(true, Ordering::Release);
     }
 
-    /// Releases all warmed CUDA handles and returns the first teardown failure
-    /// so runner retirement and final destruction fail closed.
-    pub fn finish(mut self) -> Result<(), GpuError> {
-        let ordinal = self.inner.ordinal as usize;
-        let inner = Arc::get_mut(&mut self.inner).ok_or(GpuError::Busy { ordinal })?;
-        let faulted = inner.faulted.load(Ordering::Acquire);
-        let handles = inner
-            .handles
-            .get_mut()
+    fn fault(&self) -> Option<GpuError> {
+        if !self.faulted.load(Ordering::Acquire) {
+            return None;
+        }
+        self.error
+            .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        let released = match handles {
-            Some(mut handles) => handles.release_checked(),
-            None => Ok(()),
-        };
-        if let Err(error) = released {
-            inner.faulted.store(true, Ordering::Release);
-            if inner.strict_teardown {
-                record_warm_teardown_fault(|| format!("warm pool teardown failed: {error}"));
-            }
-            return Err(error);
-        }
-        if faulted {
-            return Err(GpuError::Busy { ordinal });
-        }
-        Ok(())
+            .clone()
     }
 
-    /// Returns true iff this pool is exclusively owned, holds idle handles whose
-    /// pinned upload slab capacities match `warm_upload_hint(log_t)`, and every
-    /// byte in both slabs is zero.
-    #[cfg(feature = "test-utils")]
-    pub fn upload_slabs_clean_for_log_t(&self, log_t: u8) -> bool {
-        if Arc::strong_count(&self.inner) != 1 {
-            return false;
-        }
-        let Ok(guard) = self.inner.handles.lock() else {
-            return false;
-        };
-        let Some(handles) = guard.as_ref() else {
-            return false;
-        };
-        let (slot0, slot1) = warm_upload_hint(log_t);
-        let hints = [slot0, slot1];
-        for ((slot, &capacity), target) in
-            handles.uploads.iter().zip(&handles.upload_bytes).zip(hints)
-        {
-            if capacity != target {
-                return false;
-            }
-            if target != 0 {
-                if slot.host.is_null() {
-                    return false;
-                }
-                // SAFETY: `Arc::strong_count == 1` and holding `handles.lock()`
-                // guarantees exclusive host access to the idle pinned slab.
-                let bytes = unsafe { slice::from_raw_parts(slot.host.cast::<u8>(), target) };
-                if bytes.iter().any(|&byte| byte != 0) {
-                    return false;
-                }
-            }
-        }
-        #[cfg(feature = "cuda")]
-        if handles.staging.slot_bytes != 0 {
-            let slot_bytes = handles.staging.slot_bytes;
-            for slot in &handles.staging.slots {
-                if slot.host.is_null() {
-                    return false;
-                }
-                // SAFETY: `Arc::strong_count == 1` and holding `handles.lock()`
-                // guarantees exclusive host access to the idle pinned staging slab.
-                let bytes = unsafe { slice::from_raw_parts(slot.host.cast::<u8>(), slot_bytes) };
-                if bytes.iter().any(|&byte| byte != 0) {
-                    return false;
-                }
-            }
-        }
-        true
+    fn check(&self) -> Result<(), GpuError> {
+        self.fault().map_or(Ok(()), Err)
     }
 }
 
@@ -668,15 +383,13 @@ pub(crate) struct DeviceInner {
     pub copy: Handle,
     pub before_copy: Handle,
     pub active: AtomicBool,
-    pub strict_teardown: bool,
-    pub teardown_faulted: AtomicBool,
+    fault: DeviceFaultLatch,
     released: bool,
-    pub upload_next: Mutex<usize>,
+    upload_next: UploadLock,
     pub uploads: [UploadSlot; 2],
     upload_capacities: [usize; 2],
     #[cfg(feature = "cuda")]
     pub staging: IngressStaging,
-    pool: Option<Arc<WarmPoolInner>>,
     pub whir_transfer_bytes: usize,
 }
 
@@ -747,57 +460,14 @@ impl IngressStaging {
         }
     }
 
-    /// Destroys every allocated staging handle. Caller must have selected the
-    /// owning device on the current thread.
-    unsafe fn destroy(&mut self, active: bool) {
-        if !self.stream.is_null() && !active {
-            // SAFETY: caller selected the owning device and no live context uses this stream.
-            let _ = unsafe { cuda_stream_synchronize(self.stream) };
-        }
-        for slot in &mut self.slots {
-            if !slot.done.is_null() {
-                // SAFETY: handle was allocated on the selected device.
-                let _ = unsafe { cuda_event_destroy(slot.done) };
-                slot.done = ptr::null_mut();
-            }
-            if !(slot.host.is_null() || active) {
-                // SAFETY: staging stream is drained when `!active`.
-                let _ = unsafe { cuda_free_host(slot.host) };
-                slot.host = ptr::null_mut();
-            }
-        }
-        if !self.after_expand.is_null() {
-            // SAFETY: handle was allocated on the selected device.
-            let _ = unsafe { cuda_event_destroy(self.after_expand) };
-            self.after_expand = ptr::null_mut();
-        }
-        if !self.after_reduce.is_null() {
-            // SAFETY: handle was allocated on the selected device.
-            let _ = unsafe { cuda_event_destroy(self.after_reduce) };
-            self.after_reduce = ptr::null_mut();
-        }
-        if !self.done.is_null() {
-            // SAFETY: handle was allocated on the selected device.
-            let _ = unsafe { cuda_event_destroy(self.done) };
-            self.done = ptr::null_mut();
-        }
-        if !self.stream.is_null() {
-            // SAFETY: handle was allocated on the selected device.
-            let _ = unsafe { cuda_stream_destroy(self.stream) };
-            self.stream = ptr::null_mut();
-        }
-        self.slot_bytes = 0;
-    }
-
     /// Destroys every allocated staging handle, returning `(drained, first_error)`.
-    /// Always checks any non-null staging stream unless `pre_synced` already ran
-    /// that fence, independently of `active`, and withholds pinned staging slabs
-    /// whenever staging synchronization fails.
+    /// Always checks any non-null staging stream independently of `active`, and
+    /// withholds pinned staging slabs whenever staging synchronization fails.
     /// Caller must have selected the owning device on the current thread.
-    unsafe fn destroy_checked(&mut self, pre_synced: Option<bool>) -> (bool, Option<GpuError>) {
+    unsafe fn destroy_checked(&mut self) -> (bool, Option<GpuError>) {
         let mut first_error = None;
-        let mut drained = pre_synced.unwrap_or(true);
-        if pre_synced.is_none() && !self.stream.is_null() {
+        let mut drained = true;
+        if !self.stream.is_null() {
             // SAFETY: caller selected the owning device; synchronize the staging stream
             // independently of `active` before freeing staging slabs or the arena.
             let status = unsafe { cuda_stream_synchronize(self.stream) };
@@ -878,23 +548,11 @@ impl Device {
     /// store only [`DeviceCopy`] values, which have no padding, so staging may
     /// borrow any part of a slot as an initialized slice.
     pub fn new(ordinal: usize, shape: &Shape) -> Result<Self, GpuError> {
-        Self::new_with_policy(ordinal, shape, false)
-    }
-
-    pub(crate) fn new_strict(ordinal: usize, shape: &Shape) -> Result<Self, GpuError> {
-        Self::new_with_policy(ordinal, shape, true)
-    }
-
-    fn new_with_policy(
-        ordinal: usize,
-        shape: &Shape,
-        strict_teardown: bool,
-    ) -> Result<Self, GpuError> {
         let plan = || {
             tracing::info_span!("continuation.block.pre.arena_fit")
                 .in_scope(|| fits(shape).map_err(GpuError::from))
         };
-        match Self::allocate(ordinal, plan, strict_teardown) {
+        match Self::allocate(ordinal, plan) {
             Err(GpuError::Device(fault))
                 if fault.call == "cudaMalloc" && fault.code == ERROR_MEMORY_ALLOCATION =>
             {
@@ -907,24 +565,20 @@ impl Device {
                 // SAFETY: clear this thread's failed allocation status before another
                 // attempt so the successful device's first launcher cannot report it.
                 let _ = unsafe { cuda_get_last_error() };
-                if strict_teardown {
-                    Self::allocate(ordinal, || Ok(plan), true)
-                } else {
-                    Self::with_plan(ordinal, plan)
-                }
+                Self::with_plan(ordinal, plan)
             }
             result => result,
         }
     }
 
-    /// Plans `shape` and allocates its arena while reusing the context, streams,
-    /// events, and zeroed pinned upload slabs from `warm`.
-    pub fn new_from_warm(warm: &WarmPool, shape: &Shape) -> Result<Self, GpuError> {
+    /// Plans `shape` and allocates its arena while taking ownership of the
+    /// single-use pre-initialized streams, events, and pinned upload slabs.
+    pub fn from_handles(mut handles: DeviceHandles, shape: &Shape) -> Result<Self, GpuError> {
         let plan = || {
             tracing::info_span!("continuation.block.pre.arena_fit")
                 .in_scope(|| fits(shape).map_err(GpuError::from))
         };
-        match Self::allocate_from_warm(warm, plan) {
+        match Self::allocate_from_handles(&mut handles, plan) {
             Err(GpuError::Device(fault))
                 if fault.call == "cudaMalloc" && fault.code == ERROR_MEMORY_ALLOCATION =>
             {
@@ -937,7 +591,7 @@ impl Device {
                 // SAFETY: clear this thread's failed allocation status before another
                 // attempt so the successful device's first launcher cannot report it.
                 let _ = unsafe { cuda_get_last_error() };
-                Self::allocate_from_warm(warm, || Ok(plan))
+                Self::allocate_from_handles(&mut handles, || Ok(plan))
             }
             result => result,
         }
@@ -948,25 +602,30 @@ impl Device {
     /// every CUDA release call succeeded.
     pub(crate) fn finish_idle(self) -> Result<(), GpuError> {
         let ordinal = self.inner.ordinal as usize;
-        let mut inner = Arc::try_unwrap(self.inner).map_err(|_| GpuError::Busy { ordinal })?;
+        let mut inner = match Arc::try_unwrap(self.inner) {
+            Ok(inner) => inner,
+            Err(arc) => {
+                arc.check_healthy()?;
+                return Err(GpuError::Busy { ordinal });
+            }
+        };
         inner.release_resources()
     }
 
     fn with_plan(ordinal: usize, plan: ArenaPlan) -> Result<Self, GpuError> {
-        Self::allocate(ordinal, || Ok(plan), false)
+        Self::allocate(ordinal, || Ok(plan))
     }
 
-    fn allocate_from_warm(
-        warm: &WarmPool,
+    fn allocate_from_handles(
+        handles: &mut DeviceHandles,
         plan: impl FnOnce() -> Result<ArenaPlan, GpuError>,
     ) -> Result<Self, GpuError> {
-        let ordinal = warm.inner.ordinal;
-        // SAFETY: bind the warmed device on the calling thread before allocation.
+        let ordinal = handles.ordinal;
+        // SAFETY: bind the initialized device on the calling thread before allocation.
         setup("cudaSetDevice", unsafe { cuda_set_device(ordinal) })?;
         let plan = plan()?;
         let bytes = usize::try_from(plan.bytes()).map_err(|_| OpError::Address)?;
-        let mut device = DeviceInner::empty(ordinal, warm.inner.multiprocessors, plan);
-        device.strict_teardown = warm.inner.strict_teardown;
+        let mut device = DeviceInner::empty(ordinal, handles.multiprocessors, plan);
         let needed_uploads = upload_slab_bytes(&device.plan, device.whir_transfer_bytes)?;
         let allocation = tracing::info_span!("continuation.block.pre.arena_alloc", bytes).entered();
         // SAFETY: `device.arena` is writable on `ordinal`.
@@ -980,117 +639,39 @@ impl Device {
         }
         drop(allocation);
 
-        let pooled = warm
-            .inner
-            .handles
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        if let Some(mut handles) = pooled {
-            let transfer = (|| -> Result<(), GpuError> {
-                device.compute = mem::replace(&mut handles.compute, ptr::null_mut());
-                device.copy = mem::replace(&mut handles.copy, ptr::null_mut());
-                device.before_copy = mem::replace(&mut handles.before_copy, ptr::null_mut());
-                #[cfg(feature = "cuda")]
-                {
-                    device.staging = handles.staging.take();
-                }
-                for (index, slot) in device.uploads.iter_mut().enumerate() {
-                    slot.done = mem::replace(&mut handles.uploads[index].done, ptr::null_mut());
-                    let needed = needed_uploads[index];
-                    if !handles.uploads[index].host.is_null()
-                        && handles.upload_bytes[index] >= needed
-                    {
-                        slot.host = mem::replace(&mut handles.uploads[index].host, ptr::null_mut());
-                        device.upload_capacities[index] = handles.upload_bytes[index];
-                    } else {
-                        if warm.inner.strict_teardown && !handles.uploads[index].host.is_null() {
-                            // SAFETY: `handles` was exclusively removed from the idle pool.
-                            let status = unsafe { cuda_free_host(handles.uploads[index].host) };
-                            handles.uploads[index].host = ptr::null_mut();
-                            handles.upload_bytes[index] = 0;
-                            if status != SUCCESS {
-                                let error = GpuError::from_status("cudaFreeHost", status);
-                                record_warm_teardown_fault(|| {
-                                    format!("displaced warm slab free failed: {error}")
-                                });
-                                return Err(error);
-                            }
-                        }
-                        let _slot =
-                            tracing::info_span!("continuation.block.pre.upload_slot", index)
-                                .entered();
-                        let mut host = ptr::null_mut();
-                        // SAFETY: `host` is writable and owned by `device` on success.
-                        unsafe {
-                            setup(
-                                "cudaHostAlloc",
-                                cuda_host_alloc(&raw mut host, needed, HOST_ALLOC_DEFAULT),
-                            )?;
-                            if !host.is_null() {
-                                ptr::write_bytes(host.cast::<u8>(), 0, needed);
-                            }
-                        }
-                        slot.host = host;
-                        device.upload_capacities[index] = needed;
-                    }
-                }
-                Ok(())
-            })();
-            if let Err(error) = transfer {
-                if warm.inner.strict_teardown {
-                    warm.inner.faulted.store(true, Ordering::Release);
-                    device.teardown_faulted.store(true, Ordering::Release);
-                }
-                return Err(error);
-            }
-            device.pool = Some(Arc::clone(&warm.inner));
-            return Ok(Self {
-                inner: Arc::new(device),
-            });
+        device.compute = mem::replace(&mut handles.compute, ptr::null_mut());
+        device.copy = mem::replace(&mut handles.copy, ptr::null_mut());
+        device.before_copy = mem::replace(&mut handles.before_copy, ptr::null_mut());
+        #[cfg(feature = "cuda")]
+        {
+            device.staging = handles.staging.take();
         }
-
-        // SAFETY: all out parameters are writable. `DeviceInner::drop` frees
-        // any partial allocations if a subsequent setup call fails.
-        unsafe {
-            let _span = tracing::info_span!("continuation.block.pre.streams").entered();
-            let (_, greatest_priority) = stream_priorities()?;
-            setup(
-                "cudaStreamCreateWithPriority",
-                cuda_stream_create_with_priority(
-                    &raw mut device.compute,
-                    STREAM_NON_BLOCKING,
-                    greatest_priority,
-                ),
-            )?;
-            setup(
-                "cudaStreamCreateWithPriority",
-                cuda_stream_create_with_priority(
-                    &raw mut device.copy,
-                    STREAM_NON_BLOCKING,
-                    greatest_priority,
-                ),
-            )?;
-            setup(
-                "cudaEventCreateWithFlags",
-                cuda_event_create_with_flags(&raw mut device.before_copy, EVENT_DISABLE_TIMING),
-            )?;
-            for (index, slot) in device.uploads.iter_mut().enumerate() {
+        for (index, slot) in device.uploads.iter_mut().enumerate() {
+            slot.done = mem::replace(&mut handles.uploads[index].done, ptr::null_mut());
+            let needed = needed_uploads[index];
+            if !handles.uploads[index].host.is_null() && handles.upload_bytes[index] >= needed {
+                slot.host = mem::replace(&mut handles.uploads[index].host, ptr::null_mut());
+                device.upload_capacities[index] = handles.upload_bytes[index];
+            } else {
+                if !handles.uploads[index].host.is_null() {
+                    // SAFETY: `handles` owns this slab exclusively before transfer.
+                    let status = unsafe { cuda_free_host(handles.uploads[index].host) };
+                    handles.uploads[index].host = ptr::null_mut();
+                    handles.upload_bytes[index] = 0;
+                    setup("cudaFreeHost", status)?;
+                }
                 let _slot =
                     tracing::info_span!("continuation.block.pre.upload_slot", index).entered();
-                setup(
-                    "cudaEventCreateWithFlags",
-                    cuda_event_create_with_flags(&raw mut slot.done, EVENT_DISABLE_TIMING),
-                )?;
                 let mut host = ptr::null_mut();
-                let needed = needed_uploads[index];
-                setup(
-                    "cudaHostAlloc",
-                    cuda_host_alloc(&raw mut host, needed, HOST_ALLOC_DEFAULT),
-                )?;
-                if !host.is_null() {
-                    // SAFETY: the allocation above succeeded and nothing else can reach it yet.
-                    ptr::write_bytes(host.cast::<u8>(), 0, needed);
+                // SAFETY: `host` is writable and owned by `device` on success.
+                unsafe {
+                    setup(
+                        "cudaHostAlloc",
+                        cuda_host_alloc(&raw mut host, needed, HOST_ALLOC_DEFAULT),
+                    )?;
+                    if !host.is_null() {
+                        ptr::write_bytes(host.cast::<u8>(), 0, needed);
+                    }
                 }
                 slot.host = host;
                 device.upload_capacities[index] = needed;
@@ -1104,7 +685,6 @@ impl Device {
     fn allocate(
         ordinal: usize,
         plan: impl FnOnce() -> Result<ArenaPlan, GpuError>,
-        strict_teardown: bool,
     ) -> Result<Self, GpuError> {
         let ordinal = if cfg!(feature = "cuda") {
             c_int::try_from(ordinal).map_err(|_| OpError::Ordinal { ordinal })?
@@ -1126,7 +706,6 @@ impl Device {
         let plan = plan()?;
         let bytes = usize::try_from(plan.bytes()).map_err(|_| OpError::Address)?;
         let mut device = DeviceInner::empty(ordinal, multiprocessors, plan);
-        device.strict_teardown = strict_teardown;
         let needed_uploads = upload_slab_bytes(&device.plan, device.whir_transfer_bytes)?;
         let allocation = tracing::info_span!("continuation.block.pre.arena_alloc", bytes).entered();
         // SAFETY: all out parameters are writable. The selected device owns
@@ -1190,6 +769,7 @@ impl Device {
     /// the already-allocated capacities. Grows a buffer by freeing the smaller
     /// allocation first so peak memory never holds both.
     pub fn replan(mut self, shape: &Shape) -> Result<Self, GpuError> {
+        self.inner.check_healthy()?;
         let ordinal = self.inner.ordinal;
         if self.inner.active.load(Ordering::Acquire) {
             return Err(GpuError::Busy {
@@ -1238,15 +818,9 @@ impl Device {
                 if !inner.staging.stream.is_null() {
                     // SAFETY: drain any staging copy before freeing the arena.
                     let status = unsafe { cuda_stream_synchronize(inner.staging.stream) };
-                    if inner.strict_teardown && status != SUCCESS {
-                        inner.teardown_faulted.store(true, Ordering::Release);
-                        if let Some(pool) = &inner.pool {
-                            pool.faulted.store(true, Ordering::Release);
-                        }
+                    if status != SUCCESS {
                         let error = GpuError::from_status("cudaStreamSynchronize", status);
-                        record_warm_teardown_fault(|| {
-                            format!("warm replan staging sync failed: {error}")
-                        });
+                        inner.record_fault(error.clone());
                         return Err(error);
                     }
                 }
@@ -1254,15 +828,11 @@ impl Device {
                 let status = unsafe { cuda_free(inner.arena) };
                 inner.arena = ptr::null_mut();
                 inner.arena_capacity = 0;
-                if inner.strict_teardown && status != SUCCESS {
-                    inner.teardown_faulted.store(true, Ordering::Release);
-                    if let Some(pool) = &inner.pool {
-                        pool.faulted.store(true, Ordering::Release);
-                    }
+                if status != SUCCESS {
                     let error = GpuError::from_status("cudaFree", status);
-                    record_warm_teardown_fault(|| format!("warm replan free failed: {error}"));
+                    inner.record_fault(error.clone());
+                    return Err(error);
                 }
-                setup("cudaFree", status)?;
             }
             // SAFETY: out pointer is writable on the selected device.
             setup("cudaMalloc", unsafe {
@@ -1283,17 +853,11 @@ impl Device {
                     let status = unsafe { cuda_free_host(slot.host) };
                     slot.host = ptr::null_mut();
                     inner.upload_capacities[index] = 0;
-                    if inner.strict_teardown && status != SUCCESS {
-                        inner.teardown_faulted.store(true, Ordering::Release);
-                        if let Some(pool) = &inner.pool {
-                            pool.faulted.store(true, Ordering::Release);
-                        }
+                    if status != SUCCESS {
                         let error = GpuError::from_status("cudaFreeHost", status);
-                        record_warm_teardown_fault(|| {
-                            format!("warm replan host free failed: {error}")
-                        });
+                        inner.record_fault(error.clone());
+                        return Err(error);
                     }
-                    setup("cudaFreeHost", status)?;
                 }
                 let mut host = ptr::null_mut();
                 // SAFETY: `host` is writable and zeroed before any caller borrows the slot.
@@ -1316,10 +880,7 @@ impl Device {
         }
         inner.plan = plan;
         inner.whir_transfer_bytes = whir_transfer;
-        *inner
-            .upload_next
-            .get_mut()
-            .unwrap_or_else(PoisonError::into_inner) = 0;
+        inner.upload_next = UploadLock::default();
         Ok(())
     }
 
@@ -1379,17 +940,27 @@ impl DeviceInner {
             copy: ptr::null_mut(),
             before_copy: ptr::null_mut(),
             active: AtomicBool::new(false),
-            strict_teardown: false,
-            teardown_faulted: AtomicBool::new(false),
+            fault: DeviceFaultLatch::default(),
             released: false,
-            upload_next: Mutex::new(0),
+            upload_next: UploadLock::default(),
             uploads: [UploadSlot::default(), UploadSlot::default()],
             upload_capacities: [0, 0],
             #[cfg(feature = "cuda")]
             staging: IngressStaging::default(),
-            pool: None,
             whir_transfer_bytes,
         }
+    }
+
+    pub(crate) fn record_fault(&self, error: GpuError) {
+        self.fault.record(error);
+    }
+
+    pub(crate) fn fault(&self) -> Option<GpuError> {
+        self.fault.fault()
+    }
+
+    pub(crate) fn check_healthy(&self) -> Result<(), GpuError> {
+        self.fault.check()
     }
 
     #[cfg(feature = "cuda")]
@@ -1419,7 +990,7 @@ impl DeviceInner {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "cuda")))]
 impl Device {
     /// A device that holds `shape`'s plan but no CUDA resources, for tests of
     /// code that names a device and never submits work to it.
@@ -1427,10 +998,7 @@ impl Device {
         let inner = Arc::new(DeviceInner::empty(0, 0, fits(shape)?));
         Ok(Self { inner })
     }
-}
 
-#[cfg(all(test, not(feature = "cuda")))]
-impl Device {
     /// A device for host tests of sessions: this thread's runtime calls succeed
     /// ([`ffi::emulation`]), and the upload slots are leaked host memory. The
     /// arena starts at address zero and holds nothing.
@@ -1450,13 +1018,6 @@ impl Device {
         Ok(Self {
             inner: Arc::new(inner),
         })
-    }
-
-    pub(crate) fn emulated_strict(shape: &Shape) -> Result<Self, Refusal> {
-        let mut device = Self::emulated(shape)?;
-        let inner = Arc::get_mut(&mut device.inner).ok_or(Refusal::Overflow)?;
-        inner.strict_teardown = true;
-        Ok(device)
     }
 
     pub(crate) fn backed(shape: &Shape) -> Result<Self, Refusal> {
@@ -1480,10 +1041,10 @@ impl Device {
     }
 }
 
-/// Decides whether strict teardown may free ordinary pinned upload slabs and
-/// the device arena after checking device selection, compute/copy `active`,
-/// and staging stream synchronization.
-const fn strict_release_free_policy(
+/// Decides whether device teardown may free pinned upload slabs and the device
+/// arena after checking device selection, compute/copy `active`, and staging
+/// stream synchronization.
+const fn release_free_policy(
     active: bool,
     selected_ok: bool,
     staging_drained: bool,
@@ -1498,84 +1059,14 @@ impl DeviceInner {
         #[cfg(all(test, not(feature = "cuda")))]
         if !self.host_arena.is_empty() {
             self.released = true;
-            return Ok(());
+            return self.check_healthy();
         }
         if self.released {
-            return Ok(());
+            return self.check_healthy();
         }
         self.released = true;
-        let mut first_error = None;
+        let mut first_error = self.fault();
         let active = self.active.load(Ordering::Acquire);
-        let faulted = self.teardown_faulted.load(Ordering::Acquire);
-        #[cfg(feature = "cuda")]
-        let mut staging_synced: Option<bool> = None;
-        if let Some(pool) = self.pool.take() {
-            if !active
-                && !faulted
-                && !self.compute.is_null()
-                && !self.copy.is_null()
-                && !self.before_copy.is_null()
-                && !self.uploads[0].done.is_null()
-                && !self.uploads[1].done.is_null()
-            {
-                // SAFETY: `self.arena` was allocated on `self.ordinal`, and
-                // `!self.active` guarantees streams are drained with no live context.
-                unsafe {
-                    let selected = cuda_set_device(self.ordinal);
-                    if selected != SUCCESS {
-                        let _ = first_error.get_or_insert_with(|| {
-                            GpuError::from_status("cudaSetDevice", selected)
-                        });
-                    }
-                    #[cfg(feature = "cuda")]
-                    if !self.staging.stream.is_null() {
-                        let status = cuda_stream_synchronize(self.staging.stream);
-                        staging_synced = Some(status == SUCCESS);
-                        if status != SUCCESS {
-                            let _ = first_error.get_or_insert_with(|| {
-                                GpuError::from_status("cudaStreamSynchronize", status)
-                            });
-                        }
-                    }
-                    if first_error.is_none() && !self.arena.is_null() {
-                        let freed = cuda_free(self.arena);
-                        self.arena = ptr::null_mut();
-                        if freed != SUCCESS {
-                            let _ = first_error
-                                .get_or_insert_with(|| GpuError::from_status("cudaFree", freed));
-                        }
-                    }
-                }
-                if first_error.is_none() {
-                    let recycled = WarmHandles {
-                        ordinal: self.ordinal,
-                        compute: mem::replace(&mut self.compute, ptr::null_mut()),
-                        copy: mem::replace(&mut self.copy, ptr::null_mut()),
-                        before_copy: mem::replace(&mut self.before_copy, ptr::null_mut()),
-                        uploads: [
-                            UploadSlot {
-                                host: mem::replace(&mut self.uploads[0].host, ptr::null_mut()),
-                                done: mem::replace(&mut self.uploads[0].done, ptr::null_mut()),
-                            },
-                            UploadSlot {
-                                host: mem::replace(&mut self.uploads[1].host, ptr::null_mut()),
-                                done: mem::replace(&mut self.uploads[1].done, ptr::null_mut()),
-                            },
-                        ],
-                        upload_bytes: self.upload_capacities,
-                        #[cfg(feature = "cuda")]
-                        staging: self.staging.take(),
-                        strict_teardown: self.strict_teardown,
-                    };
-                    let mut slot = pool.handles.lock().unwrap_or_else(PoisonError::into_inner);
-                    if slot.is_none() {
-                        *slot = Some(recycled);
-                    }
-                    return Ok(());
-                }
-            }
-            pool.faulted.store(true, Ordering::Release);
-        }
         #[cfg(feature = "cuda")]
         let has_staging = self.staging.has_handles();
         #[cfg(not(feature = "cuda"))]
@@ -1600,7 +1091,7 @@ impl DeviceInner {
                 }
                 #[cfg(feature = "cuda")]
                 let staging_drained = {
-                    let (drained, error) = self.staging.destroy_checked(staging_synced);
+                    let (drained, error) = self.staging.destroy_checked();
                     if let Some(error) = error {
                         let _ = first_error.get_or_insert(error);
                     }
@@ -1609,7 +1100,7 @@ impl DeviceInner {
                 #[cfg(not(feature = "cuda"))]
                 let staging_drained = true;
                 let (free_uploads, free_arena) =
-                    strict_release_free_policy(active, selected == SUCCESS, staging_drained);
+                    release_free_policy(active, selected == SUCCESS, staging_drained);
                 for slot in &mut self.uploads {
                     if !slot.done.is_null() {
                         let status = cuda_event_destroy(slot.done);
@@ -1677,116 +1168,23 @@ impl DeviceInner {
             }
         }
         if let Some(error) = first_error {
-            self.teardown_faulted.store(true, Ordering::Release);
-            if self.strict_teardown {
-                record_warm_teardown_fault(|| format!("warm device teardown failed: {error}"));
-            }
+            self.record_fault(error.clone());
             return Err(error);
         }
-        if active || faulted {
-            self.teardown_faulted.store(true, Ordering::Release);
+        if active {
             let error = GpuError::Busy {
                 ordinal: self.ordinal as usize,
             };
-            if self.strict_teardown {
-                record_warm_teardown_fault(|| format!("warm device teardown unfenced: {error}"));
-            }
+            self.record_fault(error.clone());
             return Err(error);
         }
         Ok(())
-    }
-
-    fn release_cold(&mut self) {
-        #[cfg(all(test, not(feature = "cuda")))]
-        if !self.host_arena.is_empty() {
-            return;
-        }
-        if let Some(pool) = self.pool.take() {
-            if !self.active.load(Ordering::Acquire)
-                && !self.compute.is_null()
-                && !self.copy.is_null()
-                && !self.before_copy.is_null()
-                && !self.uploads[0].done.is_null()
-                && !self.uploads[1].done.is_null()
-            {
-                // SAFETY: `self.arena` was allocated on `self.ordinal`, and
-                // `!self.active` guarantees streams are drained with no live context.
-                unsafe {
-                    let _ = cuda_set_device(self.ordinal);
-                    #[cfg(feature = "cuda")]
-                    if !self.staging.stream.is_null() {
-                        let _ = cuda_stream_synchronize(self.staging.stream);
-                    }
-                    if !self.arena.is_null() {
-                        let _ = cuda_free(self.arena);
-                        self.arena = ptr::null_mut();
-                    }
-                }
-                let recycled = WarmHandles {
-                    ordinal: self.ordinal,
-                    compute: mem::replace(&mut self.compute, ptr::null_mut()),
-                    copy: mem::replace(&mut self.copy, ptr::null_mut()),
-                    before_copy: mem::replace(&mut self.before_copy, ptr::null_mut()),
-                    uploads: [
-                        UploadSlot {
-                            host: mem::replace(&mut self.uploads[0].host, ptr::null_mut()),
-                            done: mem::replace(&mut self.uploads[0].done, ptr::null_mut()),
-                        },
-                        UploadSlot {
-                            host: mem::replace(&mut self.uploads[1].host, ptr::null_mut()),
-                            done: mem::replace(&mut self.uploads[1].done, ptr::null_mut()),
-                        },
-                    ],
-                    upload_bytes: self.upload_capacities,
-                    #[cfg(feature = "cuda")]
-                    staging: self.staging.take(),
-                    strict_teardown: false,
-                };
-                let mut slot = pool.handles.lock().unwrap_or_else(PoisonError::into_inner);
-                if slot.is_none() {
-                    *slot = Some(recycled);
-                }
-                return;
-            }
-        }
-        // SAFETY: non-null handles came from CUDA on this device. No context
-        // or staging token can still access the resources.
-        unsafe {
-            let _ = cuda_set_device(self.ordinal);
-            #[cfg(feature = "cuda")]
-            self.staging.destroy(self.active.load(Ordering::Acquire));
-            for slot in &self.uploads {
-                if !slot.done.is_null() {
-                    let _ = cuda_event_destroy(slot.done);
-                }
-                // A context that could not fence compute or copy DMA leaves pinned slabs in use.
-                if !(slot.host.is_null() || self.active.load(Ordering::Acquire)) {
-                    let _ = cuda_free_host(slot.host);
-                }
-            }
-            if !self.before_copy.is_null() {
-                let _ = cuda_event_destroy(self.before_copy);
-            }
-            if !self.copy.is_null() {
-                let _ = cuda_stream_destroy(self.copy);
-            }
-            if !self.compute.is_null() {
-                let _ = cuda_stream_destroy(self.compute);
-            }
-            if !self.arena.is_null() {
-                let _ = cuda_free(self.arena);
-            }
-        }
     }
 }
 
 impl Drop for DeviceInner {
     fn drop(&mut self) {
-        if self.strict_teardown {
-            let _ = self.release_resources();
-        } else {
-            self.release_cold();
-        }
+        let _ = self.release_resources();
     }
 }
 
@@ -1854,8 +1252,8 @@ mod capability_tests {
 #[cfg(all(test, not(feature = "cuda")))]
 mod tests {
     use super::{
-        fits, upload_slab_bytes, upload_slot_bytes, warm_upload_hint, whir_transfer_bytes, Device,
-        GpuError, Shape, WarmPool,
+        fits, upload_slab_bytes, upload_slot_bytes, whir_transfer_bytes, Device, DeviceHandles,
+        GpuError, Shape, PREALLOC_UPLOAD_SLAB_BYTES,
     };
 
     // keep: (a) featureless builds expose the constructor and report no CUDA device
@@ -1868,19 +1266,17 @@ mod tests {
                 Err(GpuError::NoDevice(_))
             ));
             assert!(matches!(
-                WarmPool::for_log_t(ordinal, 26),
+                DeviceHandles::for_log_t(ordinal, 26),
                 Err(GpuError::NoDevice(_))
             ));
         }
-        let (slot0, slot1) = warm_upload_hint(26);
-        assert_eq!(slot0, 32 << 20);
-        assert_eq!(slot1, 32 << 20);
+        assert_eq!(PREALLOC_UPLOAD_SLAB_BYTES, 32 << 20);
     }
 
-    // keep: (c) T26 committed WHIR pinned slabs fit within the 64 MiB warm pool hint
+    // keep: (c) T26 committed WHIR pinned slabs fit within the 64 MiB pre-allocated slabs
     #[test]
     #[expect(clippy::unwrap_used, reason = "T26 committed shape must fit")]
-    fn t26_pinned_slabs_fit_within_64_mib_warm_hint() {
+    fn t26_pinned_slabs_fit_within_64_mib_prealloc_slabs() {
         use binary_jolt_pcs::backend::CheckedCommitShape;
         use binary_jolt_verifier::commitment::BitsGeometry;
         use binary_jolt_verifier::whir::params::{ParameterSet, TraceOpening};
@@ -1899,10 +1295,9 @@ mod tests {
         let plan = fits(&shape).unwrap();
         let whir_transfer = whir_transfer_bytes(&plan);
         let [slot0, slot1] = upload_slab_bytes(&plan, whir_transfer).unwrap();
-        let (hint0, hint1) = warm_upload_hint(26);
-        assert_eq!(hint0 + hint1, 64 << 20);
-        assert!(slot0 <= hint0);
-        assert!(slot1 <= hint1);
+        assert_eq!(PREALLOC_UPLOAD_SLAB_BYTES * 2, 64 << 20);
+        assert!(slot0 <= PREALLOC_UPLOAD_SLAB_BYTES);
+        assert!(slot1 <= PREALLOC_UPLOAD_SLAB_BYTES);
         assert_eq!(upload_slot_bytes(&plan), 16 << 20);
     }
 
@@ -1933,149 +1328,19 @@ mod tests {
         let _ctx = replanned.begin().unwrap();
     }
 
-    // keep: (b) cold devices keep base recycling on teardown errors while warm devices fail closed
+    // keep: (b) teardown withholds arena and slabs when unfenced and latches a typed fault
     #[test]
     #[expect(clippy::unwrap_used, reason = "test shape plan must succeed")]
-    fn cold_pool_keeps_base_recycling_while_warm_pool_fails_closed() {
-        use super::{ffi, fits, DeviceInner, UploadSlot, WarmPoolInner};
+    fn release_withholds_arena_and_slabs_when_unfenced() {
+        use super::{ffi, fits, release_free_policy, DeviceInner, UploadSlot};
         use std::ffi::c_void;
         use std::ptr::NonNull;
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::sync::{Arc, Mutex};
+        use std::sync::atomic::Ordering;
 
-        let shape = Shape::new(8, 2, Vec::new());
-        let fake_handle = || NonNull::<c_void>::dangling().as_ptr();
-        let make_device = |plan, pool, strict_teardown| {
-            let mut device = DeviceInner::empty(0, 0, plan);
-            device.strict_teardown = strict_teardown;
-            device.arena = fake_handle();
-            device.compute = fake_handle();
-            device.copy = fake_handle();
-            device.before_copy = fake_handle();
-            device.uploads = [
-                UploadSlot {
-                    host: fake_handle(),
-                    done: fake_handle(),
-                },
-                UploadSlot {
-                    host: fake_handle(),
-                    done: fake_handle(),
-                },
-            ];
-            device.pool = Some(pool);
-            device
-        };
-
-        // Emulation disabled: every CUDA teardown call returns ERROR_NO_DEVICE.
-        ffi::emulation::disable();
-
-        let cold_inner = Arc::new(WarmPoolInner {
-            ordinal: 0,
-            multiprocessors: 0,
-            handles: Mutex::new(None),
-            strict_teardown: false,
-            faulted: AtomicBool::new(false),
-        });
-        let mut cold_pool = WarmPool {
-            inner: Arc::clone(&cold_inner),
-        };
-        drop(make_device(fits(&shape).unwrap(), cold_inner, false));
-        assert!(!cold_pool.inner.faulted.load(Ordering::Acquire));
-        assert!(cold_pool.require_idle().is_ok());
-
-        let warm_inner = Arc::new(WarmPoolInner {
-            ordinal: 0,
-            multiprocessors: 0,
-            handles: Mutex::new(None),
-            strict_teardown: true,
-            faulted: AtomicBool::new(false),
-        });
-        let mut warm_pool = WarmPool {
-            inner: Arc::clone(&warm_inner),
-        };
-        drop(make_device(fits(&shape).unwrap(), warm_inner, true));
-        assert!(warm_pool.inner.faulted.load(Ordering::Acquire));
-        assert!(matches!(
-            warm_pool.require_idle(),
-            Err(GpuError::Busy { ordinal: 0 })
-        ));
-    }
-
-    // keep: (b) strict WarmHandles drop and WarmPool::finish report CUDA free failures to the request fault flag
-    #[test]
-    fn warm_handles_drop_and_finish_report_teardown_fault() {
-        use super::{ffi, UploadSlot, WarmHandles, WarmPoolInner};
-        use binary_jolt_prover::prover::{WarmFaultScope, WarmRequestFault};
-        use std::ffi::c_void;
-        use std::ptr::NonNull;
-        use std::sync::atomic::AtomicBool;
-        use std::sync::{Arc, Mutex};
-
-        let fake_handle = || NonNull::<c_void>::dangling().as_ptr();
-        let make_handles = || WarmHandles {
-            ordinal: 0,
-            compute: fake_handle(),
-            copy: fake_handle(),
-            before_copy: fake_handle(),
-            uploads: [
-                UploadSlot {
-                    host: fake_handle(),
-                    done: fake_handle(),
-                },
-                UploadSlot {
-                    host: fake_handle(),
-                    done: fake_handle(),
-                },
-            ],
-            upload_bytes: [64, 64],
-            strict_teardown: true,
-        };
-
-        ffi::emulation::disable();
-        let fault = Arc::new(WarmRequestFault::default());
-        let _scope = WarmFaultScope::enter(Arc::clone(&fault));
-        drop(make_handles());
-        assert!(fault.is_faulted());
-        assert!(fault.take_error().is_some());
-
-        let finish_fault = Arc::new(WarmRequestFault::default());
-        let _finish_scope = WarmFaultScope::enter(Arc::clone(&finish_fault));
-        let pool = WarmPool {
-            inner: Arc::new(WarmPoolInner {
-                ordinal: 0,
-                multiprocessors: 0,
-                handles: Mutex::new(Some(make_handles())),
-                strict_teardown: true,
-                faulted: AtomicBool::new(false),
-            }),
-        };
-        assert!(pool.finish().is_err());
-        assert!(finish_fault.is_faulted());
-    }
-
-    // keep: (b) strict release withholds arena and slabs when unfenced and retires pool with fault.
-    #[test]
-    #[expect(clippy::unwrap_used, reason = "test shape plan must succeed")]
-    fn strict_release_withholds_arena_and_slabs_when_unfenced() {
-        use super::{
-            ffi, fits, strict_release_free_policy, DeviceInner, UploadSlot, WarmPoolInner,
-        };
-        use binary_jolt_prover::prover::{WarmFaultScope, WarmRequestFault};
-        use std::ffi::c_void;
-        use std::ptr::NonNull;
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::sync::{Arc, Mutex};
-
-        assert_eq!(strict_release_free_policy(false, true, true), (true, true));
-        assert_eq!(
-            strict_release_free_policy(false, true, false),
-            (true, false)
-        );
-        assert_eq!(strict_release_free_policy(true, true, true), (false, false));
-        assert_eq!(
-            strict_release_free_policy(false, false, true),
-            (false, false)
-        );
+        assert_eq!(release_free_policy(false, true, true), (true, true));
+        assert_eq!(release_free_policy(false, true, false), (true, false));
+        assert_eq!(release_free_policy(true, true, true), (false, false));
+        assert_eq!(release_free_policy(false, false, true), (false, false));
 
         struct EmulationGuard;
         impl Drop for EmulationGuard {
@@ -2087,15 +1352,7 @@ mod tests {
         let _guard = EmulationGuard;
         let shape = Shape::new(8, 2, Vec::new());
         let fake = || NonNull::<c_void>::dangling().as_ptr();
-        let pool = Arc::new(WarmPoolInner {
-            ordinal: 0,
-            multiprocessors: 0,
-            handles: Mutex::new(None),
-            strict_teardown: true,
-            faulted: AtomicBool::new(false),
-        });
         let mut device = DeviceInner::empty(0, 0, fits(&shape).unwrap());
-        device.strict_teardown = true;
         device.active.store(true, Ordering::Release);
         device.arena = fake();
         device.compute = fake();
@@ -2111,18 +1368,16 @@ mod tests {
                 done: fake(),
             },
         ];
-        device.pool = Some(Arc::clone(&pool));
 
-        let fault = Arc::new(WarmRequestFault::default());
-        let _scope = WarmFaultScope::enter(Arc::clone(&fault));
         ffi::emulation::enable();
         let outcome = device.release_resources();
         // Only cudaSetDevice, 3x cudaEventDestroy, and 2x cudaStreamDestroy run;
         // both pinned upload slabs and the device arena are withheld.
         assert_eq!(ffi::emulation::calls(), Some(6));
         assert!(matches!(outcome, Err(GpuError::Busy { ordinal: 0 })));
-        assert!(pool.faulted.load(Ordering::Acquire));
-        assert!(device.teardown_faulted.load(Ordering::Acquire));
-        assert!(fault.is_faulted());
+        assert!(matches!(
+            device.fault(),
+            Some(GpuError::Busy { ordinal: 0 })
+        ));
     }
 }

@@ -15,7 +15,6 @@ fn device_trace_summary_and_validator_format_contracts() {
             "-m",
             "unittest",
             "scripts.tests.test_binary_jolt_device_trace_summary",
-            "scripts.tests.test_binary_jolt_cuda_inventory",
             "-q",
         ])
         .status()

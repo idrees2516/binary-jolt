@@ -23,7 +23,7 @@ use binary_jolt_verifier::stages::reduce::ports::{
 };
 use binary_jolt_verifier::stages::router::cycles::straddle::StraddleDraws;
 use binary_jolt_verifier::transcript::{Identity, ProgramMode};
-use jolt_transcript::FieldTranscript;
+use jolt_transcript::{ClearDomain, FieldTranscript};
 use sha3::{Digest, Sha3_256};
 use std::collections::BTreeMap;
 
@@ -394,7 +394,7 @@ impl Case {
 
     fn check_bound(&self) {
         let family = &self.fixture.family;
-        let check = |bound| member_targets(family, &self.parameters, &bound);
+        let check = |bound| member_targets(family, &self.parameters, &bound, &ClearDomain);
         let bound = self.bound();
         let actual = check(bound).unwrap();
         assert_eq!(actual, self.targets[..family.members().len()]);

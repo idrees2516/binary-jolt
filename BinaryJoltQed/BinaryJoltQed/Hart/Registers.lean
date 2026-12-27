@@ -36,12 +36,9 @@ section
 
 open LeanRV64D
 
-set_option linter.unusedVariables false
 set_option match.ignoreUnusedAlts true
 
 open Sail Sail.ConcurrencyInterfaceV1 Sail.ConcurrencyInterfaceV1.PreSail LeanRV64D LeanRV64D.Functions
-
-set_option autoImplicit true
 
 noncomputable section
 
@@ -274,12 +271,12 @@ theorem rX_bits_stateAfterWrite_of_ne
     cases hread
     simp [EStateM.pure]
 
-/-- `register_preserve_xreg name, idx, reg` declares `name`: writing an integer register other
-than `idx` keeps the value that `rX_bits` reads from `idx`, whose Sail register is `reg`.
+/-- `register_preserve_xreg name, idx` declares `name`: writing an integer register other
+than `idx` keeps the value that `rX_bits` reads from `idx`.
 Each specialization applies the preservation theorem once. -/
-syntax "register_preserve_xreg " ident ", " term ", " term : command
+syntax "register_preserve_xreg " ident ", " term : command
 macro_rules
-  | `(register_preserve_xreg $thmName:ident, $srcIdx:term, $srcReg:term) => `(
+  | `(register_preserve_xreg $thmName:ident, $srcIdx:term) => `(
       private theorem $thmName
           (rd : regidx) (writeVal readVal : BitVec 64) (s : SailState)
           (h_ne : rd ≠ regidx.Regidx $srcIdx)
@@ -288,37 +285,37 @@ macro_rules
             .ok readVal (stateAfterWrite s rd writeVal) := by
         exact rX_bits_stateAfterWrite_of_ne rd _ writeVal readVal s h_ne hread)
 
-register_preserve_xreg rX_bits_stateAfterWrite_regidx_1, (1#5), Register.x1
-register_preserve_xreg rX_bits_stateAfterWrite_regidx_2, (2#5), Register.x2
-register_preserve_xreg rX_bits_stateAfterWrite_regidx_3, (3#5), Register.x3
-register_preserve_xreg rX_bits_stateAfterWrite_regidx_4, (4#5), Register.x4
-register_preserve_xreg rX_bits_stateAfterWrite_regidx_5, (5#5), Register.x5
-register_preserve_xreg rX_bits_stateAfterWrite_regidx_6, (6#5), Register.x6
-register_preserve_xreg rX_bits_stateAfterWrite_regidx_7, (7#5), Register.x7
-register_preserve_xreg rX_bits_stateAfterWrite_regidx_8, (8#5), Register.x8
-register_preserve_xreg rX_bits_stateAfterWrite_regidx_9, (9#5), Register.x9
-register_preserve_xreg rX_bits_stateAfterWrite_regidx_10, (10#5), Register.x10
-register_preserve_xreg rX_bits_stateAfterWrite_regidx_11, (11#5), Register.x11
-register_preserve_xreg rX_bits_stateAfterWrite_regidx_12, (12#5), Register.x12
-register_preserve_xreg rX_bits_stateAfterWrite_regidx_13, (13#5), Register.x13
-register_preserve_xreg rX_bits_stateAfterWrite_regidx_14, (14#5), Register.x14
-register_preserve_xreg rX_bits_stateAfterWrite_regidx_15, (15#5), Register.x15
-register_preserve_xreg rX_bits_stateAfterWrite_regidx_16, (16#5), Register.x16
-register_preserve_xreg rX_bits_stateAfterWrite_regidx_17, (17#5), Register.x17
-register_preserve_xreg rX_bits_stateAfterWrite_regidx_18, (18#5), Register.x18
-register_preserve_xreg rX_bits_stateAfterWrite_regidx_19, (19#5), Register.x19
-register_preserve_xreg rX_bits_stateAfterWrite_regidx_20, (20#5), Register.x20
-register_preserve_xreg rX_bits_stateAfterWrite_regidx_21, (21#5), Register.x21
-register_preserve_xreg rX_bits_stateAfterWrite_regidx_22, (22#5), Register.x22
-register_preserve_xreg rX_bits_stateAfterWrite_regidx_23, (23#5), Register.x23
-register_preserve_xreg rX_bits_stateAfterWrite_regidx_24, (24#5), Register.x24
-register_preserve_xreg rX_bits_stateAfterWrite_regidx_25, (25#5), Register.x25
-register_preserve_xreg rX_bits_stateAfterWrite_regidx_26, (26#5), Register.x26
-register_preserve_xreg rX_bits_stateAfterWrite_regidx_27, (27#5), Register.x27
-register_preserve_xreg rX_bits_stateAfterWrite_regidx_28, (28#5), Register.x28
-register_preserve_xreg rX_bits_stateAfterWrite_regidx_29, (29#5), Register.x29
-register_preserve_xreg rX_bits_stateAfterWrite_regidx_30, (30#5), Register.x30
-register_preserve_xreg rX_bits_stateAfterWrite_regidx_31, (31#5), Register.x31
+register_preserve_xreg rX_bits_stateAfterWrite_regidx_1, (1#5)
+register_preserve_xreg rX_bits_stateAfterWrite_regidx_2, (2#5)
+register_preserve_xreg rX_bits_stateAfterWrite_regidx_3, (3#5)
+register_preserve_xreg rX_bits_stateAfterWrite_regidx_4, (4#5)
+register_preserve_xreg rX_bits_stateAfterWrite_regidx_5, (5#5)
+register_preserve_xreg rX_bits_stateAfterWrite_regidx_6, (6#5)
+register_preserve_xreg rX_bits_stateAfterWrite_regidx_7, (7#5)
+register_preserve_xreg rX_bits_stateAfterWrite_regidx_8, (8#5)
+register_preserve_xreg rX_bits_stateAfterWrite_regidx_9, (9#5)
+register_preserve_xreg rX_bits_stateAfterWrite_regidx_10, (10#5)
+register_preserve_xreg rX_bits_stateAfterWrite_regidx_11, (11#5)
+register_preserve_xreg rX_bits_stateAfterWrite_regidx_12, (12#5)
+register_preserve_xreg rX_bits_stateAfterWrite_regidx_13, (13#5)
+register_preserve_xreg rX_bits_stateAfterWrite_regidx_14, (14#5)
+register_preserve_xreg rX_bits_stateAfterWrite_regidx_15, (15#5)
+register_preserve_xreg rX_bits_stateAfterWrite_regidx_16, (16#5)
+register_preserve_xreg rX_bits_stateAfterWrite_regidx_17, (17#5)
+register_preserve_xreg rX_bits_stateAfterWrite_regidx_18, (18#5)
+register_preserve_xreg rX_bits_stateAfterWrite_regidx_19, (19#5)
+register_preserve_xreg rX_bits_stateAfterWrite_regidx_20, (20#5)
+register_preserve_xreg rX_bits_stateAfterWrite_regidx_21, (21#5)
+register_preserve_xreg rX_bits_stateAfterWrite_regidx_22, (22#5)
+register_preserve_xreg rX_bits_stateAfterWrite_regidx_23, (23#5)
+register_preserve_xreg rX_bits_stateAfterWrite_regidx_24, (24#5)
+register_preserve_xreg rX_bits_stateAfterWrite_regidx_25, (25#5)
+register_preserve_xreg rX_bits_stateAfterWrite_regidx_26, (26#5)
+register_preserve_xreg rX_bits_stateAfterWrite_regidx_27, (27#5)
+register_preserve_xreg rX_bits_stateAfterWrite_regidx_28, (28#5)
+register_preserve_xreg rX_bits_stateAfterWrite_regidx_29, (29#5)
+register_preserve_xreg rX_bits_stateAfterWrite_regidx_30, (30#5)
+register_preserve_xreg rX_bits_stateAfterWrite_regidx_31, (31#5)
 
 /-- `stateAfterWrite` gives the entire state after a successful integer register write. -/
 theorem wX_bits_eq_stateAfterWrite (rd : regidx) (v : BitVec 64) (s s' : SailState)
@@ -340,11 +337,7 @@ section
 
 open LeanRV64D
 
-set_option linter.unusedSimpArgs false
-
 open Sail Sail.ConcurrencyInterfaceV1 Sail.ConcurrencyInterfaceV1.PreSail LeanRV64D LeanRV64D.Functions
-
-set_option autoImplicit true
 
 noncomputable section
 
@@ -364,8 +357,6 @@ end
 -- From jolt-qed, `JoltBytecode/InstructionEquivalence/ProofSupport/BitVecMasks.lean`.
 
 section
-
-set_option autoImplicit false
 
 section
 
@@ -393,13 +384,10 @@ section
 
 open LeanRV64D
 
-set_option linter.unusedVariables false
 set_option match.ignoreUnusedAlts true
 
 open Sail Sail.ConcurrencyInterfaceV1 Sail.ConcurrencyInterfaceV1.PreSail LeanRV64D LeanRV64D.Functions
 open virtaddr MemoryAccessType mem_payload
-
-set_option autoImplicit true
 
 noncomputable section
 
@@ -443,8 +431,6 @@ section
 open LeanRV64D
 
 open Sail Sail.ConcurrencyInterfaceV1 Sail.ConcurrencyInterfaceV1.PreSail LeanRV64D LeanRV64D.Functions
-
-set_option autoImplicit true
 
 noncomputable section
 

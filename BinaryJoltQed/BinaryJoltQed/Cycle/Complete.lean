@@ -134,7 +134,7 @@ private theorem honest_obligations (prog : Program) (w : Window K) (hK : 0 < K)
     | some v => cases hr : (v.lineFor Configuration.rv64i).rails <;> simp only [honestParts, hv, hr] <;> rfl
   refine ⟨rfl, rfl, rfl, ?_, ?_, ?_, hs, honest_parts_pos _ _ _ _ _⟩
   · change base.rdWriteValue = base.rdPreValue ^^^ (if stores row then 0 else parts.inc)
-    rw [show stores row = false from stores_s1 _ _ _ hi, if_neg Bool.false_ne_true, hinc]
+    rw [show stores row = false from stores_s1 _ _ _ hi, ite_eq_right Bool.false_ne_true, hinc]
     simp
   · change parts.ramIndex.toNat < K
     rw [hidx]
@@ -198,7 +198,7 @@ private theorem clear_split (x : Word) :
   simp only [BitVec.getLsbD_and, BitVec.getLsbD_xor, BitVec.getLsbD_not,
     BitVec.getLsbD_one]
   by_cases hz : j = 0 <;> simp only [hz, hj, Nat.reduceLT, decide_true, decide_false, Bool.and_true,
-    Bool.true_and, Bool.and_false, Bool.not_false, Bool.not_true, Bool.xor_false, Bool.false_xor]
+    Bool.and_false, Bool.not_false, Bool.not_true, Bool.xor_false, Bool.false_xor]
 
 /-- Completeness of the decoded equations for one constructor. -/
 private def CompleteCase (i : Instr) : Prop :=
@@ -228,7 +228,7 @@ private theorem lui_complete (rd : Reg) (imm : BitVec 20) : CompleteCase (K := K
   by_cases hd : rd = 0#5
   decode_complete hd
 
-  all_goals simpa [Adder.rows_iff]
+  simp [Adder.rows_iff]
 
 /-- The honest `auipc` witness satisfies the decoded equations. -/
 private theorem auipc_complete (rd : Reg) (imm : BitVec 20) : CompleteCase (K := K) (.auipc rd imm) := by
@@ -275,7 +275,7 @@ private theorem opImm_addi_complete (rd rs1 : Reg) (imm : BitVec 12) : CompleteC
   by_cases hd : rd = 0#5
   decode_complete hd
 
-  all_goals simpa [Adder.rows_iff]
+  simp [Adder.rows_iff]
 
 /-- The honest `opImm_slti` witness satisfies the decoded equations. -/
 private theorem opImm_slti_complete (rd rs1 : Reg) (imm : BitVec 12) : CompleteCase (K := K) (.opImm .slti rd rs1 imm) := by
@@ -333,7 +333,7 @@ private theorem op_add_complete (rd rs1 rs2 : Reg) : CompleteCase (K := K) (.op 
   by_cases hd : rd = 0#5
   decode_complete hd
 
-  all_goals simpa [Adder.rows_iff]
+  simp [Adder.rows_iff]
 
 /-- The honest `op_sub` witness satisfies the decoded equations. -/
 private theorem op_sub_complete (rd rs1 rs2 : Reg) : CompleteCase (K := K) (.op .sub rd rs1 rs2) := by
@@ -470,7 +470,7 @@ private theorem branch_bltu_complete (rs1 rs2 : Reg) (imm : BitVec 13) : Complet
 
   have hr := Compare.rows_complete (σ.read rs1) (σ.read rs2)
   by_cases hb : (σ.read rs1).ult (σ.read rs2) = true <;>
-    simp [ofBool, hb] at hr ⊢ <;> exact hr
+    simp [hb] at hr ⊢ <;> exact hr
 
 /-- The honest `branch_bgeu` witness satisfies the decoded equations. -/
 private theorem branch_bgeu_complete (rs1 rs2 : Reg) (imm : BitVec 13) : CompleteCase (K := K) (.branch .bgeu rs1 rs2 imm) := by
@@ -481,7 +481,7 @@ private theorem branch_bgeu_complete (rs1 rs2 : Reg) (imm : BitVec 13) : Complet
 
   have hr := Compare.rows_complete (σ.read rs1) (σ.read rs2)
   by_cases hb : (σ.read rs1).ult (σ.read rs2) = true <;>
-    simp [ofBool, hb] at hr ⊢ <;> exact hr
+    simp [hb] at hr ⊢ <;> exact hr
 
 /-- The honest `fence` witness satisfies the decoded equations. -/
 private theorem fence_complete  : CompleteCase (K := K) .fence := by

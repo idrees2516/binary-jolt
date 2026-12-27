@@ -1,6 +1,6 @@
 //! P1 outer equations and logical bits share the same class-local rank spans.
 
-use super::{ranges, RecordEntries, RecordType};
+use super::{ranges, RecordType, Reservations};
 use crate::integer::bigint::BigintClass;
 use std::cmp::Reverse;
 
@@ -43,7 +43,7 @@ impl BitPiece {
 fn class_bits(class: RecordType) -> Option<u32> {
     match class {
         RecordType::M(op) => Some(op.class().logical_bits()),
-        RecordType::Bigint(flavour) => Some(BigintClass::new(flavour).logical_bits()),
+        RecordType::Bigint(flavour) => Some(BigintClass::logical_bits_for(flavour)),
         RecordType::GfMultiply(_)
         | RecordType::Keccak(_)
         | RecordType::CarrylessMultiply(_)
@@ -55,7 +55,7 @@ fn class_bits(class: RecordType) -> Option<u32> {
 /// Bitmask of widenable integer classes (`1 << class.id()`) that fit in the spare P1
 /// domain bits `Q(sum b_j B_j) - sum b_j B_j` while maximizing bit pieces saved,
 /// breaking ties by fewest spare bits spent and then least mask in catalogue order.
-fn optimal_widen_mask(entries: &RecordEntries) -> u32 {
+fn optimal_widen_mask(entries: &Reservations) -> u32 {
     let mut logical = 0u64;
     for entry in entries {
         if let Some(bits) = class_bits(entry.ty()) {
@@ -132,14 +132,14 @@ pub struct SlotSpans {
 impl SlotSpans {
     /// Only present integer classes contribute. At most 23 u32 capacities
     /// times the catalogue's largest width (1281) fit comfortably in u64.
-    pub fn new(entries: &RecordEntries) -> Self {
+    pub fn new(entries: &Reservations) -> Self {
         let widen_mask = optimal_widen_mask(entries);
         Self::with_widen_mask(entries, widen_mask)
     }
 
     /// Places `entries` with each non-power-of-two class in `widen_mask` (`1 << class.id()`)
     /// widened to `Q(b)` columns and all others split along set bits of `b`.
-    pub fn with_widen_mask(entries: &RecordEntries, widen_mask: u32) -> Self {
+    pub fn with_widen_mask(entries: &Reservations, widen_mask: u32) -> Self {
         let mut ranks = Vec::new();
         let mut applied_mask = 0u32;
         for entry in entries {

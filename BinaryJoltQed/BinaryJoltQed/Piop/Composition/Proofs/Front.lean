@@ -14,7 +14,6 @@ Admission selects the class layout, placement and prime source together.
 ## Main results
 
 * `LivePlan.valid` and `LivePlan.placement_admitted` check the two views of the commitment.
-* `interval_nonempty` supplies a prime for perfect completeness without a density estimate.
 -/
 
 namespace BinaryJoltQed.Piop.Composition
@@ -83,7 +82,6 @@ private theorem padding_of_ranks (base : IntegerPlacement) (padded : Bool) :
       change base.ranks = 2 ^ Nat.clog 2 base.ranks at equal
       rw [← equal]
 
-set_option maxHeartbeats 500000 in
 -- CHECK: crates/binary-jolt-arith/src/integer/placement.rs::RecordPlacement::with_live_counts
 /-- The packed M suffix lies outside the trace and fits all live ranks.
 `crates/binary-jolt-arith/src/integer/placement.rs::RecordPlacement::with_live_counts` -/
@@ -115,7 +113,8 @@ theorem LivePlan.placement_admitted (live : LivePlan inst) :
     · rw [count]
       change live.integer.inWord = (adviceLayout shape.placement.integerCapacity interleave chunks).inWord
       rw [integer]
-      cases padded <;> rfl
+      -- `rfl` would compare the two layouts first and unfold the sum of the capacities.
+      cases padded <;> simp only [reservedLayout, Bool.false_eq_true, ↓reduceIte]
     · rw [placed]; rfl
   have checked := inst.admitted.bitzPlanValid
   rw [header, acceptedPlan inst, live.selected] at checked
@@ -130,21 +129,5 @@ theorem LivePlan.placement_admitted (live : LivePlan inst) :
     exact inst.accepted
   · rw [acceptedPlan inst, live.selected]
     exact ⟨counts, live.valid.reservation.symm, uses⟩
-
--- CHECK: crates/binary-jolt-verifier/src/bitz/plan/prime.rs::ProthPrime::q0
-/-- The fixed prime fits the residue carrier and exceeds every unsigned register word. -/
-theorem fixed_bounds (rank : Fin 12) :
-    2 ^ 64 < fixedPrimeAt rank ∧ fixedPrimeAt rank < 2 ^ 128 := by
-  revert rank; decide
-
--- CHECK: crates/binary-jolt-verifier/src/bitz/plan/prime.rs::PrimeSource::choose
-/-- The fixed Proth prime belongs to every interval at its rank. This one prime suffices
-to define the ideal draw. -/
-theorem interval_nonempty (rank : Fin 12) (choice : Fin 5) :
-    1 ≤ ((Finset.Ico (modulusLowAt rank choice) (modulusHighAt rank)).filter Nat.Prime).card := by
-  apply Finset.card_pos.mpr
-  refine ⟨fixedPrimeAt rank, Finset.mem_filter.mpr ⟨Finset.mem_Ico.mpr ?_, prothPrimes_prime rank⟩⟩
-  revert rank choice
-  decide
 
 end BinaryJoltQed.Piop.Composition

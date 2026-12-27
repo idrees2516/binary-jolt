@@ -253,7 +253,7 @@ private lemma comparison_iff (b : Block) (hb : b ∈ witness.sparse.blocks) (o :
         (condition → endpointHolds view data endpoint) := by
     by_cases present : condition <;> simp [present]
   simp only [comparisonEndpoints, List.forall_mem_append, optional, List.forall_mem_singleton,
-    List.forall_mem_cons, List.forall_mem_nil, and_true, and_assoc]
+    List.forall_mem_cons, and_assoc]
   exact and_congr (imp_congr_right left) (and_congr first (and_congr second
     (and_congr keys (and_congr flag (imp_congr_right sign)))))
 

@@ -1,0 +1,2 @@
+# Hits of `scripts/check_lean_options.py` that predate the check: `rule count path`.
+# Lower or delete a line when you remove a hit (`--update` does it). Never raise or add one.

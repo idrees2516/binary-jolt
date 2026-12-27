@@ -35,6 +35,7 @@ use common::{
     constants::RAM_START_ADDRESS,
     jolt_device::{MemoryConfig, MemoryLayout},
 };
+use jolt_transcript::ClearDomain;
 use jolt_transcript::{Encoding, TranscriptEvent};
 use std::ops::Range;
 use tracer::emulator::elf_analyzer::test_elf::{build_elf64, StrtabOrder};
@@ -311,7 +312,7 @@ fn occupied_straddle_load_absorbs_inc_once() {
         inspect_checked(&proof, trace.preprocessing.verifier(), &trace.statement).unwrap();
     let values = read_router::<_, RecordedTranscript>(&checked, &header, None, &[])
         .unwrap()
-        .read_cycles(&checked)
+        .read_cycles(&checked, &mut ClearDomain)
         .unwrap()
         .values;
     let straddle = values.straddle.as_ref().unwrap();

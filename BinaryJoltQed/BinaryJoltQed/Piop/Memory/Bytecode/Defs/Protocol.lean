@@ -28,8 +28,8 @@ the ordered record and port reductions to the configured batch.
 * `docs/arklib-model/ledger.md`, row
   `memory.bytecode`.
 * `crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs::draw_host_challenges`,
-  `crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs::Inputs::reduce_stream` and
-  `crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs::Inputs::finish_stream`.
+  `crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs::verify` and
+  `crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs::finish`.
 -/
 
 noncomputable section
@@ -46,7 +46,7 @@ the 17 bytecode coefficients, the address point $a_{\mathrm{bc}}$ and the addres
 $z_{\mathrm{bc}}$. The five folds and the 256 static columns at $a_{\mathrm{bc}}$ are not stored:
 they are computed from `admitted`, the points, the coefficients and $a_{\mathrm{bc}}$
 (`EvalContext.bytecodeFolds`, `columnAt`). The 15 input claims are consumed.
-`crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs::Inputs::reduce_stream` -/
+`crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs::verify` -/
 structure OutputStatement (admitted : Admitted) where
   /-- The points of the earlier batches. -/
   points : Points admitted
@@ -95,8 +95,8 @@ fetched-field claims and their points, and the witness table is attached as an o
 The output claim is that $z_{\mathrm{bc}}$ is the true address claim at $a_{\mathrm{bc}}$, with
 the witness table still attached.
 `crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs::draw_host_challenges`,
-`crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs::Inputs::reduce_stream`,
-`crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs::Inputs::finish_stream` -/
+`crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs::verify`,
+`crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs::finish` -/
 def «protocol» (admitted : Admitted) :
     Choreo.OracleScript (InputStatement admitted) (bitsOracle admitted)
       (OutputStatement admitted) (bitsOracle admitted)

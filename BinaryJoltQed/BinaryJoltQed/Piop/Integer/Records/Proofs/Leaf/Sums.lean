@@ -99,13 +99,13 @@ private theorem cell_sum (f : Fin (2 ^ p.layout.logBits) → SparseField) :
           rw [Finset.sum_eq_single_of_mem c (Finset.mem_range.mpr hc)]
           · simp [pos, val, bitValue, boolField]
           · intro j _ ne
-            exact ite_eq_right fun eq => ne (position_injective h.1 eq pos).2
+            exact ite_eq_right fun eq => ne (position_injective h.1.placed eq pos).2
         · intro j _ ne
           unfold g
           split
           · rfl
           · exact Finset.sum_eq_zero fun _ _ => ite_eq_right fun eq =>
-              ne (position_injective h.1 eq pos).1
+              ne (position_injective h.1.placed eq pos).1
   · rw [Finset.sum_comm]
     apply Finset.sum_congr rfl
     intro s _
@@ -123,7 +123,7 @@ private theorem primary_iff {s i col pos : ℕ} {op : MOpcode} {e : Entry}
     p.leafSources.pieceOf ⟨pos, hpos⟩ = k ↔
       op = e.1 ∧ (op.sourceReads col).head?.map Prod.fst = some e.2 := by
   obtain ⟨⟨src, b⟩, tail, eq⟩ := List.exists_cons_of_ne_nil (read_facts op col hc).2.1
-  obtain ⟨a, ha, he⟩ := List.mem_map.mp (slot_class h.1 get)
+  obtain ⟨a, ha, he⟩ := List.mem_map.mp (slot_class h.1.placed get)
   subst op
   have mem := original_mem h.1 ha hc (src := src) (bit := b) (by simp [eq])
   have lt := List.idxOf_lt_length_iff.mpr mem
@@ -158,7 +158,8 @@ theorem claim_total {e : Entry} {k : Fin p.leafSources.pieceCount}
           (claimAt t k).weight x * boolField ((recordAt p.layout.counts o.records op i).logicalBit op c)
           else 0) =
         if op = e.1 then logicalTerm t e s (recordAt p.layout.counts o.records op i) c else 0 := by
-      obtain ⟨pos, lt, hp⟩ := position_exists h.1 (Finset.mem_range.mp hs) get (Finset.mem_range.mp hc)
+      obtain ⟨pos, lt, hp⟩ :=
+        position_exists h.1.placed (Finset.mem_range.mp hs) get (Finset.mem_range.mp hc)
       rw [Finset.sum_eq_single (⟨pos, lt⟩ : Fin (2 ^ p.layout.logBits))]
       · have iff := primary_iff h entry (Finset.mem_range.mp hs) get (Finset.mem_range.mp hc) hp lt
         by_cases same : op = e.1
@@ -339,7 +340,7 @@ private theorem transfer_pair (op : MOpcode) (ne : t.signTransfer o op ≠ 0) :
     split at ns
     · next live =>
       obtain ⟨rfl, _⟩ := live
-      obtain ⟨a, ha, eq⟩ := List.mem_map.mp (slot_class h.1 get)
+      obtain ⟨a, ha, eq⟩ := List.mem_map.mp (slot_class h.1.placed get)
       subst owner
       obtain ⟨c, hc, nc⟩ := Finset.exists_ne_zero_of_sum_ne_zero ns
       split at nc

@@ -1,19 +1,5 @@
 #include "projection.cuh"
 
-using namespace bjc_projection;
-
-extern "C" void binary_jolt_bitz_records_projection_host(const Args* request) {
-  const auto& a = *request;
-  for (U task = 0; task < a.count * a.tiles; ++task) {
-    F128 sum{};
-    for (U lane = 0; lane < Threads; ++lane)
-      sum = f128_add(sum, split_partial(a, task, lane, Threads));
-    a.scratch()[task] = sum;
-  }
-  for (U job = 0; job < a.jobs; ++job)
-    a.replies()[job] = split_reply(a, job, 0, 1);
-}
-
 #include "bitz/schedule.cuh"
 
 #define BJC_DUPLEX_HOST
@@ -191,28 +177,6 @@ extern "C" unsigned binary_jolt_bitz_round_host(const bjc::PrimeConstants* p, Pr
 #include <initializer_list>
 #include "front_host.cuh"
 #include "forest_host.cuh"
-
-extern "C" unsigned binary_jolt_bitz_writer_host(uint64_t* equations, uint64_t* terms,
-    const uint64_t* recipe, const uint64_t* lengths, uint64_t* partials) {
-  using namespace bjc_bitz;
-  if (!partials) return 1;
-  Fixture fixture;
-  CoefficientJobs jobs{};
-  if (lengths) jobs = {equations,terms,recipe,lengths[0],lengths[1],lengths[2],lengths[3]};
-  const auto result = fixture.run(false,true,false,lengths ? &jobs : nullptr);
-  if (result) return result;
-  if (fixture.a.step != Step::Forest || fixture.a.aux[0].count != 2) return 2;
-  for (unsigned i = 0; i < 2; ++i) {
-    const auto field = fixture.a.aux[0].data[i];
-    partials[2*i] = field.lo;
-    partials[2*i+1] = field.hi;
-  }
-  partials[4] = fixture.a.selected.joint.bits;
-  partials[5] = fixture.a.selected.joint.end;
-  partials[6] = fixture.reason;
-  return 0;
-}
-
 
 // keep: (d) Run the production packets on borrowed host storage at the WHIR cut.
 namespace bjc_tree {

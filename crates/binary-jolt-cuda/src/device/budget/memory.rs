@@ -1,5 +1,3 @@
-use binary_jolt_arith::integer::placement::RecordPlacement;
-use binary_jolt_transcript::schedule::Failure;
 use jolt_field::F128;
 
 use super::{Shape, BITZ_FRONT, REDUCE_CYCLES};
@@ -69,23 +67,6 @@ impl Shape {
     #[cfg(any(test, feature = "test-utils"))]
     pub fn memory_image_bytes(&self) -> Option<u64> {
         self.memory.image.as_ref().map(ImageLayout::bytes)
-    }
-
-    /// Declares the M record check in the native bytecode batch, including singletons.
-    pub fn records(&mut self, placement: &RecordPlacement) -> Result<(), ScheduleError> {
-        if self.memory.declared_records() {
-            return Err(ScheduleError::Declared("M record check"));
-        }
-        if placement.log_t() != self.log_t {
-            return Err(ScheduleError::Op {
-                op_index: 0,
-                kind: Failure::TableShape,
-            });
-        }
-        if placement.log_records().is_some() {
-            self.declare_record_bytecode(placement)?;
-        }
-        Ok(())
     }
 
     pub(crate) fn holds_record_rows(&self) -> bool {

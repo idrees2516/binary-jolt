@@ -25,8 +25,6 @@ open private empty_prefix empty_preparation ports_only_honest port_reports from
 
 variable {shape : Shape} {inst : Instance shape} {sheets : Witness shape}
 
--- The two dependent router outputs carry the same cycle point through the empty preparation.
-set_option maxHeartbeats 700000 in
 /-- The empty branch reaches bytecode with honest memory reports and the drawn link targets. -/
 private theorem empty_through_routers (honest : HonestProverInput inst sheets)
     (scope : shape.configuration.InScope = true)
@@ -91,10 +89,6 @@ private theorem empty_through_routers (honest : HonestProverInput inst sheets)
   exact memory_complete trace router _ sheets sameTrace read
     (afterMemory input linked point pending ports census sameTrace)
 
--- Reducing the port schedule compares nested casts on the dependent list of member windows.
-set_option maxRecDepth 4096 in
--- The output of the port phase fixes both the public windows and the hosted member types.
-set_option maxHeartbeats 900000 in
 /-- A bytecode batch without integer members sends its address and port openings to reduction. -/
 private theorem empty_bytecode_complete (scope : shape.configuration.InScope = true)
     (rows : NativeRows inst native) (trace : bundle.Data → BitTable admitted)
@@ -132,8 +126,6 @@ private theorem empty_bytecode_complete (scope : shape.configuration.InScope = t
     rw [fixed] at portTruth
     exact portTruth
 
--- Specializing the reduction at the original bundle unfolds the two dependent router reports.
-set_option maxHeartbeats 1400000 in
 /-- An empty integer census leaves only the native and straddle claims at the last reduction. -/
 theorem empty_complete (honest : HonestProverInput inst sheets)
     (scope : shape.configuration.InScope = true) (empty : shape.bitzPlan = none) :
@@ -192,7 +184,6 @@ end
 section
 
 open Interactive Integer Integer.Records Integer.Bridge Hosted Verifier.Transcript
-open private MachineProofs.source_eq from BinaryJoltQed.Piop.Integer.Bridge.Proofs.Bridge.Machine
 open private MachineProofs.nativeRecord MachineProofs.native_record MachineProofs.native_record_eq
   from BinaryJoltQed.Piop.Integer.Bridge.Proofs.CommittedFront
 
@@ -247,7 +238,8 @@ private theorem live_record (matched : live.Matches read view) (data : bundle.Da
     change record.cycle < 2 ^ plan.logT at bound
     simp only [ConfiguredLayout.recordsOf, decoded, dite_eq_left bound]
     rfl
-  rw [MachineProofs.source_eq witness hot positions lookup source allowed bit, recordEq]
+  rw [MachineProofs.recordBit_eq_sourceBit witness hot positions lookup source allowed bit,
+    recordEq]
 
 /-- Every native endpoint is true on the registered virtual source, and membership holds. -/
 theorem LivePlan.coverage_input (matched : live.Matches read view) (data : bundle.Data)
@@ -284,8 +276,6 @@ open Router Reduce.Ports Reduce.Cycles
 
 variable {shape : Spec.Shape} {inst : Spec.Instance shape} {bundle : OracleBundle}
 
--- The cycle output projects both the native router values and the dependent record input.
-set_option maxHeartbeats 1400000 in
 /-- The joint gathers pass the link targets and the prepared record claims to memory. -/
 theorem LivePlan.registered_prefix (live : LivePlan inst) {read : bundle.Data → Witness shape}
     (view : BridgeView bundle)
@@ -378,8 +368,6 @@ open Router Integer Integer.Bridge Hosted
 
 variable {shape : Shape} {inst : Instance shape} {bundle : OracleBundle}
 
--- The memory and bytecode reports share dependent projections of the registered cycle host.
-set_option maxHeartbeats 1600000 in
 /-- A registered gather with true endpoints reaches the original and any auxiliary opening. -/
 theorem LivePlan.registered_complete (live : LivePlan inst) {read : bundle.Data → Witness shape}
     (view : BridgeView bundle) (matched : live.Matches read view)
@@ -493,8 +481,6 @@ private theorem original_table {admitted : Verifier.Admitted}
   rw [same]
   rfl
 
--- The registered view and the sparse host use dependent types indexed by the same report.
-set_option maxHeartbeats 1000000 in
 /-- Register the native endpoints in the prepared order and open advice on the original sheets. -/
 private theorem outer_bridge_complete {read : bundle.Data → Witness shape} (view : BridgeView bundle)
     (matched : live.Matches read view) (certificate : PointerCertificateView view)
@@ -560,8 +546,6 @@ private theorem after_prologue_complete (read : bundle.Data → Witness shape)
     ⟨_, rfl, live.certificate_placed read⟩ extend split prologue opening data honest unchanged valid
     (opens _ (live.bridge_matches read))
 
--- The two arithmetic continuations specialize the same bridge at different oracle bundles.
-set_option maxHeartbeats 800000 in
 /-- Both exponent schedules finish with the openings authenticated by their outer report. -/
 theorem complete {sheets : Witness shape} (honest : HonestProverInput inst sheets) :
     live.batches.CompleteAt sheets := by

@@ -24,7 +24,7 @@ typos:
 
 # Style invariants against the default branch, as the quick-lints job checks them
 style:
-    python3 scripts/check_style_invariants.py --base origin/feat/binary-jolt
+    python3 scripts/check_style_invariants.py --base origin/main
 
 # Find unused dependencies, as the rust.yml machete job does
 machete:
@@ -34,9 +34,10 @@ machete:
 # Workspace Clippy across the Binary Jolt feature sets that CI checks
 clippy:
     cargo clippy --locked --workspace --all-targets --features binary-jolt-verifier/test-utils,binary-jolt-prover/test-utils -q --message-format=short -- -D warnings
-    cargo clippy --locked --all-targets -p binary-jolt-prover -p binary-jolt-verifier -p binary-jolt-kernels --features binary-jolt-prover/allocative,binary-jolt-prover/test-utils -q --message-format=short -- -D warnings
+    cargo clippy --locked --all-targets -p binary-jolt-prover -p binary-jolt-verifier -p binary-jolt-kernels -p binary-jolt-zk-common -p binary-jolt-zk-prover -p binary-jolt-zk-tests -p binary-jolt-zk-verifier --features binary-jolt-prover/allocative,binary-jolt-prover/test-utils -q --message-format=short -- -D warnings
     cargo clippy --locked --all-targets --no-default-features -p binary-jolt-prover -p binary-jolt-pcs -p binary-jolt-transcript --features binary-jolt-transcript/test-codecs -q --message-format=short -- -D warnings
     cargo clippy --locked -p binary-jolt-verifier --lib -q --message-format=short -- -D warnings
+    cargo clippy --locked -p binary-jolt-zk-common -p binary-jolt-zk-verifier --lib -q --message-format=short -- -D warnings
 
 # Clippy on one selection with warnings denied, e.g. -p binary-jolt-prover --all-targets --features test-utils
 clippy-with *args:

@@ -8,7 +8,6 @@ use binary_jolt_verifier::bitz::bridge::coverage::RecordReduction;
 use binary_jolt_verifier::bitz::bridge::records::RecordRelation;
 use binary_jolt_verifier::points::equality_table;
 use jolt_field::{Zero, F128};
-pub(crate) use projection::RecordWindow;
 use projection::{
     CertificateProjection, EqualityFactors, ProjectionWire, WeightGroup, WeightWindow,
 };

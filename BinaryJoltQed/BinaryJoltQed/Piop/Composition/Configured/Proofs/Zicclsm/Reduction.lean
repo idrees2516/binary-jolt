@@ -215,7 +215,9 @@ theorem opening_sound {opening : LastOpening v} (ok : AccessCorrect opening)
 open private cycleUpstream column_sum from BinaryJoltQed.Piop.Composition.Proofs.Honest.Reduction
 open private runHost projectHost from BinaryJoltQed.Piop.Reduce.Cycles.Proofs.Security
 
-private theorem reduce_keeps (i : ConfiguredInput v b) (d : B.Data)
+/-- The final cycle reduction returns its oracle data unchanged. The host only reads the
+table and its attached context. -/
+theorem reduceCycles_keeps_data (i : ConfiguredInput v b) (d : B.Data)
     (tr : OracleTranscript (reduceCyclesProtocolSpec v b)) :
     ((reduceCycles v b i).eval d tr).2.2 = d := by
   rcases tr with ⟨c, rest⟩
@@ -250,7 +252,7 @@ theorem reduction_sound (geom : FinalGeometry s v) {opening : LastOpening v}
       (Memory.Bytecode.HostComposition.SoundAt.direct fun _ h => h.2) ?_
     intro tr
     dsimp only
-    rw [reduce_keeps]
+    rw [reduceCycles_keeps_data]
     exact (opening_sound ok geom.columns _ _).mono And.right
 
 open Memory Reduce.Ports
@@ -308,7 +310,7 @@ theorem proves_reduction (geom : FinalGeometry s v)
     exact mirrors k
   · intro c hc
     obtain ⟨i, rfl⟩ := List.mem_iff_get.mp hc
-    have width : v.traceColumns = 256 := by simp [TableView.traceColumns, geom.single]
+    have width : v.traceColumns = 256 := by simp [SizedTable.traceColumns, geom.single]
     have cycle : pointOf input.base.r₃ = claims.router.cycle := by
       funext j
       change (Vector.ofFn claims.router.cycle)[j] = _

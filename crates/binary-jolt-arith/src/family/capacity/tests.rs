@@ -109,7 +109,7 @@ fn slots_round_only_after_packing() {
         RecordEntry::new(bigint, 3, Some(3)).unwrap(),
     ])
     .unwrap();
-    let layout = SlotSpans::new(&records);
+    let layout = SlotSpans::new(&records.reservations());
     assert_eq!(
         layout
             .slots()
@@ -130,7 +130,7 @@ fn slots_round_only_after_packing() {
             .collect::<Vec<_>>(),
         [(4096, 0, 0), (2048, 4096, 3), (256, 6144, 2)]
     );
-    let split = SlotSpans::with_widen_mask(&records, 0);
+    let split = SlotSpans::with_widen_mask(&records.reservations(), 0);
     assert_eq!(split.assigned_bits(), 256 + 1281 * 3);
     assert_eq!(split.log_bits(), Some(13));
     assert_eq!(split.pieces().len(), 7);

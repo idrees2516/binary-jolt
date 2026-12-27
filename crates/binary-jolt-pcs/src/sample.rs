@@ -9,7 +9,7 @@ use crate::parallel::{self, MIN_TASK};
 use binary_jolt_verifier::whir::error::{try_vec, WhirError, WhirPart};
 use binary_jolt_verifier::whir::field::OpeningField;
 use binary_jolt_verifier::whir::params::OOD_SAMPLES;
-use binary_jolt_verifier::whir::sample::sample_coordinates;
+use binary_jolt_verifier::whir::sample::{sample_coordinates, PaddedSamples};
 use jolt_field::{Accumulator, WithAccumulator, F128};
 use rayon::prelude::*;
 
@@ -470,6 +470,28 @@ pub(crate) fn row_answers(rows: &[[u64; 4]], points: &[F128]) -> Result<Vec<F128
     let mut answers = try_vec(WhirPart::CommitSamples, points.len())?;
     answers.extend_from_slice(&sums[..points.len()]);
     Ok(answers)
+}
+
+/// Adds to each main-block answer `main[j]` the weights of the flat
+/// coefficients from `start = l·K`, `extras` in flat order: the carried fields
+/// and the two pads of [`PaddedSamples::weight`]. Masks, seeds and slack have
+/// no weight.
+pub(crate) fn padded_answers(
+    mut main: Vec<F128>,
+    extras: &[F128],
+    start: u64,
+    pads: &PaddedSamples,
+) -> Vec<F128> {
+    let weighed = pads.prefix().saturating_add(2).saturating_sub(start);
+    let weighed = extras
+        .len()
+        .min(usize::try_from(weighed).unwrap_or(usize::MAX));
+    for (j, answer) in main.iter_mut().enumerate() {
+        for (t, &value) in (start..).zip(extras.iter().take(weighed)) {
+            *answer += pads.weight(j, t) * value;
+        }
+    }
+    main
 }
 
 #[cfg(test)]

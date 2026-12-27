@@ -1,164 +1,171 @@
-# The interactive proof in Lean 4
+# BinaryJoltQed: a Lean proof of the Binary Jolt PIOP
 
-**Lean proves perfect completeness and round-by-round knowledge soundness
-for an interactive protocol with ideal oracles.** Only knowledge soundness
-requires `PublishedPrimeCountBound`, an explicit assumption about 60 prime
-intervals. No theorem starts from acceptance of proof bytes by Rust. The
-proofs have no unfinished steps (`sorry`).
+**This library, written in the proof assistant Lean 4, proves completeness and
+round-by-round knowledge soundness of the Binary Jolt polynomial IOP. It also proves
+that the per-challenge errors sum to at most a public total on every path of the
+protocol.** No proof is left as `sorry`, Lean's placeholder for a missing proof. The
+soundness theorem assumes lower bounds on prime counts that Lean does not prove.
+Completeness holds up to the probability that one run of Rust's prime sampler aborts.
 
-## Interactive guarantees
+The headline theorems are about an interactive model with ideal oracles in place of
+polynomial commitments. Their notion of a valid run is the Sail model of RISC-V, a
+formal specification of the instruction set translated into Lean. They cover one
+execution of a public program without advice, in RV64I with the optional add-ons M and
+Zicclsm. [Not covered](#not-covered) lists what they exclude.
 
-The proofs cover the protocol and proof format of epoch 5 for **RV64IM_Zicclsm**.
-The Rust verifier implements format epoch 1, which Lean does not yet model. The
-[format caveat](docs/trust.md#the-main-caveats) lists the differences. The base
-instruction set is RV64I. In configuration mask 3, bit 0 enables multiplication,
-division and remainder (M). Bit 1 permits misaligned loads and stores (Zicclsm).
-Sail is a language for specifying processors. The proofs use a particular
-[RISC-V model translated from Sail](docs/trust.md#sail-and-the-start-of-execution).
+The Lean protocol is meant to be the interactive protocol behind the Rust verifier at
+proof format epoch 1 (`crates/binary-jolt-verifier/src/format.rs::FORMAT_EPOCH`). No
+theorem relates the two. Reviewers compare them by reading, and the full comparison is
+still outstanding ([Rust correspondence](docs/trust.md#rust-correspondence-and-its-limits)).
 
-In a polynomial interactive oracle proof (PIOP), the prover fixes tables of bits
-and answers challenges. An ideal oracle gives the verifier exact evaluations of
-the polynomials extending those tables. A **shape** fixes their sizes, how much
-space each kind of extra record gets (capacity), where records go (placement)
-and the order of messages. [Header admission](docs/trust.md#public-inputs-and-explicit-assumptions)
-checks the declared sizes, capacities and placement against the allowed choices.
-The public input also requires a program table consistent with the instructions,
-initial memory and program digest.
+## Terms
 
-Perfect completeness means acceptance with probability one on honest inputs.
-Round-by-round knowledge soundness concerns an extractor that works backwards
-through the messages to recover evidence of a run. At each challenge the extractor
-maps each candidate witness back to a candidate for the preceding messages.
-A **bad draw** lets a valid candidate map to an invalid one. The **path bound**
-limits the sum of the error allowances along one interaction.
+* **M** is the RISC-V multiply and divide extension. **Zicclsm** permits misaligned
+  loads and stores. A **configuration** is the set of enabled add-ons. Its **mask** is a
+  bit set: bit 0 is M and bit 1 is Zicclsm. The theorems cover masks 0 to 3.
+* A **statement** is the public claim about one execution: the program, the memory
+  layout, the inputs, the outputs and a panic bit.
+* A **record** is a row of a side table that the prover fills for one instruction that
+  needs extra checks. In scope, an M instruction whose destination register is not `x0`
+  has a record, and so does a Zicclsm load or store that crosses an eight-byte word.
+  Records come in **types**, such as one type per M opcode.
+* The **header** of an execution declares the RAM size, the final program counter (PC)
+  and one entry per declared record type. An entry gives the type's **capacity**, the
+  number of record slots, and its **live count**, the number of records in use.
+* A **shape** fixes the public parameters that determine the message schedule: the
+  registration (a published set of parameters), the sizes of the tables, the record
+  entries of the header and where each table sits in the prover's first message.
+* An **admitted instance** of a shape is a statement and a final PC together with Lean
+  proofs that they pass the admission conditions at that shape. `Instance` in
+  [`Spec/Defs/Instance/Admission.lean`](BinaryJoltQed/Spec/Defs/Instance/Admission.lean)
+  lists the conditions. Some shapes have no admitted instance.
+* A **sheet** is one bit table of the prover, with one row per cycle. The prover sends
+  all sheets as its first message.
+* A **capacity policy** is the prover's rule for choosing capacities from the record
+  counts of a run. The default rule, the **ladder**, rounds each count to a capacity
+  and omits a type with no records. The other kind, a **pinned profile**, fixes a
+  capacity for each record type.
+* **BitZ** is the integer argument that checks M arithmetic. It works modulo a prime:
+  a published prime, or a prime that the protocol samples from a public interval. In a
+  **multilevel** BitZ argument the prover commits intermediate partial sums as further
+  bit tables and sends them as a second oracle ([BitZ](../docs/book/src/protocol/bitz.md)).
+* A shape **reserves** M space when its header declares a positive total M capacity.
+  For a shape with an admitted instance, the verifier then runs BitZ first. A header can
+  reserve M space even when the run has no M instruction.
+* The **relation** `Spec.Epoch1.HaltingSailRun i n` says that Sail, started from the
+  initial state that the instance fixes, retires `n` instructions and reaches the
+  declared halt. The run stays within the trace bound and the record counts of the
+  header, and at the halt the memory holds the public I/O words.
 
-| Theorem | Premises and conclusion |
+## Theorems and proof status
+
+The theorems are in
+[`Piop/Composition/Configured/Epoch1/Proofs/Statements.lean`](BinaryJoltQed/Piop/Composition/Configured/Epoch1/Proofs/Statements.lean).
+Each proves a proposition in
+[`Piop/Composition/Configured/Epoch1/Statements.lean`](BinaryJoltQed/Piop/Composition/Configured/Epoch1/Statements.lean),
+for every shape `s` in scope.
+
+| Theorem | Claim |
 | --- | --- |
-| `binaryJolt_complete` | Given a bounded Sail run, its honest header under the default capacity rule and correctly padded tables encoding that run, the verifier accepts and agrees with the honest prover’s output with probability one for every challenge oracle. |
-| `binaryJolt_pathError_le` | On every path, even if the prover adapts its messages to earlier challenges, the sum of the challenge errors is at most `binaryJoltError` for that shape. |
-| `binaryJolt_rbrKnowledgeSound` | Assume `PublishedPrimeCountBound` and [uniform raw draws](docs/trust.md#challenge-distributions). After any history, the chance of a bad draw is at most that challenge’s error allowance. If the verifier accepts and no draw was bad, the extractor recovers the first halt step of a Sail run with the declared final program counter (PC), public outputs and record bounds. |
+| `binaryJolt_complete` | Take a halting Sail run, an admitted instance whose header is the one the ladder gives for that run, and sheets that encode the run. With uniformly random challenges, the verifier rejects with probability at most `binaryJoltAbortError s cursor`, the probability that one run of Rust's prime sampler aborts at the lane cursor `cursor` (zero when the shape reserves no M records or its plan fixes the prime). |
+| `binaryJolt_rbrKnowledgeSound` | Assume `PublishedPrimeCountBound`. The verifier is round-by-round knowledge sound with error `binaryJoltNodeError s` at each challenge. The witness is a step count `n`. |
+| `binaryJolt_pathError_le` | On every path through the protocol, the per-challenge errors sum to at most `binaryJoltError s`, the total of a public error table. |
 
-The [three guarantees](docs/trust.md#three-guarantees) spell out the quantifiers
-in the [theorems](BinaryJoltQed/Piop/Composition/Proofs/Statements.lean).
-Only knowledge soundness needs the [prime-count hypothesis](docs/trust.md#checking-the-prime-counts).
-The [configured theorems](BinaryJoltQed/Piop/Composition/Configured/Proofs/Statements.lean)
-allow either mask bit to be on or off (masks 0–3). A
-[completeness theorem for capacity policies](BinaryJoltQed/Piop/Composition/Proofs/PolicyComplete.lean)
-allows a fixed profile, a choice of capacities in advance even for unused record types.
+A fourth theorem, `binaryJolt_policyComplete`, gives completeness for every capacity
+policy, with the header that the policy gives. A fifth,
+`binaryJolt_abortError_le_of_primeCount`, bounds the completeness error by 0.2555 for
+every shape in scope, assuming only `PublishedPrimeCountBound`. Lean proves that a
+selected plan that samples its prime leaves room in the work budget for one sampler
+attempt, for admitted capacities (`Integer.admittedSelectedPlanAllowanceCovers` with
+`Integer.primaryProductsWithin`).
 
-The [RV64I results](BinaryJoltQed/Run/Statements/RV64I.lean) separate the constraints from the
-protocol. Over a field of characteristic two,
-[`honestComplete`](BinaryJoltQed/Run/Complete/Transfer.lean) proves the equations for
-a full padded run from the public start with aligned accesses. Its columns must
-[fit in one sheet](BinaryJoltQed/Protocol/Tables/Layout.lean) of 256 columns.
-The [PC range](BinaryJoltQed/Protocol/Tables/Defs/Public.lean) must start on a
-four-byte boundary and fit in 64 bits without wrapping. Each instruction needs
-a row. The run must reach the specified halt, PC and outputs. Conversely,
-[`extract_sound_final_pc`](BinaryJoltQed/Run/Sound/Sound.lean) recovers a machine run from the
-[equations](BinaryJoltQed/Protocol/Constraints/Entries.lean) with a terminal evaluation.
-This means a point in the cycle variables and a row of claimed column values that
-agree with the table polynomials there. Extraction requires valid dimensions, encoded rows,
-an aligned program covering every valid row and an aligned RAM window that does not wrap.
-Both results exclude M instructions. Extraction requires decidable equality in the field.
+**Soundness.** Fix the transcript before a challenge and draw the challenge fresh and
+uniformly at random. The challenge is then
+[bad](docs/reader-path.md#8-round-by-round-knowledge-soundness-in-arklib) with
+probability at most its error. If the verifier accepts and no challenge was bad, the
+extracted step count `n` witnesses a halting Sail run. Sail is deterministic. The
+instance and `n` therefore fix the run. Lean gives no bound on the extractor's running
+time. The hypothesis `Integer.PublishedPrimeCountBound` states 60 lower bounds on the
+number of primes in the intervals that BitZ samples from. Lean does not prove them.
 
-Both [standalone Sail lifts](docs/trust.md#standalone-rv64i-premises) require a
-supplied initial Sail state with matching registers, PC, RAM, code and platform.
-[`sailExtractSound`](BinaryJoltQed/Run/Sail/Lift.lean) assumes that every reachable
-store step takes every corresponding Sail state to one representing the new machine state.
-[`sailExtractSoundProtected`](BinaryJoltQed/Run/Sail/ProtectedLift.lean) derives
-that property from the protection equation, coverage of code words and a row for
-each instruction. Both lifts establish agreement through the first halt.
-The configured PIOP constructs its own initial state.
+**Path bound.** A path is one branch of the protocol tree. The tree branches only at
+public prover messages. The path bound caps the sum of the errors on every path at
+`binaryJoltError s`. With soundness, a union bound then gives a knowledge-soundness
+error of at most `binaryJoltError s`. Lean does not state that corollary.
 
-For the configured constraints, [`honestPremises_of_sailRun`](BinaryJoltQed/Machine/Run/Proofs/Statements.lean)
-derives `Constraints.Run.HonestPremises` from an admissible Sail run within the trace
-bound, a valid instance and a protection mask covering all code bytes. For mask 3,
-[`honestTable_of_run`](BinaryJoltQed/Piop/Composition/Proofs/Machine.lean) constructs
-the honest tables given the run and matching default header. The standalone RV64I
-result still assumes `Run.HonestPremises`. No whole-run theorem derives those separate
-premises from a Sail run.
+**The error is symbolic.** No Lean declaration evaluates `binaryJoltError s` to a number
+or bounds it numerically. The theorems therefore prove no bit-security level. The
+script `scripts/binary_jolt_composition_bound.py` computes separate Python estimates of
+security levels for the non-interactive system. It runs outside the proof, and no check
+links its numbers to the Lean total.
 
-Four intermediate results explain the connection.
+## Not covered
 
-1. [Sail refinement](BinaryJoltQed/Refinement.lean) relates machine steps to Sail steps from
-   matching states. Accesses must stay in bounds and stores must preserve whole words
-   containing instruction bytes.
-2. [The lane lemma](BinaryJoltQed/Lane/Relation.lean) shows that the 64 equations
-   `A · B + C = 0` on routed witness bits hold exactly when the word operations,
-   writes, next PC, controls and comparison bit satisfy `CycleRelation`.
-3. [One cycle](BinaryJoltQed/Cycle/AllInstructions.lean) gives a machine step for a fetched
-   RV64I instruction of an aligned program given the lane relation, correct reads,
-   consistent destination writes, bounds and a listed successor. The converse requires
-   a nonempty RAM window that enforces alignment.
-4. [The mirror lemma](BinaryJoltQed/Protocol/Tables/OneHotMirror.lean) characterizes tables
-   with exactly one entry equal to one and all others zero by a polynomial identity in
-   characteristic two.
-
-## Trust and limits
-
-The verifier checks admission and computes record placement. Trusted
-preprocessing supplies the configured program, agreement between the
-source instructions, rows and initial RAM, and the SHA3-256 digest.
-Only completeness requires an honest trace. The [assumption tables](docs/trust.md#public-inputs-and-explicit-assumptions)
-separate these responsibilities from the [Sail model](docs/trust.md#sail-and-the-start-of-execution)
-and the [kernel, axioms and libraries](docs/trust.md#kernel-and-axiom-audit).
-
-The theorems give no security guarantee for WHIR commitments, Fiat–Shamir
-challenges or proof-of-work grinding. They exclude precompiles, committed
-programs and continuations. The [decoded proof format](docs/trust.md#placeholders-in-the-decoded-proof)
-still uses placeholders for extended batches, arithmetic, openings and
-other messages. Lean has no proof that Rust parses the same inputs and
-performs the same checks.
+* **Advice, committed programs and continuations.** The theorems cover public programs,
+  one whole execution and an empty advice tape.
+* **Other add-ons.** Configurations with Zbc, Xgf128, Xkeccak or Xbigint are excluded.
+  This includes the production configuration, mask 63.
+* **Cryptography.** The theorems use ideal oracles. They give no security result for
+  the WHIR commitment scheme, Fiat–Shamir or proof-of-work grinding. They make no
+  zero-knowledge claim.
+* **Proof bytes.** The interactive verifier takes an admitted instance, not proof bytes.
+* **Sampling.** The model runs Rust's bounded prime sampler, which can abort, on
+  uniformly random raw draws. Completeness therefore has the abort probability of one
+  attempt as error. When the projection grind has bits, the Rust prover retries an
+  aborted attempt at another nonce. These retries are outside the interactive model.
+* **Existence.** No theorem shows that a halting run, or an admitted instance, exists
+  for a given program. Completeness is conditional on one.
 
 ## Check it yourself
 
-Start at the repository root with Bash, Git, Python 3.11 or later, elan, rustup,
-cargo-nextest and network access. The trust and Sail checks also use ripgrep,
-`patch`, `find -print0`, `sort -z` and either `sha256sum` or `shasum`. Build the
-library and audit its axioms first. The remaining commands compare generated
-sources and run tests on fixtures (examples generated by Rust).
+Lake is Lean's build tool. Build the library and run the axiom audit from the
+repository root. You need elan, the Lean toolchain installer, and network access.
+ArkLib is a Lean library of interactive-proof definitions that this library uses.
 
 ```bash
-set -e
-(
-  cd BinaryJoltQed
-  lake exe cache get
-  lake build @ArkLib/ArkLibLintPlugin:shared
-  lake build
-  lake lean CheckAxioms.lean
-)
-python3 -B BinaryJoltQed/scripts/gen_index.py --check
-if [ "$(uname -m)" = x86_64 ]; then
-  export RUSTFLAGS="-D warnings -C target-feature=+avx2,+pclmulqdq"
-fi
-cargo fetch --locked
-cargo fetch --locked --manifest-path BinaryJoltQed/scripts/citations/items/Cargo.toml
-python3 -B BinaryJoltQed/scripts/citations/check_citations.py --require-lines
-cargo nextest run --locked -p binary-jolt-lean-gen --cargo-quiet
-BinaryJoltQed/scripts/fixtures/fixtures.sh --check
-(
-  cd BinaryJoltQed
-  tests=(test-fixtures test-route-fixtures verify-fixtures whir-schedule-cases
-         whir-arith-cases whir-bridge-cases whir-tree-cases whir-wire-cases)
-  lake build "${tests[@]}"
-  for target in "${tests[@]}"; do ".lake/build/bin/$target"; done
-)
-cargo run --locked -q -p binary-jolt-lean-gen -- check-routes
-third-party/sail-riscv-lean/scripts/check-sail-model.sh --inputs-only
+cd BinaryJoltQed
+lake exe cache get
+lake build @ArkLib/ArkLibLintPlugin:shared
+lake build
+lake lean CheckAxioms.lean
 ```
 
-Every command should succeed once Lean models format epoch 1. Until then, the
-citation check reports the Rust items that epoch 1 removed, and the Lean fixture
-checks, which expect epoch 5, reject the epoch-1 fixtures that the generator writes.
-`CheckAxioms.lean` allows [listed exceptions](owed-proofs.txt).
-For release, require **zero owed proofs** (declarations with a direct proof gap)
-and **zero dependent declarations** (other declarations relying on a gap). The [fixture guide](docs/executable-layer/validation.md)
-explains what a mismatch means.
+`lake build @ArkLib/ArkLibLintPlugin:shared` builds a plugin that ArkLib's libraries
+load. [`CheckAxioms.lean`](CheckAxioms.lean) checks every declaration (named definition
+or theorem) of this library. A Lean axiom is a fact assumed without proof. The audit
+accepts the three standard axioms: `propext` (equivalent propositions are equal),
+`Classical.choice` (the axiom of choice) and `Quot.sound` (related elements have
+equal images in the quotient). It fails on `sorryAx`, the axiom behind `sorry`, unless
+the proof is listed in [owed-proofs.txt](owed-proofs.txt) or depends on a listed proof.
+That list is empty.
 
-## Where things are
+To check one theorem, save these lines as `Scratch.lean` in the `BinaryJoltQed` folder
+and run `lake lean Scratch.lean` there. `import` loads the library, and `open` lets the
+queries use short names.
 
-Start with the [worked reading of the theorems](docs/reader-path.md). Compare the
-[interactive messages with Rust](docs/executable-layer/mask3-events.md) and inspect the
-[separate executable RV64I verifier](docs/executable-layer.md).
-The [file map and module index](MODULES.md) link to the sources.
-The [catalogue](CATALOGUE.md) lists the polynomials and their uses on the RV64I base path.
+```lean
+import BinaryJoltQed
+open BinaryJoltQed.Piop.Composition.Configured.Epoch1
+#print axioms binaryJolt_complete
+#print axioms binaryJolt_pathError_le
+#print axioms binaryJolt_rbrKnowledgeSound
+```
+
+Each query should list only the three standard axioms. The list omits hypotheses that a
+theorem states explicitly, such as `PublishedPrimeCountBound`.
+
+The [CI workflow](../.github/workflows/binary-jolt-qed.yml) runs the build and the axiom
+audit, but not these three queries. It runs both daily and on manual runs. For other
+events its `scope` job can skip both, for example for a change to Markdown only.
+
+## Further reading
+
+* [Reader path](docs/reader-path.md): the propositions, term by term.
+* [Trust review](docs/trust.md): every assumption and who must make it true, the Sail
+  model, the Rust correspondence, the axiom audit and the older epoch-5 modules.
+* [MODULES.md](MODULES.md) summarizes every module. The
+  [executable verifier](docs/executable-layer.md) is a separate Lean verifier that reads
+  proof bytes, with no theorem linking it to the interactive model.
+* [Non-interactive audit](docs/noninteractive-audit.md): what a Fiat–Shamir proof needs.
+* [Source policy](docs/source-policy.md): the rules every Lean file follows, such as no
+  raised heartbeat budget and no disabled linter, and the checks that enforce them.

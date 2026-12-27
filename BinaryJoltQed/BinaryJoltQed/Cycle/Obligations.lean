@@ -127,9 +127,10 @@ theorem low_bit_word (x : Word) : x &&& 1#64 = ofBool (x.getLsbD 0) := by
   intro j hj
   simp only [BitVec.getLsbD_and, BitVec.getLsbD_one]
   by_cases hz : j = 0
-  · subst j; cases hb : x.getLsbD 0 <;> simp only [hb, ofBool, ↓reduceIte,
-      BitVec.getLsbD_zero, BitVec.getLsbD_one, Nat.reduceLT, Bool.false_eq_true, decide_true, Bool.and_true, Bool.false_and]
-  · cases hb : x.getLsbD 0 <;> simp only [hb, ofBool, ↓reduceIte,
+  · subst j; cases hb : x.getLsbD 0 <;> simp only [ofBool, ↓reduceIte,
+      BitVec.getLsbD_zero, BitVec.getLsbD_one, Nat.reduceLT, Bool.false_eq_true, decide_true,
+      Bool.and_true]
+  · cases hb : x.getLsbD 0 <;> simp only [ofBool, ↓reduceIte,
       BitVec.getLsbD_zero, BitVec.getLsbD_one, hz, Bool.false_eq_true, decide_false, Bool.and_false]
 
 /-- Flipping the sign bit turns unsigned comparison into signed comparison. -/

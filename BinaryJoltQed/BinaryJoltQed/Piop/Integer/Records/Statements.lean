@@ -426,7 +426,7 @@ only on the public geometry, before the draws and reports. For every oracle bund
 and projection, the members use the stated polynomials and claims, and their terminal
 terms agree with their summands in any native batch. Well-formedness ensures the
 auxiliary point contains the coordinates of the partials.
-`crates/binary-jolt-verifier/src/stages/hosted.rs::HostedRounds::check_terminal` -/
+`crates/binary-jolt-verifier/src/stages/engine.rs::verify` -/
 def SparseHostExists : Prop :=
   ∀ shape : SparseShape, shape.WellFormed →
     ∃ shapes : List Hosted.MemberShape, ∀ (bundle : OracleBundle)
@@ -439,7 +439,7 @@ def SparseHostExists : Prop :=
 /-- **The sparse input claims are exactly the member part of the host input language.**
 Appending the sparse sums to any true native claims gives the full host input.
 The sign-extension checks use no host rounds and remain separate linear claims.
-`crates/binary-jolt-verifier/src/bitz/sparse.rs::SparseCheck::input_claim` -/
+`crates/binary-jolt-verifier/src/bitz/sparse.rs::SparseMember::input_claim` -/
 def SparseHostInputIff : Prop :=
   ∀ (shape : SparseShape) (bundle : OracleBundle) (sources : bundle.Data → SparseSources shape)
     (input : PrologueInput shape) (draws : Fin shape.drawCount → SparseField)
@@ -744,7 +744,7 @@ For an admitted front, the executable draw program consumes exactly the recorded
 coordinates and leaves the rest of the stream for the outer batch. The interactive
 output recovers the same pending leaves, coordinates and oracles.
 `crates/binary-jolt-verifier/src/bitz/sparse.rs::SparsePrologue::draw`,
-`crates/binary-jolt-verifier/src/bitz/auxiliary/reduce.rs::AuxMember::draw` -/
+`crates/binary-jolt-verifier/src/bitz/auxiliary/reduce.rs::AuxDraw::new` -/
 def SparsePrologueReplay : Prop :=
   ∀ front : SparseFront, front.Admitted →
     ∀ (stage : front.Stage) (data : front.bundle.Data) (stream recorded rest : List SparseField),

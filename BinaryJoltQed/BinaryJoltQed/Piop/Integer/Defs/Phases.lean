@@ -33,7 +33,7 @@ open Interactive Hosted Records Bridge Verifier.Transcript
 variable {logBits : ℕ} (levels : ExponentSchedule logBits)
 
 /-- Read the full commitment, including the unconstrained tail after the last level.
-`crates/binary-jolt-verifier/src/bitz/auxiliary/reduce.rs::AuxMember` -/
+`crates/binary-jolt-verifier/src/bitz/auxiliary/reduce.rs::AuxHost` -/
 def packedAuxiliary (payload : levels.Payload) (position : ℕ) : F128 :=
   bitValue (levels.payloadBit payload position)
 
@@ -54,7 +54,7 @@ def IntegerStage.sourcesForSparse (stage : IntegerStage) (shape : SparseShape)
 record assignment identifies the decoder's linear functional independently of the prover.
 The auxiliary table must fit, and its claims must use the public offsets in level order.
 `crates/binary-jolt-verifier/src/bitz/sparse.rs::SparseGeometry`,
-`crates/binary-jolt-verifier/src/bitz/auxiliary/reduce.rs::AuxMember` -/
+`crates/binary-jolt-verifier/src/bitz/auxiliary/reduce.rs::AuxHost` -/
 structure SparseRouting (stage : IntegerStage) (claims : LogicalClaims stage.levels)
     (shape : SparseShape) (input : PrologueInput shape) : Prop where
   /-- Every decoder names a block and the auxiliary table admits 128 partials. -/

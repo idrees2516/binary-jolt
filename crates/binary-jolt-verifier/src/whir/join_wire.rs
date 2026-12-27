@@ -215,11 +215,6 @@ impl CommittedOpeningProof {
 fn entrance(schedule: &Schedule, count: usize) -> Option<&Level> {
     schedule.levels().get(count.checked_sub(1)?)
 }
-pub(super) fn batch_bits(schedule: &Schedule, i: usize) -> Option<GrindBits> {
-    i.checked_sub(1)
-        .and_then(|i| schedule.levels().get(i))
-        .and_then(|level| level.next_batch_grind_bits)
-}
 fn section(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), WhirError> {
     let length = u32::try_from(bytes.len()).map_err(|_| WhirError::LengthOverflow {
         part: WhirPart::Levels,
@@ -291,7 +286,7 @@ fn write_entrance_prefix(
             .levels()
             .get(i)
             .ok_or(WhirError::JoinFormatMismatch)?;
-        write_nonce(out, batch_bits(schedule, i), evidence.batch_nonce);
+        write_nonce(out, schedule.batch_grind_bits(i), evidence.batch_nonce);
         write_rounds(
             out,
             &level.fold_grind_bits,
@@ -308,12 +303,14 @@ fn write_entrance_prefix(
                 write_elements(out, overflow);
                 write_elements(out, values);
             }
-            WhirLevelMessage::Final { .. } => return Err(WhirError::JoinFormatMismatch),
+            WhirLevelMessage::Final { .. } | WhirLevelMessage::Base(_) => {
+                return Err(WhirError::JoinFormatMismatch)
+            }
         }
         write_nonce(out, level.grind_bits, evidence.nonce);
         write_leaves(out, &evidence.leaves, &evidence.digests)?;
     }
-    write_nonce(out, batch_bits(schedule, count - 1), proof.batch_nonce);
+    write_nonce(out, schedule.batch_grind_bits(count - 1), proof.batch_nonce);
     write_rounds(
         out,
         &last.fold_grind_bits,
@@ -354,7 +351,7 @@ fn first_pass_join(
 fn scan_prefix(reader: &mut Reader<'_>, schedule: &Schedule, count: usize) -> Option<()> {
     let _ = entrance(schedule, count)?;
     for (i, level) in schedule.levels().iter().take(count).enumerate() {
-        let _ = reader.optional_nonce(batch_bits(schedule, i))?;
+        let _ = reader.optional_nonce(schedule.batch_grind_bits(i))?;
         reader.scan_rounds(level)?;
         let overflow = 16usize.checked_mul(level.overflow_len())?;
         if i + 1 < count {
@@ -375,7 +372,7 @@ fn read_prefix(
 ) -> Option<EntranceProof> {
     let mut prefix = try_vec(WhirPart::Levels, count.checked_sub(1)?).ok()?;
     for (i, level) in schedule.levels().iter().take(count - 1).enumerate() {
-        let batch_nonce = reader.optional_nonce(batch_bits(schedule, i))?.value();
+        let batch_nonce = reader.optional_nonce(schedule.batch_grind_bits(i))?.value();
         let ParsedRounds {
             rounds,
             nonces: round_nonces,
@@ -388,6 +385,7 @@ fn read_prefix(
         let nonce = reader.optional_nonce(level.grind_bits)?.value();
         let (leaves, digests) = reader.leaves(level)?;
         prefix.push(WhirLevelProof {
+            mask: None,
             rounds,
             round_nonces,
             batch_nonce,
@@ -403,7 +401,7 @@ fn read_prefix(
     }
     let last = entrance(schedule, count)?;
     let batch_nonce = reader
-        .optional_nonce(batch_bits(schedule, count - 1))?
+        .optional_nonce(schedule.batch_grind_bits(count - 1))?
         .value();
     let ParsedRounds {
         rounds,

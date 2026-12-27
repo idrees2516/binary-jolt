@@ -35,8 +35,9 @@ In detail, for each run:
   $\mathbb{F}_{2^{128}}$), the conclusion of `Exec.stateBefore_eq_extract`, and before every
   cycle the scan's register 0 is zero (`Exec.stateBefore_regZero`). `Run.extract` at $j$ is
   `Run.stateAt`, which applies `Run.cycleState` $j$ times; the test applies it once per cycle and
-  reads the registers and RAM into arrays after each cycle. One cycle of `Run.cycleState` costs
-  about 140 ms in the interpreter, so log_T 8 and 10 would cost minutes.
+  reads the registers and RAM into arrays after each cycle. It reads the committed table once
+  into Boolean rows (`readRows_bitRows`) and applies each cycle as `cycleFast`, which sums the
+  fetched fields over the rows the bytecode selector picks (`cycleFast_eq`).
 -/
 
 namespace BinaryJoltQed.Tests.Exec.RunBridges
@@ -116,14 +117,120 @@ def checkRoundTrip (r : Run) (ss : Array (Rv64i.State (2 ^ r.adm.logKRam))) :
       unless (bytes.get! (32 * j + y / 8)).toNat.testBit (y % 8) = rawBit r j y do
         throw s!"{r.name}: column {y} of cycle {j} differs from Rust's committed table"
 
+/-- The committed table as Boolean rows, read once: entry `(j, y)` is `Committed.bit`. -/
+def bitRows (c : Committed) (T : Nat) : Array (Array Bool) :=
+  Array.ofFn fun j : Fin T => Array.ofFn fun y : Fin 256 => c.bit j.val y.val
+
+/-- `bitRows` is the Boolean table `Run.boolOf` of `Committed.toBits` over
+$\mathbb{F}_{2^{128}}$. -/
+theorem readRows_bitRows (c : Committed) (logT : Nat) :
+    (fun (j : Fin (2 ^ logT)) (y : Fin 256) => Run.readRows (bitRows c (2 ^ logT)) j.val y.val) =
+      Run.boolOf (c.toBits (R := Verifier.Transcript.F128) logT) := by
+  funext j y
+  simp only [Run.readRows, Array.getD, bitRows, Array.size_ofFn, j.isLt, ↓reduceDIte,
+    Array.getInternal_eq_getElem, Array.getElem_ofFn, y.isLt, Run.boolOf, Committed.toBits]
+  have h (b : Bool) : b = decide ((Tables.ofBool b : Verifier.Transcript.F128) = 1) := by
+    cases b
+    · simp only [Tables.ofBool, Bool.false_eq_true, ↓reduceIte, zero_ne_one, decide_false]
+    · simp only [Tables.ofBool, ↓reduceIte, decide_true]
+  exact h _
+
+/-! ## One cycle of `Run.cycleState` over the support of the bytecode selector
+
+`Run.cycleState` reads each fetched field as $\sum_k\mathrm{BcRa}[k,j]f(k)$ over the bytecode
+rows. `cycleFast` sums over the rows with $\mathrm{BcRa}[k,j]\neq0$ only, listed once per cycle;
+`cycleFast_eq` states that it is `Run.cycleState`. -/
+
+section Cycle
+
+open BinaryJoltQed.Protocol.Tables (PublicRows logKBytecode)
+
+variable {T : Nat} (widths : Layout.ChunkWidths)
+  (pub : PublicRows (Protocol.Tables.logKRam widths) (logKBytecode widths))
+
+/-- `Protocol.laneRow` with `F f` for each fetched value. -/
+def laneRowWith (F : (Fin (2 ^ logKBytecode widths) → ZMod 2) → ZMod 2) :
+    Bytecode.BytecodeRow :=
+  { exit := false, mode := none, tag := none
+    variant := (selected fun q => F fun k => Tables.ofBool (pub.variant k q)).bind
+      fun q => Bytecode.Configuration.rv64i.variants[q.val]?
+    pc := wordOf fun i => F fun k => Tables.wordBit (pub.pc k) i
+    imm := wordOf fun i => F fun k => Tables.wordBit (pub.imm k) i
+    fallThroughPc := wordOf fun i => F fun k => Tables.wordBit (pub.ft k) i
+    pcPlusImm := wordOf fun i => F fun k => Tables.wordBit (pub.pcImm k) i
+    rs1 := registerName fun u => F fun k => Tables.ofBool (pub.rs1Ra k u)
+    rs2 := registerName fun u => F fun k => Tables.ofBool (pub.rs2Ra k u)
+    rd := registerName fun u => F fun k => Tables.ofBool (pub.rdWa k u) }
+
+/-- The `NextPC` word of cycle `j`, with `G f` for each fetched value of the next cycle. -/
+def nextPcWith (j : Fin T) (G : (Fin (2 ^ logKBytecode widths) → ZMod 2) → ZMod 2) : Word :=
+  wordOf fun i =>
+    if j.val + 1 < T then G fun k => Tables.wordBit (pub.pc k) i else Tables.wordBit pub.final i
+
+/-- $\sum_{k\in S}c_k f(k)$. -/
+def sumOn {n : Nat} (S : Finset (Fin n)) (c f : Fin n → ZMod 2) : ZMod 2 := ∑ k ∈ S, c k * f k
+
+theorem sumOn_eq {n : Nat} (c : Fin n → ZMod 2) :
+    sumOn (Finset.univ.filter fun k => c k ≠ 0) c = fun f => ∑ k, c k * f k := by
+  funext f
+  refine Finset.sum_subset (Finset.subset_univ _) fun k _ hk => ?_
+  rw [Finset.mem_filter, not_and, not_not] at hk
+  rw [hk (Finset.mem_univ k), zero_mul]
+
+/-- $\mathrm{BcRa}[k,j]$ at the bytecode rows `k`. -/
+def bcRaAt (B : Fin T → Fin 256 → Bool) (j : Fin T) (k : Fin (2 ^ logKBytecode widths)) :
+    ZMod 2 :=
+  Tables.bcRa widths (boolTable B) k j
+
+/-- The rows with $\mathrm{BcRa}[k,j]\neq0$. -/
+def support (B : Fin T → Fin 256 → Bool) (j : Fin T) : Finset (Fin (2 ^ logKBytecode widths)) :=
+  Finset.univ.filter fun k => bcRaAt widths B j k ≠ 0
+
+/-- The cycle after `j`, and `j` at the last cycle. -/
+def nextCycle (j : Fin T) : Fin T := if h : j.val + 1 < T then ⟨j.val + 1, h⟩ else j
+
+/-- `Run.cycleState` through the supports of the bytecode selectors of `j` and the next cycle,
+each listed once. -/
+def cycleFast (B : Fin T → Fin 256 → Bool) (j : Fin T)
+    (σ : Rv64i.State (2 ^ Protocol.Tables.logKRam widths)) :
+    Rv64i.State (2 ^ Protocol.Tables.logKRam widths) :=
+  let S := support widths B j
+  let S' := support widths B (nextCycle j)
+  let row := laneRowWith widths pub (sumOn S (bcRaAt widths B j))
+  let parts := laneParts B widths j
+  let nextPc := nextPcWith widths pub j (sumOn S' (bcRaAt widths B (nextCycle j)))
+  Run.postTotal σ row (Run.stateBase σ row parts nextPc) parts
+
+theorem cycleFast_eq (B : Fin T → Fin 256 → Bool) (j : Fin T)
+    (σ : Rv64i.State (2 ^ Protocol.Tables.logKRam widths)) :
+    cycleFast widths pub B j σ = Run.cycleState widths B pub j σ := by
+  have hrow : laneRowWith widths pub (sumOn (support widths B j) (bcRaAt widths B j)) =
+      laneRow B widths pub j := by
+    rw [support, sumOn_eq]
+    rfl
+  have hnext : nextPcWith widths pub j
+      (sumOn (support widths B (nextCycle j)) (bcRaAt widths B (nextCycle j))) =
+      wordOf fun i => Tables.nextPC widths (boolTable B) pub i j := by
+    rw [support, sumOn_eq, nextPcWith]
+    congr 1
+    funext i
+    unfold Tables.nextPC nextCycle
+    split_ifs with h
+    · rfl
+    · rfl
+  rw [cycleFast, Run.cycleState, hrow, hnext]
+
+end Cycle
+
 /-- Before every cycle and after the last, the scan's nonzero registers and RAM words are those
 of `Run.extract` of the committed table, and before every cycle its register 0 is zero. Cost:
 `States.inputs` materializes the $2^a$ words of the admitted initial RAM, then $T$ scan steps,
-$T$ applications of `Run.cycleState` with `flatten` (about 140 ms each in the interpreter at
-log_T 6), and $(T+1)(32+2^a)$ word comparisons. -/
+$T$ applications of `Run.cycleState` as `cycleFast` with `flatten` (about 4 ms each in the
+interpreter at log_T 6), and $(T+1)(32+2^a)$ word comparisons. -/
 def checkExtract (r : Run) : Except String Unit := do
   let inp := States.inputs r
-  let B := Run.boolOf (inp.committed.toBits (R := Verifier.Transcript.F128) r.logT)
+  let rows := bitRows inp.committed (2 ^ r.logT)
+  let B : Fin (2 ^ r.logT) → Fin 256 → Bool := fun j y => Run.readRows rows j.val y.val
   let mut σ := Run.initialState r.adm.pub
   let mut st := Exec.initialState inp
   for j in List.range (2 ^ r.logT + 1) do
@@ -136,7 +243,7 @@ def checkExtract (r : Run) : Except String Unit := do
     if h : j < 2 ^ r.logT then
       unless st.regs[0]! = 0 do
         throw s!"{r.name}: register 0 before cycle {j} is not zero"
-      σ := flatten (Run.cycleState r.adm.widths B r.adm.pub ⟨j, h⟩ σ)
+      σ := flatten (cycleFast r.adm.widths r.adm.pub B ⟨j, h⟩ σ)
       st := (step inp st j).2
 
 /-- All checks on every run, with the cases checked. Cost: `runs` first loads the fixtures,

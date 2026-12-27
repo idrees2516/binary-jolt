@@ -24,7 +24,7 @@ open Interactive Hosted Bridge Verifier.Transcript
 /-- **The terminal computed from native values and reads is the cycle gather polynomial.**
 The router must evaluate the same tables as the bridge at the same word-bit and cycle points.
 This permits reconstruction of the destination and position values from the column reads.
-`crates/binary-jolt-verifier/src/bitz/bridge/gather.rs::CycleGather::expected_final_claim` -/
+`crates/binary-jolt-verifier/src/bitz/bridge/gather.rs::cycle_pairs` -/
 def CycleMemberTermsAgree : Prop :=
   ∀ {bundle : OracleBundle} {shape : NativeShape} (native : NativePart bundle shape)
     (view : BridgeView bundle) (plan : CyclePlan view)
@@ -35,7 +35,7 @@ def CycleMemberTermsAgree : Prop :=
 
 /-- **The pending residual gives the cycle member's input.** The native claims must also
 be true because the host proves them in the same rounds.
-`crates/binary-jolt-verifier/src/bitz/bridge/gather.rs::CycleGather::input_claim` -/
+`crates/binary-jolt-verifier/src/verifier/lanes.rs::PrefixContinuation::claim` -/
 def CycleInputOfPending : Prop :=
   ∀ {bundle : OracleBundle} {shape : NativeShape} (native : NativePart bundle shape)
     (view : BridgeView bundle) (plan : CyclePlan view)

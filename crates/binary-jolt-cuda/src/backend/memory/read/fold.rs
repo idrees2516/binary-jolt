@@ -1,4 +1,5 @@
 use super::*;
+use binary_jolt_prover::state::ProofScope;
 
 pub(super) struct ReadRegisters {
     banks: Banks<DeviceTable<F128>, 2, 4>,
@@ -114,17 +115,17 @@ impl ReadLayout {
         clippy::too_many_arguments,
         reason = "the admitted device batch and its inputs"
     )]
-    pub(super) fn fold<S: BitsCommitmentProver, D: DigitWord>(
+    pub(super) fn fold<S: BitsCommitmentProver>(
         &self,
         session: &CudaSession<'_>,
+        proof_scope: ProofScope,
         checked: &CheckedInputs<'_, S>,
-        kernels: &CpuKernels<'_, D>,
         witness: BinaryWitnessView<'_>,
         prepared: PreparedMemoryRead,
         built: Option<Built>,
         mut device: ReadSchedule,
         (transcript, out): (&mut BinaryJoltTranscript, &mut WireOutput),
-        expanded: Option<&ExpandedTrace>,
+        expanded: &ExpandedTrace,
     ) -> Result<Output, BinaryJoltProverError> {
         let ctx = session.context();
         let batch = &prepared.batch;
@@ -151,17 +152,15 @@ impl ReadLayout {
         let ranges = RamRanges::upload(ctx, self.ranges, ranges, ram_bits).map_err(device_error)?;
         let gamma = upload(ctx, self.gamma, &[gamma]).map_err(device_error)?;
         let cycle = self.cycle_tables.prepare(ctx, ram.r_3(), ram_bits)?;
-        let source = tracing::info_span!("cuda.memory.read.upload.source").in_scope(|| {
-            self.source
-                .prepare(session, kernels, witness, reg.r_bit(), expanded)
-        })?;
+        let source = tracing::info_span!("cuda.memory.read.upload.source")
+            .in_scope(|| self.source.prepare(session, witness, reg.r_bit(), expanded))?;
         let address = self
             .address
             .prepare(
                 ctx,
                 ram.r_3(),
                 AddressTables {
-                    expanded,
+                    expanded: Some(expanded),
                     ports: built.as_ref().map(|b| b.address(q.as_ref())),
                     trace: &source.trace,
                     initial: &initial,
@@ -206,7 +205,6 @@ impl ReadLayout {
                 tracing::info_span!("cuda.memory.read.upload.output").in_scope(|| {
                     self.prepare_output(
                         ctx,
-                        witness,
                         output,
                         (&source.trace, &initial),
                         expanded,
@@ -304,58 +302,73 @@ impl ReadLayout {
                 })
             })
             .collect::<Result<Vec<_>, BinaryJoltProverError>>()?;
+        let cells = ReadInputs::installed(&prepared.batch, &prepared.claims);
+        let declared = Prepared::new(
+            &prepared.batch,
+            &prepared.points,
+            &prepared.challenges,
+            cells,
+        );
+        let instance = Instance::new(&declared)?;
+        let families = ram.ports().plan().families();
+        let tails = projected.is_some().then(|| {
+            [
+                families.iter().filter(|f| f.reads_virtually()).count(),
+                families.iter().filter(|f| f.writes).count(),
+            ]
+        });
+        let batch = &self.batches[usize::from(ram_output.is_some())];
+        let translated = Translated::new(instance.plan().events(), batch.schedule())
+            .filter(|sends| {
+                sends
+                    .tails()
+                    .eq(tails.into_iter().flatten().filter(|&w| w != 0))
+            })
+            .ok_or_else(|| device_error(shape_error()))?;
         let mut verifier = blank_transcript();
         verifier.duplex_sponge_state = transcript.duplex_sponge_state.clone();
-        let (rounds, _, computed) = run_batch(
-            &self.batches[usize::from(ram_output.is_some())],
+        let (rounds, _, computed) = run_sent(
+            batch,
             ctx,
-            (transcript, out, 0..0),
+            (transcript, out),
             &mut device.values,
             &members,
-            tracing::info_span!("cuda.memory.read.run"),
-            tracing::info_span!("cuda.memory.read.replay"),
+            (
+                tracing::info_span!("cuda.memory.read.run"),
+                tracing::info_span!("cuda.memory.read.replay"),
+            ),
+            &translated,
         )?;
         drop(members);
         let _finish = tracing::info_span!("cuda.memory.read.finish").entered();
-        let mut values = wire_values(&device.routes, self.registers.member(), &computed)
-            .ok_or_else(|| device_error(shape_error()))?;
+        let mut fields = computed;
         if let Some(ports) = &projected {
-            let plan = ram.ports().plan();
-            let fields = ports.outputs().map_err(device_error)?;
-            let (ra, wa) = fields.split_at(plan.families().len());
-            values.ports.ra = plan
-                .families()
-                .iter()
-                .zip(ra)
-                .filter_map(|(f, &v)| f.reads_virtually().then_some(v))
-                .collect();
-            values.ports.wa = plan
-                .families()
-                .iter()
-                .zip(wa)
-                .filter_map(|(f, &v)| f.writes.then_some(v))
-                .collect();
+            let outputs = ports.outputs().map_err(device_error)?;
+            let (ra, wa) = outputs.split_at(families.len());
+            let families = families.iter();
+            fields.extend(
+                families
+                    .clone()
+                    .zip(ra)
+                    .filter_map(|(f, &v)| f.reads_virtually().then_some(v)),
+            );
+            fields.extend(families.zip(wa).filter_map(|(f, &v)| f.writes.then_some(v)));
         }
-        let claims = MemoryReadBatchOutputClaims::from_wire(&values);
-        if claims.native_values() != computed {
+        let Checked {
+            outputs: claims,
+            points,
+            ..
+        } = engine::verify(
+            instance,
+            &mut Decoded::hosted(BATCH, &mut verifier, &rounds, fields.clone()),
+            &mut ClearDomain,
+        )?;
+        if translated.sent(&claims.cells()).as_ref() != Some(&fields) {
             return Err(device_error(shape_error()));
         }
-        let (points, _) = batch.verify_hosted(
-            &prepared.claims,
-            &prepared.points,
-            &prepared.challenges,
-            &claims,
-            &rounds,
-            &[],
-            &mut verifier,
-            &claims.native_values(),
-        )?;
-        out.fields("memory.read.ra", &values.ports.ra);
-        out.fields("memory.read.wa", &values.ports.wa);
-        for tape in [&mut *transcript, &mut verifier] {
-            append_output_values(tape, &values.ports.ra);
-            append_output_values(tape, &values.ports.wa);
-        }
+        translated
+            .send_tails(BATCH, &fields, out, transcript)
+            .map_err(device_error)?;
         let end = |transcript: &BinaryJoltTranscript| {
             EndState::capture(transcript).map_err(|_| device_error(shape_error()))
         };
@@ -365,7 +378,7 @@ impl ReadLayout {
         let output = prepared.protection.output(ram, claims, points)?;
         if let Some((layout, built)) = self.ports.as_ref().zip(built.as_ref()) {
             layout
-                .publish(kernels.session().proof_scope(), built, output.a_ram()?)
+                .publish(proof_scope, built, output.a_ram()?)
                 .map_err(device_error)?;
         }
         Ok(output)

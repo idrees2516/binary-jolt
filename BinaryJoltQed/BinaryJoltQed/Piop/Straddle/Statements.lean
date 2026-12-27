@@ -162,7 +162,7 @@ def LinkMemberProjects : Prop :=
 coefficients precede its point. The protocol retains the bit point, targets and witness.
 The executable helper absorbs the targets before batching. `runReplay` erases those events.
 `crates/binary-jolt-verifier/src/stages/router/cycles/straddle.rs::StraddleDraws::draw_groups`,
-`crates/binary-jolt-verifier/src/stages/hosted.rs::reduce` -/
+`crates/binary-jolt-verifier/src/stages/engine.rs::verify` -/
 def LinkDrawReplayRefines : Prop :=
   ∀ (config : PortConfig) (bitPoint : Fin 6 → F128) (data : config.Oracle.Data)
     (targets : config.Port → F128) (drawn : List F128) (claims : LinkInput config)
@@ -227,7 +227,7 @@ Sum-check rounds followed by the wire values, the verifier of `straddleLink` pas
 exactly when the rounds pass theirs and the final claim equals the Rust evaluation `evaluate_link`
 of the family's link terms (`linkTerms`, `evaluateLink`) at the family's member openings, and it
 outputs the final point with the wire values.
-`crates/binary-jolt-verifier/src/stages/router/cycles/straddle.rs::StraddleValues::members` -/
+`crates/binary-jolt-verifier/src/stages/router/cycles/straddle.rs::StraddleValues::pairs` -/
 def StraddleLinkFinalCheckMatchesRust : Prop :=
   ∀ (logT : ℕ) (family : Family) (α : LinkCoefficients)
     (statement : F128 × (linkSummand logT family α).Stmt logT)
@@ -271,7 +271,7 @@ open BinaryJoltQed.Piop.Integer.Bridge (CycleValues StraddleOpening straddleFami
 
 /-- Pair the targets sent before the rounds with the native counts and the late weights.
 The store occupies the second position exactly when a load precedes it.
-`crates/binary-jolt-verifier/src/proof/router_cycle/stream.rs::CycleOutputs::read_straddle` -/
+`crates/binary-jolt-verifier/src/stages/router/cycles/shape.rs::read_straddle` -/
 def StraddleWire.ofConfigured {advice load store : Bool}
     (values : CycleValues advice load store) (opening : StraddleOpening load store)
     (targets : Fin (straddleFamilies load store).length → F128) : StraddleWire where
@@ -292,8 +292,8 @@ def StraddleWire.ofConfigured {advice load store : Bool}
 occupied counts. Memory reports the increment once for a load. The port and gather fields
 separate the native openings from the shared cells and weights.
 `crates/binary-jolt-verifier/src/verifier/lanes.rs::RouterSession::cycle_batch`,
-`crates/binary-jolt-verifier/src/proof/router_cycle/stream.rs::CycleInputs::read_native`,
-`crates/binary-jolt-verifier/src/proof/router_cycle/stream.rs::CycleOutputs::read_straddle` -/
+`crates/binary-jolt-verifier/src/stages/router/cycles/shape.rs::read_links`,
+`crates/binary-jolt-verifier/src/stages/router/cycles/shape.rs::read_straddle` -/
 def StraddleWireReconstructs : Prop :=
   ∀ (advice load store : Bool) (values : CycleValues advice load store)
     (opening : StraddleOpening load store) (targets : Fin (straddleFamilies load store).length → F128)
@@ -313,8 +313,8 @@ The late message contains only the shared cells and weights. The hosted load als
 and reuses the native increment. A store uses zero. At any cycle point, `linkOutputLanguage`
 requires exactly the column values for the shared cells, weight, old destination and, for
 a load, increment.
-`crates/binary-jolt-verifier/src/proof/router_cycle/stream.rs::CycleInputs::read`,
-`crates/binary-jolt-verifier/src/stages/router/cycles/straddle.rs::StraddleValues::members` -/
+`crates/binary-jolt-verifier/src/verifier/lanes.rs::Cycles::inputs`,
+`crates/binary-jolt-verifier/src/stages/router/cycles/straddle.rs::StraddleValues::pairs` -/
 def StraddleMembersProject : Prop :=
   ∀ (wire : StraddleWire) (links : Family → Option LinkCoefficients) (inc : Option F128)
     (rdPre : F128) (members : List HostedLinkMember),
@@ -363,7 +363,7 @@ record of a family agrees in the link with the words of a decoded row (`linkCycl
 row's access kind is the record's kind, its RAM word and byte offset are the record's, and the
 record's source (a store) or result (a load) is the row's. The bounds on the word indices make
 the 64-bit address $8A+o$ determine $A$.
-`crates/binary-jolt-verifier/src/stages/router/cycles/straddle.rs::StraddleValues::members` -/
+`crates/binary-jolt-verifier/src/stages/router/cycles/straddle.rs::StraddleValues::pairs` -/
 def StraddleLinkGivesAgreement : Prop :=
   ∀ (config : Configuration) (family : Family) (row : BytecodeRow) (base : BaseWords)
     (parts : SourceParts) (record : StraddleRecord),
@@ -413,8 +413,7 @@ def ComparisonPathErrorLe : Prop :=
 /-- **The comparison replay preserves earlier reports and appends the supplied target.**
 The verifier consumes the lane and record coordinates, then the coefficient. The executable
 helper absorbs the target before the next draw. `runReplay` erases absorption events, so this
-refinement leaves their transcript order unchecked.
-`crates/binary-jolt-verifier/src/stages/memory/read/ports.rs::RamReadPorts::draw_comparisons` at `9780f8d31a` -/
+refinement leaves their transcript order unchecked. -/
 def ComparisonReplayRefines : Prop :=
   ∀ (config : PortConfig) (port : config.Port) (previous : ComparisonPrefix config port.val)
     (data : config.Oracle.Data) (target : F128) (drawn : List F128)
@@ -630,8 +629,7 @@ def ProtectionOutputFeedsFolds : Prop :=
 
 /-- **A comparison leaves two claims about the target that the prover sent.** The read side equals
 the target exactly when the port discrepancy vanishes. The record side must still equal that
-same target, even when the discrepancy is zero.
-`crates/binary-jolt-verifier/src/stages/memory/read/ports.rs::RamReadPorts::draw_comparisons` at `9780f8d31a` -/
+same target, even when the discrepancy is zero. -/
 def ComparisonOutputFeedsFolds : Prop :=
   ∀ {plan : Occupancy} {logK logT : ℕ} {recordBits : Family → ℕ}
     (trace : PortTrace plan logK logT recordBits) (protectedWords : List (ℕ × ℕ))

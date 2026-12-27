@@ -1,6 +1,8 @@
 //! Transcript-coupled verification of the WHIR opening (`docs/book/src/02-commitment.md`).
 
+pub use self::body::{close::PrivateClaim, Evidence};
 use self::body::{Entry, OpeningBody, Walk};
+pub use self::private::PrivateTrace;
 use super::claim_batch::ClaimBatch;
 use super::field::{OpeningElement, OpeningField};
 use super::{
@@ -10,8 +12,9 @@ use super::{
     error::{try_vec, WhirError, WhirPart, WhirPhase},
     fold::{FoldChallenges, FoldForm, RoundRecord},
     join::{CommittedOpeningProof, JoinContext},
-    merkle::{Digest, MerkleScratch},
+    merkle::{Digest, MerkleScratch, TreeTag},
     params::{Level, LevelKind, OracleContext, ParameterSet, Schedule, TraceContext, TraceOpening},
+    sample::PaddedSamples,
     wire::{
         validate_nonce, StaticOpeningProof, WhirCommitment, WhirLevelMessage, WhirOpeningProof,
         WhirOpeningSpan,
@@ -25,8 +28,8 @@ use crate::proof::stream::Stream;
 use crate::transcript::{absorb, Digest256};
 use crate::{
     commitment::{
-        BitsCommitmentScheme, BitsGeometry, BitsOpening, CommittedInput, Face, OpeningInput,
-        OpeningRequest, StaticGeometry, StaticOpening,
+        BitsCommitmentScheme, BitsGeometry, BitsOpening, CommittedInput, Face,
+        LinearOpeningRequest, OpeningInput, OpeningRequest, StaticGeometry, StaticOpening,
     },
     grinding::check as check_pow,
     points::PointsError,
@@ -51,6 +54,9 @@ pub struct WhirVerifierState {
     suite: HashSuite,
     root: Digest,
     samples: Vec<(OpeningElement, OpeningElement)>,
+    /// The points and pad matrix of private commit samples, boxed so that a
+    /// clear state stays small.
+    pads: Option<Box<PaddedSamples>>,
     context: OracleContext,
 }
 
@@ -80,6 +86,20 @@ impl WhirVerifierState {
     #[cfg(any(test, feature = "test-utils"))]
     pub fn sample_point(&self) -> Vec<OpeningElement> {
         self.samples.iter().map(|&(z, _)| z).collect()
+    }
+
+    /// Refuses a clear opening of `schedule` against this state when either
+    /// has private lanes ([`Schedule::check_clear_opening`]). Every clear
+    /// opening entrance calls this before it reads a proof byte or touches
+    /// the transcript.
+    pub(super) fn check_clear_opening(&self, schedule: &Schedule) -> Result<(), WhirError> {
+        self.context.schedule().check_clear_opening()?;
+        schedule.check_clear_opening()
+    }
+
+    /// The points and pad matrix of a private root's commit samples.
+    pub fn pads(&self) -> Option<&PaddedSamples> {
+        self.pads.as_deref()
     }
 }
 
@@ -198,8 +218,7 @@ impl BitsCommitmentScheme for WhirBits {
             let schedule = TraceContext::for_opening(geometry, parameters, trace_opening)
                 .map_err(|_| ProofDecodeError::Scheme)?
                 .into_schedule();
-            let bound = BackendWireBound::for_public_schedule(&schedule, parameters)
-                .map_err(AdmissionError::from)?;
+            let bound = BackendWireBound::for_schedule(&schedule).map_err(AdmissionError::from)?;
             bound
                 .opening
                 .check_encoding(opening, &schedule)
@@ -384,6 +403,30 @@ impl BitsCommitmentScheme for WhirBits {
         Some(valid.then_some(()).ok_or(ProofDecodeError::Scheme))
     }
 
+    fn verify_linear_trace_stream<T: FieldTranscript<F128>>(
+        setup: &(),
+        state: WhirVerifierState,
+        static_state: Option<&WhirStaticState>,
+        linear: &LinearOpeningRequest<'_>,
+        stream: &mut Stream<'_>,
+        session: (&mut T, &mut MerkleScratch),
+    ) -> Result<(), BinaryJoltVerifierError> {
+        state.clear_equations(linear)?;
+        Self::verify_trace_stream(setup, state, static_state, linear.request, stream, session)
+    }
+
+    fn verify_linear_trace_opening_in<T: FieldTranscript<F128>>(
+        setup: &(),
+        state: WhirVerifierState,
+        static_state: Option<&WhirStaticState>,
+        linear: &LinearOpeningRequest<'_>,
+        proof: OpeningInput<'_, Self>,
+        session: (&mut T, &mut MerkleScratch),
+    ) -> Result<(), BinaryJoltVerifierError> {
+        state.clear_equations(linear)?;
+        Self::verify_trace_opening_in(setup, state, static_state, linear.request, proof, session)
+    }
+
     fn verify_opening<T: FieldTranscript<F128>>(
         _setup: &(),
         state: WhirVerifierState,
@@ -505,7 +548,8 @@ impl WhirBits {
             .map(|claim| geometry.face_slices(Face::Image, claim))
             .transpose()?;
         let bridge_bits = schedule.parameters().bridge_grind_bits;
-        let body = OpeningBody::new(&schedule, &state.state, proof)?;
+        state.state.check_clear_opening(&schedule)?;
+        let mut body = OpeningBody::new(&schedule, &state.state, proof)?;
         check_site(
             transcript,
             bridge_bits,
@@ -601,6 +645,41 @@ impl WhirBits {
         Self::opening(schedule, state, opening, proof, transcript)
     }
 
+    /// Verifies a private opening of `state` whose trees carry `tags`, one
+    /// per level: checks the bridge site, draws `η`, takes the packing claim
+    /// that `packing` forms from `η`, then walks every level and the masked
+    /// close. It refuses a clear schedule and a malformed entry before any
+    /// draw, and a clear opening refuses a private one
+    /// ([`Schedule::check_clear_opening`]).
+    pub fn verify_private_opening<'a, T, M>(
+        state: WhirVerifierState,
+        evidence: Evidence<'_, '_>,
+        tags: &[TreeTag],
+        packing: impl FnOnce(F128) -> PrivateClaim<'a, M>,
+        transcript: &mut T,
+    ) -> Result<(), WhirError>
+    where
+        T: FieldTranscript<F128>,
+        M: FnOnce(&[OpeningElement]) -> Result<OpeningElement, WhirError>,
+    {
+        let schedule = state.context.schedule();
+        if !schedule.masked() {
+            return Err(WhirError::InvalidSchedule { level: 0 });
+        }
+        WhirCommitment::check_length(WhirPart::Levels, schedule.levels().len(), tags.len())?;
+        let mut body = match evidence {
+            Evidence::Owned(proof) => OpeningBody::new(schedule, &state, proof)?,
+            Evidence::Borrowed(bytes) => OpeningBody::borrowed(schedule, &state, bytes)?,
+            Evidence::Stream(input) => OpeningBody::streamed(schedule, &state, input)?,
+        };
+        let (bits, nonce) = (body.bridge_bits(), body.bridge_nonce()?);
+        let mask = body.mask_site()?;
+        check_site(transcript, bits, nonce, WhirPhase::Bridge, 0, 0)?;
+        let claim = packing(draw_element(transcript)?);
+        let entry = Entry::draw(&state, transcript, mask)?;
+        body.run_private(transcript, entry, claim, tags)
+    }
+
     fn commit_with_context<T: FieldTranscript<F128>>(
         suite: HashSuite,
         geometry: BitsGeometry,
@@ -614,14 +693,33 @@ impl WhirBits {
         commitment.validate(schedule)?;
         // Check all explicit-schedule dimensions before transcript draws or shifts.
         check_levels(first, schedule)?;
+        let prefix = schedule.sample_prefix()?;
         absorb(transcript, &Digest256(commitment.root));
         absorbed_root!(&commitment.root);
-        // The points of both samples after `root_0`, then their values.
+        // The points of both samples after `root_0`, a private root's pad
+        // matrix, then their values.
+        let (samples, pads) = match prefix {
+            None => (
+                draw_samples(transcript, WhirPart::CommitSamples, &commitment.samples)?,
+                None,
+            ),
+            Some(prefix) => {
+                let pads = PaddedSamples::draw(transcript, prefix)?;
+                record!(message("whir.ood"));
+                append_elements(transcript, &commitment.samples)?;
+                let points = pads.points().into_iter();
+                (
+                    points.zip(commitment.samples.iter().copied()).collect(),
+                    Some(Box::new(pads)),
+                )
+            }
+        };
         Ok(WhirVerifierState {
             geometry,
             suite,
             root: commitment.root,
-            samples: draw_samples(transcript, WhirPart::CommitSamples, &commitment.samples)?,
+            samples,
+            pads,
             context,
         })
     }
@@ -633,6 +731,7 @@ impl WhirBits {
         proof: &WhirOpeningProof,
         transcript: &mut T,
     ) -> Result<(), WhirError> {
+        state.check_clear_opening(&schedule)?;
         let body = OpeningBody::new(&schedule, &state, proof)?;
         Self::opening_body(
             &state,
@@ -652,6 +751,7 @@ impl WhirBits {
         bytes: &[u8],
         transcript: &mut T,
     ) -> Result<(), WhirError> {
+        state.check_clear_opening(state.context.schedule())?;
         let body = OpeningBody::borrowed(state.context.schedule(), &state, bytes)?;
         Self::opening_body(
             &state,
@@ -670,7 +770,10 @@ impl WhirBits {
         transcript: &mut T,
         scratch: &mut MerkleScratch,
     ) -> Result<(), BinaryJoltVerifierError> {
-        let body = OpeningBody::streamed(state.context.schedule(), &state, stream)
+        let schedule = state.context.schedule();
+        let body = state
+            .check_clear_opening(schedule)
+            .and_then(|()| OpeningBody::streamed(schedule, &state, stream))
             .map_err(WhirError::into_verifier)?;
         Self::opening_body(&state, opening, body, transcript, scratch)
             .map_err(WhirError::into_verifier)
@@ -683,6 +786,7 @@ impl WhirBits {
         transcript: &mut T,
         scratch: &mut MerkleScratch,
     ) -> Result<(), WhirError> {
+        state.check_clear_opening(state.context.schedule())?;
         let body =
             OpeningBody::borrowed_checked(state.context.schedule(), &state, span.as_bytes())?;
         Self::opening_body(&state, opening, body, transcript, scratch)
@@ -695,6 +799,7 @@ impl WhirBits {
         transcript: &mut T,
         scratch: &mut MerkleScratch,
     ) -> Result<(), WhirError> {
+        state.check_clear_opening(state.context.schedule())?;
         let body = OpeningBody::new(state.context.schedule(), &state, proof)?;
         Self::opening_body(&state, opening, body, transcript, scratch)
     }
@@ -748,7 +853,7 @@ impl WhirBits {
 }
 
 /// The dimension checks of a domain table for the first level that covers
-/// every level, without building the table, and the Johnson geometry:
+/// every level, without building the table, and the Johnson geometry
 /// `k ≤ K` and `K + k < n` at a Johnson level.
 fn check_levels(first: &Level, schedule: &Schedule) -> Result<(), WhirError> {
     DomainTable::<OpeningElement>::check_dimensions(first.c, first.d)?;
@@ -894,7 +999,9 @@ fn fold_multilinear(
 }
 
 mod body;
+mod equations;
 mod join;
+mod private;
 mod snapshot;
 
 #[cfg(test)]

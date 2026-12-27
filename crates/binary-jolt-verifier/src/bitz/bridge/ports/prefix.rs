@@ -3,6 +3,7 @@
 
 use crate::error::ProofDecodeError;
 use jolt_field::F128;
+use jolt_transcript::ClaimDomain;
 
 #[cfg(test)]
 mod tests;
@@ -13,6 +14,18 @@ pub struct ExitShape {
     pub memory: bool,
     pub increments: usize,
 }
+impl ExitShape {
+    /// The fields of the exit: `c_native`, then `c_mem` and the increments
+    /// when memory is present. Only metadata saturates; the reads do not.
+    pub fn width(self) -> usize {
+        if self.memory {
+            self.increments.saturating_add(2)
+        } else {
+            1
+        }
+    }
+}
+
 impl From<usize> for ExitShape {
     fn from(increments: usize) -> Self {
         Self {
@@ -24,24 +37,15 @@ impl From<usize> for ExitShape {
 
 /// The memory target and one increment target per post-state provider.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct PortExit {
-    pub memory: Option<F128>,
+pub struct PortExit<V = F128> {
+    pub memory: Option<V>,
     /// Ported Xbigint classes in class order, then Keccak short and sponge if present.
-    pub deltas: Vec<F128>,
+    pub deltas: Vec<V>,
 }
 
 /// Field count after `c_native`: `c_mem` and one increment per provider.
 pub(crate) fn field_count(providers: usize) -> usize {
     usize::from(providers > 0) + providers
-}
-
-/// Reads `c_mem` and the increments in provider order.
-#[cfg(test)]
-pub(crate) fn read_exit(
-    providers: usize,
-    read: impl FnOnce(usize) -> Result<Vec<F128>, ProofDecodeError>,
-) -> Result<PortExit, ProofDecodeError> {
-    PortExit::from_fields(providers, read(field_count(providers))?)
 }
 
 impl PortExit {
@@ -58,10 +62,6 @@ impl PortExit {
         Ok(exit)
     }
 
-    #[cfg(test)]
-    pub(crate) fn check(&self, providers: usize) -> Result<(), ProofDecodeError> {
-        self.check_shape(providers.into())
-    }
     fn check_shape(&self, shape: ExitShape) -> Result<(), ProofDecodeError> {
         if self.memory.is_some() != shape.memory
             || self.deltas.len() != shape.increments
@@ -71,21 +71,13 @@ impl PortExit {
         }
         Ok(())
     }
+}
 
-    /// The fields absorbed after `c_native`, in order: `c_mem`, then the increments.
-    #[cfg(test)]
-    pub(crate) fn port_exit_fields(&self) -> Vec<F128> {
-        self.memory
-            .into_iter()
-            .chain(self.deltas.iter().copied())
-            .collect()
-    }
-
+impl<V> PortExit<V> {
     /// The cycle join's input, `c_trace = c_gather + c_mem + Σ_P c_{Δ,P}`.
-    pub(crate) fn trace(&self, gather: F128) -> F128 {
-        self.memory
-            .into_iter()
-            .chain(self.deltas.iter().copied())
-            .fold(gather, |trace, part| trace + part)
+    pub(crate) fn trace<D: ClaimDomain<F128, Value = V>>(&self, domain: &D, gather: V) -> V {
+        (self.memory.iter())
+            .chain(&self.deltas)
+            .fold(gather, |trace, part| domain.add(&trace, part))
     }
 }

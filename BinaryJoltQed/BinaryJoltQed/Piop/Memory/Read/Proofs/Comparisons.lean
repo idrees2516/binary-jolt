@@ -27,14 +27,18 @@ def registerTest {a : ℕ} :
 variable {config : ReadConfig} {oracle : OracleBundle} {plan : PortPlan}
   (hooks : PortHooks config oracle plan) (data : oracle.Data) (p : Fin 6 → F128)
 
-/-- All honest completions make all the remaining tests zero. -/
-private def remainingTests {D : Type} (offset : ℕ) (shapes : List ComparisonShape)
+/-- **The remaining comparison tests pass.** Every honest completion `out` of the comparison
+phases from `offset` on makes every gap `f d out` zero. -/
+def remainingTests {D : Type} (offset : ℕ) (shapes : List ComparisonShape)
     (f : D → PhasesOutcome shapes → F128) : Prop :=
   ∀ out, PhasesHonest hooks data p offset shapes out → ∀ d, f d out = 0
 
-/-- One nonzero honest completion bounds the chance of passing every remaining test. -/
-private theorem comparison_bound {D : Type} (offset : ℕ) (s : ComparisonShape)
-    (rest : List ComparisonShape) (P : Prop) (u v : Fin 3 → F128)
+/-- **One comparison draw restricts the remaining tests.** If the remaining tests fail, the draw
+`x` passes the rest of them with probability at most $(m + 1)/q$, for $m$ point bits. Fix one
+honest completion with a nonzero gap: it is affine in the draw (`form`). The proposition `P` and
+the equation `u = v` ride along. -/
+theorem comparison_bound {D V : Type} (offset : ℕ) (s : ComparisonShape)
+    (rest : List ComparisonShape) (P : Prop) (u v : V)
     (f : D → PhasesOutcome (s :: rest) → F128)
     (form : ∀ d, PhaseForm hooks data p offset (s :: rest) (f d))
     (bad : ¬(P ∧ remainingTests hooks data p offset (s :: rest) f ∧ u = v)) :

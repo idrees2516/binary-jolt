@@ -273,7 +273,7 @@ theorem read_step_rd (i : Instr) (σ : State K) (nonzero : i.rd ≠ 0) :
     (step i σ).read i.rd = i.result σ := by
   rw [step_of_rd_ne_zero i σ nonzero]
   show (if i.rd = 0 then 0 else if i.rd = i.rd then i.result σ else σ.regs i.rd) = i.result σ
-  rw [if_neg nonzero, if_pos rfl]
+  rw [ite_eq_right nonzero, ite_eq_left rfl]
 
 /-- Sail's `wX_bits` preserves every general-purpose register other than `rd`. -/
 theorem read_step_of_ne (i : Instr) (σ : State K) {r : Reg} (other : r ≠ i.rd) :

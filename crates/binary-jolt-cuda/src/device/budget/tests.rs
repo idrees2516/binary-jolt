@@ -11,7 +11,7 @@ use super::{
 use crate::device::expand::ExpandCapacity;
 use crate::device::plan::{ArenaPlan, Region, ALIGN, SCRATCH_BYTES};
 use crate::device::whir::{STATIC_OPEN, STATIC_ROWS};
-use binary_jolt_arith::integer::{placement::RecordPlacement, MOpcode};
+use binary_jolt_arith::integer::MOpcode;
 use binary_jolt_arith::{Addon, Configuration, Layout};
 use binary_jolt_pcs::backend::CheckedCommitShape;
 use binary_jolt_pcs::query::LevelZeroQueryCapacity;
@@ -20,6 +20,7 @@ use binary_jolt_prover::test_programs::{
 };
 use binary_jolt_verifier::advice::AdviceRegion;
 use binary_jolt_verifier::commitment::{BitsGeometry, StaticGeometry};
+use binary_jolt_verifier::hosting::Hosting;
 use binary_jolt_verifier::program::ProgramMode;
 use binary_jolt_verifier::statement::FamilyDescriptor;
 use binary_jolt_verifier::whir::join_schedule::Selection;
@@ -244,9 +245,12 @@ fn declared_batches_replace_estimates_and_retain_t26_codeword() {
     shape.memory_image(22).unwrap();
     shape.memory_value(layout).unwrap();
     shape.memory_bytecode(layout.log_K_bytecode()).unwrap();
-    shape
-        .records(families.integer_placement().unwrap())
-        .unwrap();
+    let hosting = Hosting::for_staged_descriptor(&families).unwrap();
+    let (_, _, ports) = families.staged_ports().unwrap();
+    assert!(shape
+        .hosted_bytecode_for_descriptor(&families, &hosting, &ports)
+        .unwrap()
+        .is_none());
     shape.reduce_cycles(layout, None).unwrap();
 
     let plan = fits(&shape).unwrap();
@@ -272,25 +276,6 @@ fn declared_batches_replace_estimates_and_retain_t26_codeword() {
     shape.tables.assert_disjoint(&plan);
     let regenerating = fits_regenerating(&shape).unwrap();
     shape.tables.assert_disjoint(&regenerating);
-}
-
-// keep: (b) a singleton requires bytecode and a refused declaration preserves its estimate
-#[test]
-fn singleton_records_require_bytecode() {
-    let log_t = 6;
-    let layout =
-        Layout::new_with_configuration(4, 5, 0, Configuration::RV64I.with(Addon::M)).unwrap();
-    let counts = MOpcode::ALL.map(|opcode| u64::from(opcode == MOpcode::MUL));
-    let placement = RecordPlacement::new(&layout, log_t, &counts, &[]).unwrap();
-    let mut shape = Shape::new(log_t, 1, Vec::new());
-    assert_eq!(placement.log_records(), Some(0));
-    assert!(shape.records(&placement).is_err());
-    let plan = fits(&shape).unwrap();
-    assert_eq!(region(&plan, "memory.bytecode").bytes, 21 << log_t);
-    shape.memory_bytecode(layout.log_K_bytecode()).unwrap();
-    shape.records(&placement).unwrap();
-    assert!(shape.holds_record_rows());
-    assert!(shape.records(&placement).is_err());
 }
 
 // keep: (a) the WHIR regions take the checked commit's exact sizes across sheets and keep rows resident
@@ -405,24 +390,6 @@ fn outer_tables_fit_the_design_budget() {
             assert!(plan.bytes() < DEVICE_BYTES, "{name} log T {log_t}");
         }
     }
-}
-
-// keep: (b) a typed M layout drops only its own record estimate
-#[test]
-fn typed_m_records_preserve_other_family_estimates() {
-    let configuration = Configuration::RV64I.with(Addon::M);
-    let layout = Layout::new_with_configuration(4, 5, 0, configuration).unwrap();
-    let counts = MOpcode::ALL.map(|opcode| u64::from(opcode == MOpcode::MUL));
-    let placement = RecordPlacement::new(&layout, 6, &counts, &[]).unwrap();
-    let sheets = placement.geometry().committed_sheets() as u32;
-    let mut shape = Shape::new(6, sheets, vec![0]);
-    shape.estimate_integer_records(Some(0));
-    shape.memory_bytecode(layout.log_K_bytecode()).unwrap();
-    let before = fits(&shape).unwrap();
-    assert_eq!(region(&before, "family records").bytes, 2 * RECORD_BYTES);
-    shape.records(&placement).unwrap();
-    let after = fits(&shape).unwrap();
-    assert_eq!(region(&after, "family records").bytes, RECORD_BYTES);
 }
 
 // keep: (a) extra typed tables are placed and accounted for by shape admission

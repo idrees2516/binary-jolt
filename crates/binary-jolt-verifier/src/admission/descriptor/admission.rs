@@ -98,9 +98,12 @@ impl Admission {
         }
         fields.continuation_scope = scope;
         fields.commitment_backend = S::BACKEND_ID.expect("fixture backend");
-        if fields.commitment_backend != 1 {
-            // Schemes without selectable trace parameters bind the baseline transcript.
+        if fields.commitment_backend == 2 {
+            // TransparentBits has no selectable trace parameters and binds the baseline transcript.
             fields.parameter_set = 1;
+        } else if fields.commitment_backend == 3 {
+            // The ZK backend admits only its catalogue's sets; 128 is the first Single.
+            fields.parameter_set = 128;
         }
         Self::admit(DescriptorPolicy::experimental(), &fields.encode()).expect("fixture admission")
     }
@@ -196,7 +199,7 @@ mod tests {
     #[test]
     fn admission_resolves_only_the_admitted_bytes() {
         let fixture = rows::fixture(Configuration::RV64I.with(Addon::M), 1).unwrap();
-        let other = rows::benchmark(Configuration::RV64I.with(Addon::M), 2).unwrap();
+        let other = rows::fixture(Configuration::RV64I.with(Addon::M), 2).unwrap();
         let experimental = DescriptorPolicy::experimental();
         let admission = Admission::admit(experimental, &fixture.encode()).unwrap();
         assert_eq!(admission.resolve_row(&fixture.digest()), Ok(&fixture));

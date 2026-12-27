@@ -10,7 +10,7 @@ use jolt_field::{One, Zero, F128};
 use std::ops::Range;
 
 #[inline(always)]
-fn span_scale(scale: Option<(WindowId, usize)>, claims: &[TensorClaim]) -> F128 {
+fn span_scale<V>(scale: Option<(WindowId, usize)>, claims: &[TensorClaim<V>]) -> F128 {
     match scale {
         Some((id, span)) => match id.get(claims) {
             Window::PlacedEq(eq) => eq.span_scale(span),
@@ -30,9 +30,9 @@ fn span_scale(scale: Option<(WindowId, usize)>, claims: &[TensorClaim]) -> F128 
     reason = "the builder assigns every ID and bounds every range"
 )]
 impl TerminalPlan {
-    pub(in super::super) fn evaluate(
+    pub(in super::super) fn evaluate<V>(
         &self,
-        member: &FamilyMember,
+        member: &FamilyMember<V>,
         cycle: &[F128],
         mut output: TerminalOutput<'_>,
     ) -> Result<F128, BinaryJoltVerifierError> {
@@ -60,9 +60,9 @@ impl TerminalPlan {
                 )?;
             }
         }
-        if !member.deferred_keccak.is_empty() {
+        if !member.deferred_ports.is_empty() {
             sum += evaluate_deferred_ports(
-                &member.deferred_keccak,
+                &member.deferred_ports,
                 &member.deferred_gammas,
                 cycle,
                 &mut cycle_tables,
@@ -74,9 +74,9 @@ impl TerminalPlan {
         Ok(sum)
     }
 
-    fn evaluate_part(
+    fn evaluate_part<V>(
         &self,
-        claims: &[TensorClaim],
+        claims: &[TensorClaim<V>],
         gammas: &[F128],
         cycle: &[F128],
         output: &mut TerminalOutput<'_>,
@@ -612,7 +612,7 @@ impl TerminalPlan {
     reason = "term offsets and lengths are bounded by the group prefix length"
 )]
 #[inline]
-fn dot_terms(terms: &[Term], claims: &[TensorClaim], gammas: &[F128], combined: &[F128]) -> F128 {
+fn dot_terms<V>(terms: &[Term], claims: &[TensorClaim<V>], gammas: &[F128], combined: &[F128]) -> F128 {
     let mut partial = F128::zero();
     for term in terms {
         let gamma = term.gamma(claims, gammas);
@@ -645,7 +645,7 @@ fn dot_terms(terms: &[Term], claims: &[TensorClaim], gammas: &[F128], combined: 
 )]
 impl Term {
     #[inline(always)]
-    fn slice(self, claims: &[TensorClaim]) -> (usize, &[F128]) {
+    fn slice<V>(self, claims: &[TensorClaim<V>]) -> (usize, &[F128]) {
         static UNIT: [F128; 1] = [F128::from_raw(1)];
         if self.kind != TermKind::Unit {
             let id = WindowId {
@@ -661,7 +661,7 @@ impl Term {
     }
 
     #[inline(always)]
-    fn factored_slices(self, claims: &[TensorClaim]) -> (&[F128], &[F128]) {
+    fn factored_slices<V>(self, claims: &[TensorClaim<V>]) -> (&[F128], &[F128]) {
         let low = WindowId {
             read: self.read,
             window: 0,
@@ -680,7 +680,7 @@ impl Term {
     }
 
     #[inline(always)]
-    fn gamma(self, claims: &[TensorClaim], gammas: &[F128]) -> F128 {
+    fn gamma<V>(self, claims: &[TensorClaim<V>], gammas: &[F128]) -> F128 {
         let base = gammas[self.read.claim];
         if self.kind == TermKind::Scaled {
             let id = WindowId {
@@ -703,9 +703,9 @@ impl Term {
     clippy::indexing_slicing,
     reason = "the plan checks window bounds before assigning their arena offsets"
 )]
-fn bind_plan(
+fn bind_plan<V>(
     plan: &TerminalPlan,
-    claims: &[TensorClaim],
+    claims: &[TensorClaim<V>],
     cycle: &[F128],
     cycle_tables: &mut CycleTables,
     scratch: &mut Scratch,
@@ -761,7 +761,7 @@ fn bind_plan(
     for &(first, row) in &plan.selectors {
         scratch
             .selectors
-            .push(cycle_tables.eval_selector(cycle, first, row));
+            .push(cycle_tables.eval_selector(first, row));
     }
     for span in &plan.spans {
         cycle_tables.ensure(&span.prefix.cycle, cycle);
@@ -824,7 +824,6 @@ struct Scratch {
 
 pub(in crate::stages::reduce) enum TerminalOutput<'a> {
     Weights(&'a mut [F128]),
-    Trace(&'a [F128]),
     Growth {
         columns: &'a [F128],
         sheets: &'a [F128],
@@ -840,13 +839,6 @@ impl TerminalOutput<'_> {
     ) -> Option<(&[F128], F128)> {
         match self {
             Self::Weights(_) => None,
-            Self::Trace(values) => {
-                let base = sheet * SHEET_COLUMNS;
-                Some((
-                    values.get(base + column.start..base + column.end)?,
-                    F128::one(),
-                ))
-            }
             Self::Growth { columns, sheets } => {
                 Some((columns.get(column.clone())?, *sheets.get(sheet)?))
             }

@@ -23,22 +23,27 @@ use binary_jolt_verifier::bitz::bridge::weights::{Omega, OmegaTensor, WORD_BITS}
 use binary_jolt_verifier::claims::bytecode_read::{
     BytecodeConsumer, BytecodeReadAddressInputClaims, FamilyOccupancy,
 };
+use binary_jolt_verifier::error::BinaryJoltVerifierError;
 use binary_jolt_verifier::points::{equality_table, lift};
 use binary_jolt_verifier::proof::LinkPresence;
 use binary_jolt_verifier::public::bytecode::packed_bytecode_columns;
 use binary_jolt_verifier::public::routes::SHORT_VARIABLES;
-use binary_jolt_verifier::stages::memory::bytecode::verify as verify6a;
+use binary_jolt_verifier::stages::engine::Decoded;
+use binary_jolt_verifier::stages::memory::bytecode::verify::{self as verify6a, Shape};
 use binary_jolt_verifier::stages::memory::bytecode::{
-    BytecodeReadPoints, MemoryBytecodeBatchInputClaims, MemoryBytecodeBatchSumchecks,
+    BytecodeReadPoints, MemoryBytecodeBatchInputClaims,
 };
-use binary_jolt_verifier::stages::memory::read::ports::RamMemoryWord;
-use binary_jolt_verifier::stages::memory::read::ports::RamReadPorts;
+use binary_jolt_verifier::stages::memory::read::ports::{
+    RamMemoryRead, RamMemoryWord, RamReadPorts,
+};
 use binary_jolt_verifier::stages::reduce::ports::{OldWord, Selector, WordSource};
 use binary_jolt_verifier::statement::CheckedInputs;
 use binary_jolt_verifier::transcript::recorded_fixture;
 use binary_jolt_verifier::whir::WhirBits;
 use jolt_field::{One, Zero, F128};
+use jolt_transcript::ClearDomain;
 use jolt_verifier::stages::relations::ConcreteSumcheck;
+use jolt_verifier::VerifierError;
 use std::collections::BTreeMap;
 
 const TRACE_CYCLES: usize = 1 << 12;
@@ -382,8 +387,9 @@ fn inverse_only_prefix_with_a_nonzero_dummy_proves() {
     assert!(staged.words.iter().all(|word| word.id.record < 3));
 }
 
-/// Batch `memory.bytecode`'s relation over `checked`'s bytecode view at fixed points.
-fn bytecode_relation(checked: &CheckedInputs<'_, WhirBits>) -> MemoryBytecodeBatchSumchecks<F128> {
+/// Batch `memory.bytecode`'s inputs over `checked`'s bytecode view at fixed
+/// points, with every input claim absent.
+fn bytecode_relation(checked: &CheckedInputs<'_, WhirBits>) -> verify6a::Inputs {
     let configuration = checked.bytecode_view().unwrap().configuration();
     let point = |n: usize, seed: u128| (0..n as u128).map(|i| F128::from_raw(seed + i)).collect();
     let log_T = checked.log_T();
@@ -400,9 +406,7 @@ fn bytecode_relation(checked: &CheckedInputs<'_, WhirBits>) -> MemoryBytecodeBat
     let inputs = MemoryBytecodeBatchInputClaims {
         bytecode_read_address: BytecodeReadAddressInputClaims::default(),
     };
-    verify6a::from_points(checked, points, inputs)
-        .unwrap()
-        .batch
+    verify6a::from_points(checked, points, inputs).unwrap()
 }
 
 /// [`Key::checked`] for the inverse class alone, attached to the port program
@@ -443,7 +447,7 @@ fn an_inverse_only_port_placement_opens_router_advice() {
     let lane = checked.families().layout().configuration();
     assert!(!LinkPresence::of_exponents(lane, &[]).advice());
 
-    let batch = bytecode_relation(checked)
+    let batch = (bytecode_relation(checked).batch)
         .bytecode_read_address
         .with_occupancy(FamilyOccupancy {
             advice: presence.advice(),
@@ -467,6 +471,37 @@ fn an_inverse_only_port_placement_opens_router_advice() {
     assert_eq!(claim(1) - claim(0), coefficient);
 }
 
+// keep: (b) batch memory.bytecode reads its input claims before the rounds, so
+// a placement without its exit claim fails the opening check, not a round check
+#[test]
+fn an_absent_exit_claim_fails_before_the_rounds() {
+    let key = Key::xbigint();
+    let ported = key.ported(&[inverse()], 0);
+    let inputs = bytecode_relation(&ported.checked);
+    let transcript = &mut recorded_fixture(b"rf-exit");
+    let challenges = inputs.batch.draw_challenges(transcript).unwrap();
+    let rounds = Default::default();
+    let evidence = &mut Decoded::hosted("memory.bytecode", transcript, &rounds, Vec::new());
+    let shape = Shape::default();
+    let failure = verify6a::verify(
+        &ported.checked,
+        inputs.view(),
+        &challenges,
+        &shape,
+        (evidence, &mut ClearDomain),
+    );
+    assert!(
+        matches!(
+            failure,
+            Err(BinaryJoltVerifierError::Verifier(
+                VerifierError::MissingOpeningClaim { .. }
+            ))
+        ),
+        "{:?}",
+        failure.err()
+    );
+}
+
 // keep: (b) batch memory.bytecode reads the port program's packed rows under its own codec, so the public halt passes and the Advice lane holds the INVMOD row
 #[test]
 fn port_invmod_fixture_passes_public_halt_and_folds_its_advice_lane() {
@@ -474,7 +509,7 @@ fn port_invmod_fixture_passes_public_halt_and_folds_its_advice_lane() {
     // The registered program's success row is its final PC, the port program's row 0.
     let code = port_code(&[asm::jolt_success(), inverse().flavour().word()]);
     let checked = halting(&key, &code);
-    verify6a::check_public_halt(&checked, &bytecode_relation(&checked)).unwrap();
+    verify6a::check_public_halt(&checked, &bytecode_relation(&checked).batch).unwrap();
 
     let view = checked.bytecode_view().unwrap();
     let configuration = view.configuration();
@@ -597,7 +632,7 @@ fn omitting_the_auxiliary_source_rejects() {
     let key = Key::xbigint();
     let (ported, _, _) = honest(&key, &two_classes(), 0, |_| {});
     let mut read = RamReadPorts::new(ported.checked.port_plan().clone());
-    let error = read.read_memory(None).unwrap_err();
+    let error = read.read_memory(None::<RamMemoryRead<F128>>).unwrap_err();
     assert!(error.to_string().contains("reads virtually"), "{error}");
 }
 

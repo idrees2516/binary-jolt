@@ -2,6 +2,7 @@
 
 use crate::bitz::piop::{self, IntegerLayout, LogicalBitQuery, PiopError, PiopProof};
 use crate::commitment::BitsCommitmentScheme;
+use crate::domain::PrimeDomain;
 use crate::error::BinaryJoltVerifierError;
 use crate::format::{FormatError, FORMAT_EPOCH};
 use crate::hash_suite::HashSuite;
@@ -14,7 +15,7 @@ use binary_jolt_integer::ProofPrime;
 #[cfg(feature = "prover")]
 use binary_jolt_integer::Residue;
 #[cfg(feature = "test-utils")]
-use binary_jolt_keccak::{Adapter, Error as KeccakError, VerificationClaim};
+use binary_jolt_keccak::{Adapter, Error as KeccakError, Values, VerificationClaim};
 #[cfg(any(test, feature = "test-utils"))]
 use binary_jolt_transcript::RegrindingTranscript;
 #[cfg(feature = "prover")]
@@ -28,6 +29,8 @@ use jolt_transcript::KeepChallenges;
 use jolt_transcript::ProverState;
 #[cfg(all(feature = "test-utils", not(target_os = "zkvm")))]
 use jolt_transcript::RecordedGrind;
+#[cfg(any(test, feature = "shape-replay"))]
+use jolt_transcript::ShapeTranscript;
 use jolt_transcript::{
     protocol_tag, word_padding, Encoding, FieldTranscript, Transcript, VerifierState,
 };
@@ -293,7 +296,7 @@ impl PayloadBuffer {
         payload.write_into(&mut self.0);
     }
 
-    pub(crate) fn into_bytes(self) -> Vec<u8> {
+    pub fn into_bytes(self) -> Vec<u8> {
         self.0
     }
 }
@@ -371,7 +374,8 @@ impl Identity {
     fn snapshot_commit_identity() -> Self {
         Self::new(Configuration::RV64I, ProgramMode::Committed, 1)
     }
-    fn id_for_domain(self, domain: &[u8]) -> [u8; 32] {
+    /// The session ID of this identity under the literal `domain`.
+    pub fn id_for_domain(self, domain: &[u8]) -> [u8; 32] {
         let mut shake = Shake128::default();
         self.write_preimage(domain, |bytes| shake.update(bytes));
         let mut result = [0; 32];
@@ -435,7 +439,8 @@ impl Identity {
     ];
 }
 
-/// Checked binary instance. Only the binary preamble/static initializer constructs it.
+/// Checked binary instance. Only the binary preamble, the static initializer
+/// and the zero-knowledge entry (`Session::zk`) construct it.
 pub struct Session {
     id: SessionId,
     instance: PayloadBuffer,
@@ -457,6 +462,17 @@ impl Session {
     pub fn snapshot_commit(instance: PayloadBuffer) -> Self {
         Self {
             id: SessionId::from_bytes(Identity::snapshot_commit_session_id()),
+            instance,
+            #[cfg(any(test, feature = "test-utils"))]
+            public_program: false,
+        }
+    }
+
+    /// A zero-knowledge session, whose entry derives `id` and `instance`.
+    #[cfg(any(test, feature = "shape-replay"))]
+    pub fn zk(id: [u8; 32], instance: PayloadBuffer) -> Self {
+        Self {
+            id: SessionId::from_bytes(id),
             instance,
             #[cfg(any(test, feature = "test-utils"))]
             public_program: false,
@@ -503,8 +519,11 @@ pub trait SessionTranscript: FieldTranscript<F128> + LaneTranscript + Native {
     }
     fn from_session(session: &Session) -> Self;
     #[cfg(feature = "test-utils")]
-    fn trial_keccak_middle(_adapter: &mut Adapter<'_, Self>, _claim: &VerificationClaim<'_>)
-    where
+    fn trial_keccak_middle<D: Values>(
+        _adapter: &mut Adapter<'_, Self, D::Value>,
+        _claim: &VerificationClaim<'_, D::Value>,
+        _domain: &mut D,
+    ) where
         Self: Sized,
     {
     }
@@ -519,12 +538,13 @@ pub trait SessionTranscript: FieldTranscript<F128> + LaneTranscript + Native {
         layout: &IntegerLayout,
         proof: &PiopProof,
     ) -> Result<LogicalBitQuery<'q>, PiopError>;
-    fn integer_query_stream<'q>(
+    fn integer_query_stream<'q, P: PrimeDomain<'q>>(
         &mut self,
         fq: &ProofPrime<'q>,
         layout: &IntegerLayout,
         stream: &mut Stream<'_>,
-    ) -> Result<LogicalBitQuery<'q>, BinaryJoltVerifierError>;
+        domain: &mut P,
+    ) -> Result<LogicalBitQuery<'q, P::Value>, BinaryJoltVerifierError>;
 }
 #[cfg(any(test, feature = "prover"))]
 impl Native for BinaryJoltTranscript {}
@@ -541,13 +561,14 @@ impl SessionTranscript for BinaryJoltTranscript {
     ) -> Result<LogicalBitQuery<'q>, PiopError> {
         piop::verify(fq, layout, proof, self)
     }
-    fn integer_query_stream<'q>(
+    fn integer_query_stream<'q, P: PrimeDomain<'q>>(
         &mut self,
         fq: &ProofPrime<'q>,
         layout: &IntegerLayout,
         stream: &mut Stream<'_>,
-    ) -> Result<LogicalBitQuery<'q>, BinaryJoltVerifierError> {
-        piop::verify_stream(fq, layout, stream, self)
+        domain: &mut P,
+    ) -> Result<LogicalBitQuery<'q, P::Value>, BinaryJoltVerifierError> {
+        piop::verify_stream(fq, layout, stream, self, domain)
     }
 }
 impl Native for BinaryJoltVerifierTranscript<'static> {}
@@ -563,13 +584,43 @@ impl SessionTranscript for BinaryJoltVerifierTranscript<'static> {
     ) -> Result<LogicalBitQuery<'q>, PiopError> {
         piop::verify(fq, layout, proof, self)
     }
-    fn integer_query_stream<'q>(
+    fn integer_query_stream<'q, P: PrimeDomain<'q>>(
         &mut self,
         fq: &ProofPrime<'q>,
         layout: &IntegerLayout,
         stream: &mut Stream<'_>,
-    ) -> Result<LogicalBitQuery<'q>, BinaryJoltVerifierError> {
-        piop::verify_stream(fq, layout, stream, self)
+        domain: &mut P,
+    ) -> Result<LogicalBitQuery<'q, P::Value>, BinaryJoltVerifierError> {
+        piop::verify_stream(fq, layout, stream, self, domain)
+    }
+}
+/// The transcript of a shape replay: it draws from a throwaway sponge over
+/// the messages it absorbs and accepts every grind, so it never backs a check.
+#[cfg(any(test, feature = "shape-replay"))]
+pub type ShapeReplayTranscript = ShapeTranscript<LaneKeccak>;
+#[cfg(any(test, feature = "shape-replay"))]
+impl Native for ShapeTranscript<LaneKeccak> {}
+#[cfg(any(test, feature = "shape-replay"))]
+impl SessionTranscript for ShapeTranscript<LaneKeccak> {
+    fn from_session(_: &Session) -> Self {
+        Self::new()
+    }
+    fn integer_query<'q>(
+        &mut self,
+        fq: &ProofPrime<'q>,
+        layout: &IntegerLayout,
+        proof: &PiopProof,
+    ) -> Result<LogicalBitQuery<'q>, PiopError> {
+        piop::verify(fq, layout, proof, self)
+    }
+    fn integer_query_stream<'q, P: PrimeDomain<'q>>(
+        &mut self,
+        fq: &ProofPrime<'q>,
+        layout: &IntegerLayout,
+        stream: &mut Stream<'_>,
+        domain: &mut P,
+    ) -> Result<LogicalBitQuery<'q, P::Value>, BinaryJoltVerifierError> {
+        piop::verify_stream(fq, layout, stream, self, domain)
     }
 }
 
@@ -665,10 +716,14 @@ impl SessionTranscript for RecordedTranscript {
         self.grinds()
     }
     #[cfg(feature = "test-utils")]
-    fn trial_keccak_middle(adapter: &mut Adapter<'_, Self>, claim: &VerificationClaim<'_>) {
+    fn trial_keccak_middle<D: Values>(
+        adapter: &mut Adapter<'_, Self, D::Value>,
+        claim: &VerificationClaim<'_, D::Value>,
+        domain: &mut D,
+    ) {
         KECCAK_MIDDLE_TRIAL.with(|slot| {
             if let Some(observe) = slot.get() {
-                observe(adapter.trial_middle_opening(claim));
+                observe(adapter.trial_middle_opening(claim, domain));
             }
         });
     }
@@ -712,19 +767,22 @@ impl SessionTranscript for RecordedTranscript {
         layout: &IntegerLayout,
         proof: &PiopProof,
     ) -> Result<LogicalBitQuery<'q>, PiopError> {
+        piop::require_lease(fq)?;
         self.record_prime(fq.modulus().value());
         let native: &mut BinaryJoltTranscript = BorrowMut::borrow_mut(self);
         piop::verify(fq, layout, proof, native)
     }
-    fn integer_query_stream<'q>(
+    fn integer_query_stream<'q, P: PrimeDomain<'q>>(
         &mut self,
         fq: &ProofPrime<'q>,
         layout: &IntegerLayout,
         stream: &mut Stream<'_>,
-    ) -> Result<LogicalBitQuery<'q>, BinaryJoltVerifierError> {
+        domain: &mut P,
+    ) -> Result<LogicalBitQuery<'q, P::Value>, BinaryJoltVerifierError> {
+        piop::require_lease(fq)?;
         self.record_prime(fq.modulus().value());
         let native: &mut BinaryJoltTranscript = BorrowMut::borrow_mut(self);
-        piop::verify_stream(fq, layout, stream, native)
+        piop::verify_stream(fq, layout, stream, native, domain)
     }
 }
 
@@ -804,7 +862,8 @@ std::thread_local! {
     static KECCAK_MIDDLE_TRIAL: Cell<Option<MiddleTrialObserver>> = const { Cell::new(None) };
 }
 
-/// Observes a changed saved scalar on a copy of the mixed proof's middle-opening state.
+/// Observes a changed saved scalar on a copy of the mixed proof's middle-opening
+/// state, in clear replay only: the trial runs on the live domain.
 #[cfg(feature = "test-utils")]
 pub fn with_keccak_middle_trial<R>(observe: MiddleTrialObserver, run: impl FnOnce() -> R) -> R {
     with_callback(&KECCAK_MIDDLE_TRIAL, observe, run)
@@ -863,13 +922,14 @@ impl SessionTranscript for RegrindingTranscript {
     ) -> Result<LogicalBitQuery<'q>, PiopError> {
         piop::verify(fq, layout, proof, self)
     }
-    fn integer_query_stream<'q>(
+    fn integer_query_stream<'q, P: PrimeDomain<'q>>(
         &mut self,
         fq: &ProofPrime<'q>,
         layout: &IntegerLayout,
         stream: &mut Stream<'_>,
-    ) -> Result<LogicalBitQuery<'q>, BinaryJoltVerifierError> {
-        piop::verify_stream(fq, layout, stream, self)
+        domain: &mut P,
+    ) -> Result<LogicalBitQuery<'q, P::Value>, BinaryJoltVerifierError> {
+        piop::verify_stream(fq, layout, stream, self, domain)
     }
 }
 

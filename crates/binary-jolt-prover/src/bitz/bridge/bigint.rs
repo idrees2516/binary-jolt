@@ -14,9 +14,10 @@ use crate::optimized::routers::attached::{CycleCompletion, RegisterCycleTerms};
 use crate::plane::{BinaryJoltPlane, BinaryJoltWitness, DigitWord};
 use crate::prover::bigint::ResidentBigintFinished;
 use crate::stages::hosted::{HostedOutcome, HostedProver};
-use crate::state::{BinaryProofState, HostMembers, MemberGroup, TakeHostedOutcomes};
+use crate::state::{
+    BinaryProofState, GatherSource, HostMembers, MemberGroup, TakeGatherPiece, TakeHostedOutcomes,
+};
 use binary_jolt_kernels::router::cycle::SparseCycleColumn;
-#[cfg(not(target_os = "zkvm"))]
 use binary_jolt_verifier::bitz::bigint::BigintPlacement;
 use binary_jolt_verifier::bitz::bridge::bigint::{
     increment_claim, owns_tag, BigintBridgeProof, BigintCycleValues, RegisteredBigint,
@@ -35,6 +36,8 @@ use binary_jolt_verifier::grinding::VectorChallenges;
 use binary_jolt_verifier::stages::reduce::cycles::{
     bits_reduction::BitsColumnClaim, family::TensorClaim,
 };
+#[cfg(not(target_os = "zkvm"))]
+use binary_jolt_verifier::stages::router::cycles::GatherReads;
 use binary_jolt_verifier::statement::FamilyDescriptor;
 use binary_jolt_verifier::transcript::PreparedTranscript;
 #[cfg(not(target_os = "zkvm"))]
@@ -43,7 +46,7 @@ use jolt_field::{One, F128};
 use jolt_kernels::KernelContext;
 use jolt_prover::ProverError;
 use jolt_sumcheck::SumcheckError;
-use jolt_transcript::FieldTranscript;
+use jolt_transcript::{ClearDomain, FieldTranscript};
 use std::sync::Arc;
 #[cfg(not(target_os = "zkvm"))]
 use {super::sources::Fetched, crate::public_tables::fetched_advice_imm};
@@ -327,7 +330,8 @@ impl Run {
                 return Err(shape());
             }
         }
-        let registered = RegisteredBigint::register(placement, &leaves.bigint_native, transcript)?;
+        let registered =
+            RegisteredBigint::register(&ClearDomain, placement, &leaves.bigint_native, transcript)?;
         Ok(Self {
             registered,
             source,
@@ -512,7 +516,8 @@ impl Run {
             }
             #[cfg(not(target_os = "zkvm"))]
             let shares = self.port_tables(gather, &mut tables)?;
-            let member = BridgeMember::gather(tables, gather.value).map_err(error)?;
+            let member =
+                BridgeMember::gather(tables, gather.source, gather.value).map_err(error)?;
             #[cfg(not(target_os = "zkvm"))]
             let member = member.with_shares(shares);
             members.push(Box::new(member) as Box<dyn HostedProver>);
@@ -659,22 +664,25 @@ impl Run {
             self.scalars(families),
         )
         .with_coverage(coverage);
-        Ok(CycleRegistration::new(terms, member))
+        let fields =
+            BigintCycleValues::field_count(families).map_err(BinaryJoltVerifierError::from)?;
+        Ok(CycleRegistration::new(
+            terms,
+            member,
+            GatherReads::bigint(fields),
+        ))
     }
 
+    /// The joined gather's Xbigint fields at `r_3`.
     pub fn cycle_values<B: ?Sized, D: DigitWord>(
         kernels: &mut KernelContext<'_, F128, B, BinaryJoltPlane, BinaryProofState<D>>,
         r_3: &[F128],
-    ) -> Result<HostedOutcome, BinaryJoltProverError> {
-        let mut outcomes = kernels.apply_state(TakeHostedOutcomes(MemberGroup::Gather));
-        if outcomes.len() != 1 {
-            return Err(shape());
+    ) -> Result<Vec<F128>, BinaryJoltProverError> {
+        let piece = kernels.apply_state(TakeGatherPiece(GatherSource::Bigint));
+        match piece {
+            Some((point, fields)) if point == r_3 => Ok(fields),
+            _ => Err(shape()),
         }
-        let outcome = outcomes.pop().ok_or_else(shape)?;
-        if outcome.point != r_3 {
-            return Err(shape());
-        }
-        Ok(outcome)
     }
 
     pub(crate) fn prepare_records<T: PreparedTranscript>(
@@ -686,15 +694,17 @@ impl Run {
     ) -> Result<Finished, BinaryJoltProverError> {
         let (pending, exit) = self.pending.ok_or_else(shape)?;
         let placement = families.bigint_placement().ok_or_else(shape)?;
+        let r_bit = pending.r_bit.as_slice();
         let reductions = self.registered.prepare(
+            &ClearDomain,
             placement,
             &cycle,
-            &pending.r_bit,
+            r_bit,
             r_3,
             (transcript, vectors),
         )?;
         let columns =
-            increment_claim(cycle.inc, families, &pending.r_bit, transcript).map_err(error)?;
+            increment_claim(&ClearDomain, cycle.inc, families, r_bit, transcript).map_err(error)?;
         let indicators = vec![Vec::new(); reductions.len()];
         let proof = BigintBridgeProof {
             exit,

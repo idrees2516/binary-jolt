@@ -386,10 +386,14 @@ fn whir(error: &WhirError) -> WhirCheck {
         WhirError::NonceShape {
             phase: p, level, ..
         } => WhirCheck::Nonce(*level, *p),
-        WhirError::MerkleAuthentication { level } => WhirCheck::Authentication(*level),
+        WhirError::MerkleAuthentication { level } | WhirError::Positions { level } => {
+            WhirCheck::Authentication(*level)
+        }
         WhirError::FinalCodeMismatch { .. } => WhirCheck::Final,
         WhirError::ClosingIdentityMismatch => WhirCheck::Identity,
-        WhirError::InvalidSchedule { level } => WhirCheck::Schedule(*level),
+        WhirError::InvalidSchedule { level } | WhirError::UnsupportedExtras { level } => {
+            WhirCheck::Schedule(*level)
+        }
         WhirError::Allocation { part: p } | WhirError::LengthOverflow { part: p } => {
             WhirCheck::Resource(*p)
         }
@@ -405,7 +409,8 @@ fn whir(error: &WhirError) -> WhirCheck {
         | WhirError::GeometryMismatch { .. }
         | WhirError::PointEvaluation(..)
         | WhirError::StaticGeometryMismatch { .. }
-        | WhirError::StaticOpeningContextMismatch { .. } => WhirCheck::Setup,
+        | WhirError::StaticOpeningContextMismatch { .. }
+        | WhirError::UnsupportedDomain { .. } => WhirCheck::Setup,
     }
 }
 
@@ -481,7 +486,8 @@ pub fn rejection_name(error: &Error) -> String {
         | Error::PortTermLimit(_)
         | Error::FamilyExponentCount { .. }
         | Error::FamilyExponent { .. }
-        | Error::UnprovedFamily { .. } => Reason::Family,
+        | Error::UnprovedFamily { .. }
+        | Error::HiddenValue { .. } => Reason::Family,
         Error::NativeTranscript(_) | Error::Transcript(_) => Reason::Transcript,
         Error::ContinuationShape
         | Error::ContinuationStatement { .. }

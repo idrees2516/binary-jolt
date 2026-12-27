@@ -4,14 +4,17 @@ use super::read_checking_support::{basis, point, word, Fixture};
 use crate::support;
 use binary_jolt_prover::plane::{BinaryJoltPlane, BinaryWitnessView};
 use binary_jolt_prover::recorder::ClaimRecorder;
+use binary_jolt_prover::stages::memory::read;
 use binary_jolt_prover::stages::StageProver;
 use binary_jolt_prover::state::BinaryProofState;
 use binary_jolt_prover::{plane::BinaryJoltWitness, stages::memory::read::MemoryReadBatchKernels};
 use binary_jolt_transcript::ScriptedLaneInspection;
+use binary_jolt_verifier::error::BinaryJoltVerifierError;
 use binary_jolt_verifier::ids::{
     DerivedId, OpeningId, OutputCheckDerived, ReadCheckingDerived, RelationId, VirtualPolynomial,
 };
-use binary_jolt_verifier::stages::memory::read::verify as memory_read_verify;
+use binary_jolt_verifier::stages::engine::{self, Decoded, Instance};
+use binary_jolt_verifier::stages::memory::read::verify::{Prepared, ReadClaims, ReadInputs};
 use binary_jolt_verifier::stages::memory::read::{
     ram_output_check::RamOutputCheck, ram_read_checking::RamReadChecking,
     registers_read_checking::RegistersReadChecking,
@@ -24,10 +27,9 @@ use binary_jolt_verifier::{
         registers_read_checking::RegistersReadCheckingInputClaims,
     },
     points::to_high_to_low,
-    proof::BatchProof,
     public::io::{io_mask, val_io},
     stages::memory::read::verify::{
-        MemoryReadBatchChallenges, MemoryReadBatchInputClaims,
+        MemoryReadBatchChallenges, MemoryReadBatchInputClaims, MemoryReadBatchOutputPoints,
         MemoryReadBatchSumchecks as VerifierMemoryReadBatchSumchecks,
     },
 };
@@ -37,8 +39,8 @@ use jolt_kernels::KernelContext;
 use jolt_kernels::{KernelError, PrepareKernelWithPlane, ProverInputs, SumcheckKernel};
 use jolt_poly::{BindingOrder, Polynomial};
 use jolt_program::preprocess::PublicIoMemory;
-use jolt_sumcheck::SequentialRounds;
-use jolt_transcript::FieldTranscript;
+use jolt_sumcheck::{CompressedSumcheckProof, SequentialRounds};
+use jolt_transcript::{ClearDomain, FieldTranscript};
 use jolt_verifier::stages::relations::ConcreteSumcheck;
 use rand::{rngs::StdRng, SeedableRng};
 use std::{collections::BTreeMap, sync::Arc};
@@ -176,10 +178,8 @@ fn memory_read_proves_the_replayed_state_and_cube_definitions() {
         }
         let (proof, prover_transcript) = fixture.prove(&fixture.witness).unwrap();
         let (batch, challenges, _) = fixture.batch(&fixture.statement);
-        let wire = BatchProof {
-            rounds: proof.recorded.proof,
-            values: proof.output_claims.into_wire(),
-        };
+        let cells = ReadClaims::from(proof.output_claims).cells();
+        let rounds = &proof.recorded.proof;
         let checked = CheckedInputs::of_statement(
             &fixture.preprocessing,
             &fixture.statement,
@@ -201,23 +201,20 @@ fn memory_read_proves_the_replayed_state_and_cube_definitions() {
         .unwrap();
         let inputs = fixture.inputs(&fixture.witness);
         let input_points = Fixture::input_points(&batch);
-        let (claims, points) = memory_read_verify::verify_inputs(
-            &replay_batch,
-            &wire,
-            &mut transcript,
-            &inputs,
-            &input_points,
-        )
-        .unwrap();
+        let replay_challenges = replay_batch.draw_challenges(&mut transcript).unwrap();
+        let installed = ReadInputs::installed(&replay_batch, &inputs);
+        let declared = Prepared::new(&replay_batch, &input_points, &replay_challenges, installed);
+        let (claims, points) =
+            verify_batch(&declared, rounds, cells.clone(), &mut transcript).unwrap();
         assert_eq!(prover_transcript.state(), transcript.state());
 
         if log_t == 4 {
             let mut statement = fixture.statement.clone();
             statement.device.outputs[0] ^= 1;
             let (changed, challenges, mut transcript) = fixture.batch(&statement);
-            assert!(changed
-                .verify(&inputs, &input_points, &challenges, &wire, &mut transcript)
-                .is_err());
+            let installed = ReadInputs::installed(&changed, &inputs);
+            let declared = Prepared::new(&changed, &input_points, &challenges, installed);
+            assert!(verify_batch(&declared, rounds, cells.clone(), &mut transcript).is_err());
         }
 
         let registers = &batch.registers_read_checking;
@@ -245,7 +242,7 @@ fn memory_read_proves_the_replayed_state_and_cube_definitions() {
         let z = &points.ram_read_checking.ram_ra;
         let (address, cycle) = z.split_at(6);
         let register_point = &z[1..];
-        let values = &wire.values;
+        let values = &claims.clone().into_wire();
         let [rs1, rs2, rd] = tables
             .selectors
             .each_ref()
@@ -258,7 +255,7 @@ fn memory_read_proves_the_replayed_state_and_cube_definitions() {
         assert_eq!(values.registers_val, registers_val);
         assert_eq!([values.ram_ra, values.ram_val], [ram_ra, ram_val]);
         assert_eq!(values.ram_final, Some(ram_final));
-        assert_eq!(claims.clone().into_wire(), wire.values);
+        assert_eq!(claims.cells(), cells);
 
         let register_points = &points.registers_read_checking;
         let output_points = points.ram_output_check.as_ref().unwrap();
@@ -322,7 +319,10 @@ fn memory_read_proves_the_replayed_state_and_cube_definitions() {
             .begin_batch(
                 &inputs,
                 &challenges,
-                &mut ClaimRecorder::derived_inputs(),
+                &mut ClaimRecorder::new(
+                    read::steps(&batch, &inputs, &Fixture::input_points(&batch), &challenges)
+                        .unwrap(),
+                ),
                 &mut fixture.batch(&fixture.statement).2,
             )
             .unwrap();
@@ -531,7 +531,7 @@ fn memory_read_dense_cubic_members_have_the_specified_zero_extension_scales() {
             &inputs,
             &inputs_points,
             &challenges,
-            ClaimRecorder::derived_inputs(),
+            ClaimRecorder::new(read::steps(&batch, &inputs, &inputs_points, &challenges).unwrap()),
             &mut transcript,
         )
         .unwrap();
@@ -555,7 +555,9 @@ fn memory_read_dense_cubic_members_have_the_specified_zero_extension_scales() {
         .begin_batch(
             &inputs,
             &challenges,
-            &mut ClaimRecorder::derived_inputs(),
+            &mut ClaimRecorder::new(
+                read::steps(&batch, &inputs, &inputs_points, &challenges).unwrap(),
+            ),
             &mut fixture.batch(&fixture.statement).2,
         )
         .unwrap();
@@ -593,19 +595,27 @@ fn memory_read_dense_cubic_members_have_the_specified_zero_extension_scales() {
             + coefficients.ram_read_checking * ram
             + coefficients.ram_output_check.unwrap() * tail_scale * output
     );
-    let wire = BatchProof {
-        rounds: proof.recorded.proof,
-        values: proof.output_claims.into_wire(),
-    };
-    let verified_points = verifier_batch
-        .verify(
-            &inputs,
-            &inputs_points,
-            &verifier_challenges,
-            &wire,
-            &mut twin,
-        )
-        .unwrap();
+    let installed = ReadInputs::installed(&verifier_batch, &inputs);
+    let declared = Prepared::new(
+        &verifier_batch,
+        &inputs_points,
+        &verifier_challenges,
+        installed,
+    );
+    let cells = ReadClaims::from(proof.output_claims).cells();
+    let (_, verified_points) =
+        verify_batch(&declared, &proof.recorded.proof, cells, &mut twin).unwrap();
     assert_eq!(verified_points.ram_read_checking.ram_ra, *z);
     assert_eq!(transcript.state(), twin.state());
+}
+
+fn verify_batch<T: FieldTranscript<F128>>(
+    declared: &Prepared<'_>,
+    rounds: &CompressedSumcheckProof<F128>,
+    cells: Vec<F128>,
+    transcript: &mut T,
+) -> Result<(ReadClaims, MemoryReadBatchOutputPoints<F128>), BinaryJoltVerifierError> {
+    let mut decoded = Decoded::hosted("memory.read", transcript, rounds, cells);
+    let checked = engine::verify(Instance::new(declared)?, &mut decoded, &mut ClearDomain)?;
+    Ok((checked.outputs, checked.points))
 }

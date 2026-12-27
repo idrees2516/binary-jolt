@@ -132,7 +132,6 @@ private theorem initialLookup (inst : Instance shape) (r : Register)
   rfl
 
 -- Sail implements x1 through x31 by separate register reads.
-set_option maxHeartbeats 800000 in
 /-- All integer-register reads return zero in the initial state. -/
 private theorem initialRegisters (inst : Instance shape) (r : Reg) :
     rX_bits (.Regidx r) (sailInit inst) = .ok 0 (sailInit inst) := by

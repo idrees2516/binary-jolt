@@ -607,7 +607,7 @@ fn port_read_preparers_match_replayed_words() {
         .with_protection(Arc::from([2..4, 5..6]), f(17));
     relation.ports_mut().memory = Some(RamMemoryRead {
         fold: f(13),
-        target: f(1),
+        target: Some(f(1)),
         words: vec![((3, 0, 0, 0), f(1))],
     });
     let q = [0, 1, 0, 0, 0].map(f);

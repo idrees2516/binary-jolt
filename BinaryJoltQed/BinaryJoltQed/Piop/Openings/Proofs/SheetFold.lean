@@ -222,7 +222,7 @@ theorem authenticated_eval {accepts : BitsOpening → Prop} {data : O.Data}
 `crates/binary-jolt-verifier/src/verifier/sheet_fold.rs::SheetFold::new` -/
 def reported (same : view.logTraceSheets = view.logCommittedSheets)
     (claim : CyclesOutput view shape) (z : Fin (2 ^ columnRounds view)) : F128 :=
-  claim.columns (Fin.cast (by simp [columnRounds, TableView.traceColumns, same, pow_add]) z)
+  claim.columns (Fin.cast (by simp [columnRounds, Reduce.Cycles.SizedTable.traceColumns, same, pow_add]) z)
 
 /-- An accepted replay of the no-growth branch agrees with the ideal query at
 the drawn point and leaves exactly the supplied suffix for the main proof.
@@ -264,7 +264,7 @@ theorem directOpening_iff (same : view.logTraceSheets = view.logCommittedSheets)
         let q := access.query (Fin.append ρ (π ∘ Fin.rev)) claim.point
         mleAt ρ (fold π (reported same claim)) = access.read q (O.answer data q) := by
   have direct : familyDeferred view shape = false := by
-    simp [familyDeferred, TableView.grows, same]
+    simp [familyDeferred, Reduce.Cycles.SizedTable.grows, same]
   rw [direct_checks agree direct]
   cases endpoint : claim.endpoint with
   | some e => simp [outputLanguage, endpoint, direct]
@@ -286,6 +286,6 @@ theorem directOpening_iff (same : view.logTraceSheets = view.logCommittedSheets)
         intro π ρ
         exact (h π ρ).trans (agree data _ _)
       funext y
-      exact congrFun eq (Fin.cast (by simp [columnRounds, TableView.traceColumns, same, pow_add]) y)
+      exact congrFun eq (Fin.cast (by simp [columnRounds, Reduce.Cycles.SizedTable.traceColumns, same, pow_add]) y)
 
 end BinaryJoltQed.Piop.Openings.SheetFold

@@ -195,7 +195,7 @@ private theorem prepared_iff :
   simp only [orderedClaims, List.forall_mem_append, List.mem_ofFn, forall_exists_index]
   refine and_congr ?_ ?_
   · exact ⟨fun h i => h _ i rfl, fun h _ i he => he ▸ h i⟩
-  · simp only [PortsHold, Reduce.Ports.parameterOutputLanguage, Set.mem_setOf_eq,
+  · simp only [PortsHold, Reduce.Ports.parameterOutputLanguage, Set.mem_ofPred_eq,
       List.forall_mem_map, portMemberClaims, List.forall_mem_flatMap, Reduce.Ports.hostedClaim]
 
 /-- The native part of this instance of the joint protocol. -/
@@ -303,16 +303,16 @@ private theorem phase_complete (empty : Bool)
     HonestAt (portPhase m.bundle m.geometry empty ports) data
       (fun out d => d = data ∧ PortsHold m out.1 out.2 data) := by
   cases empty
-  · simp only [portPhase, portPhaseProtocolSpec, Reduce.Ports.parameterProtocol, id_eq]
+  · simp only [portPhase, portPhaseProtocolSpec, Reduce.Ports.parameterProtocol]
     split <;> rename_i occupied
     · apply port_script_cast m (fun _ script => HonestAt (script ports) data
-        (fun out d => d = data ∧ PortsHold m out.1 out.2 data)) (if_pos occupied)
+        (fun out d => d = data ∧ PortsHold m out.1 out.2 data)) (ite_eq_left occupied)
       intro obs hobs
       exact (mem_support_pure_iff _ _).mp hobs ▸ ⟨rfl, rfl, h 0⟩
     · apply port_script_cast m (fun _ script => HonestAt (script ports) data
-        (fun out d => d = data ∧ PortsHold m out.1 out.2 data)) (if_neg occupied)
+        (fun out d => d = data ∧ PortsHold m out.1 out.2 data)) (ite_eq_right occupied)
       intro obs hobs
-      simp only [Choreo.withInputOracles, Choreo.jointRunAux, mem_support_bind_iff,
+      simp only [Choreo.jointRunAux, mem_support_bind_iff,
         Choreo.support_simulateQ_liftChalChallenge, mem_support_pure_iff] at hobs
       obtain ⟨z, _, _, rfl, rfl⟩ := hobs
       exact ⟨rfl, rfl, h z⟩
@@ -375,14 +375,14 @@ private theorem phase_data (empty : Bool)
     ((portPhase m.bundle m.geometry empty ports).eval data tr).2.2 = data := by
   cases empty
   · revert tr
-    simp only [portPhase, portPhaseProtocolSpec, Reduce.Ports.parameterProtocol, id_eq]
+    simp only [portPhase, portPhaseProtocolSpec, Reduce.Ports.parameterProtocol]
     split <;> rename_i occupied
     · apply port_script_cast m (fun spec script => ∀ tr : OracleTranscript spec,
-        ((script ports).eval data tr).2.2 = data) (if_pos occupied)
+        ((script ports).eval data tr).2.2 = data) (ite_eq_left occupied)
       intro tr
       rfl
     · apply port_script_cast m (fun spec script => ∀ tr : OracleTranscript spec,
-        ((script ports).eval data tr).2.2 = data) (if_neg occupied)
+        ((script ports).eval data tr).2.2 = data) (ite_eq_right occupied)
       intro tr
       rfl
   · rfl

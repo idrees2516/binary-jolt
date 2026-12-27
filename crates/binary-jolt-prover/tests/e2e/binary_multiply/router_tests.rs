@@ -1,5 +1,6 @@
 use super::*;
 use binary_jolt_verifier::points::{eq_index, WordLift};
+use jolt_transcript::ClearDomain;
 
 // keep: (d) both binary gathers authenticate the increment at the same cycle point
 #[test]
@@ -32,7 +33,7 @@ fn mixed_case<S: BitsCommitmentProver<ProverSetup = (), VerifierSetup = ()>>(
         &[],
     )
     .unwrap();
-    let cycle = router.read_cycles(&checked).unwrap();
+    let cycle = router.read_cycles(&checked, &mut ClearDomain).unwrap();
     let cells = cutover::gather_cells(&items, &cycle, configuration);
     assert_eq!(cells.len(), 19);
     assert!(cycle.output.reflected.is_some());

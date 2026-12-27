@@ -33,7 +33,7 @@ open Interactive Interaction OracleComp Verifier.Transcript
 open Choreo (VerifierCheck)
 open PFunctor
 
-open private complete_bind_perfect sound_bind_uniform from BinaryJoltQed.Piop.Integer.Proofs.PlannedFront
+open private sound_bind_uniform from BinaryJoltQed.Piop.Integer.Proofs.PlannedFront
 open private lifted_eval bitz_sameRun from BinaryJoltQed.Piop.Integer.Proofs.Composition
 open private evalFront from BinaryJoltQed.Piop.Integer.Proofs.Refinement
 
@@ -153,23 +153,23 @@ theorem exponent_prefix_agrees : ExponentPrefixAgrees := by
       boundPieces, List.ofFn_eq_map]
 
 /-- Retaining earlier oracles changes only the output data of an evaluation. -/
-private theorem eval_keep {B : OracleBundle} :
+theorem eval_keepOracles {B : OracleBundle} :
     {m : Choreo.Mode} → {c : Choreo.OracleScope} → {out : OracleBundle} →
     {P Q O : Type} → {p : m.Tree} → (s : Choreo m c out P Q O p) →
     (route : OracleMap c.bundle B) → (d : c.bundle.Data) →
     (tr : Generic.Transcript m.roles p) →
     (keepOracles s route).eval d tr = ((s.eval d tr).1, (s.eval d tr).2.1, route.f d)
   | _, _, _, _, _, _, _, .finish _ _, _, _, ⟨⟩ => rfl
-  | .plain, _, _, _, _, _, _, .send _ _ k, r, d, ⟨x, tr⟩ => eval_keep (k x) r d tr
-  | .oracle, _, _, _, _, _, _, .send _ _ k, r, d, ⟨x, tr⟩ => eval_keep (k x) r d tr
+  | .plain, _, _, _, _, _, _, .send _ _ k, r, d, ⟨x, tr⟩ => eval_keepOracles (k x) r d tr
+  | .oracle, _, _, _, _, _, _, .send _ _ k, r, d, ⟨x, tr⟩ => eval_keepOracles (k x) r d tr
   | .oracle, c, _, _, _, _, _, .sendOracle X I _ k, r, d, ⟨x, tr⟩ =>
-    eval_keep (k (OracleMap.snd c.bundle (OracleBundle.of X I)))
+    eval_keepOracles (k (OracleMap.snd c.bundle (OracleBundle.of X I)))
       (r.comp (OracleMap.fst c.bundle (OracleBundle.of X I))) (d, x) tr
-  | .plain, _, _, _, _, _, _, .challenge _ k, r, d, ⟨x, tr⟩ => eval_keep (k x) r d tr
-  | .oracle, _, _, _, _, _, _, .challenge _ k, r, d, ⟨x, tr⟩ => eval_keep (k x) r d tr
-  | _, _, _, _, _, _, _, .proverUpdate _ k, r, d, tr => eval_keep k r d tr
+  | .plain, _, _, _, _, _, _, .challenge _ k, r, d, ⟨x, tr⟩ => eval_keepOracles (k x) r d tr
+  | .oracle, _, _, _, _, _, _, .challenge _ k, r, d, ⟨x, tr⟩ => eval_keepOracles (k x) r d tr
+  | _, _, _, _, _, _, _, .proverUpdate _ k, r, d, tr => eval_keepOracles k r d tr
   | _, _, _, _, _, _, _, .verifierRun _ k, r, d, tr => by
-    simp only [keepOracles, Choreo.eval, eval_keep (k _) r d tr]
+    simp only [keepOracles, Choreo.eval, eval_keepOracles (k _) r d tr]
 
 /-- Both routes supply the same bits and the unique empty table family. -/
 private theorem route_eq (stage : IntegerStage) (single : stage.levels.nonterminalCount = 0)
@@ -208,8 +208,8 @@ theorem single_checks_erase : SingleChecksErase := by
   intro stage single input data payload tr
   have send := finish_eval stage input data payload tr
   simp only [send, IntegerStage.openPartials, IntegerStage.singleChecks, Choreo.eval_check,
-    eval_keep, Choreo.eval_mapStmt, Choreo.eval_mapBundle, route_eq stage single, OracleMap.id,
-    and_self]
+    eval_keepOracles, Choreo.eval_mapStmt, Choreo.eval_mapBundle, route_eq stage single,
+    OracleMap.id, and_self]
 
 /-- The one-level output language needs only the original data. -/
 theorem single_language_exact : SingleLanguageExact := by
@@ -292,7 +292,7 @@ theorem single_replay_refines : SingleReplayRefines := by
   rw [query] at lifted positive
   dsimp only [IntegerStage.singleFront, IntegerStage.singleTranscript]
   erw [Choreo.eval_bind, lifted]
-  simp only [IntegerStage.singleChecks, Choreo.eval_check, eval_keep, Choreo.eval_mapStmt,
+  simp only [IntegerStage.singleChecks, Choreo.eval_check, eval_keepOracles, Choreo.eval_mapStmt,
     Choreo.eval_mapBundle, List.forall_mem_append, List.forall_mem_cons, decide_eq_true_eq]
   refine ⟨⟨valid, positive, checked⟩, ?_, claims⟩
   exact Prod.ext (Prod.ext rfl split) rfl

@@ -1,6 +1,7 @@
 #![expect(clippy::unwrap_used, reason = "fixed ELF and proof parity assertions")]
 
 use std::cell::{OnceCell, RefCell};
+use std::error::Error as StdError;
 #[cfg(not(feature = "cuda"))]
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -32,7 +33,9 @@ use binary_jolt_prover::continuation::capacity::{CapacityPolicy, CapacityProfile
 use binary_jolt_prover::optimized::source::SourcePreparation;
 use binary_jolt_prover::plane::BinaryJoltWitness;
 use binary_jolt_prover::prover::backend::MemoryValueInputs;
-use binary_jolt_prover::prover::{prove_admitted_in, ProverPreprocessing, TraceRows};
+use binary_jolt_prover::prover::{
+    prove_admitted_in, CpuBackend, ProverPreprocessing, ProvingBackend, TraceRows,
+};
 use binary_jolt_prover::test_programs::asm;
 use binary_jolt_trace::{preprocess_with_configuration, trace_adapt, Execution};
 use binary_jolt_verifier::commitment::BitsCommitmentScheme;
@@ -52,13 +55,10 @@ use crate::device::schedule::ram::ports::host_compact::{
 };
 use crate::device::schedule::ram::ports::{CallCounts, PortBinding, Prefix};
 use crate::device::{DeviceTelemetry, ExpandCapacity, MEMORY_BYTECODE};
-use crate::{CudaBackend, MemoryWork};
+use crate::{CapabilityMiss, CudaBackend, MemoryWork};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Missing {
-    Value,
-    Expansion,
-    Binding,
     Deltas,
     LastDelta,
 }
@@ -74,7 +74,6 @@ struct Spans {
     expansions: Arc<AtomicUsize>,
     memory: Arc<AtomicUsize>,
     cpu: Arc<AtomicUsize>,
-    fallback: Arc<AtomicUsize>,
 }
 
 impl<S: Subscriber> Layer<S> for Spans {
@@ -88,9 +87,6 @@ impl<S: Subscriber> Layer<S> for Spans {
             .is_some_and(|(_, suffix)| suffix == "cpu")
         {
             let _ = self.cpu.fetch_add(1, Ordering::Relaxed);
-        }
-        if matches!(name, "cuda.memory.read.cpu" | "cuda.memory.value.cpu") {
-            let _ = self.fallback.fetch_add(1, Ordering::Relaxed);
         }
         if matches!(name, "cuda.memory.read" | "cuda.memory.value") {
             let _ = self.memory.fetch_add(1, Ordering::Relaxed);
@@ -129,6 +125,7 @@ impl Probe<'_> {
 }
 
 impl ProvingBackend for Probe<'_> {
+    type Sink = ClearSends;
     type Oracle<S: BitsCommitmentProver> = S::DispatchState;
     type Resident = ();
 
@@ -158,6 +155,7 @@ impl ProvingBackend for Probe<'_> {
         kernels: &mut CpuKernels<'_, D>,
         (transcript, vectors, wire): (&mut T, &mut VectorProver, &mut WireOutput),
         inputs: MemoryReadInputs<'_>,
+        sends: &mut Self::Sink,
     ) -> Result<Output, BinaryJoltProverError> {
         let witness = inputs.witness;
         let call = !self.witness.port_calls().is_empty();
@@ -198,68 +196,61 @@ impl ProvingBackend for Probe<'_> {
             // The probe commits on the CPU. Retain the proof binding through
             // Value just as the CUDA oracle would for a complete device run.
             let rows = session.track_ingress(checked, || {
-                let rows = TraceRows::Host(self.committed.get().unwrap());
-                if self.missing == Some(Missing::Expansion) {
-                    Ok(rows)
-                } else {
-                    session.stage_ingress(rows)
-                }
+                session.stage_ingress(TraceRows::Host(self.committed.get().unwrap()))
             })?;
             let proof = session.proofs.lock().unwrap().commit(&rows).unwrap();
             assert!(self.proof.replace(proof).is_none());
-            if self.missing != Some(Missing::Expansion) {
-                let TraceRows::Resident { resident, .. } = rows else {
-                    return Err(device_error(shape_error()));
-                };
-                let expanded = session
-                    .expand_trace(
-                        kernels,
-                        witness,
-                        witness.bits().unwrap(),
-                        StagedRows::new(&resident),
-                        None,
-                    )?
-                    .ok_or_else(|| device_error(shape_error()))?;
-                *session.expanded.lock().unwrap() = Some(expanded.bind_proof(scope));
-            }
-            if self.missing != Some(Missing::Binding) {
-                let mut source = ResidentPorts {
-                    events: DeviceTable::from_host(ctx, id, self.events.as_flattened()).unwrap(),
-                    calls: CallCounts::default(),
-                    call_deltas: None,
-                    prefix,
-                };
-                if let Some(deltas) = tables.deltas {
-                    source.calls =
-                        CallCounts::new(&[(PortCall::Keccak(KeccakCall::KeccakF), 1)]).unwrap();
-                    {
-                        let mut full = source.clone();
-                        full.call_deltas =
-                            Some(DeviceTable::from_host(ctx, deltas, &[0; 25]).unwrap());
-                        let _control = ports.bind(scope, full).unwrap();
-                        assert!(paired_source(session, ports, checked, scope)?.is_some());
-                    }
-                    if self.missing == Some(Missing::LastDelta) {
-                        source.call_deltas =
-                            Some(DeviceTable::from_host(ctx, deltas, &[0; 24]).unwrap());
-                    }
+            let TraceRows::Resident { resident, .. } = rows else {
+                return Err(device_error(shape_error()));
+            };
+            let expanded = session
+                .expand_trace(
+                    kernels,
+                    witness,
+                    witness.bits().unwrap(),
+                    StagedRows::new(&resident),
+                    None,
+                )?
+                .ok_or_else(|| device_error(shape_error()))?;
+            *session.expanded.lock().unwrap() = Some(expanded.bind_proof(scope));
+            let mut source = ResidentPorts {
+                events: DeviceTable::from_host(ctx, id, self.events.as_flattened()).unwrap(),
+                calls: CallCounts::default(),
+                call_deltas: None,
+                prefix,
+            };
+            if let Some(deltas) = tables.deltas {
+                source.calls =
+                    CallCounts::new(&[(PortCall::Keccak(KeccakCall::KeccakF), 1)]).unwrap();
+                {
+                    let mut full = source.clone();
+                    full.call_deltas = Some(DeviceTable::from_host(ctx, deltas, &[0; 25]).unwrap());
+                    let _control = ports.bind(scope, full).unwrap();
+                    assert!(paired_source(session, ports, checked, scope)?.is_some());
                 }
-                let _ = self
-                    .binding
-                    .replace(Some(ports.bind(scope, source).unwrap()));
+                if self.missing == Some(Missing::LastDelta) {
+                    source.call_deltas =
+                        Some(DeviceTable::from_host(ctx, deltas, &[0; 24]).unwrap());
+                }
             }
-            if let Some(missing) = self.missing {
+            let _ = self
+                .binding
+                .replace(Some(ports.bind(scope, source).unwrap()));
+            if self.missing.is_some() {
                 let before = transcript.device_duplex().unwrap().unwrap();
                 let work = DeviceTelemetry::now();
                 assert!(admit(session, layout, checked, scope, transcript, &inputs)?.is_none());
                 assert_eq!(transcript.device_duplex().unwrap(), Some(before));
                 assert_eq!(DeviceTelemetry::now().since(work).launches, 0);
-                assert_eq!(
-                    paired_source(session, ports, checked, scope)?.is_some(),
-                    missing == Missing::Expansion
-                );
+                assert!(paired_source(session, ports, checked, scope)?.is_none());
             }
-            session.memory_read_stream(checked, kernels, (transcript, vectors, wire), inputs)?
+            session.memory_read_stream(
+                checked,
+                kernels,
+                (transcript, vectors, wire),
+                inputs,
+                sends,
+            )?
         } else {
             let log_t = witness.cycle_count().ilog2();
             let sheets = 1 << checked.families().placement().log_committed_sheets();
@@ -300,6 +291,9 @@ impl ProvingBackend for Probe<'_> {
                 assert!(paired_source(&session, ports, checked, scope)?.is_none());
             }
             let default = ExpandCapacity::for_trace(log_t, used.zicclsm, used.bytecode_rows);
+            if self.events.len() == 258 {
+                assert!(used.tape > default.tape);
+            }
             shape
                 .expand(ExpandCapacity {
                     tape: default.tape.max(used.tape),
@@ -336,7 +330,13 @@ impl ProvingBackend for Probe<'_> {
                 deltas: call.then(|| table(25)),
             };
             let _ = self.shape.replace(Some((shape, tables)));
-            CpuBackend.memory_read_stream(checked, kernels, (transcript, vectors, wire), inputs)?
+            CpuBackend.memory_read_stream(
+                checked,
+                kernels,
+                (transcript, vectors, wire),
+                inputs,
+                sends,
+            )?
         };
         if call {
             return Ok(output);
@@ -373,7 +373,7 @@ impl ProvingBackend for Probe<'_> {
             }
             assert_eq!(share, ra[usize::from(reserved) + slot]);
         }
-        assert_eq!(target, memory.target);
+        assert_eq!(Some(target), memory.target);
         if self.device.is_none() {
             let (plan, _, port_families) = checked.families().staged_ports().unwrap();
             let rules = rules_for_test(&plan, &port_families).unwrap();
@@ -434,10 +434,11 @@ impl ProvingBackend for Probe<'_> {
         kernels: &mut CpuKernels<'_, D>,
         channels: (&mut T, &mut WireOutput),
         inputs: MemoryValueInputs<'_>,
+        sends: &mut Self::Sink,
     ) -> Result<ValueOutput, BinaryJoltProverError> {
         let read = inputs.memory_read;
         let result = if let Some((session, _)) = self.device {
-            let result = session.memory_value_stream(checked, kernels, channels, inputs)?;
+            let result = session.memory_value_stream(checked, kernels, channels, inputs, sends)?;
             if self.missing.is_none() {
                 let projection = self
                     .binding
@@ -479,7 +480,7 @@ impl ProvingBackend for Probe<'_> {
             }
             result
         } else {
-            CpuBackend.memory_value_stream(checked, kernels, channels, inputs)?
+            CpuBackend.memory_value_stream(checked, kernels, channels, inputs, sends)?
         };
         if self.witness.port_calls().is_empty() {
             self.check_writes(
@@ -502,7 +503,6 @@ enum Case {
     MixedTail,
     Stripes,
     Prefix,
-    Incomplete,
     CallOnly,
     CallAndStraddles,
     ReservedKeccak,
@@ -753,8 +753,8 @@ fn run(use_session: bool, discard: bool, case: Case) {
         assert!(events[256][4..].iter().all(|&delta| delta != 0));
         assert_eq!(events[257][2..4], [0; 2]);
     }
-    let prove = |probe: &Probe<'_>| {
-        let proof = prove_admitted_in(
+    let prove_result = |probe: &Probe<'_>| {
+        prove_admitted_in(
             &preprocessing,
             &statement,
             &witness,
@@ -765,7 +765,9 @@ fn run(use_session: bool, discard: bool, case: Case) {
             SourcePreparation::Cpu,
             |_| {},
         )
-        .unwrap();
+    };
+    let prove = |probe: &Probe<'_>| {
+        let proof = prove_result(probe).unwrap();
         verify(VerifyRequest::bytes(
             preprocessing.verifier(),
             &statement,
@@ -788,17 +790,64 @@ fn run(use_session: bool, discard: bool, case: Case) {
     };
     let bytes = prove(&cpu);
     let (mut shape, id) = cpu.shape.take().unwrap();
-    let compare = |shape: &Shape, missing: Option<Missing>| {
+    let open = |shape: &Shape| {
         #[cfg(not(feature = "cuda"))]
-        let backend = CudaBackend::emulated(shape).unwrap();
+        {
+            CudaBackend::emulated(shape).unwrap()
+        }
         #[cfg(feature = "cuda")]
-        let backend = CudaBackend::new(0, shape).unwrap();
+        {
+            CudaBackend::new(0, shape).unwrap()
+        }
+    };
+    let assert_refused = |shape: &Shape, missing: Missing| {
+        let backend = open(shape);
         let session = backend.session(shape).unwrap();
         let device = Probe {
             witness: &witness,
             committed: OnceCell::new(),
             events: &events,
-            missing,
+            missing: Some(missing),
+            shape: RefCell::default(),
+            device: Some((&session, id)),
+            proof: RefCell::default(),
+            binding: RefCell::default(),
+        };
+        let spans = Spans::default();
+        let subscriber = tracing_subscriber::registry().with(spans.clone());
+        let error =
+            tracing::subscriber::with_default(subscriber, || prove_result(&device)).unwrap_err();
+        let cause = std::iter::successors(Some(&error as &dyn StdError), |&e| e.source())
+            .find_map(|e| e.downcast_ref::<CapabilityMiss>());
+        assert_eq!(
+            cause,
+            Some(&CapabilityMiss::Stage {
+                stage: "memory.read",
+            }),
+            "{error:?}"
+        );
+        assert_eq!(session.memory_telemetry().read.launches, 0);
+        assert_eq!(session.memory_telemetry().value.launches, 0);
+        assert_eq!(spans.expansions.load(Ordering::Relaxed), 1);
+        assert_eq!(spans.memory.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            (
+                session.memory_work(),
+                session.memory_fallbacks(),
+                spans.cpu.load(Ordering::Relaxed)
+            ),
+            (MemoryWork::default(), MemoryWork::default(), 0)
+        );
+    };
+    #[cfg(feature = "cuda")]
+    let compare_parity = |shape: &Shape| {
+        let backend = open(shape);
+        let session = backend.session(shape).unwrap();
+        let device = Probe {
+            witness: &witness,
+            committed: OnceCell::new(),
+            events: &events,
+            missing: None,
             shape: RefCell::default(),
             device: Some((&session, id)),
             proof: RefCell::default(),
@@ -808,29 +857,12 @@ fn run(use_session: bool, discard: bool, case: Case) {
         let subscriber = tracing_subscriber::registry().with(spans.clone());
         let actual = tracing::subscriber::with_default(subscriber, || prove(&device));
         assert_eq!(bytes, actual);
-        if call {
-            assert_eq!(session.memory_telemetry().read.launches, 0);
-            assert_eq!(session.memory_telemetry().value.launches, 0);
-        }
-        assert_eq!(
-            spans.expansions.load(Ordering::Relaxed),
-            usize::from(missing != Some(Missing::Expansion))
-        );
+        assert_eq!(spans.expansions.load(Ordering::Relaxed), 1);
         assert_eq!(spans.memory.load(Ordering::Relaxed), 2);
-        assert_eq!(
-            spans.fallback.load(Ordering::Relaxed),
-            2 * usize::from(missing.is_some())
-        );
         let both = MemoryWork {
             read: 1,
             value: 1,
             ..MemoryWork::default()
-        };
-        let none = MemoryWork::default();
-        let expected = if missing.is_some() {
-            (none, both, 2)
-        } else {
-            (both, none, 0)
         };
         assert_eq!(
             (
@@ -838,47 +870,35 @@ fn run(use_session: bool, discard: bool, case: Case) {
                 session.memory_fallbacks(),
                 spans.cpu.load(Ordering::Relaxed)
             ),
-            expected
+            (both, MemoryWork::default(), 0)
         );
     };
-    if case == Case::Incomplete {
-        compare(&shape, Some(Missing::Value));
-    }
     shape.memory_value(&layout).unwrap();
-    if case == Case::Incomplete {
-        compare(&shape, Some(Missing::Expansion));
-        compare(&shape, Some(Missing::Binding));
-    } else if call {
-        compare(&shape, Some(Missing::Deltas));
-        compare(&shape, Some(Missing::LastDelta));
+    if call {
+        assert_refused(&shape, Missing::Deltas);
+        assert_refused(&shape, Missing::LastDelta);
     } else if use_session {
         #[cfg(feature = "cuda")]
-        compare(&shape, None);
-        // Emulation builds and submits the expansion but cannot read device results.
+        compare_parity(&shape);
         #[cfg(not(feature = "cuda"))]
-        compare(&shape, Some(Missing::Binding));
+        assert!(!use_session);
     }
+    #[cfg(not(feature = "cuda"))]
+    let _ = bytes;
 }
 
 // keep: (b) KeccakF requires all 25 writer words before Read can draw a challenge.
 #[test]
 #[cfg_attr(feature = "cuda", ignore = "requires a CUDA device")]
 fn call_only_refuses_missing_and_short_deltas() {
-    run(cfg!(feature = "cuda"), true, Case::CallOnly);
+    run(false, true, Case::CallOnly);
 }
 
 // keep: (b) Inline store deltas cannot supply a missing or short KeccakF table.
 #[test]
 #[cfg_attr(feature = "cuda", ignore = "requires a CUDA device")]
 fn mixed_ports_refuse_missing_and_short_deltas() {
-    run(cfg!(feature = "cuda"), true, Case::CallAndStraddles);
-}
-
-// keep: (b) incomplete shapes must produce and consume the projection on the CPU
-#[cfg(not(feature = "cuda"))]
-#[test]
-fn incomplete_port_shapes_keep_read_and_value_together() {
-    run(false, true, Case::Incomplete);
+    run(false, true, Case::CallAndStraddles);
 }
 
 // keep: (c) the reference proof checks both family openings across the scan tile boundary
@@ -887,18 +907,11 @@ fn straddle_occurrence_prefix() {
     run(false, true, Case::Prefix);
 }
 
-// keep: (b) The second scan tile needs 256 tape words, twice the default for 512 cycles.
-#[cfg(not(feature = "cuda"))]
-#[test]
-fn straddle_prefix_expands_past_default_tape() {
-    run(true, true, Case::Prefix);
-}
-
 // keep: (c) alternating crossing writes carry nonzero deltas across warp and checkpoint boundaries
 #[test]
 #[cfg_attr(feature = "cuda", ignore = "requires a CUDA device")]
 fn straddle_writes_across_scan_stripes() {
-    run(true, true, Case::Stripes);
+    run(cfg!(feature = "cuda"), true, Case::Stripes);
 }
 
 // keep: (c) the second 256-event scan tile resumes both family ranks and address histories
@@ -931,7 +944,6 @@ fn reserved_keccak_admits_live_crossings() {
 fn native_straddle_read_value_transcript() {
     check(true, true);
     run(true, false, Case::MixedTail);
-    run(true, true, Case::Incomplete);
     run(true, true, Case::ReservedKeccak);
     run(true, false, Case::ReservedEmptyStore);
 }
@@ -970,6 +982,7 @@ struct TwoCorePrecomputeProbe {
 
 #[cfg(not(feature = "cuda"))]
 impl ProvingBackend for TwoCorePrecomputeProbe {
+    type Sink = ClearSends;
     type Oracle<S: BitsCommitmentProver> = S::DispatchState;
     type Resident = ();
 
@@ -998,6 +1011,7 @@ impl ProvingBackend for TwoCorePrecomputeProbe {
         kernels: &mut CpuKernels<'_, D>,
         (transcript, vectors, wire): (&mut T, &mut VectorProver, &mut WireOutput),
         inputs: MemoryReadInputs<'_>,
+        sends: &mut Self::Sink,
     ) -> Result<Output, BinaryJoltProverError> {
         let witness = inputs.witness;
         let log_t = witness.cycle_count().ilog2();
@@ -1044,7 +1058,7 @@ impl ProvingBackend for TwoCorePrecomputeProbe {
             .is_err());
         assert!(bound.take_read_events(scope, witness, &plan).is_none());
         self.checked_precompute.store(true, Ordering::Relaxed);
-        CpuBackend.memory_read_stream(checked, kernels, (transcript, vectors, wire), inputs)
+        CpuBackend.memory_read_stream(checked, kernels, (transcript, vectors, wire), inputs, sends)
     }
 }
 

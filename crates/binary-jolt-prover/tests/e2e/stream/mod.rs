@@ -3,6 +3,7 @@
 mod encoding;
 mod framing;
 use framing::{framing_faults, Emitted};
+use jolt_transcript::ClearDomain;
 mod transparent;
 
 use crate::{
@@ -140,7 +141,7 @@ fn check_straddle_counts(fixture: &SingleFixture, bytes: &[u8], live: [bool; 2])
     let checked = inspect_checked(bytes, verifier, &fixture.statement).unwrap();
     let values = read_router::<_, RecordedTranscript>(&checked, &header, None, &[])
         .unwrap()
-        .read_cycles(&checked)
+        .read_cycles(&checked, &mut ClearDomain)
         .unwrap()
         .values;
     for (family, live) in values.straddle.unwrap().families.into_iter().zip(live) {

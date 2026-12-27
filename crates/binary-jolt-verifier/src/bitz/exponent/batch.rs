@@ -4,8 +4,7 @@ use super::{
     claims::{
         disclosed_parity, leaf_claim, level_parity, BitClaim, ClaimKind, LeafPoint, TensorTerm,
     },
-    gkr::layer_instance_with_point,
-    BitzError, OpenedLeaves, PublicInput,
+    row_source_iter, BitzError, OpenedLeaves,
 };
 use crate::{
     bitz::{
@@ -13,14 +12,18 @@ use crate::{
         plan::{Levels, TreeShape, PARTIAL_ROW_LOG},
     },
     chains::Chains,
-    field::add_product,
+    domain::StageDomain,
+    field::horner_step,
     points::{eq_index, equality_table, fill_family_equality_table},
     transcript::{absorb, Fields128},
 };
+use binary_jolt_integer::ProofPrime;
 use jolt_field::F128;
-use jolt_sumcheck::{round_pow_bits, SingleInstance};
-use jolt_transcript::{grind_bits_for_loss, FieldTranscript, Transcript, SECURITY_BITS};
-use std::borrow::Cow;
+use jolt_poly::Point;
+use jolt_sumcheck::{round_pow_bits, SingleFormat, SingleInstance};
+use jolt_transcript::{
+    grind_bits_for_loss, ClaimDomain, FieldTranscript, Transcript, SECURITY_BITS,
+};
 
 pub const ARITY_LOG: usize = 2;
 pub const ARITY: usize = 1 << ARITY_LOG;
@@ -214,28 +217,30 @@ impl<'a> Batch<'a> {
     }
 
     /// Interpolate the roots, including the identity values in unused slots.
-    pub fn root_claim(
+    pub fn root_claim<D: ClaimDomain<F128>>(
         self,
+        domain: &D,
         slot_point: &[F128],
-        roots: &[F128],
+        roots: &[D::Value],
         terminal: F128,
-    ) -> Result<F128, BitzError> {
+    ) -> Result<D::Value, BitzError> {
         if slot_point.len() != self.slot_log() || roots.len() != self.asserted_root_count() {
             return Err(BitzError::PointShape);
         }
         if self.forest_count() == 0 {
-            return Ok(ONE);
+            return Ok(domain.constant(ONE));
         }
         if self.slot_log() == 0 {
-            return Ok(terminal);
+            return Ok(domain.constant(terminal));
         }
         let high = slot_point.get(1..).ok_or(BitzError::PointShape)?;
-        let mut value = ONE;
-        for (pair, &root) in roots.iter().enumerate() {
+        let mut value = domain.constant(ONE);
+        for (pair, root) in roots.iter().enumerate() {
             // The two roots in a pair are equal, so the low slot bit cancels.
-            value += eq_index(high, pair)? * (root + ONE);
+            value = shifted_add(domain, &value, root, eq_index(high, pair)?);
         }
-        Ok(value + eq_index(slot_point, 2 * roots.len())? * (terminal + ONE))
+        let terminal = eq_index(slot_point, 2 * roots.len())? * (terminal + ONE);
+        Ok(domain.add(&value, &domain.constant(terminal)))
     }
 
     pub fn bind_leaves<T: Transcript>(
@@ -274,31 +279,26 @@ impl<'a> Batch<'a> {
         })
     }
 
-    fn leaf_claim(self, point: &[F128], leaves: &[F128]) -> Result<F128, BitzError> {
+    pub fn check_leaf_claim<D: ClaimDomain<F128>>(
+        self,
+        domain: &mut D,
+        point: &[F128],
+        leaves: &[D::Value],
+        claimed: D::Value,
+    ) -> Result<(), BitzError> {
         let (_, rows, slots) = self.split_leaf_axes(point)?;
         if leaves.len() != self.forest_count() {
             return Err(BitzError::PointShape);
         }
-        let mut value = ONE;
-        for (slot, (shape, &leaf)) in self.forest_shapes().zip(leaves).enumerate() {
+        let mut value = domain.constant(ONE);
+        for (slot, (shape, leaf)) in self.forest_shapes().zip(leaves).enumerate() {
             let high_rows = rows
                 .get(usize::from(shape.row_log())..)
                 .ok_or(BitzError::PointShape)?;
-            value += eq_index(slots, slot)? * eq_index(high_rows, 0)? * (leaf + ONE);
+            let weight = eq_index(slots, slot)? * eq_index(high_rows, 0)?;
+            value = shifted_add(domain, &value, leaf, weight);
         }
-        Ok(value)
-    }
-
-    pub fn check_leaf_claim(
-        self,
-        point: &[F128],
-        leaves: &[F128],
-        claimed: F128,
-    ) -> Result<(), BitzError> {
-        if self.leaf_claim(point, leaves)? != claimed {
-            return Err(BitzError::LeafClaim);
-        }
-        Ok(())
+        (domain.check_zero(domain.add(&value, &claimed))).map_err(|_| BitzError::LeafClaim)
     }
 
     /// Every unpadded leaf gets its own equation, including at zero mask.
@@ -344,24 +344,31 @@ impl<'a> Batch<'a> {
         Ok(claims)
     }
 
-    pub(in crate::bitz) fn combine_opened<'q>(
+    pub(in crate::bitz) fn combine_opened<'q, D: StageDomain>(
         self,
-        input: &PublicInput<'_, 'q>,
-        opened: &OpenedLeaves<'q>,
+        domain: &D,
+        prime: &ProofPrime<'q>,
+        opened: &OpenedLeaves<'q, D::Value>,
         partials: &[u128],
         coefficients: Vec<F128>,
-    ) -> Result<(Vec<TensorTerm>, F128), BitzError> {
+    ) -> Result<(Vec<TensorTerm>, D::Value), BitzError> {
         let (columns, rows, _) = self.split_leaf_axes(&opened.point)?;
         let mut coefficients = coefficients.into_iter();
-        let mut leaves = opened.values.iter().copied();
+        let mut leaves = opened.values.iter();
         let mut terms = Vec::with_capacity(self.forest_count());
-        let mut value = F128::from_raw(0);
+        let one = domain.constant(ONE);
+        let mut value = domain.constant(F128::from_raw(0));
+        let mut add_leaf = |value: &mut D::Value, weight| {
+            let leaf = leaves.next().ok_or(BitzError::PointShape)?;
+            *value = domain.add_scaled(value, &domain.add(leaf, &one), weight);
+            Ok::<_, BitzError>(())
+        };
         for (index, ((level, tensor), source)) in self
             .levels
             .as_slice()
             .iter()
             .zip(&opened.tensors)
-            .zip(input.row_source_iter())
+            .zip(row_source_iter(prime, self.levels.len()))
             .enumerate()
         {
             let left = coefficients.next().ok_or(BitzError::PointShape)?;
@@ -382,14 +389,14 @@ impl<'a> Batch<'a> {
             fill_family_equality_table(row_point, Some(left), &mut weights)?;
             let mut entries = weights.iter_mut();
             let complete = source.collect_rows(
-                &input.prime,
+                prime,
                 tensor,
                 usize::from(level.r()),
                 |_| true,
                 |complete, base, odd| {
                     if let Some(entry) = entries.next() {
                         let parity = if odd { parity } else { F128::from_raw(0) };
-                        *entry = add_product(parity, *entry, base + ONE);
+                        *entry = horner_step(*entry, base + ONE, parity);
                     } else {
                         *complete = false;
                     }
@@ -403,8 +410,7 @@ impl<'a> Batch<'a> {
                 rows: weights,
                 columns: column_point.to_vec(),
             });
-            let left_value = leaves.next().ok_or(BitzError::PointShape)?;
-            value = add_product(value, left, left_value + ONE);
+            add_leaf(&mut value, left)?;
 
             if let Some((shape, right)) = right {
                 let row_point = rows
@@ -421,14 +427,10 @@ impl<'a> Batch<'a> {
                     rows: weights,
                     columns: column_point.to_vec(),
                 });
-                let right_value = leaves.next().ok_or(BitzError::PointShape)?;
-                value = add_product(value, right, right_value + ONE);
+                add_leaf(&mut value, right)?;
             } else {
-                value = add_product(
-                    value,
-                    parity,
-                    disclosed_parity(partials, &equality_table(column_point)?),
-                );
+                let disclosed = disclosed_parity(partials, &equality_table(column_point)?);
+                value = domain.add_scaled(&value, &domain.constant(disclosed), parity);
             }
         }
         if coefficients.next().is_some() || leaves.next().is_some() {
@@ -436,6 +438,19 @@ impl<'a> Batch<'a> {
         }
         Ok((terms, value))
     }
+}
+
+/// `base + w (v + 1)`, the leaf and root term of the batch checks.
+fn shifted_add<D: ClaimDomain<F128>>(
+    domain: &D,
+    base: &D::Value,
+    value: &D::Value,
+    weight: F128,
+) -> D::Value {
+    domain.add(
+        base,
+        &domain.scale(&domain.add(value, &domain.constant(ONE)), weight),
+    )
 }
 
 pub(super) fn grind_bits<T: FieldTranscript<F128>>(loss: u64) -> Result<u32, BitzError> {
@@ -476,12 +491,23 @@ impl BatchLayer {
         self.parent_rows() + ARITY_LOG
     }
 
+    /// `None` for a zero-variable layer, whose claim must equal the child product.
     pub fn instance(
         self,
         point: &[F128],
         claim: F128,
     ) -> Result<Option<SingleInstance<F128>>, BitzError> {
-        layer_instance_with_point(self.parent_vars, ARITY, Cow::Borrowed(point), claim)
+        if point.len() != self.parent_vars {
+            return Err(BitzError::PointShape);
+        }
+        Ok((self.parent_vars > 0).then(|| SingleInstance {
+            input_claim: claim,
+            rounds: self.parent_vars,
+            degree: ARITY,
+            format: SingleFormat::EqFactored {
+                equality_point: Point::low_to_high(point.to_vec()),
+            },
+        }))
     }
 
     pub fn round_grind_bits<T: FieldTranscript<F128>>(

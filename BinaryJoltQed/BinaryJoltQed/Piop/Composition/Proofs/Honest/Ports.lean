@@ -147,7 +147,7 @@ theorem native_sheet (placement : PortPlacement geometry view) (rows : NativeRow
   have table : trace = fun cycle =>
       sheets ⟨0, Nat.two_pow_pos _⟩ (Fin.cast (congrArg (2 ^ ·) time) cycle) :=
     eq_of_heq (same.trans (original_trace time sheets).symm)
-  have width : view.traceColumns = 256 := by simp [Reduce.Cycles.TableView.traceColumns, size]
+  have width : view.traceColumns = 256 := by simp [Reduce.Cycles.SizedTable.traceColumns, size]
   funext j y
   change Fin (2 ^ admitted.logT) at j
   have within : y.val < view.traceColumns := by rw [width]; exact y.isLt

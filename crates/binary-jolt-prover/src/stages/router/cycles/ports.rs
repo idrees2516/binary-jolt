@@ -1,6 +1,6 @@
 //! The port links of `router.cycles`: one hosted member per flag family and
-//! class, ahead of the bridges' members, as the verifier's
-//! `verify_hosting_with_rounds` orders them.
+//! class, ahead of the bridges' members, as the verifier's `CyclesShape`
+//! orders them.
 
 use super::links::LinkGroup;
 use super::PortLinkRecords;
@@ -11,9 +11,10 @@ use crate::prover::backend::CpuKernels;
 use crate::prover::bigint::ResidentBigintBridge;
 use crate::stages::hosted::device::{HostedDeviceSpec, ResidentPortLinkSpec};
 use crate::stages::hosted::{HostedOutcome, HostedProver};
-use crate::state::{HostMembers, MemberGroup, TakeHostedOutcomes};
+use crate::state::{CycleMembers, HostCycles};
 use binary_jolt_verifier::error::BinaryJoltVerifierError;
 use binary_jolt_verifier::proof::RouterCycleValues;
+use binary_jolt_verifier::stages::router::cycles::CycleMember;
 use binary_jolt_verifier::stages::router::cycles::ports::{
     ClassLink, ClassLinkDraw, ClassLinkValues, FlagLinkValues, PortLinkDraws, PortLinkValues,
     PortLinks,
@@ -128,49 +129,47 @@ pub(super) fn host<D: DigitWord>(
     let (flag_records, class_records) = records.split_at(links.flags.len());
     let rounds = attached.rounds();
     let prover = |error: SumcheckError<F128>| BinaryJoltProverError::Prover(error.into());
-    let mut members: Vec<Box<dyn HostedProver>> = Vec::with_capacity(records.len());
-    for ((link, draw), rows) in links.flags.iter().zip(&draws.flags).zip(flag_records) {
+    let mut members: Vec<(CycleMember, Box<dyn HostedProver>)> = Vec::new();
+    let flags = links.flags.iter().zip(&draws.flags).zip(flag_records);
+    for (index, ((link, draw), rows)) in flags.enumerate() {
         let PortLinkRecords::Host(rows) = rows else {
             return Err(shape("flag port link requires host records"));
         };
         let group =
             LinkGroup::flag(link, draw, (attached.r_bit(), rounds), rows).map_err(prover)?;
-        members.push(Box::new(attached.host(group).map_err(prover)?));
+        let member = Box::new(attached.host(group).map_err(prover)?);
+        members.push((CycleMember::Flag(index), member));
     }
-    for ((link, draw), rows) in links.classes.iter().zip(&draws.classes).zip(class_records) {
-        match rows {
+    let classes = links.classes.iter().zip(&draws.classes).zip(class_records);
+    for (index, ((link, draw), rows)) in classes.enumerate() {
+        let member: Box<dyn HostedProver> = match rows {
             PortLinkRecords::Host(rows) => {
                 let group = LinkGroup::class(link, draw, rounds, rows).map_err(prover)?;
-                members.push(Box::new(attached.host(group).map_err(prover)?));
+                Box::new(attached.host(group).map_err(prover)?)
             }
-            PortLinkRecords::Resident { family_id, bridge } => {
-                members.push(resident_class_member(
-                    link,
-                    draw,
-                    attached.r_bit(),
-                    rounds,
-                    *family_id,
-                    bridge.as_ref(),
-                )?);
-            }
-        }
+            PortLinkRecords::Resident { family_id, bridge } => resident_class_member(
+                link,
+                draw,
+                attached.r_bit(),
+                rounds,
+                *family_id,
+                bridge.as_ref(),
+            )?,
+        };
+        members.push((CycleMember::Class(index), member));
     }
-    kernels.apply_state(HostMembers {
-        group: MemberGroup::PortLinks,
-        members,
-    });
-    Ok(())
+    let members = CycleMembers::new(members, None);
+    kernels.apply_state(HostCycles(members)).map_err(prover)
 }
 
 /// Reads the port link outcomes in flag and class order. They contain each sent `z_link`, the
 /// weights and `count_P` of a flag family, a class's `w_c`, and `inc_link`
 /// when no native link owns it.
-pub(super) fn finish<D: DigitWord>(
+pub(super) fn finish(
     links: &PortLinks,
     values: &RouterCycleValues,
-    kernels: &mut CpuKernels<'_, D>,
+    outcomes: &[HostedOutcome],
 ) -> Result<PortLinkValues, BinaryJoltProverError> {
-    let outcomes = kernels.apply_state(TakeHostedOutcomes(MemberGroup::PortLinks));
     if outcomes.len() != links.flags.len() + links.classes.len() {
         return Err(shape("port link outcomes missing"));
     }
@@ -207,7 +206,7 @@ pub(super) fn finish<D: DigitWord>(
         .collect::<Result<_, BinaryJoltProverError>>()?;
     // `Inc` follows a flag family's weights and a class's one weight.
     let inc_slot = links.flags.first().map_or(1, |link| link.flavours.len());
-    let inc_link = match (values.inc_link(), outcomes.first()) {
+    let inc_link = match (values.inc, outcomes.first()) {
         (None, Some(owner)) => Some(output(owner, inc_slot)?),
         _ => None,
     };

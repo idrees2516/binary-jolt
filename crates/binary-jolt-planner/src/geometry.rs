@@ -3,10 +3,14 @@
 /// One level's lanes `k`, message variables `c` and domain variables `d`.
 pub type Shape = (u32, u32, u32);
 
-/// `k_0`: the largest `k <= min(5, mu - 2)` with `2^(mu-k) + k < 2^(mu-k+r0)` (a Johnson
+/// The cap on the level-0 width `k_0` that the clear initial leaf sets. Private rows keep
+/// it until the private leaf format, which supports `k_0 <= 8`, lands.
+pub(crate) const LEAF_WIDTH_MAX: u32 = 5;
+
+/// `k_0`: the largest `k <= min(LEAF_WIDTH_MAX, mu - 2)` with `2^(mu-k) + k < 2^(mu-k+r0)` (a Johnson
 /// fold round needs `K + k < n`).
 fn level0_lanes(mu: u32, r0: u32) -> u32 {
-    let mut k = mu.saturating_sub(2).min(5);
+    let mut k = mu.saturating_sub(2).min(LEAF_WIDTH_MAX);
     while k > 0 && (1_u64 << (mu - k)) + u64::from(k) >= 1_u64 << (mu - k + r0) {
         k -= 1;
     }

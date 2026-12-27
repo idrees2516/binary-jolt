@@ -65,8 +65,6 @@ private theorem outer_endpoints (earlier : stage.Stage)
 variable {shape : Spec.Shape} {inst : Spec.Instance shape}
   {domain : TraceDomain} {oracles : MachineOracles domain}
 
--- The outer host projects the members to either the original or the extended commitment.
-set_option maxHeartbeats 650000 in
 /-- The continuation receives true slot, record and optional auxiliary claims on the same data. -/
 theorem LivePlan.outer_complete (live : LivePlan inst)
     (tables : MachineTables oracles) (load : Bool) (data : oracles.bundle.Data)

@@ -2,7 +2,7 @@
 //! Keccak and M producers each register their tensor claims here, and the
 //! list is drawn in global kind order whatever the hosting schedule.
 
-use super::{terminal::TerminalPlan, RecordWindows, TensorClaim};
+use super::{terminal::TerminalPlan, TensorClaim};
 use crate::bitz::bridge::bigint_record::BigintRecordReduction;
 use crate::bitz::bridge::certificate::PointerCertificate;
 use crate::error::BinaryJoltVerifierError;
@@ -12,6 +12,7 @@ use crate::stages::reduce::ports::{DeferredPortFamily, PortFamilies};
 use crate::statement::FamilyDescriptor;
 use binary_jolt_arith::integer::placement::RecordPlacement;
 use binary_jolt_arith::FamilyKind;
+use jolt_field::F128;
 use jolt_verifier::VerifierError;
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -27,30 +28,29 @@ fn failure(reason: impl Into<String>) -> BinaryJoltVerifierError {
 
 /// Completed claims retain their family until all producers finish, then draw
 /// coefficients in global key order regardless of their hosting schedule.
-#[derive(Default)]
-pub struct FamilyClaims {
-    groups: Vec<(u16, Vec<TensorClaim>)>,
-    deferred: Vec<(u16, Vec<DeferredPortFamily>)>,
+pub struct FamilyClaims<V = F128> {
+    groups: Vec<(u16, Vec<TensorClaim<V>>)>,
+    deferred: Vec<(u16, Vec<DeferredPortFamily<V>>)>,
 }
 
-fn split_deferred(claims: Vec<TensorClaim>) -> (Vec<TensorClaim>, Vec<DeferredPortFamily>) {
-    let mut regular = Vec::with_capacity(claims.len());
-    let mut deferred = Vec::new();
-    for claim in claims {
-        match RecordWindows::take_deferred(claim) {
-            Ok(fam) => deferred.push(fam),
-            Err(claim) => regular.push(claim),
+/// The ordered claims, the deferred port families and their draw schedule.
+type Split<V> = (Vec<TensorClaim<V>>, Vec<DeferredPortFamily<V>>, Vec<(usize, usize)>);
+
+impl<V> Default for FamilyClaims<V> {
+    fn default() -> Self {
+        Self {
+            groups: Vec::new(),
+            deferred: Vec::new(),
         }
     }
-    (regular, deferred)
 }
 
-impl FamilyClaims {
+impl<V> FamilyClaims<V> {
     /// Registers the unified M table's authenticated pointer reads.
     pub fn extend_integer(
         &mut self,
         placement: &RecordPlacement,
-        claims: Vec<TensorClaim>,
+        claims: Vec<TensorClaim<V>>,
     ) -> Result<(), BinaryJoltVerifierError> {
         if claims.len() != PointerCertificate::planned_read_count(placement)
             || self
@@ -70,7 +70,7 @@ impl FamilyClaims {
 
     pub fn extend_integer_advice(
         &mut self,
-        claims: Vec<TensorClaim>,
+        claims: Vec<TensorClaim<V>>,
     ) -> Result<(), BinaryJoltVerifierError> {
         if !claims.is_empty() {
             self.groups
@@ -83,49 +83,13 @@ impl FamilyClaims {
         Ok(())
     }
 
-    pub fn extend_bigint(
-        &mut self,
-        claims: Vec<TensorClaim>,
-    ) -> Result<(), BinaryJoltVerifierError> {
-        if claims.is_empty()
-            || self
-                .groups
-                .iter()
-                .any(|(kind, _)| *kind == FamilyKind::Bigint.code())
-        {
-            return Err(failure("invalid bigint tensor registration"));
-        }
-        let (regular, deferred) = split_deferred(claims);
-        self.groups.push((FamilyKind::Bigint.code(), regular));
-        if !deferred.is_empty() {
-            self.deferred.push((FamilyKind::Bigint.code(), deferred));
-        }
-        Ok(())
-    }
-
-    pub fn extend_keccak(&mut self, claims: RoutedClaims) -> Result<(), BinaryJoltVerifierError> {
-        if self
-            .groups
-            .iter()
-            .any(|(kind, _)| *kind == FamilyKind::Keccak.code())
-        {
-            return Err(failure("duplicate Keccak tensor registration"));
-        }
-        self.groups.push((FamilyKind::Keccak.code(), claims.claims));
-        if !claims.deferred_ports.is_empty() {
-            self.deferred
-                .push((FamilyKind::Keccak.code(), claims.deferred_ports));
-        }
-        Ok(())
-    }
-
     pub fn extend_binary(
         &mut self,
         descriptor: &FamilyDescriptor,
-        claims: Vec<TensorClaim>,
+        claims: Vec<TensorClaim<V>>,
     ) -> Result<(), BinaryJoltVerifierError> {
         let mut claims = claims.into_iter();
-        for shape in crate::stages::link::binary::shapes(descriptor)? {
+        for shape in binary::shapes(descriptor)? {
             let group = claims
                 .by_ref()
                 .take(shape.output_count())
@@ -139,17 +103,6 @@ impl FamilyClaims {
             return Err(failure("extra binary tensor claims"));
         }
         Ok(())
-    }
-
-    pub fn extend_straddles(&mut self, claims: Vec<TensorClaim>) {
-        if !claims.is_empty() {
-            let (regular, deferred) = split_deferred(claims);
-            self.groups.push((FamilyKind::StraddleLoad.code(), regular));
-            if !deferred.is_empty() {
-                self.deferred
-                    .push((FamilyKind::StraddleLoad.code(), deferred));
-            }
-        }
     }
 
     #[cfg(feature = "test-utils")]
@@ -166,6 +119,79 @@ impl FamilyClaims {
                 .sum::<usize>()
     }
 
+    pub fn extend_straddles(&mut self, claims: Vec<TensorClaim<V>>) {
+        if !claims.is_empty() {
+            self.groups.push((FamilyKind::StraddleLoad.code(), claims));
+        }
+    }
+
+    /// Registers families whose claims the terminal evaluates directly, after
+    /// the tensor claims of their kind.
+    pub(crate) fn extend_deferred(
+        &mut self,
+        families: impl IntoIterator<Item = (FamilyKind, DeferredPortFamily<V>)>,
+    ) {
+        for (kind, family) in families {
+            let kind = kind.code();
+            if !self.groups.iter().any(|(known, _)| *known == kind) {
+                self.groups.push((kind, Vec::new()));
+            }
+            match self.deferred.iter_mut().find(|(known, _)| *known == kind) {
+                Some((_, known)) => known.push(family),
+                None => self.deferred.push((kind, vec![family])),
+            }
+        }
+    }
+
+    pub(super) fn split_ordered(mut self) -> Split<V> {
+        self.groups.sort_by_key(|(kind, _)| *kind);
+        let mut out = Vec::with_capacity(self.groups.iter().map(|(_, g)| g.len()).sum());
+        let mut deferred_out = Vec::new();
+        let mut draw_schedule = Vec::with_capacity(self.groups.len());
+        for (kind, claims) in self.groups {
+            let t_len = claims.len();
+            out.extend(claims);
+            let mut d_len = 0usize;
+            if let Some(pos) = self.deferred.iter().position(|(k, _)| *k == kind) {
+                let (_, fams) = self.deferred.swap_remove(pos);
+                d_len = fams.iter().map(DeferredPortFamily::claim_count).sum();
+                deferred_out.extend(fams);
+            }
+            draw_schedule.push((t_len, d_len));
+        }
+        (out, deferred_out, draw_schedule)
+    }
+
+    pub fn extend_bigint(
+        &mut self,
+        claims: Vec<TensorClaim<V>>,
+    ) -> Result<(), BinaryJoltVerifierError> {
+        if claims.is_empty()
+            || self
+                .groups
+                .iter()
+                .any(|(kind, _)| *kind == FamilyKind::Bigint.code())
+        {
+            return Err(failure("invalid bigint tensor registration"));
+        }
+        self.groups.push((FamilyKind::Bigint.code(), claims));
+        Ok(())
+    }
+
+    pub fn extend_keccak(&mut self, claims: RoutedClaims<V>) -> Result<(), BinaryJoltVerifierError> {
+        if self
+            .groups
+            .iter()
+            .any(|(kind, _)| *kind == FamilyKind::Keccak.code())
+        {
+            return Err(failure("duplicate Keccak tensor registration"));
+        }
+        self.groups.push((FamilyKind::Keccak.code(), claims.claims));
+        Ok(())
+    }
+}
+
+impl FamilyClaims {
     pub fn ordered(mut self) -> Vec<TensorClaim> {
         self.groups.sort_by_key(|(kind, _)| *kind);
         let mut out = Vec::new();
@@ -183,30 +209,6 @@ impl FamilyClaims {
         out
     }
 
-    pub(super) fn split_ordered(
-        mut self,
-    ) -> (
-        Vec<TensorClaim>,
-        Vec<DeferredPortFamily>,
-        Vec<(usize, usize)>,
-    ) {
-        self.groups.sort_by_key(|(kind, _)| *kind);
-        let mut out = Vec::new();
-        let mut deferred_out = Vec::new();
-        let mut draw_schedule = Vec::with_capacity(self.groups.len());
-        for (kind, claims) in self.groups {
-            let t_len = claims.len();
-            out.extend(claims);
-            let mut d_len = 0usize;
-            if let Some(pos) = self.deferred.iter().position(|(k, _)| *k == kind) {
-                let (_, fams) = self.deferred.swap_remove(pos);
-                d_len = fams.iter().map(DeferredPortFamily::claim_count).sum();
-                deferred_out.extend(fams);
-            }
-            draw_schedule.push((t_len, d_len));
-        }
-        (out, deferred_out, draw_schedule)
-    }
 }
 
 #[derive(Default)]
@@ -276,19 +278,19 @@ impl FamilyTerminalPlan {
         clippy::type_complexity,
         reason = "internal tuple unpacks claims, terminal plan, deferred ports, and draw schedule"
     )]
-    pub(super) fn bind(
+    pub(super) fn bind<V>(
         &self,
-        mut claims: FamilyClaims,
+        mut claims: FamilyClaims<V>,
     ) -> Result<
         (
-            Vec<TensorClaim>,
+            Vec<TensorClaim<V>>,
             TerminalPlan,
-            Vec<DeferredPortFamily>,
+            Vec<DeferredPortFamily<V>>,
             Vec<(usize, usize)>,
         ),
         BinaryJoltVerifierError,
     > {
-        let mut ordered = Vec::new();
+        let mut ordered = Vec::with_capacity(claims.groups.iter().map(|(_, g)| g.len()).sum());
         let mut parts = Vec::new();
         let mut deferred_out = Vec::new();
         let mut draw_schedule = Vec::with_capacity(claims.groups.len());
@@ -378,9 +380,9 @@ impl PlannedClaims {
 
     // These claims' rectangles, window kinds, and point sharing come from the
     // admitted shape. Bind their first instance without synthesizing dummy reads.
-    fn bind(
+    fn bind<V>(
         &self,
-        claims: &[TensorClaim],
+        claims: &[TensorClaim<V>],
         range: Range<usize>,
         (log_t, log_sheets): (usize, usize),
     ) -> Result<Arc<TerminalPlan>, BinaryJoltVerifierError> {

@@ -78,7 +78,6 @@ theorem Schedule.valid_total {schedule : Schedule} (hValid : schedule.valid) :
   rw [List.take_of_length_le (by simp)]
   exact (remaining_dims (levels_of_valid hValid)).1
 
-set_option maxHeartbeats 4000000 in
 private theorem rows_valid : ∀ set : Fin 6, ∀ row : Fin 32,
     (traceRows[set][row]).valid ∧ (traceRows[set][row]).logRows = row.val + 1 := by
   decide +kernel

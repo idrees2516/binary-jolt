@@ -6,9 +6,9 @@ import BinaryJoltQed.Piop.Composition.Statements
 # The three families of a configuration in scope
 
 A configuration in scope enables the base family and optionally M and Zicclsm.
-Each family states six obligations about the records, cycles and ledger rows it adds. Together
-they imply the headline statements of `Configured/Statements.lean` for every configuration in
-scope. Completeness and soundness of the batches after the commitment stay whole-protocol
+Each family states six obligations about the records, cycles and ledger rows it adds. The
+proof that combined them into the epoch-5 headline statements was removed from this tree.
+Completeness and soundness of the batches after the commitment stay whole-protocol
 obligations, because every shared batch checks claims of all three families at once.
 
 * The base family covers native lanes, register and RAM history, protection, the halt and the
@@ -280,8 +280,8 @@ def FamilyLedger : Family → Prop
           (ScheduleInputs.ofShape shape).hosted = hostedWithoutCrossing shape ∧
           ledger shape (ScheduleInputs.ofShape shape) = phasesWithoutCrossing shape
 
-/-- These six obligations make one family's contribution to the headline statements.
-`Proofs/Composition.lean` combines the obligations of all three families. -/
+/-- These six obligations make one family's contribution to the epoch-5 headline statements.
+No proof in this tree combines them. -/
 structure FamilyObligations (family : Family) : Prop where
   /-- The honest sheets of a run satisfy the family's identities. -/
   encode : FamilyEncodes family

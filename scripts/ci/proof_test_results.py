@@ -31,8 +31,9 @@ def read_results(junit: Path) -> dict[TestCase, str]:
     return outcomes
 
 
-def report_results(junit: Path, expected: set[TestCase] | None, summary: TextIO) -> bool:
-    """Append result details and return whether every discovered runnable test passed."""
+def report_results(junit: Path, expected: set[TestCase] | None,
+                   summary: TextIO) -> tuple[bool, dict[TestCase, str]]:
+    """Append result details. Return whether every discovered runnable test passed, and the outcomes."""
     try:
         outcomes = read_results(junit)
     except (OSError, ET.ParseError, ValueError) as error:
@@ -40,7 +41,7 @@ def report_results(junit: Path, expected: set[TestCase] | None, summary: TextIO)
         for binary_id, name in sorted(expected or ()):
             print(f"- No recorded result for <code>{html.escape(f'{binary_id} / {name}')}</code>", file=summary)
         print(file=summary)
-        return False
+        return False, {}
 
     completed = {identity for identity, outcome in outcomes.items() if outcome != "skipped"}
     failed = {identity for identity, outcome in outcomes.items() if outcome == "failed"}
@@ -58,4 +59,4 @@ def report_results(junit: Path, expected: set[TestCase] | None, summary: TextIO)
             print(f"- {label} <code>{html.escape(f'{binary_id} / {name}')}</code>", file=summary)
     if failed or not_run or unexpected:
         print(file=summary)
-    return expected is not None and not (failed or not_run or unexpected)
+    return expected is not None and not (failed or not_run or unexpected), outcomes

@@ -50,8 +50,10 @@ open BinaryJoltQed.Verifier.Stages.Router.Cycles (Values)
 -- Rust sends compressed rounds (`RoundEvidence::reduce`). The protocol implements the
 -- two steps of `batchedSumcheck`
 -- with the loop `sumcheckWith quinticCodec` in place of the plain loop.
--- NOTE: Rust's `verify_hosting_with_rounds` also runs family link members, port links and the
--- Zicclsm straddle members in this batch. Like `Verifier.Stages.Router.Cycles.run`, this protocol
+-- NOTE: Rust's batch shape
+-- (`crates/binary-jolt-verifier/src/stages/router/cycles/shape.rs::CyclesShape`) also hosts
+-- family link members, port links and the Zicclsm straddle members in this batch. Like
+-- `Verifier.Stages.Router.Cycles.run`, this protocol
 -- covers RV64I with no family, where none of them is present. `configuredProtocol` covers the
 -- native configurations and takes the hosted members as a parameter.
 -- NOTE: Rust draws the five coefficients one at a time; the protocol draws them as one vector,
@@ -75,7 +77,7 @@ each fold is the sum of its member over the cycles (`memberCubeSum`).
 
 The output claims are that the 18 values are the openings of their tables at $x$ and $r_3$, with
 the witness table still attached.
-`crates/binary-jolt-verifier/src/stages/router/cycles/verify.rs::verify_drawn` -/
+`crates/binary-jolt-verifier/src/verifier/lanes.rs::RouterSession::cycle_batch` -/
 def «protocol» (admitted : Admitted) :
     Choreo.OracleScript (Input admitted) (bitsOracle admitted) (Output admitted)
       (bitsOracle admitted) (routerCyclesProtocolSpec admitted.logT) Unit Unit :=

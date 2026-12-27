@@ -11,7 +11,7 @@ use jolt_verifier::stages::relations::SumcheckBatch;
 pub use spartan_outer::{SpartanOuter, SpartanOuterOutputClaims, LANE_ROW_VARIABLES};
 
 /// Generated member order and low-variable-first geometry of this batch.
-#[derive(SumcheckBatch)]
+#[derive(Clone, SumcheckBatch)]
 #[sumcheck_batch(round_encoding = "scheduled_width")]
 pub struct SpartanLaneBatchSumchecks<F: JoltField> {
     pub spartan_outer: SpartanOuter<F>,
@@ -28,8 +28,8 @@ impl<F: JoltField> SpartanLaneBatchSumchecks<F> {
     }
 }
 
-use crate::proof::batch_geometry;
-spartan_lane_batch_sumchecks_members!(batch_geometry);
+use crate::proof::batch_prelude;
+spartan_lane_batch_sumchecks_members!(batch_prelude);
 
 impl SpartanLaneBatchSumchecks<F128> {
     /// Constructs a zero point solely to read the member geometry at `log_T`.

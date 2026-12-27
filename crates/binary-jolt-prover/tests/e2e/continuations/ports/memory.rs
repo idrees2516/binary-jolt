@@ -1,4 +1,5 @@
 //! RAM port openings through batches `memory.read` and `memory.value`.
+use crate::memory_verify::{verify_read, verify_value};
 use binary_jolt_arith::keccak::KeccakPartition;
 use binary_jolt_arith::BitLinearMap;
 use binary_jolt_isa::{KeccakCall, PortCall, PortCycle};
@@ -17,11 +18,9 @@ use binary_jolt_verifier::grinding::{
     PhaseSite, PhaseTable, PlannedPhase, VectorProver, VectorVerifier,
 };
 use binary_jolt_verifier::proof::ValuePortValues;
-use binary_jolt_verifier::stages::memory::read::verify::{self as read_verify, RamProtection};
+use binary_jolt_verifier::stages::memory::read::verify::RamProtection;
 use binary_jolt_verifier::stages::memory::read::{ports::RamMemoryRead, RamPortPlan};
-use binary_jolt_verifier::stages::memory::value::verify::{
-    self as value_verify, SnapshotEvaluations,
-};
+use binary_jolt_verifier::stages::memory::value::verify::SnapshotEvaluations;
 use binary_jolt_verifier::stages::router::cycles::{
     verify::Output as RouterCyclesBatchOutput, RouterCyclesBatchOutputClaims,
     RouterCyclesBatchOutputPoints, RouterCyclesBatchSumchecks,
@@ -29,7 +28,6 @@ use binary_jolt_verifier::stages::router::cycles::{
 use binary_jolt_verifier::stages::router::slots::{
     verify::Output as RouterSlotsBatchOutput, RouterShortOutputClaims, RouterSlotsBatchOutputClaims,
 };
-use binary_jolt_verifier::sumcheck::RoundEvidence;
 use binary_jolt_verifier::transcript::recorded_fixture;
 use jolt_field::Zero;
 use jolt_kernels::KernelContext;
@@ -284,11 +282,12 @@ impl Chunk {
                     compare: F128::zero(),
                     branch: F128::zero(),
                 },
-            },
+            }
+            .into(),
             memory: None,
         };
         let cycles = RouterCyclesBatchOutput {
-            claims,
+            claims: claims.into(),
             points,
             straddle: None,
             ports: Default::default(),
@@ -360,7 +359,7 @@ impl Chunk {
 
         let mut transcript = recorded_fixture(b"port-memory");
         let mut vectors = VectorVerifier::planned(vectors.finish().unwrap(), read_sites);
-        let verified = read_verify::verify(
+        let verified = verify_read(
             &checked,
             &read.proof,
             &mut transcript,
@@ -370,17 +369,16 @@ impl Chunk {
         )
         .map_err(BinaryJoltProverError::from)?;
         assert_eq!(transcript.state(), after_read);
-        let output = value_verify::verify_with_advice(
+        let output = verify_value(
             &checked,
             &value.values,
-            RoundEvidence::Owned(&value.rounds),
+            &value.rounds,
             &mut transcript,
             &slots,
             &verified,
             None,
             &SnapshotEvaluations::default(),
             Default::default(),
-            |_, _| None,
         )
         .map_err(BinaryJoltProverError::from)?;
         assert_eq!(transcript.state(), after_value);
@@ -517,7 +515,7 @@ impl Chunk {
                         memory.fold * weight * at(address, call.cycle);
                 }
             }
-            assert_eq!(memory.target, target);
+            assert_eq!(memory.target, Some(target));
         }
         let view = self.trace().plane_view();
         let bit_weights = binary_jolt_verifier::points::equality_table(r_bit).unwrap();

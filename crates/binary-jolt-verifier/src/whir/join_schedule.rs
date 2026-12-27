@@ -34,6 +34,10 @@ pub struct JoinSchedule {
 
 /// Deterministic opening format, fixed before any opening challenge.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one selection exists per opening, and its callers build the join in place"
+)]
 pub enum Selection {
     /// The trace opening, then the static body behind the same bridge site,
     /// which grinds the trace's bridge bits `g_J`.

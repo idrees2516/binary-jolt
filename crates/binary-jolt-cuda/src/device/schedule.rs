@@ -4,7 +4,6 @@
 pub mod bigint;
 pub mod bytecode;
 mod compile;
-mod fq;
 pub mod hosted_records;
 #[cfg_attr(
     any(not(test), feature = "cuda", not(feature = "test-utils")),
@@ -24,7 +23,6 @@ mod submit;
 use std::mem::size_of;
 use std::sync::{Mutex, OnceLock};
 
-use binary_jolt_integer::Modulus;
 use binary_jolt_transcript::schedule::{
     EndState, Error as ScheduleBuildError, Failure, FieldSource, Op, RoundMessage, Run, Schedule,
     ValueRange, Values,
@@ -38,6 +36,7 @@ pub(crate) use self::compile::Command;
 use self::compile::{one_slot, slot_bits, Span, Tag, END_WORDS, FIELDS, NO_SLOT, START};
 #[cfg(any(test, feature = "test-utils"))]
 pub use self::submit::receipts;
+#[cfg(feature = "cuda")]
 pub(crate) use self::submit::submit_graph;
 use self::submit::Captured;
 pub(crate) use self::submit::DenseTail;
@@ -159,7 +158,6 @@ pub struct SchedulePlan {
     digests: u32,
     last_grind: Option<usize>,
     last_computed: Option<usize>,
-    fq: Option<Modulus>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -233,7 +231,7 @@ impl SchedulePlan {
         let mut data = vec![ZERO; self.data_len];
         // Each word holds two disjoint skip ranges until Finish overwrites it.
         let omitted = values.derived_ranges();
-        if omitted.len() > 2 * END_WORDS || (self.fq.is_some() && !omitted.is_empty()) {
+        if omitted.len() > 2 * END_WORDS {
             return Err(shape_error);
         }
         let encode = |range: &ValueRange| {
@@ -316,15 +314,11 @@ impl SchedulePlan {
                     let (nonce, present) = limbs(data[out]);
                     run.records.nonces.push((present != 0).then_some(nonce));
                 }
-                tag if tag == Tag::Indices as u32
-                    || tag == Tag::Squeeze as u32
-                    || tag == Tag::SqueezeFq as u32 =>
-                {
+                tag if tag == Tag::Indices as u32 || tag == Tag::Squeeze as u32 => {
                     run.records
                         .squeezed
                         .extend_from_slice(&data[out..out + len]);
                 }
-                tag if tag == Tag::Word as u32 => run.records.words.push(limbs(data[out]).0),
                 tag if tag == Tag::Absorb as u32 && cmd.out != NO_SLOT => {
                     run.records
                         .computed

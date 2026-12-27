@@ -268,7 +268,7 @@ theorem bytecode_decision_agreement : BytecodeDecisionAgreement := by
   rw [hLast] at hDecision
   refine ⟨?_, congrArg Prod.fst hResult⟩
   simp only [List.all_eq_true, hDecision, run, verifyPrepared, FS.runReplay_bind,
-    replay_absorb_values, hCoefficients, hβ, hRounds, Draws.γBc, Draws.inputs]
+    hCoefficients, hβ, hRounds, Draws.γBc, Draws.inputs]
   exact replay_report _ _ (draws, stageOutput admitted input message draws) unused
 
 /-- Both verifiers reject a final row that does not halt. -/

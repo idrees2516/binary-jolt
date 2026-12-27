@@ -5,8 +5,6 @@
 )]
 
 use super::continuation::profile::{certified_profile, ContinuationProfile, CERTIFIED_PROFILES};
-#[cfg(feature = "test-utils")]
-use super::rows::RV64IM_ZICCLSM_XKECCAK;
 use super::*;
 use crate::admission::Dimensions;
 use crate::admission::{AdmissionError, DescriptorPolicy};
@@ -18,9 +16,11 @@ use crate::key::{FamilyEntry, ProgramMetadata, StaticProfile};
 use crate::preprocessing::VerifierPreprocessing;
 use crate::program::ProgramMode;
 use crate::statement::FamilyDescriptor;
+use crate::whir::lanes::front_pads;
 use crate::whir::WhirBits;
 use admission::Admission;
 use binary_jolt_arith::family::planner::PLACEMENT_RULE_VERSION;
+use binary_jolt_arith::layout::{MAX_LOG_K_BYTECODE, MAX_LOG_K_RAM};
 use binary_jolt_arith::{Addon, Layout};
 #[cfg(feature = "test-utils")]
 use common::jolt_device::MemoryLayout;
@@ -37,6 +37,7 @@ fn unlisted_advised_fixture_refuses_first_chunk() {
     let configuration = Configuration::RV64I.with(Addon::Zicclsm);
     let mut fields = rows::fixture(configuration, 2).unwrap().fields().clone();
     fields.continuation_scope = ContinuationScope::Advised;
+    fields.sizes.ram_bits |= 1 << 32;
     assert_eq!(fields.classify_route(), Some(Route::AdvisedChunks));
     assert_eq!(
         TEST_CONTINUATIONS.admit(&fields.encode()),
@@ -146,6 +147,18 @@ fn write_generated_mul_schedule() {
     std::fs::write(output, source).unwrap();
 }
 
+// keep: (d) regenerates the registration vectors from the catalogue.
+#[cfg(feature = "test-utils")]
+#[test]
+#[ignore = "fixture writer invoked by python3 -B scripts/binary_jolt_regen.py --write cpu"]
+fn write_registration_vectors() {
+    use std::path::PathBuf;
+
+    let output = PathBuf::from(std::env::var_os("REGEN_OUT").unwrap())
+        .join("scripts/fixtures/registration_descriptor.json");
+    std::fs::write(output, rows::registration_vectors().unwrap()).unwrap();
+}
+
 pub(super) fn unhex(value: &str) -> Vec<u8> {
     let (pairs, remainder) = value.as_bytes().as_chunks::<2>();
     assert_eq!(remainder, b"");
@@ -191,39 +204,21 @@ fn canonical_catalogue() {
                 unhex(vector["digest_hex"].as_str().unwrap())
             );
             let name = vector["name"].as_str().unwrap();
-            let fixture = name.starts_with("rv64") || name.starts_with("all_addons");
+            let fixture = name.starts_with("fixture_");
             if fixture {
                 assert!(fixture_digests.insert(digest));
             }
-            let release = Admission::admit(DescriptorPolicy::release(), &bytes);
+            let release = Admission::admit(DescriptorPolicy::release(), &bytes).unwrap();
+            assert_eq!(release.resolve_row(&digest), Ok(&descriptor), "{name}");
+            if descriptor == block {
+                assert_eq!(release, production);
+            }
             if descriptor.uses_joint_continuation_budget() {
-                if descriptor == block {
-                    assert_eq!(release.as_ref(), Ok(&production));
-                } else if CERTIFIED_PROFILES
-                    .iter()
-                    .any(|profile| profile.compatible(descriptor.fields()))
-                {
-                    assert_eq!(release.unwrap().resolve_row(&digest), Ok(&descriptor));
-                } else {
-                    assert_eq!(release, Err(AdmissionError::ContinuationNotCertified));
-                }
                 assert_eq!(
                     Admission::admit(TEST_CONTINUATIONS, &bytes)
                         .unwrap()
                         .resolve_row(&digest),
                     Ok(&descriptor)
-                );
-            } else if name.starts_with("advice-fixture_1_")
-                || (!cfg!(feature = "test-utils")
-                    && suite == KECCAK_HASH_SUITE
-                    && descriptor.route == Some(Route::SingleAdvice))
-            {
-                assert_eq!(release, Err(AdmissionError::RouteUndefined));
-            } else {
-                assert_eq!(
-                    release.unwrap().resolve_row(&digest),
-                    Ok(&descriptor),
-                    "{name}"
                 );
             }
             let scoped = Admission::admit(DescriptorPolicy::experimental(), &bytes).unwrap();
@@ -258,18 +253,7 @@ fn canonical_catalogue() {
                 .iter()
                 .map(|(_, row)| row.digest())
                 .collect::<BTreeSet<_>>();
-            assert_eq!(catalogue.len(), generated.len() + 1);
-            let mut aliases = catalogue.iter().filter(|(_, row)| {
-                row.fields().configuration.mask() == 3
-                    && row.fields().program_modes == 2
-                    && row.fields().sizes.trace_bits.count_ones() == 26
-            });
-            let (left, right) = (aliases.next().unwrap(), aliases.next().unwrap());
-            assert_eq!(
-                (left.0, right.0),
-                ("benchmark", "integer-continuation-benchmark")
-            );
-            assert_eq!(left.1, right.1);
+            assert_eq!(catalogue.len(), generated.len());
             for (name, row) in &catalogue {
                 assert_eq!(rows::is_node(row), *name == "node");
             }
@@ -304,7 +288,7 @@ pub(crate) fn listed_domains(
 // keep: (e) each listed suite must cover its descriptor at the full horizon and reject larger declarations
 #[test]
 fn certified_profile_boundaries() {
-    let mut blocks = BTreeSet::new();
+    let mut covered = BTreeSet::new();
     for (profile, row) in listed_domains() {
         let fields = row.fields();
         let selected = certified_profile(
@@ -315,9 +299,13 @@ fn certified_profile_boundaries() {
         )
         .unwrap();
         assert_eq!(selected, profile);
-        if rows::production_block(row.hash_suite()).as_ref() == Ok(&row) {
-            assert!(blocks.insert((fields.hash_suite, profile.log_T)));
-        }
+        assert!(fields.configuration.zicclsm());
+        assert!((1..=28).contains(&profile.log_T));
+        assert!(covered.insert((
+            fields.configuration.mask(),
+            fields.hash_suite,
+            profile.log_T
+        )));
         let cap = profile.n_cap;
         let families = profile.family_bounds;
         let max = *profile.ram_range.end();
@@ -340,7 +328,7 @@ fn certified_profile_boundaries() {
             oversized[slot] -= 1;
         }
     }
-    assert_eq!(blocks.len(), 52);
+    assert_eq!(covered.len(), 32 * 2 * 28);
 }
 
 // keep: (d) release Node rows keep their frozen encodings and route selection
@@ -369,9 +357,12 @@ fn release_node_rows_match_frozen_vectors() {
     assert!(node.is_advised_single());
     let mut keccak = node.fields().clone();
     keccak.hash_suite = KECCAK_HASH_SUITE;
+    // The other suite covers these dimensions on its general advice route,
+    // but the registered node identity is SHA3-only.
+    let other = Admission::admit(DescriptorPolicy::release(), &keccak.encode()).unwrap();
     assert_eq!(
-        Admission::admit(DescriptorPolicy::release(), &keccak.encode()),
-        Err(AdmissionError::RouteUndefined)
+        other.resolve_row(&node.digest()),
+        Err(DomainError::NotAdmitted)
     );
 }
 
@@ -809,23 +800,19 @@ fn unknown_identity_is_not_admitted() {
     );
 }
 
-// keep: (c) the release Node, block suites and fixtures require the current placement certificate
+// keep: (c) every registration requires the current placement certificate
 #[test]
 fn must_cover_certificate_domains() {
-    let full = Configuration::ALL_ON.with(Addon::Xbigint);
-    let mut required = vec![rows::node().unwrap()];
-    for suite in HashSuite::ALL {
-        required.push(rows::scoped_eth_block_for(full, suite).unwrap());
-        required.extend(rows::test_fixtures_for_suite(suite.id()).unwrap());
-    }
-    assert_eq!(required.len(), 159);
-    #[cfg(feature = "test-utils")]
-    required.push(rows::continuation_advice_benchmark(RV64IM_ZICCLSM_XKECCAK).unwrap());
+    let vectors: Value = serde_json::from_str(SHARED_VECTORS).unwrap();
+    let required = vectors["vectors"].as_array().unwrap();
+    // One node, then both suites of public, committed, advice and advised chunk rows.
+    assert_eq!(required.len(), 1 + 2 * (64 * 2 + 64 + 32));
     assert_eq!(
         SOUNDNESS_CERTIFICATE.placement_rule_version,
         PLACEMENT_RULE_VERSION
     );
-    for row in required {
+    for vector in required {
+        let (bytes, row) = decode_vector(vector);
         let route = row.route.unwrap();
         assert!(SOUNDNESS_CERTIFICATE.covers(row.fields(), route));
         let stale = Certificate {
@@ -834,13 +821,7 @@ fn must_cover_certificate_domains() {
             export_sha256: [0; 32],
         };
         assert!(!stale.covers(row.fields(), route));
-        assert_eq!(
-            TEST_CONTINUATIONS
-                .admit(&row.encode())
-                .unwrap()
-                .descriptor(),
-            &row
-        );
+        assert_eq!(TEST_CONTINUATIONS.admit(&bytes).unwrap().descriptor(), &row);
     }
 }
 
@@ -866,6 +847,176 @@ fn release_refuses_transparent_descriptors() {
             Err(AdmissionError::RouteUndefined)
         );
     }
+}
+
+fn zk_row(configuration: Configuration, backend: u16, set: u16) -> DescriptorFields {
+    let mut fields = rows::fixture(configuration, 1).unwrap().fields().clone();
+    (fields.commitment_backend, fields.parameter_set) = (backend, set);
+    fields
+}
+
+fn assert_refused(fields: &DescriptorFields, error: DomainError) {
+    let admission = if error == DomainError::Format(FormatError::UnsupportedPolicy) {
+        AdmissionError::RouteUndefined
+    } else {
+        AdmissionError::Descriptor(error.clone())
+    };
+    assert_eq!(
+        RegistrationDescriptor::new(fields.clone()),
+        Err(error.clone())
+    );
+    assert_eq!(RegistrationDescriptor::decode(&fields.encode()), Err(error));
+    for policy in [
+        DescriptorPolicy::experimental(),
+        DescriptorPolicy::release(),
+    ] {
+        assert_eq!(policy.admit(&fields.encode()), Err(admission.clone()));
+    }
+}
+
+// keep: (e) ZkWhir pairs are recognized, but no row of an unscheduled set has a route, so the last-node set is never a single
+#[test]
+fn zk_pairs_are_recognized_but_unrouted() {
+    let unrouted = DomainError::Format(FormatError::UnsupportedPolicy);
+    let unknown = DomainError::Unknown;
+    for (backend, set, error) in [
+        (3, 129, unrouted.clone()),
+        (3, 130, unrouted.clone()),
+        (3, 131, unrouted),
+        (3, 1, unknown("parameter set")),
+        (3, 5, unknown("parameter set")),
+        (3, 132, unknown("parameter set")),
+        (3, 384, unknown("parameter set")),
+        (1, 128, unknown("parameter set")),
+        (4, 128, unknown("commitment backend")),
+    ] {
+        assert_refused(&zk_row(Configuration::RV64I, backend, set), error);
+    }
+}
+
+// keep: (e) only the experimental policy routes the scheduled ZK row: release, capped continuations, mixed policies, another experimental cap and public construction refuse it
+#[test]
+fn only_the_experimental_policy_routes_the_scheduled_zk_row() {
+    let bytes = zk_row(Configuration::RV64I, 3, 128).encode();
+    let admitted = DescriptorPolicy::experimental().admit(&bytes).unwrap();
+    assert_eq!(admitted.descriptor().route, Some(Route::Single));
+    let mixed = DescriptorPolicy {
+        catalogue: CataloguePolicy::TestUnlisted,
+        ..DescriptorPolicy::release()
+    };
+    let recapped = DescriptorPolicy {
+        catalogue: CataloguePolicy::TestUnlisted,
+        ..DescriptorPolicy::with_continuations(1)
+    };
+    for policy in [
+        DescriptorPolicy::release(),
+        TEST_CONTINUATIONS,
+        mixed,
+        recapped,
+    ] {
+        assert_eq!(policy.admit(&bytes), Err(AdmissionError::RouteUndefined));
+    }
+    let unrouted = Err(FormatError::UnsupportedPolicy.into());
+    assert_eq!(
+        RegistrationDescriptor::new(admitted.fields().clone()),
+        unrouted
+    );
+    assert_eq!(RegistrationDescriptor::decode(&bytes), unrouted);
+}
+
+// keep: (c) pricing the carry at the two largest admitted exponents covers every accepted pair
+#[test]
+fn front_pads_peak_at_the_admitted_maxima() {
+    for log_T in 1..=28 {
+        let peak = (1..=MAX_LOG_K_BYTECODE)
+            .flat_map(|b| (1..=MAX_LOG_K_RAM).filter_map(move |a| front_pads(log_T, b, a)))
+            .max();
+        let corner = front_pads(log_T, MAX_LOG_K_BYTECODE, MAX_LOG_K_RAM);
+        assert_eq!(peak, corner, "log T = {log_T}");
+    }
+}
+
+// keep: (c) the admitted ZK row's schedule puts each record's difficulties at the opening's sites, distinct bridge (η), entry, batches and base included, and a row that does not admit the exponent or was not admitted has none
+#[test]
+fn the_admitted_zk_row_reads_its_private_schedule() {
+    use crate::grinding::GrindBits;
+    use crate::whir::params::Queries;
+    let mut fields = zk_row(Configuration::RV64I, 3, 128);
+    let capped = DescriptorPolicy::experimental()
+        .admit(&fields.encode())
+        .unwrap();
+    fields.sizes.trace_bits = 0xffff_fffe;
+    fields.sizes.ram_bits |= 1 << MAX_LOG_K_RAM;
+    let full = DescriptorPolicy::experimental()
+        .admit(&fields.encode())
+        .unwrap();
+    let row = full.descriptor();
+    let ram_max = 63 - fields.sizes.ram_bits.leading_zeros() as usize;
+    let first = row.private_trace_schedule(1).unwrap().private_lanes();
+    let pads = front_pads(1, MAX_LOG_K_BYTECODE, ram_max).unwrap();
+    assert_eq!(
+        first.unwrap().unwrap()[0].carry() as u64,
+        1 + pads + 70 + 129
+    );
+    for log_T in 1..=31 {
+        assert!(row.private_trace_schedule(log_T).is_ok(), "log T = {log_T}");
+    }
+    let schedule = row.private_trace_schedule(17).unwrap();
+    let bits = GrindBits::new;
+    let levels = schedule.levels();
+    let shape = (
+        levels[0].k,
+        levels[0].c,
+        levels[0].d,
+        levels[0].queries,
+        levels[0].grind_bits,
+    );
+    assert_eq!(shape, (3, 15, 16, Queries::Count(240), bits(13)));
+    let folds: Vec<_> = levels
+        .iter()
+        .map(|level| level.fold_grind_bits.clone())
+        .collect();
+    assert_eq!(
+        folds,
+        [vec![bits(8); 3], vec![bits(7); 4], vec![bits(7); 3]]
+    );
+    let batches = [1, 2].map(|level| schedule.batch_grind_bits(level));
+    let sites = (
+        schedule.parameters().bridge_grind_bits,
+        schedule.entry_grind_bits(),
+        batches,
+        schedule.base_grind_bits(),
+    );
+    assert_eq!(sites, (bits(1), bits(8), [bits(9), bits(7)], bits(6)));
+    assert_eq!(
+        schedule.parameters().closing_grind_bits.last(),
+        Some(&bits(4))
+    );
+    let lanes = schedule.private_lanes().unwrap().unwrap();
+    let carries: Vec<_> = lanes.iter().map(|lanes| lanes.carry()).collect();
+    assert_eq!(carries, [2387, 756, 216]);
+    let unchecked = RegistrationDescriptor::from_fields_unchecked(fields);
+    let clear = rows::fixture(Configuration::RV64I, 1).unwrap();
+    for (row, log_T) in [
+        (capped.descriptor(), 29),
+        (row, 32),
+        (&unchecked, 17),
+        (&clear, 1),
+    ] {
+        assert!(
+            row.private_trace_schedule(log_T).is_err(),
+            "log T = {log_T}"
+        );
+    }
+    assert!(capped.descriptor().private_trace_schedule(28).is_ok());
+}
+
+// keep: (e) a ZK single never takes the clear M chunk exception, so a present-only record domain stays valid
+#[test]
+fn zk_single_ignores_the_clear_chunk_exception() {
+    let mut fields = zk_row(Configuration::RV64I.with(Addon::M), 3, 128);
+    fields.record_domains[0].allow_absent = false;
+    assert_refused(&fields, FormatError::UnsupportedPolicy.into());
 }
 
 // keep: (e) a scheme with no backend identity cannot use an admitted WHIR row

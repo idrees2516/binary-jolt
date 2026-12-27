@@ -14,14 +14,15 @@ reservation from a single candidate on the published schedule frontier.
 
 ## Main results
 
+* `fixed_prime_iff_of_admitted`: an admitted plan takes the fixed prime exactly when its
+  defect width is small.
 * `selected_prime` constructs the prime schedule for the front at the incoming cursor.
 -/
 
 namespace BinaryJoltQed.Piop.Integer.Bridge
 
 open Records Spec
-open private Candidate Candidate.plan priceSchedule bestSchedule Spec.choosePrime
-  from BinaryJoltQed.Spec.Defs.Plan
+open Spec.BitzPlanner (Candidate Candidate.plan priceSchedule bestSchedule)
 
 -- CHECK: crates/binary-jolt-verifier/src/bitz/prime/mod.rs::verify_planned uses the
 -- selected rank, prime and reservation. `selected_prime` recovers all three fields.
@@ -55,7 +56,7 @@ private theorem retained (fixed : Prop) [Decidable fixed] {interval : Fin 5}
 
 /-- The admissibility check never changes the selected prime. -/
 private theorem prime_test {layout : MLayout} {rank : Fin 12} {prime : Spec.BitzPrime}
-    (checked : Spec.choosePrime layout rank = some prime) :
+    (checked : Spec.BitzPlanner.choosePrime layout rank = some prime) :
     prime = .fixed ↔ layout.logBound < Nat.log 2 (fixedPrimeAt rank) := by
   -- Reduce the table lookup before taking the logarithm of the fixed prime.
   fin_cases rank
@@ -103,6 +104,18 @@ private theorem selected_price {counts : Fin Verifier.mClassCount → ℕ} {plan
     obtain ⟨price, kind, slots, bits⟩ := best_priced shared
     simp only [Spec.BitzPlan.toMLayout, kind, slots, bits]
     exact price
+
+/-- An admitted plan takes the fixed prime exactly when its defect width is small. Here the
+defect width is the bound of the layout that the plan rebuilds from the class counts. It is small
+when it lies below the binary logarithm of the fixed prime at the plan's rank. The premise `valid`
+says that selection admits `plan` for `counts`. Without it the plan need not pass the width test.
+`crates/binary-jolt-verifier/src/bitz/plan/schedule.rs::ScheduleRequest::plan` -/
+theorem fixed_prime_iff_of_admitted {counts : Fin Verifier.mClassCount → ℕ}
+    {plan : Spec.BitzPlan} (valid : Spec.bitzPlanAdmitted counts (some plan)) :
+    plan.prime = .fixed ↔
+      (plan.toMLayout counts).logBound < Nat.log 2 (fixedPrimeAt plan.rank) := by
+  obtain ⟨_, fixed⟩ := selected_price valid
+  exact fixed
 
 -- CHECK: crates/binary-jolt-verifier/src/bitz/plan/schedule.rs::ScheduleRequest::plan
 -- chooses the least score on the published frontier. `selected_price` and `selected_rank`

@@ -19,7 +19,7 @@ namespace BinaryJoltQed.Piop.Composition
 open Interactive Interaction OracleComp Integer Integer.Records Verifier.Transcript
 open private at_vertex from BinaryJoltQed.Piop.Integer.Bridge.Proofs.CommittedFront
 
--- CHECK: crates/binary-jolt-verifier/src/bitz/auxiliary/reduce.rs::AuxDraw::terminal
+-- CHECK: crates/binary-jolt-verifier/src/bitz/auxiliary/reduce.rs::AuxDraw::terminal_in
 /-- Fixing the seven low coordinates to a vertex selects exactly one of the 128
 partials. The identity includes the unused tail of the committed payload. -/
 theorem partialQuery_eq {logBits : ℕ} (levels : ExponentSchedule logBits)

@@ -26,8 +26,8 @@ open Verifier.Transcript
 
 /-- The verifier reads straddle counts with Variant and the load increment with Memory.
 The load link reuses that increment when the verifier checks the later weights.
-`crates/binary-jolt-verifier/src/proof/router_cycle/stream.rs::CycleInputs::read_native`,
-`crates/binary-jolt-verifier/src/stages/router/cycles/verify.rs::expand` -/
+`crates/binary-jolt-verifier/src/stages/router/cycles/shape.rs::read_links`,
+`crates/binary-jolt-verifier/src/stages/router/cycles/shape.rs::output_claims` -/
 structure CycleValues (advicePresent load store : Bool) where
   /-- The eighteen cells common to all five-router configurations. -/
   base : Verifier.Stages.Router.Cycles.Values
@@ -43,7 +43,7 @@ structure CycleValues (advicePresent load store : Bool) where
 variable {advicePresent load store : Bool}
 
 /-- An absent advice selector contributes zero to the coverage check.
-`crates/binary-jolt-verifier/src/stages/router/cycles/verify.rs::check_advice_coverage` -/
+`crates/binary-jolt-verifier/src/stages/router/cycles/ports/coverage.rs::check_port_advice_coverage` -/
 def CycleValues.adviceValue (values : CycleValues advicePresent load store) : F128 :=
   if present : advicePresent = true then values.advice present else 0
 
@@ -54,7 +54,7 @@ def CycleValues.incrementValue (values : CycleValues advicePresent load store) :
 /-- The native openings in wire order. Counts follow Variant and optional Advice in
 load then store order. Only an occupied load adds an increment after AccessKind.
 `crates/binary-jolt-verifier/src/proof/router_cycle.rs::LinkPresence::of_families`,
-`crates/binary-jolt-verifier/src/proof/router_cycle/stream.rs::CycleInputs::read_native` -/
+`crates/binary-jolt-verifier/src/stages/router/cycles/shape.rs::read_links` -/
 def CycleValues.expanded (values : CycleValues advicePresent load store) : List F128 :=
   let base := values.base
   [base.rs1, base.rs2, base.rdPre, base.imm, base.fallThroughPC, base.pcPlusImm,
@@ -67,7 +67,7 @@ def CycleValues.expanded (values : CycleValues advicePresent load store) : List 
     [base.keyKind, base.branch, base.shouldBranch]
 
 /-- The native cells used by the integer gather, before affine source reconstruction.
-`crates/binary-jolt-verifier/src/bitz/bridge/claims.rs::SourceId::native_claim` -/
+`crates/binary-jolt-verifier/src/bitz/bridge/claims.rs::SourceId::native_value` -/
 structure GatherSources where
   /-- The first source register. -/
   rs1 : F128
@@ -95,7 +95,7 @@ def CycleValues.sources (values : CycleValues true load store) : GatherSources :
 /-- Read the same cells from the hosted member's expanded list. Each occupied
 family shifts the RAM and branch openings by one. Only the load shifts Branch
 again. The native interface guarantees that all these cells are present.
-`crates/binary-jolt-verifier/src/stages/router/cycles/verify.rs::expand` -/
+`crates/binary-jolt-verifier/src/stages/router/cycles/shape.rs::output_claims` -/
 def GatherSources.ofExpanded (load store : Bool) (values : List F128) : GatherSources :=
   let counts := load.toNat + store.toNat
   let branch := 17 + counts + load.toNat

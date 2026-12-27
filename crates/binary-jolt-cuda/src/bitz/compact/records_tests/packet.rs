@@ -1,7 +1,7 @@
 //! CPU references for compact records. Test adapters can include this module by path
 //! and pass raw packet slices without constructing a device allocation.
 
-use crate::bitz::compact::CLASS_WORDS;
+use super::super::CLASS_WORDS;
 use binary_jolt_arith::integer::{MOpcode, Record};
 use binary_jolt_verifier::bitz::piop::RecordCounts;
 

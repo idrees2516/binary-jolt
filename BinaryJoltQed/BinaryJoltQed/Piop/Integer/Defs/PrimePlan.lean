@@ -1,4 +1,5 @@
 import BinaryJoltQed.Piop.Integer.Defs.Protocol
+import BinaryJoltQed.Piop.Integer.Defs.Version
 
 /-!
 # The admitted prime schedule of the integer argument
@@ -212,10 +213,10 @@ def LaneCursor.afterRawDraws (cursor : LaneCursor) : ℕ → LaneCursor
   | 0 => cursor
   | count + 1 => ((cursor.afterRawDraws count).squeeze rawDrawBytes).2
 
-/-- The default version's work budget for an M plan, in weight units. The Xbigint version
-halves it, and no configuration in scope has Xbigint.
+/-- The default version's work budget for an M plan, in weight units: 262,144. The Xbigint
+version halves it. `BitzVersion.workBudget` fixes both values.
 `crates/binary-jolt-verifier/src/bitz/plan/version.rs::BitzVersion::DEFAULT` (`work_budget`) -/
-def workBudget : ℕ := 262144
+def workBudget : ℕ := BitzVersion.default.workBudget
 
 /-- The number of trial divisors, the primes up to 257.
 `crates/binary-jolt-integer/src/primality.rs::SMALL_PRIMES` -/
@@ -248,6 +249,13 @@ def projectionGrindBitsOf (bad primeCount : ℕ) : ℕ :=
     ((List.range 129).find? fun grind =>
       bad * 2 ^ (128 - grind) ≤ primeCount - (primeCount + 2 ^ grind - 1) / 2 ^ grind).getD 129
 
+/-- **The projection grind of an interval at a defect bound $D$.** In the Xbigint version $D$
+is `BitzVersion.frontDefectBits`, which also counts the Xbigint classes.
+`crates/binary-jolt-verifier/src/bitz/plan/prime.rs::PrimeSource::projection_requirement` -/
+def projectionGrindBitsAt (logBound : ℕ) (rank : Fin 12) (choice : Fin 5) : ℕ :=
+  projectionGrindBitsOf (primeFactorCap (modulusLowAt rank choice) logBound)
+    (publishedPrimeCountFloor rank choice)
+
 /-! ### The candidate schedule -/
 
 /-- **The inputs of the prime phase.** The integer system fixes the defect bound $D$. The row
@@ -256,7 +264,7 @@ in `Piop/Integer/Defs/Planner.lean` ties them to the planned levels and layout, 
 cursor to the transcript when the prime replay starts.
 `crates/binary-jolt-verifier/src/bitz/plan/mod.rs::BitzPlan`,
 `crates/binary-jolt-verifier/src/bitz/prime/mod.rs::verify_planned` -/
-structure PrimeSchedule where
+structure PrimeSchedule (version : BitzVersion := .default) where
   /-- The integer system; its bound $D$ is the planner's `defect_bits`. -/
   system : IntegerSystem
   /-- The largest row exponent of the levels, minus one. -/
@@ -265,8 +273,8 @@ structure PrimeSchedule where
   choice : Fin 5
   /-- The fixed work reservation, `schedule.work - schedule.sampler_work`. -/
   reservation : ℕ
-  /-- Rust rejects a reservation above the budget (`PrimeError::WorkReservation`). -/
-  reservation_le : reservation ≤ workBudget
+  /-- Rust rejects a reservation above the version's budget (`PrimeError::WorkReservation`). -/
+  reservation_le : reservation ≤ version.workBudget
   /-- The transcript cursor when the prime phase starts. -/
   entryCursor : LaneCursor
   /-- Rust's lane cursor never passes the rate.
@@ -275,7 +283,7 @@ structure PrimeSchedule where
 
 namespace PrimeSchedule
 
-variable (schedule : PrimeSchedule)
+variable {version : BitzVersion} (schedule : PrimeSchedule version)
 
 /-- The largest row exponent $r_{\max}$. -/
 def rowExponent : ℕ := schedule.rank.val + 1
@@ -302,7 +310,7 @@ def projectionGrindBits : ℕ :=
 
 /-- The meter's scaled work at the start of the prime phase, $(\text{budget} - \text{reservation})
 \cdot \text{scale}$. `crates/binary-jolt-verifier/src/bitz/prime/meter.rs::Meter::new` -/
-def initialWork : ℕ := (workBudget - schedule.reservation) * meterScale
+def initialWork : ℕ := (version.workBudget - schedule.reservation) * meterScale
 
 /-- The charge before the first raw draw and the cursor at that draw. The replay absorbs no
 protocol tag. When the projection grind has bits, it charges an absorbed nonce and a squeezed

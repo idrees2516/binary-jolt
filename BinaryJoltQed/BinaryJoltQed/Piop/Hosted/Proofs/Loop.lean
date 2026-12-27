@@ -193,9 +193,10 @@ private def roundLanguage (bound : ℕ) (schedule : Fin rounds → ℕ)
   {q | remaining bound schedule P k q.1.2 q.2 → A q.2 ∧
     (q.1.1, q.1.2.1 q.2) ∈ sumcheckLang bound ![0, 1] k}
 
-/-- Two polynomials that disagree somewhere agree at a uniform challenge with probability
-at most their shared degree bound divided by the field size. -/
-private theorem agreement_le {d : ℕ} (f g : Message F128 bound)
+/-- **Two round polynomials that disagree somewhere agree at a uniform challenge with
+probability at most $d/q$**, where both have degree at most $d$ and $q$ is the field size.
+Read `f` and `g` as round messages of a summand of degree bound `bound`. -/
+theorem agreement_le {d : ℕ} (f g : Message F128 bound)
     (hf : f.val.degree ≤ (d : WithBot ℕ)) (hg : g.val.degree ≤ (d : WithBot ℕ))
     (a : F128) (ha : evaluate F128 bound f a ≠ evaluate F128 bound g a) :
     Pr{let r ← $ᵗ F128}[evaluate F128 bound f r = evaluate F128 bound g r] ≤

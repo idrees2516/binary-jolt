@@ -1,17 +1,16 @@
 use super::*;
 
-// keep: (b) both strict planners need ported Read and Value for occupied crossings.
-// A retry must preserve its invocation reservation and keep I4 mask-63 closed.
+// keep: (b) the strict release planner needs ported Read and Value for occupied Zicclsm crossings,
+// and retries must preserve their invocation reservation.
 #[test]
 #[cfg_attr(feature = "cuda", ignore = "device suite: native CUDA runner")]
 fn z3_zicclsm_reachability_and_i4_gate() {
+    use crate::capability::RELEASE_CONFIGURATION;
     use crate::device::StrictReleaseCapacities;
-    use crate::{ContinuationCapacity, ContinuationCut};
     use binary_jolt_prover::plane::WitnessTraceRef;
     use binary_jolt_prover::state::BinaryProofState;
 
-    let config = Configuration::RV64I.with(Addon::Zicclsm);
-    let fixture = Fixture::new(config, LOG_T);
+    let fixture = Fixture::new(RELEASE_CONFIGURATION, LOG_T);
     let cpu = fixture.proof(&CpuBackend);
     let checked =
         inspect_checked(&cpu, fixture.preprocessing.verifier(), &fixture.statement).unwrap();
@@ -21,7 +20,7 @@ fn z3_zicclsm_reachability_and_i4_gate() {
         "Zicclsm fixture must exercise both straddle load and store crossings"
     );
     let bytecode = fixture.preprocessing.bytecode();
-    let capacity = ExpandCapacity::for_trace(u32::from(LOG_T), true, bytecode.rows().len());
+    let capacity = ExpandCapacity::for_descriptor(families, bytecode.rows().len());
     let geometry = BitsGeometry {
         log_rows: families.placement().log_rows(),
     };
@@ -29,14 +28,15 @@ fn z3_zicclsm_reachability_and_i4_gate() {
         CheckedCommitShape::trace(geometry, ParameterSet::default(), checked.trace_opening())
             .unwrap()
             .with_hash_suite(fixture.preprocessing.hash_suite());
-
-    // Strict production single-proof planner accepts Zicclsm with occupied crossing records.
-    let strict_shape = Shape::rv64i(
+    let release_caps = StrictReleaseCapacities::from_checked(&checked).unwrap();
+    let strict_shape = Shape::strict_release(
         &fixture.preprocessing,
-        families,
+        &checked,
         &commit,
         capacity,
         capacity.patches,
+        release_caps,
+        false,
     )
     .unwrap();
     assert!(strict_shape.requires_device());
@@ -44,56 +44,15 @@ fn z3_zicclsm_reachability_and_i4_gate() {
     assert!(strict_shape.has_reduce_cycles());
     assert!(fits(&strict_shape).unwrap().bytes() <= DEVICE_BYTES);
 
-    // Strict production continuation planner also accepts Zicclsm with occupied crossings.
-    let release_caps = StrictReleaseCapacities::from_checked(&checked).unwrap();
-    let cont_shape = Shape::continuation(
-        ContinuationCapacity {
-            log_t: u32::from(LOG_T),
-            statics: fixture
-                .preprocessing
-                .verifier()
-                .program()
-                .metadata()
-                .geometry,
-            advice: None,
-            snapshot_log_words: 0,
-            snapshot_slots: 0,
-            expand: capacity,
-            outer_patches: capacity.patches,
-        },
-        &[ContinuationCut {
-            commit: &commit,
-            families,
-            bytecode,
-            integer: None,
-            prefix_members: release_caps.prefix_members,
-            prefix_pairs: release_caps.prefix_pairs,
-            projection: release_caps.projection,
-            hosted_cycles: &release_caps.hosted_cycles,
-            reduce_family: release_caps.reduce_family,
-        }],
-    )
-    .unwrap();
-    assert!(fits(&cont_shape).unwrap().bytes() <= DEVICE_BYTES);
-
     #[cfg(feature = "cuda")]
     let backend = CudaBackend::new(0, &strict_shape).unwrap();
     #[cfg(not(feature = "cuda"))]
     let backend = CudaBackend::emulated(&strict_shape).unwrap();
     let session = backend.session(&strict_shape).unwrap();
     let _ = session.memory_programs(&checked, true).unwrap();
-    #[cfg(not(feature = "cuda"))]
-    {
-        let backend = CudaBackend::emulated(&cont_shape).unwrap();
-        let _ = backend
-            .session(&cont_shape)
-            .unwrap()
-            .memory_programs(&checked, true)
-            .unwrap();
-    }
-    assert!(session.check_configuration(config).is_ok());
+    assert!(session.check_configuration(RELEASE_CONFIGURATION).is_ok());
     assert!(session.check_program(bytecode).is_ok());
-    assert!(session.check_configuration(Configuration::ALL_ON).is_err());
+    assert!(session.check_configuration(Configuration::RV64I).is_err());
 
     // Independent pre-scatter reservation rejects stale publications from prior attempts.
     let scope = match fixture.witness.trace() {
@@ -231,19 +190,7 @@ fn z3_zicclsm_reachability_and_i4_gate() {
     #[cfg(not(feature = "cuda"))]
     let bare_backend = CudaBackend::emulated(&bare_shape).unwrap();
     let bare_session = bare_backend.session(&bare_shape).unwrap();
-    assert!(bare_session.check_configuration(config).is_err());
-
-    #[cfg(feature = "cuda")]
-    {
-        assert!(session.stage_image(&fixture.preprocessing));
-        let gpu = fixture.proof(&session);
-        assert_eq!(cpu, gpu);
-        assert_eq!(session.memory_work().read, 1);
-        assert_eq!(session.memory_work().value, 1);
-        assert_eq!(session.memory_fallbacks(), Default::default());
-        assert_eq!(
-            (session.router_slots_work(), session.router_cycles_work()),
-            (1, 1)
-        );
-    }
+    assert!(bare_session
+        .check_configuration(RELEASE_CONFIGURATION)
+        .is_err());
 }

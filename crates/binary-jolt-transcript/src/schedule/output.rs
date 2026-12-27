@@ -44,6 +44,11 @@ impl Output {
         self.bytes.len()
     }
 
+    /// The bytes written so far.
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
     /// Finish an output after all scheduled gathers have returned.
     pub fn into_bytes(self) -> Vec<u8> {
         self.bytes

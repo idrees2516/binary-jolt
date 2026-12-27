@@ -4,11 +4,12 @@ pub use crate::claims::ram::ra_product::{
     RamRaProductChallenges, RamRaProductInputClaims, RamRaProductOutputClaims,
 };
 use crate::ids::{DerivedId, OpeningId, RamRaProductDerived, FAMILY};
-use crate::points::{self, PointsError};
+use crate::points::{self, ChunkWeights, PointsError};
 use crate::proof::DimensionedRelation;
 use binary_jolt_arith::{Chunk, Layout};
 use jolt_field::JoltField;
 use jolt_protocol_traits::expr::SymbolicSumcheck;
+use jolt_transcript::ClaimDomain;
 use jolt_verifier::stages::relations::ConcreteSumcheck;
 use jolt_verifier::VerifierError;
 use std::collections::BTreeSet;
@@ -98,12 +99,16 @@ impl<F: JoltField> RamRaProduct<F> {
     }
     /// Projects transmitted columns in `0..Layout::columns()` onto this instance's fixed RAM-chunk points.
     /// Returns `PointsError` for malformed column or chunk dimensions.
-    pub fn project(&self, columns: &[F]) -> Result<RamRaProductOutputClaims<F>, PointsError> {
+    pub fn project<D: ClaimDomain<F>>(
+        &self,
+        domain: &D,
+        columns: &[D::Value],
+    ) -> Result<RamRaProductOutputClaims<D::Value>, PointsError> {
         Ok(RamRaProductOutputClaims {
             chunks: self
                 .chunks
                 .iter()
-                .map(|(c, p)| points::chunk(*c, p, columns))
+                .map(|(c, p)| ChunkWeights::new(*c, p)?.evaluate_in(domain, columns, false))
                 .collect::<Result<_, _>>()?,
         })
     }

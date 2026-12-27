@@ -9,6 +9,7 @@ use crate::stages::hosted::device::{
 use crate::stages::hosted::HostedProver;
 use binary_jolt_arith::BitsRow;
 use binary_jolt_verifier::bitz::bridge::bigint_record::BigintRecordReduction;
+use binary_jolt_verifier::stages::memory::bytecode::verify::{Family, Member};
 use jolt_field::F128;
 use jolt_poly::UnivariatePoly;
 use jolt_sumcheck::{ProveRounds, SumcheckError};
@@ -86,6 +87,15 @@ impl HostedProver for BigintRecordMember {
         false
     }
 
+    fn bytecode_member(&self) -> Option<Member> {
+        let class = self.reduction.as_ref()?.class();
+        Some(Member {
+            family: Family::BigintRecord { class },
+            relation: None,
+            degrees: self.degrees().to_vec(),
+        })
+    }
+
     fn device_spec(&self) -> Option<HostedDeviceSpec<'_>> {
         BigintRecordSpec::folded(self, self.reduction.as_deref())
             .map(HostedDeviceSpec::BigintRecord)
@@ -115,6 +125,7 @@ mod tests {
     use binary_jolt_verifier::bitz::bridge::weights::{Omega, OmegaTensor, WORD_BITS};
     use binary_jolt_verifier::points::eq_index;
     use jolt_field::{One, Zero};
+    use jolt_transcript::ClearDomain;
 
     // keep: (b) The masked membership and D,J must agree with the split committed cells.
     #[test]
@@ -218,8 +229,14 @@ mod tests {
             assert_eq!(
                 claim,
                 certificate
-                    .bigint_terminal(&point, &outputs, &membership, &bits, coverage)
+                    .bigint_terminal(
+                        &point,
+                        &outputs,
+                        (&membership, &bits, coverage),
+                        &mut ClearDomain
+                    )
                     .unwrap()
+                    .affine
             );
             for claim in certificate.bigint_claims(&point, &outputs).unwrap() {
                 assert_eq!(

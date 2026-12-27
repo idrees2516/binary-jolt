@@ -7,10 +7,11 @@ use binary_jolt_arith::{keccak::KeccakPartition, records::KeccakRecord};
 use binary_jolt_keccak::{
     BackendError, BackendProofError, BoundaryView, Claims, CpuBackend, Error as ReductionError,
     PermutationStatement, Proof as ReductionProof, ProveError, ProverBackend, ProvingClaim, Shape,
-    Witness,
+    Witness, SEND_STAGE,
 };
 use binary_jolt_kernels::memory::RamPortEvents;
-use binary_jolt_transcript::schedule::Output;
+use binary_jolt_transcript::event::Sends;
+use binary_jolt_transcript::schedule::{Output, Stage, Target};
 use binary_jolt_verifier::error::BinaryJoltVerifierError;
 use binary_jolt_verifier::grinding::{VectorChallenges, VectorProver};
 use binary_jolt_verifier::stages::link::keccak::{
@@ -19,7 +20,7 @@ use binary_jolt_verifier::stages::link::keccak::{
 use binary_jolt_verifier::stages::link::keccak_port::link::LinkGeometry;
 use binary_jolt_verifier::stages::link::keccak_port::{KeccakPortRecord, KeccakPortShape};
 use jolt_field::{Zero, F128};
-use jolt_transcript::{FieldTranscript, ProverTranscript};
+use jolt_transcript::{ClearDomain, FieldTranscript, ProverTranscript};
 use std::ops::Range;
 
 /// The checked geometry and record data for one present partition.
@@ -135,7 +136,7 @@ pub fn prove_link_shards_stream<T>(
     partitions: &[PortPartition<'_>],
     events: &RamPortEvents,
     (transcript, vectors): (&mut T, &mut VectorProver),
-    wire: &mut Output,
+    (wire, sends): (&mut Output, &mut dyn Sends<F128>),
 ) -> Result<(Proof<'static>, RoutedClaims), KeccakProverError>
 where
     T: ProverTranscript + FieldTranscript<F128>,
@@ -145,7 +146,7 @@ where
         events,
         (
             transcript,
-            ShardDraws::<VectorProver>::Stream(vectors, wire),
+            ShardDraws::<VectorProver>::Stream(vectors, wire, sends),
         ),
         CpuShards,
     )
@@ -197,7 +198,11 @@ where
 
 pub enum ShardDraws<'a, V> {
     Component(&'a mut V),
-    Stream(&'a mut VectorProver, &'a mut Output),
+    Stream(
+        &'a mut VectorProver,
+        &'a mut Output,
+        &'a mut dyn Sends<F128>,
+    ),
 }
 
 type Lanes = [F128; 25];
@@ -283,7 +288,7 @@ pub(crate) fn prove_link_shards_with<T, R, B: ShardBackend>(
         &mut T,
         &PermutationStatement,
         &mut B::Kernel<'_>,
-        Option<&mut Output>,
+        Box<dyn Target + '_>,
     ) -> Result<(ReductionProof<'static>, Claims, R), KeccakProverError>,
 ) -> Result<(Proof<'static>, RoutedClaims, R), KeccakProverError>
 where
@@ -296,7 +301,7 @@ where
         .map_err(BinaryJoltVerifierError::from)?;
     let mut routing = match &mut draws {
         ShardDraws::Component(vectors) => Routing::joint(tables, (transcript, *vectors))?,
-        ShardDraws::Stream(vectors, out) => {
+        ShardDraws::Stream(vectors, out, _) => {
             let mut phases =
                 vectors.writing(|nonce| out.append("keccak.low", "nonce", &nonce.to_le_bytes()));
             Routing::joint(tables, (transcript, &mut phases))?
@@ -338,21 +343,34 @@ where
             routing.native_statement(&output_lanes, &output_flags, (transcript, vectors))?,
             None,
         ),
-        ShardDraws::Stream(vectors, out) => {
-            for (lanes, flags) in output_lanes.iter().zip(&output_flags) {
-                out.fields("keccak.output_lanes", lanes);
-                out.fields("keccak.output_flags", flags);
+        ShardDraws::Stream(vectors, out, sends) => {
+            let (mut lanes, mut flags) = (Vec::new(), Vec::new());
+            for (member, clear) in output_lanes.iter().zip(&output_flags).enumerate() {
+                let [lane_event, flag_event] = binary_jolt_keccak::output_events(member);
+                let shape = || failure("Keccak output send width");
+                let lane = <[F128; 25]>::try_from(&*sends.send(&lane_event, clear.0));
+                let flag = <[F128; 2]>::try_from(&*sends.send(&flag_event, clear.1));
+                let (lane, flag) = (lane.map_err(|_| shape())?, flag.map_err(|_| shape())?);
+                out.fields("keccak.output_lanes", &lane);
+                out.fields("keccak.output_flags", &flag);
+                lanes.push(lane);
+                flags.push(flag);
             }
             let statement = {
                 let mut phases = vectors
                     .writing(|nonce| out.append("keccak.top", "nonce", &nonce.to_le_bytes()));
-                routing.native_statement(&output_lanes, &output_flags, (transcript, &mut phases))?
+                routing.native_statement(&lanes, &flags, (transcript, &mut phases))?
             };
-            (statement, Some(out))
+            let statement =
+                statement.with_values(routing.joint_lanes(&ClearDomain, &output_lanes)?);
+            (statement, Some((out, sends)))
         }
     };
-    let (reduction, claims, result) =
-        prove(transcript, &statement, &mut backend, wire.as_deref_mut())?;
+    let target: Box<dyn Target + '_> = match &mut wire {
+        Some((out, sends)) => Box::new(Stage::new(out, *sends, SEND_STAGE)),
+        None => Box::new(()),
+    };
+    let (reduction, claims, result) = prove(transcript, &statement, &mut backend, target)?;
     drop(backend);
     let middle = claims
         .middle
@@ -379,12 +397,21 @@ where
             .map(|(table, eval)| eval.flags(&claims.inputs.point[..table.shape.record_bits()]))
             .transpose()?,
     };
-    if let Some(out) = wire {
-        for value in split.values() {
+    let mut bound = split.clone();
+    if let Some((out, sends)) = wire {
+        let event = SplitTargets::event(partitions.len(), split.input_short_flags.is_some())?;
+        let clear = split.values().copied().collect::<Vec<_>>();
+        let sent = sends.send(&event, &clear);
+        if sent.len() != event.width {
+            return Err(failure("Keccak split send width").into());
+        }
+        for (slot, value) in bound.values_mut().zip(sent.iter()) {
             out.fields("keccak.split", std::slice::from_ref(value));
+            *slot = *value;
         }
     }
-    let claims = routing.finish(&claims, &output_lanes, &output_flags, &split, transcript)?;
+    let native = (&claims, &output_lanes[..], &output_flags[..]);
+    let claims = routing.finish(&mut ClearDomain, native, (&bound, &split), transcript)?;
     Ok((
         Proof {
             output_lanes,
@@ -500,7 +527,8 @@ mod tests {
         assert!(view.committed().eq(owned.committed()));
     }
 
-    // keep: (d, e) native Keccak consumes exactly its inline grinds and fields before the split
+    // keep: (d, e) native Keccak consumes exactly its inline grinds and fields before the split;
+    // (b) a domain's rejected read wins over the round nonce it leaves unread
     #[test]
     #[expect(
         clippy::unwrap_used,
@@ -508,12 +536,69 @@ mod tests {
     )]
     fn native_keccak_stream_matches_component_and_leaves_split_unread() {
         use binary_jolt_keccak::{prove_with_backend_stream, OutputClaim};
+        use binary_jolt_transcript::event::ClearSends;
         use binary_jolt_transcript::LaneKeccak;
+        use binary_jolt_verifier::domain::StageDomain;
         use binary_jolt_verifier::{
             error::ProofDecodeError, proof::stream::Stream,
             stages::link::keccak::verify_reduction_stream,
         };
-        use jolt_transcript::{prover_transcript, verifier_transcript};
+        use jolt_transcript::{
+            prover_transcript, verifier_transcript, ClaimDomain, ClaimMismatch, ClearDomain,
+        };
+        use std::borrow::Cow;
+
+        struct Rejects;
+        impl ClaimDomain<F128> for Rejects {
+            type Value = F128;
+            type Error = ClaimMismatch;
+            fn constant(&self, value: F128) -> F128 {
+                value
+            }
+            fn add(&self, lhs: &F128, rhs: &F128) -> F128 {
+                *lhs + *rhs
+            }
+            fn scale(&self, value: &F128, scale: F128) -> F128 {
+                *value * scale
+            }
+            fn define_auxiliary(&mut self, value: F128) -> Result<F128, ClaimMismatch> {
+                Ok(value)
+            }
+            fn product(&mut self, x: F128, y: F128) -> Result<F128, ClaimMismatch> {
+                Ok(x * y)
+            }
+            fn products_into(
+                &mut self,
+                first: (F128, F128),
+                rest: Vec<(F128, F128)>,
+                target: F128,
+            ) -> Result<(), ClaimMismatch> {
+                ClearDomain.products_into(first, rest, target)
+            }
+            fn check_zero(&mut self, value: F128) -> Result<(), ClaimMismatch> {
+                ClaimDomain::<F128>::check_zero(&mut ClearDomain, value)
+            }
+        }
+        impl StageDomain for Rejects {
+            fn private(&mut self, wire: F128) -> Result<F128, BinaryJoltVerifierError> {
+                Ok(wire)
+            }
+            fn error(
+                _: ClaimMismatch,
+                mismatch: impl FnOnce() -> BinaryJoltVerifierError,
+            ) -> BinaryJoltVerifierError {
+                mismatch()
+            }
+            fn coefficients<'a>(
+                &mut self,
+                wire: &'a [F128],
+            ) -> Result<Cow<'a, [F128]>, BinaryJoltVerifierError> {
+                match wire.len() {
+                    2 => Err(BinaryJoltVerifierError::HiddenValue { check: "round" }),
+                    _ => Ok(Cow::Borrowed(wire)),
+                }
+            }
+        }
 
         let shape = Shape::new(9, 12).unwrap();
         let inputs = [[0x00ab_cdef_u64; 25]];
@@ -527,7 +612,7 @@ mod tests {
             &mut prover,
             &statement,
             &mut witness.cpu_backend().unwrap(),
-            Some(&mut wire),
+            Box::new(Stage::new(&mut wire, &mut ClearSends, SEND_STAGE)),
         )
         .unwrap();
         let verify = || verifier_transcript::<LaneKeccak>(&[0x19; 32], &12_u64, &[]);
@@ -547,11 +632,22 @@ mod tests {
         let mut verifier = verify();
         let mut stream = Stream::new(&bytes, 64);
         assert_eq!(
-            verify_reduction_stream(&mut verifier, &statement, &mut stream).unwrap(),
+            verify_reduction_stream(&mut verifier, &statement, &mut stream, &mut ClearDomain)
+                .unwrap(),
             claims
         );
         assert_eq!(stream.position(), 64 + end);
         assert_eq!(stream.word().unwrap(), 21);
+        let result = verify_reduction_stream(
+            &mut verify(),
+            &statement,
+            &mut Stream::new(&bytes, 64),
+            &mut Rejects,
+        );
+        assert!(matches!(
+            result,
+            Err(BinaryJoltVerifierError::HiddenValue { check: "round" })
+        ));
         stream.finish().unwrap();
         let expected: F128 = prover.challenge().unwrap();
         let observed: F128 = verifier.challenge().unwrap();
@@ -565,8 +661,9 @@ mod tests {
             if at == 0 {
                 bad = u64::MAX.to_le_bytes().to_vec();
             }
+            let mut stream = Stream::new(&bad, 64);
             let result =
-                verify_reduction_stream(&mut verify(), &statement, &mut Stream::new(&bad, 64));
+                verify_reduction_stream(&mut verify(), &statement, &mut stream, &mut ClearDomain);
             assert!(
                 matches!(result, Err(BinaryJoltVerifierError::Wire { at: offset, error: cause })
                 if offset == 64 + at && cause == error)

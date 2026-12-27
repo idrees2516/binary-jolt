@@ -197,7 +197,7 @@ fn fresh_tree_rejects_oversized_node_output_before_proving() {
         "plan": block_plan(2, 1, NODE_OUTPUT_BYTES as u64 + 1),
         "elf": "absent", "elf_sha256": "", "advice": "absent", "advice_sha256": "",
         "frame_jef": true,
-        "node_target": "", "node_build_runner": "", "llvm_objdump": ""
+        "node_guest": "absent"
     });
     fs::write(&inputs, serde_json::to_vec(&spec).unwrap()).unwrap();
 
@@ -215,7 +215,7 @@ fn census_refuses_a_missing_merge_reference() {
     let spec = json!({
         "plan": block_plan(8, 1, 80),
         "elf": "absent", "elf_sha256": "", "advice": "absent", "advice_sha256": "",
-        "node_target": "", "node_build_runner": "", "llvm_objdump": ""
+        "node_guest": "absent"
     });
     fs::write(&inputs, serde_json::to_vec(&spec).unwrap()).unwrap();
     let error = census(HashSuite::Sha3_256, &inputs, &output).unwrap_err();

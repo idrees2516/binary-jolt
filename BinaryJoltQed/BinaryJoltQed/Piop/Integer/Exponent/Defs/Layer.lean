@@ -51,7 +51,7 @@ def multiplyLayerFactors {R : Type} [CommRing R] [DecidableEq R]
 
 /-- The product $\prod_{h < 4} \tilde V_h$ of the four child polynomials of a layer.
 Each factor reads the same level tables at the bit query's point modulo the prime.
-`crates/binary-jolt-verifier/src/bitz/exponent/gkr.rs::layer_instance` -/
+`crates/binary-jolt-verifier/src/bitz/exponent/batch.rs::BatchLayer::instance` -/
 def layerProduct {inputLogBits prime : ℕ} (schedule : ExponentSchedule inputLogBits)
     (point : Fin inputLogBits → ZMod prime) (table : ℕ → ℕ → Bool) (layer : ℕ) :
     Sumcheck.Input ConcreteBF128Ghash 4 (schedule.parentVars layer) :=
@@ -67,7 +67,7 @@ def layerSummand (bundle : OracleBundle) : Summand ConcreteBF128Ghash 4 :=
 
 /-- The prover sends $h_1, \dots, h_4$ of the round polynomial $h$. For parent coordinate
 $\zeta_j$ ArkLib recovers $h_0$ from $(1-\zeta_j)h(0)+\zeta_j h(1)=c$.
-`crates/binary-jolt-verifier/src/bitz/exponent/gkr.rs::LayerVerifier::verify_rounds` -/
+`crates/binary-jolt-verifier/src/bitz/exponent/gkr.rs::LayerVerifier::fold` -/
 abbrev layerCodec : Codec ConcreteBF128Ghash 4 := Codec.omitCoeff 0
 
 /-- The claim at a point of the parents' $C + 2j + s$ variables in layer $j$.
@@ -82,7 +82,7 @@ structure LayerState {inputLogBits : ℕ} (schedule : ExponentSchedule inputLogB
 /-- **The rounds of one layer.** ArkLib reduces the claim at the parent point to the claim
 $\prod_{h < 4} \tilde V_h(r) = c'$ at the round challenges $r$. The map `table` reads all levels
 from one bundle. With no parent variables the loop returns the input claim and the empty point.
-`crates/binary-jolt-verifier/src/bitz/exponent/gkr.rs::LayerVerifier::verify_rounds` -/
+`crates/binary-jolt-verifier/src/bitz/exponent/gkr.rs::LayerVerifier::verify` -/
 def layerRounds {inputLogBits prime : ℕ} (schedule : ExponentSchedule inputLogBits)
     (bundle : OracleBundle) (table : bundle.Data → ℕ → ℕ → Bool)
     (point : Fin inputLogBits → ZMod prime) (layer : ℕ) :

@@ -141,15 +141,42 @@ open private indicator_entry indicator_sizes from
 
 variable {shape : Spec.Shape} {inst : Instance shape} (live : LivePlan inst)
 
--- Reconstructing the descriptor reduces the padded and unpadded layouts at the live counts.
-set_option maxHeartbeats 700000 in
-/-- The selected suffix fixes the shared stride, padded ranks and optional upper segment. -/
-theorem LivePlan.integer_dimensions :
-    let p := live.front.packing.placement
-    (live.integer.adviceWidth + if live.integer.inWord then 1 else 0) = p.wordLogStride ∧
-      live.integer.ranks = p.ranks ∧ live.integer.inWord = p.interleaved ∧
-      live.integer.upper = (if p.mixed && !p.interleaved then
-        some (p.wideCount, 5) else none) := by
+/-- Two placements with the same capacities, padding and interleaving have the same derived
+dimensions. -/
+private theorem dimensions_congr {p q : RecordPlacement} (capacity : p.capacity = q.capacity)
+    (padded : p.padded = q.padded) (interleaved : p.interleaved = q.interleaved) :
+    p.ranks = q.ranks ∧ p.wordLogStride = q.wordLogStride ∧ p.interleaved = q.interleaved ∧
+      p.mixed = q.mixed ∧ p.wideCount = q.wideCount := by
+  have wide : p.wideCount = q.wideCount := by
+    simp only [RecordPlacement.wideCount, capacity]
+  have mixed : p.mixed = q.mixed := by
+    simp only [RecordPlacement.mixed, wide, capacity]
+  refine ⟨?_, ?_, interleaved, mixed, wide⟩
+  · simp only [RecordPlacement.ranks, capacity, padded]
+  · simp only [RecordPlacement.wordLogStride, wide, mixed, interleaved]
+
+/-- Padding a reserved layout keeps the word format of the unpadded layout. -/
+private theorem reserved_inWord (capacities : Fin Verifier.mClassCount → ℕ) (interleave : Bool)
+    (chunks : ℕ) (padded : Bool) :
+    (reservedLayout capacities interleave chunks padded).inWord =
+      (adviceLayout capacities interleave chunks).inWord := by
+  cases padded
+  · rfl
+  · simp only [reservedLayout, ↓reduceIte]
+
+/-- The rank count of a reserved layout determines whether it was padded. -/
+private theorem reserved_padding (capacities : Fin Verifier.mClassCount → ℕ) (interleave : Bool)
+    (chunks : ℕ) (padded : Bool) :
+    reservedLayout capacities interleave chunks padded =
+      reservedLayout capacities interleave chunks (decide ((∑ opcode, capacities opcode) ≠
+        (reservedLayout capacities interleave chunks padded).ranks)) :=
+  padding_of_ranks (adviceLayout capacities interleave chunks) padded
+
+/-- The physical placement read back from the header of a live plan uses the M suffix. -/
+private theorem live_suffix :
+    (PhysicalLayout.placement inst ⟨publicRows inst,
+      decide ((∑ opcode, shape.placement.integerCapacity opcode) ≠ live.integer.ranks),
+      live.integer.inWord, live.integer.pointerChunks⟩).UsesSuffix inst.admitted := by
   let physical : PhysicalLayout inst :=
     ⟨publicRows inst, decide ((∑ opcode, shape.placement.integerCapacity opcode) ≠ live.integer.ranks),
       live.integer.inWord, live.integer.pointerChunks⟩
@@ -163,24 +190,40 @@ theorem LivePlan.integer_dimensions :
     change live.integer.pointerChunks = chunks
     rw [integer]
     cases padded <;> rfl
-  have suffix : placement.UsesSuffix inst.admitted := by
-    apply selected_suffix placement _ header.symm (capacities := shape.placement.integerCapacity)
-      rfl (fun op => capacityBound inst op.index) (capacityFits inst) reserved
-      (count.symm ▸ allowed) interleave
-    · rw [placed, live.placed, count]
-      change some live.integer = some (reservedLayout shape.placement.integerCapacity interleave chunks
-        (decide ((∑ opcode, shape.placement.integerCapacity opcode) ≠ live.integer.ranks)))
-      rw [integer]
-      exact congrArg some (padding_of_ranks (adviceLayout shape.placement.integerCapacity interleave chunks)
-        padded)
-    · rw [count]
-      change live.integer.inWord = (adviceLayout shape.placement.integerCapacity interleave chunks).inWord
-      rw [integer]
-      cases padded <;> rfl
-    · rw [placed]; rfl
-  obtain ⟨layout, selected, _, dimensions⟩ := suffix.2.2.2 live.allocated.ne'
+  show placement.UsesSuffix inst.admitted
+  apply selected_suffix placement _ header.symm (capacities := shape.placement.integerCapacity)
+    rfl (fun op => capacityBound inst op.index) (capacityFits inst) reserved
+    (count.symm ▸ allowed) interleave
+  · rw [placed, live.placed, count]
+    change some live.integer = some (reservedLayout shape.placement.integerCapacity interleave
+      chunks (decide ((∑ opcode, shape.placement.integerCapacity opcode) ≠ live.integer.ranks)))
+    rw [integer]
+    exact congrArg some (reserved_padding _ interleave chunks padded)
+  · rw [count]
+    change live.integer.inWord =
+      (adviceLayout shape.placement.integerCapacity interleave chunks).inWord
+    rw [integer]
+    exact reserved_inWord _ interleave chunks padded
+  · rw [placed]; rfl
+
+/-- The selected suffix fixes the shared stride, padded ranks and optional upper segment. -/
+theorem LivePlan.integer_dimensions :
+    let p := live.front.packing.placement
+    (live.integer.adviceWidth + if live.integer.inWord then 1 else 0) = p.wordLogStride ∧
+      live.integer.ranks = p.ranks ∧ live.integer.inWord = p.interleaved ∧
+      live.integer.upper = (if p.mixed && !p.interleaved then
+        some (p.wideCount, 5) else none) := by
+  intro p
+  obtain ⟨ranks, stride, interleaved, mixed, wide⟩ := dimensions_congr (p := p)
+    (q := PhysicalLayout.placement inst ⟨publicRows inst,
+      decide ((∑ opcode, shape.placement.integerCapacity opcode) ≠ live.integer.ranks),
+      live.integer.inWord, live.integer.pointerChunks⟩) rfl rfl rfl
+  obtain ⟨_, placed, _⟩ := acceptedFields inst
+  obtain ⟨layout, selected, _, dimensions⟩ :=
+    (live_suffix live).2.2.2 (by rw [← ranks]; exact live.allocated.ne')
   rw [placed, live.placed, Option.some.injEq] at selected
   subst layout
+  rw [stride, ranks, interleaved, mixed, wide]
   exact dimensions
 
 /-- The first packed pointer rectangle follows the shared and optional upper words. -/
@@ -354,8 +397,6 @@ private theorem word_columns :
 variable (table : Fin (2 ^ shape.logT) → Fin 256 → Bool)
   (straddles : List StraddleRecord) (integer : List Constraints.Run.MRecord)
 
--- Matching the two block orders specializes both dyadic decompositions to the admitted ranks.
-set_option maxHeartbeats 800000 in
 /-- The packed shared reader returns the named bit, including the unused upper twins. -/
 theorem LivePlan.shared_bit (rank cell : ℕ) (hr : rank < live.front.packing.placement.ranks)
     (hc : cell < 2 ^ live.front.packing.placement.wordLogStride) :
@@ -422,7 +463,7 @@ section Widths
 open Integer Integer.Records Spec
 open Integer.Records.Admission
 open private shared_tiles from BinaryJoltQed.Piop.Integer.Records.Proofs.Admission.Plan
-open private tileRecords rank_lookup records_length opcode_mem from
+open private tileRecords rank_lookup records_length from
   BinaryJoltQed.Piop.Integer.Records.Proofs.Bridge
 open private filtered_range_index from
   BinaryJoltQed.Piop.Composition.Proofs.Honest.Widths
@@ -447,7 +488,7 @@ theorem tiles_eq :
   have allocation := admitted.2.2.2.2.2.2.1
   have time := admitted.2.2.2.1
   have capacity : p.capacity op ≤ (MOpcode.all.map p.capacity).sum :=
-    List.le_sum_of_mem (List.mem_map.mpr ⟨_, opcode_mem _, rfl⟩)
+    List.le_sum_of_mem (List.mem_map.mpr ⟨_, MOpcode.mem_all _, rfl⟩)
   exact lt_of_le_of_lt ((allocation.1 op).trans (capacity.trans allocation.2.1))
     (Nat.pow_lt_pow_right (by decide) (by omega))
 
@@ -490,13 +531,13 @@ theorem LivePlan.width_le (op : MOpcode) (index : ℕ)
     lt_of_le_of_lt (Nat.zero_le _) (active.trans_le (capacityBound inst op.index))
   change (if p.wideCount = (MOpcode.all.map p.capacity).sum then 64 else 32) ≤ _
   by_cases same : p.wideCount = (MOpcode.all.map p.capacity).sum
-  · rw [if_pos same]
+  · rw [ite_eq_left same]
     rcases op with o | o
     · simp [MOpcode.width]
     · exfalso
       simp only [RecordPlacement.wideCount] at same
       cases o <;> simp [MOpcode.all, MOpcode.width, List.filter] at same <;> omega
-  · rw [if_neg same]
+  · rw [ite_eq_right same]
     rcases op with o | o <;> simp [MOpcode.width]
 
 /-- Filtering the rank numbers by the lookup keeps the indices of exactly the wide rows. -/

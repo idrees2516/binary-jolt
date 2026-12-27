@@ -468,7 +468,7 @@ theorem placed_segment (placement : PortPlacement geometry view)
       row / 2 ^ admitted.logT * 256 + rect.column + position % 2 ^ rect.logColumns <
         view.committedColumns := by
     refine ⟨Nat.mod_lt _ (Nat.two_pow_pos _), ?_⟩
-    rw [Reduce.Cycles.TableView.committedColumns, size, time, Nat.add_assoc]
+    rw [Reduce.Cycles.SizedTable.committedColumns, size, time, Nat.add_assoc]
     change row / 2 ^ shape.logT * 256 + col < 256 * 2 ^ shape.placement.logSheets
     omega
   simp only [PortPlacement.segmentBit, address, Option.bind_some, rectangles, located.1,

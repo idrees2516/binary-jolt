@@ -4,11 +4,11 @@ use std::sync::Arc;
 
 use super::hosted::{RecordSchedule, Source};
 use super::projection::{
-    Family, Group, PortChecks, PortReplay, ProjectionPlan, ResidentProjection, Sources,
+    hosted_groups, Family, Group, ProjectionPlan, ResidentProjection, Sources,
 };
 use super::*;
 use crate::device::fits;
-use crate::stage_audit_fixture::prepare_elf;
+use crate::test_fixture::prepare_elf;
 use binary_jolt_arith::{Addon, Bytecode};
 use binary_jolt_kernels::source::CycleSource;
 use binary_jolt_prover::backend::BinaryJoltBackend;
@@ -21,15 +21,15 @@ use binary_jolt_prover::prover::backend::{
     SpartanOuterBatchOutput,
 };
 use binary_jolt_prover::prover::{
-    prove_admitted_in, wire_log, CpuBackend, CpuKernels, ProverPreprocessing, ProvingBackend,
+    prove_admitted_in, wire_log, ClearSends, CpuBackend, CpuKernels, ProverPreprocessing,
+    ProvingBackend,
 };
 use binary_jolt_prover::stages::hosted::device::HostedDeviceSpec;
 use binary_jolt_prover::stages::hosted::HostedProver;
 use binary_jolt_prover::state::{BinaryProofState, Host, PublishHosted, TakeHosted, WithState};
 use binary_jolt_prover::test_programs::{asm, program_words_fixture_with_facts, Program};
-use binary_jolt_transcript::schedule::{
-    replay_filtered, run_host_stream, EndState, Output as Wire,
-};
+use binary_jolt_transcript::event::Checked;
+use binary_jolt_transcript::schedule::{run_host_stream, EndState, Output as Wire};
 use binary_jolt_verifier::admission::{descriptor::rows, Admission, DescriptorPolicy};
 use binary_jolt_verifier::bitz::bridge::ports::OwnedPortPrefix;
 use binary_jolt_verifier::commitment::{BitsCommitmentScheme, Face};
@@ -39,10 +39,14 @@ use binary_jolt_verifier::grinding::{
 };
 use binary_jolt_verifier::hash_suite::HashSuite;
 use binary_jolt_verifier::program::{Isa, MachineConfig, ProgramMode};
+use binary_jolt_verifier::proof::PortBatchProof;
 use binary_jolt_verifier::proof::RouterCycleValues;
-use binary_jolt_verifier::stages::hosted::HostedMember;
-use binary_jolt_verifier::stages::memory::bytecode::verify::{self, Inputs, Output};
-use binary_jolt_verifier::stages::reduce::ports::LateInputs;
+use binary_jolt_verifier::public::bytecode::packed_bytecode_columns;
+use binary_jolt_verifier::stages::engine::Decoded;
+use binary_jolt_verifier::stages::memory::bytecode::verify::{
+    self, Inputs, Output, Sender, Shape as Members,
+};
+use binary_jolt_verifier::stages::reduce::ports::{prepare_ports, LateInputs};
 use binary_jolt_verifier::statement::{CheckedInputs, Statement};
 use binary_jolt_verifier::transcript::{static_columns, PreparedTranscript};
 use binary_jolt_verifier::verifier::{
@@ -51,6 +55,8 @@ use binary_jolt_verifier::verifier::{
 use binary_jolt_verifier::whir::params::ParameterSet;
 use binary_jolt_verifier::whir::WhirBits;
 
+use crate::backend::memory::composite::replay;
+use jolt_transcript::ClearDomain;
 use tracer::emulator::elf_analyzer::test_elf::{build_elf64, StrtabOrder};
 
 const BATCH: Host = Host::Bytecode;
@@ -107,10 +113,15 @@ fn planned_bytes<S: BitsCommitmentScheme>(
     fits(&shape).unwrap().bytes()
 }
 
+type Columns<'a> = Box<dyn FnOnce(&[F128]) -> Vec<F128> + 'a>;
+
 struct CpuMessages<'a> {
     rounds: &'a [CompressedPoly<F128>],
     batch: BatchClaim,
     outputs: Vec<F128>,
+    /// A public program's static columns at the drawn point, which its
+    /// proof leaves out.
+    columns: Option<Columns<'a>>,
 }
 
 impl OpSink for CpuMessages<'_> {
@@ -144,10 +155,12 @@ impl OpSink for CpuMessages<'_> {
     }
 
     fn computed_field(&mut self, _: u32, inputs: ProducerInputs<'_>) -> Result<F128, Failure> {
-        self.outputs
-            .get(inputs.recorded.computed.len())
-            .copied()
-            .ok_or(Failure::Sink)
+        let index = inputs.recorded.computed.len();
+        if let Some(columns) = self.columns.take_if(|_| index == 1) {
+            let columns = columns(inputs.recorded.squeezed);
+            drop(self.outputs.splice(1..1, columns));
+        }
+        self.outputs.get(index).copied().ok_or(Failure::Sink)
     }
 }
 
@@ -157,8 +170,7 @@ impl Probe {
         checked: &CheckedInputs<'_, S>,
         kernels: &mut CpuKernels<'_, D>,
         (transcript, out): (&mut ProverState<LaneKeccak>, &mut Wire),
-        batch: &MemoryBytecodeBatchSumchecks<F128>,
-        claims: &MemoryBytecodeBatchInputClaims<F128>,
+        admitted: &Inputs,
         challenges: &MemoryBytecodeBatchChallenges<F128>,
     ) -> Proved {
         let cycles = 1 << checked.log_T();
@@ -168,9 +180,11 @@ impl Probe {
                 let index = |cycle| u32::try_from(trace.source().bytecode_index(cycle)).unwrap();
                 (0..cycles).map(index).collect()
             }));
+        let translation = Translation::new(checked, admitted, challenges).unwrap();
+        let (batch, claims) = (&admitted.batch, &admitted.claims);
         let job = BytecodeJob::new(batch, claims, challenges, bytecode, &indices)
             .unwrap()
-            .for_program(checked.preprocessing().key().is_some())
+            .for_plan(&translation)
             .unwrap();
         let plan = job.plan();
         let mut canonical = tape();
@@ -178,25 +192,14 @@ impl Probe {
         let (run, launches) = folded(&job, plan.lowered(), transcript).unwrap();
         assert_eq!(launches, super::launches(plan));
         // From the same sponge, the coalesced run replays on the recorder's
-        // one-claim-per-absorb schedule to the run's end state.
-        let wire: Vec<_> = (run.records.rounds.iter())
-            .flat_map(|m| m.compressed.clone())
-            .collect();
-        let outputs = &run.records.computed;
-        let committed = checked.preprocessing().key().is_some();
-        let replayed = replay_filtered(
-            plan.canonical(),
-            &mut canonical,
-            &mut job.values(),
-            &run,
-            &wire,
-            |slot, _| output_at(plan, outputs, slot).ok_or(Failure::UnsetValue),
-            (out, |source, slot| {
-                source==FieldSource::Computed && (committed||plan.steps().iter().any(|(_,step)|matches!(step,BytecodeStep::Output{slot:start} if *start==slot)))
-            }),
-        );
-        let reduced = replayed.unwrap().unwrap();
+        // one-claim-per-absorb schedule to the run's end state, sending each
+        // event of the verifier's plan once and in order.
+        let mut sends = Checked::new(ClearSends, translation.events());
+        let (reduced, _) =
+            replay_plain(&job, &translation, &run, (&mut canonical, out, &mut sends)).unwrap();
+        let ClearSends = sends.finish().unwrap();
         assert_eq!(EndState::capture(&canonical), EndState::capture(transcript));
+        let committed = checked.preprocessing().key().is_some();
         receipt(&run, &reduced.point, committed).unwrap()
     }
 
@@ -216,7 +219,7 @@ impl Probe {
             planned_bytes(checked, &members, true),
             planned_bytes(checked, &members, false)
         );
-        let groups = Group::for_statement(checked).unwrap();
+        let groups = hosted_groups(checked).unwrap();
         assert!(checked.families().has_integer_records());
         assert_eq!(checked.families().binary().len(), 1);
         assert_eq!(checked.port_families().families().len(), 2);
@@ -230,39 +233,55 @@ impl Probe {
         let native = BytecodeSchedule::new(&inputs.batch, &inputs.claims, challenges).unwrap();
         let records = members.iter().map(|m| m.input_claim()).collect::<Vec<_>>();
         let mut values = schedule.values(native.input_claim, &records).unwrap();
+        let translation = Translation::new(checked, inputs, challenges).unwrap();
+        translation
+            .derive(schedule.schedule(), &mut values)
+            .unwrap();
         let router_values = reference.router.take().unwrap();
+        let view = checked.bytecode_view().unwrap();
+        let log_k = checked.log_K_bytecode();
+        let columns = view.rows().is_some().then(|| {
+            Box::new(move |squeezed: &[F128]| {
+                let point = &squeezed[squeezed.len() - log_k..];
+                packed_bytecode_columns(view.rows().unwrap(), point, view.configuration()).unwrap()
+            }) as Columns
+        });
         let mut messages = CpuMessages {
             rounds: &reference.rounds.round_polynomials,
             batch: schedule.schedule().batch_claim().unwrap(),
             outputs: reference.outputs.clone(),
+            columns,
         };
+        // The CPU's messages stand in for the device run, which the records
+        // route sends on the verifier's plan and replays under its mask.
+        let mut device = tape();
+        device.duplex_sponge_state = transcript.duplex_sponge_state.clone();
         let mut run = run_host_stream(
             schedule.schedule(),
-            transcript,
-            &mut values,
+            &mut device,
+            &mut values.clone(),
             &mut messages,
-            out,
+            &mut Wire::default(),
         )
         .unwrap();
-        let integer = schedule
-            .outputs(Source::Record(0), &values)
-            .unwrap()
-            .to_vec();
+        let mut sends = Checked::new(ClearSends, translation.events());
+        let send = |rounds: &[F128], computed: &[F128]| {
+            Ok(translation.send(&mut sends, (rounds, computed)).unwrap())
+        };
+        let _ = replay(
+            schedule.schedule(),
+            (transcript, out, send),
+            &mut values,
+            &run,
+        )
+        .unwrap();
+        let ClearSends = sends.finish().unwrap();
         let binary_spec = members[1]
             .device_spec()
             .and_then(|spec| match spec {
                 HostedDeviceSpec::BinaryRecord(spec) => Some(spec),
                 _ => None,
             })
-            .unwrap();
-        let binary = binary_spec
-            .reduction
-            .member(
-                schedule
-                    .outputs(Source::Record(1), &values)
-                    .unwrap()
-                    .to_vec(),
-            )
             .unwrap();
         let (coefficients, point) = run.records.squeezed.split_at(members.len() + 1);
         let spec = members
@@ -272,7 +291,6 @@ impl Probe {
                 _ => None,
             })
             .unwrap();
-        let integer = spec.reduction.member(integer).unwrap();
         let router = upstream.router_cycles;
         let late = LateInputs {
             draws: &router.ports,
@@ -316,13 +334,6 @@ impl Probe {
             .port_replay()
             .and_then(|state| state.prefix.as_ref())
             .map(OwnedPortPrefix::as_prefix);
-        let replay = PortReplay {
-            prefix: prefix.as_ref(),
-            r_bit: &upstream.router_slots.x[..6],
-            late,
-            transcript: &mut prelude,
-            vectors: &mut vectors,
-        };
         let post_host = EndState::capture(&cpu).unwrap();
         let mut cursor = 2;
         let wires = groups
@@ -337,27 +348,48 @@ impl Probe {
             })
             .collect::<Vec<_>>();
         let native = schedule.outputs(Source::Native, &values).unwrap();
-        let (_, claims) = receipt_values(native, true).unwrap();
-        let mut terminals = None;
-        checked
-            .verify_ports(upstream, replay, &wires, &mut |ports| {
-                let mut checks = vec![&integer as &dyn HostedMember];
-                checks.push(&binary);
-                checks.extend_from_slice(ports);
-                let (_, endpoints) = inputs.batch.verify_hosted(
-                    &inputs.claims,
-                    &inputs.points,
+        let public = checked.bytecode_view().unwrap().rows().is_some();
+        let mut fields = native[..if public { 1 } else { native.len() }].to_vec();
+        let records = [Source::Record(0), Source::Record(1)];
+        fields.extend(
+            records
+                .map(|source| schedule.outputs(source, &values).unwrap())
+                .concat(),
+        );
+        fields.extend(wires.concat());
+        let proof = PortBatchProof {
+            program_shape: Some(checked.program_shape()),
+            fields: wires.iter().map(|wire| wire.to_vec()).collect(),
+        };
+        let (terminals, _) = prepare_ports(
+            checked,
+            (upstream.memory_read, upstream.memory_value),
+            prefix.as_ref(),
+            (&upstream.router_slots.x[..6], late, Some(router)),
+            Some(&proof),
+            &mut prelude,
+            &mut vectors,
+            |_, ports| {
+                let records: [Box<dyn Sender<ClearDomain>>; 2] =
+                    [Box::new(&spec.reduction), Box::new(binary_spec.reduction)];
+                let ports = ports.iter().map(|port| Box::new(port) as _);
+                let shape = Members {
+                    senders: records.into_iter().chain(ports).collect(),
+                    columns: None,
+                };
+                let mut evidence =
+                    Decoded::hosted("memory.bytecode", &mut cpu, &reference.rounds, fields);
+                let (_, _, spans, endpoints) = verify::verify_batch(
+                    checked,
+                    inputs.view(),
                     challenges,
-                    &claims,
-                    &reference.rounds,
-                    &checks,
-                    &mut cpu,
-                    native,
+                    &shape,
+                    (&mut evidence, &mut ClearDomain),
                 )?;
-                terminals = Some(schedule.terminals(&members, &checks, endpoints, point, &values)?);
-                Ok(())
-            })
-            .unwrap();
+                Ok(schedule.terminals(&members, (&shape, &spans), endpoints, point, &values))
+            },
+        )
+        .unwrap();
         vectors.finish().unwrap();
         assert_eq!(EndState::capture(&prelude).unwrap(), post_host);
         assert_eq!(run.end_state, EndState::capture(&cpu).unwrap());
@@ -378,6 +410,7 @@ impl Probe {
 }
 
 impl ProvingBackend for Probe {
+    type Sink = ClearSends;
     type Oracle<S: BitsCommitmentProver> = S::DispatchState;
     type Resident = ();
 
@@ -399,9 +432,10 @@ impl ProvingBackend for Probe {
         channels: (&mut T, &mut VectorProver, &mut Wire),
         outer: &SpartanOuterBatchOutput,
         slots: &RouterSlotsBatchOutput,
+        sends: &mut Self::Sink,
     ) -> Result<(RouterCycleValues, RouterCyclesBatchOutput), BinaryJoltProverError> {
-        let (values, output) =
-            CpuBackend.router_cycles_stream(checked, kernels, witness, channels, outer, slots)?;
+        let (values, output) = CpuBackend
+            .router_cycles_stream(checked, kernels, witness, channels, outer, slots, sends)?;
         if let Self::Hosted(reference) = self {
             assert!(reference.router.replace(Some(values.clone())).is_none());
         }
@@ -418,7 +452,9 @@ impl ProvingBackend for Probe {
             &mut T,
             &mut CpuKernels<'_, D>,
             &mut Wire,
+            &mut Self::Sink,
         ) -> Result<(), BinaryJoltProverError>,
+        sends: &mut Self::Sink,
     ) -> Result<Output, BinaryJoltProverError> {
         let admitted = verify::from_upstream(
             checked,
@@ -429,16 +465,13 @@ impl ProvingBackend for Probe {
             inputs.bigint_lanes,
         )?;
         let batch = &admitted.batch;
-        verify::check_public_halt(checked, batch)?;
-        let challenges = batch
-            .draw_challenges(transcript)
-            .map_err(BinaryJoltVerifierError::from)?;
+        let challenges = verify::draw_host_challenges(checked, batch, transcript)?;
         let mut prelude = tape();
         prelude.duplex_sponge_state = transcript
             .integer_prover_transcript()
             .duplex_sponge_state
             .clone();
-        host(transcript, kernels, wire)?;
+        host(transcript, kernels, wire, sends)?;
         let tape = transcript.integer_prover_transcript();
         let (_, claims, points) = match self {
             Self::Folded(bytecode) => {
@@ -452,8 +485,7 @@ impl ProvingBackend for Probe {
                     checked,
                     kernels,
                     (tape, wire),
-                    batch,
-                    &admitted.claims,
+                    &admitted,
                     &challenges,
                 )
             }
@@ -471,7 +503,14 @@ impl ProvingBackend for Probe {
             .then(|| static_columns(transcript, Face::Bytecode))
             .transpose()
             .map_err(BinaryJoltVerifierError::from)?;
-        let output = verify::finish(checked, batch, claims, points, &challenges, column_point)?;
+        let output = verify::finish(
+            &ClearDomain,
+            checked,
+            batch,
+            (claims.bytecode_read_address, points),
+            &challenges,
+            column_point,
+        )?;
         Ok(output)
     }
 }
@@ -481,7 +520,7 @@ fn prove(
     preprocessing: &ProverPreprocessing<WhirBits>,
     statement: &Statement,
     witness: &BinaryJoltWitness,
-    proving: &impl ProvingBackend,
+    proving: &impl ProvingBackend<Sink = ClearSends>,
 ) -> Vec<u8> {
     let proof = prove_admitted_in(
         preprocessing,
@@ -505,6 +544,30 @@ fn prove(
     ))
     .unwrap();
     proof
+}
+
+/// `preprocessing`'s program in `mode` under the fixture row of `suite`.
+fn descriptor(
+    preprocessing: &ProverPreprocessing<WhirBits>,
+    mode: ProgramMode,
+    suite: HashSuite,
+) -> ProverPreprocessing<WhirBits> {
+    let configuration = preprocessing.bytecode().configuration();
+    let rows = rows::fixture_for(configuration, 1 << mode as u8, suite).unwrap();
+    let machine = MachineConfig {
+        program: mode,
+        isa: Isa::default(),
+    };
+    ProverPreprocessing::new_descriptor(
+        preprocessing.bytecode().clone(),
+        preprocessing.image(),
+        machine,
+        (),
+        rows.digest(),
+        &Admission::admit(DescriptorPolicy::experimental(), &rows.encode()).unwrap(),
+        preprocessing.program().metadata().entry_pc,
+    )
+    .unwrap()
 }
 
 fn assert_cpu_bytes(
@@ -535,28 +598,16 @@ fn folded_memory_bytecode_proofs_match_cpu_bytes() {
             );
             assert_cpu_bytes(&preprocessing, &statement, &witness);
             if mode == ProgramMode::Committed && configuration == mask {
-                let rows = rows::fixture_for(configuration, 2, HashSuite::Keccak256).unwrap();
-                let machine = MachineConfig {
-                    program: mode,
-                    isa: Isa::default(),
-                };
-                let descriptor = ProverPreprocessing::new_descriptor(
-                    preprocessing.bytecode().clone(),
-                    preprocessing.image(),
-                    machine,
-                    (),
-                    rows.digest(),
-                    &Admission::admit(DescriptorPolicy::experimental(), &rows.encode()).unwrap(),
-                    preprocessing.program().metadata().entry_pc,
-                )
-                .unwrap();
-                assert_cpu_bytes(&descriptor, &statement, &witness);
+                let keccak = descriptor(&preprocessing, mode, HashSuite::Keccak256);
+                assert_cpu_bytes(&keccak, &statement, &witness);
             }
         }
     }
 }
 
-// keep: (d) Occupied M, Zbc and both straddle families share one committed Bytecode transcript.
+// keep: (d) Occupied M, Zbc and both straddle families share one Bytecode
+// transcript, committed and public, where the public proof skips the static
+// columns and then sends the records' outputs
 #[test]
 fn hosted_memory_bytecode_proof_matches_cpu_bytes() {
     let configuration = Configuration::RV64I
@@ -580,44 +631,45 @@ fn hosted_memory_bytecode_proof_matches_cpu_bytes() {
     ];
     let elf = build_elf64(&words, &[], StrtabOrder::GnuLd);
     let (f, _) = prepare_elf(&elf, configuration, 8).unwrap();
-    let (cpu, mut logs) =
-        wire_log::capture(|| prove(&f.preprocessing, &f.statement, &f.witness, &CpuBackend));
-    let log = logs.pop().unwrap();
-    let mut reference = Reference {
-        router: RefCell::new(None),
-        rounds: CompressedSumcheckProof {
-            round_polynomials: Vec::new(),
-            pow_nonces: Vec::new(),
-        },
-        outputs: Vec::new(),
-        ports: Vec::new(),
-    };
-    for item in log {
-        let bytes = &cpu[item.range];
-        let fields = || {
-            bytes
-                .as_chunks::<16>()
-                .0
-                .iter()
-                .map(|raw| F128::from_raw(u128::from_le_bytes(*raw)))
+    let public = descriptor(&f.preprocessing, ProgramMode::Public, HashSuite::Sha3_256);
+    for preprocessing in [&f.preprocessing, &public] {
+        let (cpu, mut logs) =
+            wire_log::capture(|| prove(preprocessing, &f.statement, &f.witness, &CpuBackend));
+        let log = logs.pop().unwrap();
+        let mut reference = Reference {
+            router: RefCell::new(None),
+            rounds: CompressedSumcheckProof {
+                round_polynomials: Vec::new(),
+                pow_nonces: Vec::new(),
+            },
+            outputs: Vec::new(),
+            ports: Vec::new(),
         };
-        let nonce = || u64::from_le_bytes(bytes.try_into().unwrap());
-        match (item.label, item.kind) {
-            ("memory.bytecode", "fields") => reference
-                .rounds
-                .round_polynomials
-                .push(CompressedPoly::new(fields().collect())),
-            ("memory.bytecode", "nonce") => reference.rounds.pow_nonces.push(nonce()),
-            ("memory.bytecode", "output") => reference.outputs.extend(fields()),
-            ("memory.bytecode.ports" | "binary.records", "nonce") => reference.ports.push(nonce()),
-            _ => {}
+        for item in log {
+            let bytes = &cpu[item.range];
+            let fields = || {
+                bytes
+                    .as_chunks::<16>()
+                    .0
+                    .iter()
+                    .map(|raw| F128::from_raw(u128::from_le_bytes(*raw)))
+            };
+            let nonce = || u64::from_le_bytes(bytes.try_into().unwrap());
+            match (item.label, item.kind) {
+                ("memory.bytecode", "fields") => reference
+                    .rounds
+                    .round_polynomials
+                    .push(CompressedPoly::new(fields().collect())),
+                ("memory.bytecode", "nonce") => reference.rounds.pow_nonces.push(nonce()),
+                ("memory.bytecode", "output") => reference.outputs.extend(fields()),
+                ("memory.bytecode.ports" | "binary.records", "nonce") => {
+                    reference.ports.push(nonce());
+                }
+                _ => {}
+            }
         }
+        let hosted = Probe::Hosted(Box::new(reference));
+        let hosted = prove(preprocessing, &f.statement, &f.witness, &hosted);
+        assert!(hosted == cpu, "hosted proof bytes differ");
     }
-    let replay = prove(
-        &f.preprocessing,
-        &f.statement,
-        &f.witness,
-        &Probe::Hosted(Box::new(reference)),
-    );
-    assert!(replay == cpu, "hosted proof bytes differ");
 }

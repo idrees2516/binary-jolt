@@ -8,7 +8,8 @@ fn router_cycle_envelope_follows_the_absorption_order() {
         gf::{SOURCES, ZBC_SOURCES},
         reads::{Read, ReadPlan},
     };
-    use crate::stages::router::cycles::ports::PortLinks;
+    use crate::stages::router::cycles::ports::{tests::read_cells, PortLinks};
+    use crate::stages::router::cycles::read_straddle;
     use binary_jolt_arith::{Addon, Layout};
     use jolt_field::Ring;
     use std::collections::BTreeMap;
@@ -137,9 +138,8 @@ fn router_cycle_envelope_follows_the_absorption_order() {
         }
         let ports = PortLinks::default();
         let mut stream = Stream::new(&bytes, 0);
-        let inputs = CycleInputs::read(&mut stream, links, &ports).unwrap();
-        let mut outputs = inputs.read_native(&mut stream, configuration).unwrap();
-        outputs.read_ports(&mut stream, &ports).unwrap();
+        let (mut values, straddle, counts) =
+            read_cells(&mut stream, &ports, links, configuration.ap()).unwrap();
         let mut cells = BTreeMap::new();
         if links.gf {
             let layout = Layout::new_with_configuration(1, 5, 0, configuration).unwrap();
@@ -172,7 +172,7 @@ fn router_cycle_envelope_follows_the_absorption_order() {
             }
             assert!(cells.insert("zbc_inc", reads[0]).is_none());
         }
-        let values = outputs.read_straddle(&mut stream).unwrap();
+        values.straddle = read_straddle(&mut stream, straddle, counts).unwrap();
         if links.gf {
             let [count] = stream.values().unwrap();
             assert!(cells.insert("gf_count", count).is_none());
@@ -210,7 +210,6 @@ fn router_cycle_envelope_follows_the_absorption_order() {
             branch,
             should_branch,
             exit,
-            common_inc_link: _,
             ports: _,
             straddle,
         } = values;

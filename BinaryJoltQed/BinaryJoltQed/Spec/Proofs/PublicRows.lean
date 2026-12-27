@@ -2,6 +2,7 @@ import BinaryJoltQed.Spec.Statements.Machine
 import BinaryJoltQed.Run.Bridge.Program
 import BinaryJoltQed.Run.Sail.Offset
 import BinaryJoltQed.Verifier.CodeCoverage.Proof
+import BinaryJoltQed.Piop.Composition.Full.Program.Proofs.LayoutBounds
 
 /-!
 # Public rows at the selected widths
@@ -59,7 +60,7 @@ theorem admitHeader_checks {registration : Registration} {logT : ℕ}
       throw, throwThe, MonadExceptOf.throw] at accepted <;>
     repeat' first | contradiction | split at accepted
   cases accepted
-  exact ⟨rfl, rfl, by assumption, by assumption, by assumption, rfl⟩
+  refine ⟨rfl, rfl, ?_, ?_, ?_, rfl⟩ <;> with_reducible assumption
 
 variable {shape : Shape}
 
@@ -165,8 +166,6 @@ theorem memoryChecked (inst : Instance shape) :
   · cases h
   exact ⟨not_not.mp (by assumption), _, rfl, not_not.mp (by assumption)⟩
 
-open private valid_before_extent code_interval from BinaryJoltQed.Verifier.CodeCoverage.Proof
-
 /-- The extent scan bounds every valid PC, so each of its bytes is in the clipped hull. -/
 theorem publicCodeProtected (inst : Instance shape) :
     CodeProtected inst.base.lowestAddress.toBitVec inst.base.pub inst.base.protectedWords := by
@@ -174,13 +173,15 @@ theorem publicCodeProtected (inst : Instance shape) :
   let program := inst.base.statement.program
   have size : program.rows.flags.size = 2 ^ inst.base.logKBytecode :=
     program.sized.2.2.2.2.2.2.2.2.2
-  have he := valid_before_extent program.rows k.val (by rw [size]; exact k.isLt) hv
+  have he := BinaryJoltQed.Verifier.BytecodeRows.lt_extent_of_valid program.rows k.val
+    (by rw [size]; exact k.isLt) hv
   have hfit := (basePcRange inst).fits
   have hpc : (inst.base.pub.pc k).toNat = program.pcBase.toNat + 4 * k.val := by
     rw [PublicRows.pc, BitVec.toNat_add, BitVec.toNat_ofNat,
       Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)]
     rfl
-  refine code_interval _ _ _ _ inst.base.protectedOf word ((inst.base.pub.pc k).toNat + b) ?_ ?_ ?_
+  refine BinaryJoltQed.Verifier.protectedWordsOf_covers_code _ _ _ _ inst.base.protectedOf word
+    ((inst.base.pub.pc k).toNat + b) ?_ ?_ ?_
   · change program.pcBase.toNat ≤ _
     omega
   · change _ < program.pcBase.toNat + 4 * program.rows.extent

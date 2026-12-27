@@ -195,7 +195,7 @@ structure BaseAdmitted (configuration : Configuration) where
   protectedOf : protectedWordsOf statement.memoryLayout statement.program.pcBase.toNat
     statement.program.extent (2 ^ Tables.logKRam widths) = .ok protectedWords
 
-/-- `check_public_memory_bounds` for a configured statement: `Verifier.checkMemoryBounds` with
+/-- `check_device` for a configured statement: `Verifier.checkMemoryBounds` with
 the configured program's lowest address. -/
 def checkMemoryBounds {configuration : Configuration} (statement : ConfiguredStatement configuration)
     (logKRam : ℕ) : Except AdmissionError Unit := do

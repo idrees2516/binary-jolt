@@ -22,6 +22,8 @@ mod asm;
 mod link;
 #[path = "keccak_port_records/members.rs"]
 mod members;
+#[path = "support/memory_verify.rs"]
+mod memory_verify;
 #[path = "support/port_expansion.rs"]
 mod port_expansion;
 #[path = "support/segment_columns.rs"]

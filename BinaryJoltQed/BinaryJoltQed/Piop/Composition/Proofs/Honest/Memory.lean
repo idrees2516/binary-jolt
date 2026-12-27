@@ -41,8 +41,6 @@ private theorem native_read_point (input : ReadInput config)
   erw [Choreo.eval, Choreo.eval, Choreo.eval, Choreo.eval_bind]
   rfl
 
--- The port transcript has three dependent binds around the comparison, cubic and endpoint blocks.
-set_option maxHeartbeats 600000 in
 /-- Comparisons and port endpoints leave the input word-bit point unchanged. -/
 private theorem port_read_point (plan : PortPlan) (hooks : PortHooks config bundle plan)
     (input : ReadInput config × (Fin (memoryReads plan) → F128))

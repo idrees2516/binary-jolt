@@ -72,7 +72,6 @@ variable (native : Memory.Bytecode.NativeConfiguration admitted)
   (trace : bundle.Data → BitTable admitted) (records : bundle.Data → List Rv64i.StraddleRecord)
   (input : Cycles.Input admitted)
 
-set_option maxHeartbeats 600000 in
 /-- Without a gather, the straddle links use the native destination and increment openings. -/
 theorem withoutGather_stage {view : Reduce.Cycles.TableView admitted bundle}
     (scope : shape.configuration.InScope = true) (rows : NativeRows inst native)

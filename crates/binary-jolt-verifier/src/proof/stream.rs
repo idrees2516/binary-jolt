@@ -2,6 +2,7 @@
 //! frame, so an incomplete final lane is visible to truncation and end checks.
 
 use crate::{
+    domain::StageDomain,
     error::{BinaryJoltVerifierError, ProofDecodeError},
     grinding::GrindBits,
 };
@@ -361,6 +362,19 @@ impl<'a, S: Source<'a>> Stream<'a, S> {
         Ok(values)
     }
 
+    /// Appends `len` fields to caller-owned storage.
+    pub(crate) fn fields_into(&mut self, len: usize, values: &mut Vec<F128>) -> Read<()> {
+        let span = self.width(len)?;
+        record!(self, span, Kind::Vector);
+        let at = self.at;
+        let fields = Fields::read(self.span(span, false)?.bytes(), at)?;
+        values
+            .try_reserve(len)
+            .map_err(|_| wire(at, ProofDecodeError::Length))?;
+        values.extend(fields.lanes().map(F128::from_raw));
+        Ok(())
+    }
+
     pub fn values<const N: usize>(&mut self) -> Read<[F128; N]> {
         let mut values = [F128::default(); N];
         self.values_into(&mut values)?;
@@ -396,6 +410,13 @@ pub struct Channel<'a, S, T> {
 }
 
 impl<'a, S: Source<'a>, T: FieldTranscript<F128>> Channel<'a, S, T> {
+    /// A single-field message has different framing from a one-element vector.
+    pub fn private_scalar<D: StageDomain>(&mut self, domain: &mut D) -> Read<D::Value> {
+        let [wire] = self.stream.values()?;
+        self.transcript.append(&wire);
+        domain.private(wire)
+    }
+
     pub fn grind(&mut self, bits: Option<GrindBits>) -> Read<()> {
         let nonce = self.stream.nonce(bits)?.map(u64::from);
         self.transcript

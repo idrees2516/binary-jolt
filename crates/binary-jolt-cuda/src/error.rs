@@ -28,18 +28,8 @@ pub enum RamRequestError {
 /// failures are reported separately during budget admission.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
 pub enum CapabilityMiss {
-    /// The device route does not support this integer configuration.
-    #[error(
-        "configuration {configuration} carries RV64IM integer records; the device does not prove them"
-    )]
-    IntegerRecords { configuration: Configuration },
     #[error("configuration {configuration}; the device cannot prove shared BitZ and Keccak ticks")]
     SharedChainTicks { configuration: Configuration },
-    /// The early Keccak proof uses RAM gathers unavailable on the device.
-    #[error(
-        "the device does not prove occupied Keccak partitions (short={short}, sponge={sponge})"
-    )]
-    KeccakLink { short: bool, sponge: bool },
     #[error("the session has no matching continuation plan")]
     Continuation,
     #[error("the device plan cannot execute {stage}")]
@@ -47,12 +37,6 @@ pub enum CapabilityMiss {
     /// The configuration has no supported device proof route.
     #[error("configuration {configuration} has no supported device proof route")]
     Configuration { configuration: Configuration },
-    /// SK-1 defers the Zicclsm straddle control on Ctrl bit 3 to CU1: the
-    /// device refuses every Zicclsm configuration before any device work.
-    #[error(
-        "configuration {configuration} carries Zicclsm; the device does not prove its straddle control"
-    )]
-    ZicclsmControl { configuration: Configuration },
     /// Hosted ports at `memory.bytecode` require the resident `memory.read` compact port layout.
     #[error(
         "hosted ports at memory.bytecode require the resident memory.read compact port layout"

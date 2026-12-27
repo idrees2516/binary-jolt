@@ -1,25 +1,16 @@
 //! The device proving backend: one device, its arena, and the proof sessions
 //! that borrow it.
 
-pub(crate) mod advised_whir;
 pub(crate) mod bitz;
 pub(crate) mod continuation;
-#[expect(
-    dead_code,
-    reason = "no device route calls the resident front, commit lease and M registration interfaces yet"
-)]
-pub(crate) mod front;
 mod history;
-mod memory;
+pub(crate) mod memory;
 mod outer;
 mod pcs;
 mod proving;
-#[cfg(all(test, feature = "cuda"))]
-mod records {
-    mod tests;
-}
 mod reduce;
 mod release;
+pub(crate) mod resident;
 mod router;
 
 pub use release::StrictReleaseCompletions;
@@ -27,7 +18,6 @@ use release::StrictReleaseTracker;
 
 pub(crate) use memory::{ImageLayout, MemoryLayouts};
 pub use memory::{MemoryTelemetry, MemoryWork};
-pub use outer::sparse::prime_sparse_round_matrices;
 pub(crate) use outer::sparse::JointBatch;
 use outer::sparse::{PlacedCarry, PlacedLease, Records as SparseRecords};
 use outer::{OuterError, ResidentOuter};
@@ -54,26 +44,22 @@ use binary_jolt_prover::prover::backend::{BitzInput, EarlyLink, SourceTicketBind
 use binary_jolt_prover::prover::bigint::{
     ResidentBigintBridge, ResidentBigintRun, SharedKeccakDriver,
 };
-#[cfg(any(test, doc, not(feature = "cuda")))]
+#[cfg(doc)]
 use binary_jolt_prover::prover::CpuBackend;
 use binary_jolt_prover::prover::{
-    CpuKernels, ProvingBackend, ResidentRowHandle, SourceTicket, TraceCommit, TraceOpeningRequest,
-    TraceRows,
+    ClearSends, CpuKernels, ProvingBackend, ResidentRowHandle, SourceTicket, TraceCommit,
+    TraceOpeningRequest, TraceRows,
 };
 use binary_jolt_prover::stages::hosted::device::HostedDeviceSpec;
 use binary_jolt_prover::stages::router::cycles::LinkWitness;
 use binary_jolt_prover::stages::spartan::lane as spartan_outer;
-use binary_jolt_prover::state::{Host, ProofScope, PublishHosted, RestoreHosted, TakeHosted};
+use binary_jolt_prover::state::{Host, ProofScope, PublishHosted, TakeHosted};
 use binary_jolt_transcript::schedule::{Failure, Output as WireOutput};
-#[cfg(feature = "cuda")]
-use binary_jolt_transcript::PreparedPow;
 use binary_jolt_verifier::advice::{reduction::AdviceReductionProof, AdviceRegion};
 use binary_jolt_verifier::bitz::auxiliary::AuxSource;
 use binary_jolt_verifier::bitz::leaves::NormalizedLeaves;
 use binary_jolt_verifier::commitment::{BitsCommitmentScheme, BitsOpening, StaticWire};
-use binary_jolt_verifier::error::BinaryJoltVerifierError;
 use binary_jolt_verifier::grinding::VectorProver;
-use binary_jolt_verifier::proof::BatchProof;
 use binary_jolt_verifier::proof::{BitsColumns, RouterCycleValues};
 use binary_jolt_verifier::stages::memory::bytecode::Output as MemoryBytecodeBatchOutput;
 use binary_jolt_verifier::stages::memory::image::Output as MemoryImageBatchOutput;
@@ -84,7 +70,6 @@ use binary_jolt_verifier::stages::reduce::cycles::family::{FamilyMember, TensorC
 use binary_jolt_verifier::stages::reduce::cycles::verify::Output as ReduceCyclesBatchOutput;
 use binary_jolt_verifier::stages::router::cycles::Output as RouterCyclesBatchOutput;
 use binary_jolt_verifier::stages::router::slots::Output as RouterSlotsBatchOutput;
-use binary_jolt_verifier::stages::spartan::lane::verify::LaneValues;
 use binary_jolt_verifier::stages::spartan::lane::Output;
 use binary_jolt_verifier::statement::{CheckedInputs, FamilyDescriptor};
 use binary_jolt_verifier::transcript::PreparedTranscript;
@@ -105,17 +90,10 @@ use self::bitz::{
     AdmittedArithmetic, BitzError, ResidentBigintPayloads, StrictBigintState, StrictDispatch,
 };
 use self::continuation::SnapshotRegistry;
-use self::front::commit::{ResidentSessionBinding, ResidentTraceLease};
-use self::front::setup::{ProofArena, TicketRegistry};
 use self::memory::{MemoryState, ReadPorts};
-#[cfg(feature = "cuda")]
-use self::pcs::HostBitzWithDeviceAuxiliary;
 use self::pcs::{scheme, CudaAuxiliaryCommitted, StagedRows};
-use crate::capability::{
-    program_port_capability, session_configuration_capability, session_ingress_capability,
-    session_program_capability, strict_release_configuration_capability,
-    virtual_operand_capability, xgf128_capability,
-};
+use self::resident::{ResidentSessionBinding, ResidentTraceLease};
+use crate::capability::{strict_release_configuration_capability, virtual_operand_capability};
 use crate::device::replay::m_records::RawReaderMask;
 use crate::device::replay::session::{
     MixedStreamAdmission, PreparationError, ReplayInputAdapter, ResidentReplayInputs,
@@ -148,9 +126,9 @@ use crate::device::DeviceTable;
 #[cfg(all(test, not(feature = "cuda")))]
 use crate::device::Refusal;
 use crate::device::{
-    fits, ArenaPlan, Device, DeviceTelemetry, EarlyPrebuildSlot, ExpandedTrace, GpuError,
-    HostScratch, OpError, ProgramStatics, ProofContext, Rule49Bounds, Shape, StreamInputs,
-    WarmPool,
+    fits, ArenaPlan, Device, DeviceHandles, DeviceTelemetry, EarlyPrebuildSlot, ExpandedTrace,
+    GpuError, HostScratch, OpError, ProgramStatics, ProofContext, Rule49Bounds, Shape,
+    StreamInputs,
 };
 use crate::{CapabilityMiss, CudaError};
 use binary_jolt_verifier::bitz::bridge::claims::SourceGather;
@@ -175,33 +153,10 @@ struct ResidentSessionState {
 /// kernel image in this build. Without the `cuda` feature the crate builds the
 /// same interface and [`CudaBackend::new`] returns [`GpuError::NoDevice`], so
 /// callers name this type in every build. A proof runs on the device through
-/// a [`CudaSession`]. The backend itself is a [`ProvingBackend`] that keeps
-/// every CPU default, so a proof through it never uses the device.
+/// a [`CudaSession`].
 #[derive(Debug)]
 pub struct CudaBackend {
     device: Device,
-}
-
-impl ProvingBackend for CudaBackend {
-    type Oracle<S: BitsCommitmentProver> = S::DispatchState;
-    type Resident = ();
-
-    fn from_host_state<S: BitsCommitmentProver>(state: S::DispatchState) -> S::DispatchState {
-        state
-    }
-
-    fn host_state<S: BitsCommitmentProver>(
-        state: S::DispatchState,
-    ) -> Result<S::DispatchState, S::DispatchState> {
-        Ok(state)
-    }
-
-    fn check_configuration(
-        &self,
-        configuration: Configuration,
-    ) -> Result<(), BinaryJoltProverError> {
-        xgf128_capability(configuration).map_err(|miss| device(CudaError::Capability(miss)))
-    }
 }
 
 impl CudaBackend {
@@ -211,14 +166,10 @@ impl CudaBackend {
         Device::new(ordinal, shape).map(|device| Self { device })
     }
 
-    pub(crate) fn new_strict(ordinal: usize, shape: &Shape) -> Result<Self, GpuError> {
-        Device::new_strict(ordinal, shape).map(|device| Self { device })
-    }
-
-    /// Allocates the arena planned for `shape` while reusing `warm`'s
-    /// initialized context, streams, events, and pinned upload slabs.
-    pub fn new_from_warm(warm: &WarmPool, shape: &Shape) -> Result<Self, GpuError> {
-        Device::new_from_warm(warm, shape).map(|device| Self { device })
+    /// Allocates the arena planned for `shape` while taking ownership of
+    /// single-use pre-initialized streams, events, and pinned upload slabs.
+    pub fn from_handles(handles: DeviceHandles, shape: &Shape) -> Result<Self, GpuError> {
+        Device::from_handles(handles, shape).map(|device| Self { device })
     }
 
     /// Rebinds this idle backend to `shape`, keeping the allocated streams,
@@ -237,7 +188,7 @@ impl CudaBackend {
         self.device.plan().open_high_water()
     }
 
-    pub(crate) fn finish_idle(self) -> Result<(), GpuError> {
+    pub fn finish_idle(self) -> Result<(), GpuError> {
         self.device.finish_idle()
     }
 
@@ -272,14 +223,6 @@ impl CudaBackend {
             poisoned: BTreeSet::new(),
             ready_events: BTreeSet::new(),
         };
-        let release_arena = Arc::new(
-            ProofArena::new(
-                resident_state.arena_id.max(1),
-                self.device.plan().bytes().max(256 * 16),
-            )
-            .map_err(|_| OpError::Address)?,
-        );
-        let release_registry = Arc::new(TicketRegistry::new(resident_state.owner_id));
         Ok(CudaSession {
             source: TraceSource::Host,
             binding: None,
@@ -292,7 +235,6 @@ impl CudaBackend {
                 shape,
                 oracles,
                 work: Default::default(),
-                outer_decline: Mutex::default(),
                 started: DeviceTelemetry::now(),
                 proofs: Arc::default(),
                 stages: Mutex::default(),
@@ -308,8 +250,6 @@ impl CudaBackend {
                 resident_replay_bigint: Mutex::default(),
                 resident_k2_headers: Mutex::default(),
                 resident_replay_keccak: Mutex::default(),
-                #[cfg(feature = "cuda")]
-                bitz_trace: Mutex::default(),
                 reduce_runs: AtomicUsize::default(),
                 staged: Mutex::default(),
                 #[cfg(feature = "cuda")]
@@ -334,10 +274,7 @@ impl CudaBackend {
                 stream,
                 early_prebuild: Arc::default(),
                 resident_state: Mutex::new(resident_state),
-                release_arena,
-                release_registry,
                 release_completions: Mutex::default(),
-                release_aux_root: Mutex::default(),
             }),
         })
     }
@@ -485,7 +422,6 @@ pub struct SessionResources<'a> {
     /// Staged ingresses, device commits, device openings, device outer runs,
     /// device trace expansions, device router batches, and resident outer runs.
     work: [AtomicUsize; 8],
-    outer_decline: Mutex<Option<OuterDecline>>,
     /// The process telemetry when the session opened.
     started: DeviceTelemetry,
     proofs: Arc<Mutex<History>>,
@@ -510,8 +446,6 @@ pub struct SessionResources<'a> {
     /// Already device-resident Keccak port history captured from Stage A
     /// replay for on-device Keccak header projection and `attach_resident_k2_headers`.
     resident_replay_keccak: Mutex<Option<ResidentReplayKeccak>>,
-    #[cfg(feature = "cuda")]
-    bitz_trace: Mutex<Option<PreparedPow>>,
     reduce_runs: AtomicUsize,
     /// Committed rows kept for expansion or cycle reduction.
     staged: Mutex<Option<StagedRows>>,
@@ -543,10 +477,7 @@ pub struct SessionResources<'a> {
     stream: Option<Arc<StreamInputs>>,
     early_prebuild: Arc<Mutex<Option<EarlyPrebuildSlot>>>,
     resident_state: Mutex<ResidentSessionState>,
-    release_arena: Arc<ProofArena>,
-    release_registry: Arc<TicketRegistry>,
     release_completions: Mutex<StrictReleaseTracker>,
-    release_aux_root: Mutex<Option<(AuxSource, Vec<u8>)>>,
 }
 
 impl SessionResources<'_> {
@@ -595,10 +526,23 @@ impl SessionResources<'_> {
             stream.set_host_quiet(true);
         }
     }
+
+    pub(crate) fn clear_early_prebuild(&self) {
+        EarlyPrebuildSlot::clear(&self.early_prebuild);
+    }
 }
 
 impl Drop for SessionResources<'_> {
     fn drop(&mut self) {
+        if let Some(slot) = Arc::get_mut(&mut self.early_prebuild) {
+            drop(
+                slot.get_mut()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take(),
+            );
+        } else {
+            self.clear_early_prebuild();
+        }
         #[cfg(feature = "cuda")]
         {
             if let Some(gate) = self
@@ -653,12 +597,13 @@ impl CudaSession<'_> {
         Arc::clone(&self.snapshots)
     }
 
-    pub(crate) fn early_prebuild_slot(&self) -> Arc<Mutex<Option<EarlyPrebuildSlot>>> {
-        Arc::clone(&self.early_prebuild)
+    pub(crate) fn early_prebuild_slot(&self) -> Weak<Mutex<Option<EarlyPrebuildSlot>>> {
+        Arc::downgrade(&self.early_prebuild)
     }
 
     pub(crate) fn working_inputs(&self, shape: &Shape) -> Option<Arc<StreamInputs>> {
         let mut inputs = shape.stream_inputs()?;
+        inputs.set_single_cut();
         inputs.share_statics(&self.program_statics);
         inputs.share_scratch(&self.host_scratch);
         Some(Arc::new(inputs))
@@ -1031,11 +976,6 @@ pub struct DeviceWork {
     pub outer: usize,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OuterDecline {
-    HostedMembers,
-}
-
 impl CudaSession<'_> {
     /// Monotonic identifier unique to this session, guarding against stale receipts.
     #[cfg(any(test, feature = "test-utils"))]
@@ -1054,14 +994,6 @@ impl CudaSession<'_> {
     #[cfg(any(test, feature = "test-utils"))]
     pub fn set_diagnostic(&self, enabled: bool) {
         self.diagnostic.store(enabled, Ordering::Relaxed);
-    }
-
-    #[cfg(any(test, feature = "test-utils"))]
-    pub fn outer_decline(&self) -> Option<OuterDecline> {
-        *self
-            .outer_decline
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
     }
 
     pub fn context(&self) -> &ProofContext {
@@ -1739,17 +1671,13 @@ impl CudaSession<'_> {
             .resident_state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if state.poisoned.contains(&generation) || self.release_arena.is_poisoned(generation) {
+        if state.poisoned.contains(&generation) {
             return Err(FoldedWhirError::Binding);
         }
         self.release_completions
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .reset_for_generation(generation)?;
-        *self
-            .release_aux_root
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = None;
         state.active_generation = generation;
         state.ready_events.clear();
         let _ = state.ready_events.insert(ready_event);
@@ -1768,126 +1696,20 @@ impl CudaSession<'_> {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let _ = state.poisoned.insert(generation);
-        self.release_arena.poison(generation);
         self.release_completions
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .poison(generation);
     }
 
-    #[cfg_attr(
-        any(not(test), feature = "cuda"),
-        expect(
-            dead_code,
-            reason = "resident ingress registration is wired for strict release resident drivers and tests"
-        )
-    )]
-    pub(crate) fn register_resident_ingress<S: BitsCommitmentScheme>(
-        &self,
-        checked: &CheckedInputs<'_, S>,
-        generation: u64,
-        ready_event: u64,
-        stage: impl FnOnce() -> Result<(), BinaryJoltProverError>,
-    ) -> Result<ResidentSessionBinding, BinaryJoltProverError> {
-        if generation == 0 || ready_event == 0 {
-            return Err(device(FoldedWhirError::Binding));
+    pub(super) fn fail_device_stage(&self, stage: &'static str) -> BinaryJoltProverError {
+        telemetry::decline(stage, true);
+        self.invalidate_strict_bigint();
+        let generation = self.resident_session_binding().active_generation;
+        if generation != 0 {
+            self.poison_resident_generation(generation);
         }
-        {
-            let state = self
-                .resident_state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if state.poisoned.contains(&generation) || self.release_arena.is_poisoned(generation) {
-                return Err(device(FoldedWhirError::Binding));
-            }
-        }
-        let digest = *checked.preprocessing().program().binding_digest();
-        self.track_resident_ingress(checked, generation, ready_event, || {
-            let chains = checked
-                .chains()
-                .map_err(BinaryJoltVerifierError::ProofShape)?;
-            let hosted_ports = self
-                .shape
-                .memory_layouts_for(checked.families())
-                .check_hosted_port_capability(checked)
-                .inspect_err(|_| telemetry::decline("ingress.capability", true))
-                .map_err(device)?;
-            if !self.shape.is_strict_release() {
-                session_ingress_capability(checked, chains, hosted_ports)
-                    .inspect_err(|_| telemetry::decline("ingress.capability", true))
-                    .map_err(device)?;
-            }
-            if self.is_strict() {
-                virtual_operand_capability(checked.families())
-                    .inspect_err(|_| telemetry::decline("ingress.capability", true))
-                    .map_err(device)?;
-            }
-            self.shape
-                .check_binding(checked)
-                .inspect_err(|_| telemetry::decline("ingress.binding", true))
-                .map_err(device)?;
-            let configuration = checked.layout().configuration();
-            if configuration.zbc()
-                && !self
-                    .shape
-                    .router_layouts_for(checked.families())
-                    .covers_binary(checked.layout(), !checked.families().binary().is_empty())
-            {
-                telemetry::decline("ingress.capability", true);
-                return Err(device(CapabilityMiss::Configuration { configuration }));
-            }
-            if self
-                .proofs
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .program
-                .is_some_and(|prior| prior != digest)
-            {
-                telemetry::decline("ingress.program", true);
-                return Err(device(CapabilityMiss::Continuation));
-            }
-            if self.shape.requires_device() {
-                self.bind_whir_program(checked)?;
-            }
-            let _span = tracing::info_span!("cuda.ingress").entered();
-            self.measure(0, stage)?;
-            Ok(())
-        })?;
-        match self.begin_resident_generation(generation, ready_event) {
-            Ok(binding) => {
-                self.record(0);
-                Ok(binding)
-            }
-            Err(err) => {
-                self.proofs
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .pending
-                    .retain(|entry| {
-                        !(entry.resident_generation == Some(generation)
-                            && entry.resident_ready_event == Some(ready_event))
-                    });
-                Err(device(err))
-            }
-        }
-    }
-
-    fn prove_resident_bitz<S: BitsCommitmentScheme>(
-        &self,
-        checked: &CheckedInputs<'_, S>,
-        handle: &ResidentRowHandle,
-    ) -> Result<IntegerRun, BinaryJoltProverError> {
-        self.prove_strict_release_front(checked, handle)
-    }
-
-    fn allow_host(&self, stage: &'static str) -> Result<(), BinaryJoltProverError> {
-        let strict = self.is_strict();
-        telemetry::decline(stage, strict);
-        if strict {
-            self.invalidate_strict_bigint();
-            return Err(device(CapabilityMiss::Stage { stage }));
-        }
-        Ok(())
+        device(CapabilityMiss::Stage { stage })
     }
 
     #[expect(
@@ -1903,6 +1725,7 @@ impl CudaSession<'_> {
         vectors: &mut VectorProver,
         expanded: Option<&ExpandedTrace>,
         wire: &mut WireOutput,
+        _sends: &mut ClearSends,
     ) -> Result<Output, BinaryJoltProverError> {
         const BATCH: Host = Host::Outer;
         let placed = {
@@ -1932,26 +1755,20 @@ impl CudaSession<'_> {
                 self.invalidate_strict_bigint();
                 return Err(device(BitzError::Shape));
             }
-            self.allow_host("spartan.outer")?;
-            return spartan_outer::prove_stream(checked, kernels, transcript, vectors, wire);
+            return Err(self.fail_device_stage("spartan.outer"));
         }
-        let (batch, challenges) =
-            spartan_outer::draw_stream(checked, kernels, transcript, vectors, wire)?;
+        let (batch, challenges, plan) = spartan_outer::draw_stream(
+            checked,
+            kernels,
+            transcript,
+            vectors,
+            wire,
+            placed.is_some(),
+        )?;
         telemetry::phase(Phase::Drawn);
         let mut members = kernels
             .apply_state(TakeHosted(BATCH))
             .map_err(self::device)?;
-        let restore = |kernels: &mut CpuKernels<'_, D>, members| {
-            if placed.is_some() {
-                return Err(device(BitzError::Shape));
-            }
-            kernels
-                .apply_state(&mut RestoreHosted {
-                    batch: BATCH,
-                    members,
-                })
-                .map_err(device)
-        };
         let bitz = self.shape.bitz_layouts_for(checked.families());
         if placed.is_some() && bitz.is_none() {
             return Err(device(BitzError::Shape));
@@ -1985,116 +1802,62 @@ impl CudaSession<'_> {
                 None => members.is_empty(),
             },
         };
-        if placed.is_some() && !supported {
-            self.invalidate_strict_bigint();
-            return Err(device(CapabilityMiss::Stage {
-                stage: "spartan.outer",
-            }));
-        }
         if !supported
             || (!members.is_empty()
                 && (self.shape.outer_layout().is_none() || !cfg!(feature = "cuda")))
         {
-            restore(kernels, members)?;
-            *self
-                .outer_decline
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner) = Some(OuterDecline::HostedMembers);
-            self.allow_host("spartan.outer")?;
-            return spartan_outer::prove_drawn_stream(
-                &batch,
-                &challenges,
-                kernels,
-                transcript,
-                wire,
-            );
+            return Err(self.fail_device_stage("spartan.outer"));
         }
         let layout = self.shape.outer_layout();
         let duplex = transcript
             .device_duplex()
             .map_err(|error| BinaryJoltProverError::Device(Box::new(error)))?;
         let (Some(layout), Some(_)) = (layout, duplex) else {
-            restore(kernels, members)?;
-            self.allow_host("spartan.outer")?;
-            return spartan_outer::prove_drawn_stream(
-                &batch,
-                &challenges,
-                kernels,
-                transcript,
-                wire,
-            );
+            return Err(self.fail_device_stage("spartan.outer"));
         };
         let sparse = if let Some(bitz) = bitz {
-            let control = expanded.and_then(|trace| trace.integer_records.as_ref());
-            let records = match (placed.as_ref(), control) {
-                (Some(rows), None) => Some(SparseRecords::Placed(rows)),
-                (None, Some(raw)) => Some(SparseRecords::Control(raw)),
-                (None, None) => {
-                    if !bitz.sparse.is_empty() {
-                        self.allow_host("bitz.sparse")?;
-                    }
-                    None
+            let records = if let Some(rows) = placed.as_ref() {
+                Some(SparseRecords::Placed(rows))
+            } else {
+                if !bitz.sparse.is_empty() {
+                    return Err(self.fail_device_stage("bitz.sparse"));
                 }
-                _ => return Err(device(BitzError::Shape)),
+                None
             };
             outer::sparse::lower(&self.context, &mut members, &bitz.sparse, records)
                 .map_err(device)?
         } else {
             None
         };
-        let strict = self.is_strict();
-        let resident_plan = expanded.zip(self.shape.expand_layout());
-        if strict && resident_plan.is_none() {
-            if let Err(error) = restore(kernels, members) {
-                self.invalidate_strict_bigint();
-                return Err(error);
-            }
-            self.allow_host("cuda.outer.split")?;
-            return Err(device(CapabilityMiss::Stage {
-                stage: "cuda.outer.split",
-            }));
-        }
+        let Some((trace, expand_layout)) = expanded.zip(self.shape.expand_layout()) else {
+            return Err(self.fail_device_stage("cuda.outer.split"));
+        };
         let crossings = if checked.layout().configuration().zicclsm() {
-            match expanded {
-                Some(trace) => self
-                    .ensure_crossing_maps(
-                        kernels.session().proof_scope(),
-                        checked,
-                        trace,
-                        witness.ram_port_events(),
-                    )
-                    .map_err(device)?,
-                None => None,
-            }
+            self.ensure_crossing_maps(
+                kernels.session().proof_scope(),
+                checked,
+                trace,
+                witness.ram_port_events(),
+            )
+            .map_err(device)?
         } else {
             None
         };
-        let resident = resident_plan.map(|(trace, layout)| ResidentOuter {
-            required: strict,
+        let resident = ResidentOuter {
             stream: self.stream.as_deref(),
             trace,
-            planned: layout.outer(),
+            planned: expand_layout.outer(),
             layout: witness.layout(),
             bytecode: witness.bytecode().rows(),
             crossings,
-        });
-        let outer_proof = {
-            let reader = (sparse.is_none() && !strict)
-                .then(|| kernels.session().cycle_reader(witness))
-                .transpose()
-                .map_err(|error| BinaryJoltProverError::Prover(error.into()))?;
-            let lane = |cycle| {
-                reader
-                    .as_ref()
-                    .ok_or_else(|| device(BitzError::Shape))?
-                    .lane(cycle)
-                    .map(|lane| lane.lane_values())
-            };
-            layout.prove(
+        };
+        let outer_proof = layout
+            .prove(
                 &self.context,
                 &batch,
                 &challenges,
-                (witness.cycle_count(), lane),
+                &plan,
+                witness.cycle_count(),
                 transcript.integer_prover_transcript(),
                 resident,
                 &mut members,
@@ -2102,38 +1865,26 @@ impl CudaSession<'_> {
                 products,
                 wire,
             )
+            .map_err(|error| match error {
+                OuterError::Lane(error) => *error,
+                error => BinaryJoltProverError::Device(Box::new(error)),
+            })?;
+        let Some(result) = outer_proof else {
+            return Err(self.fail_device_stage("spartan.outer"));
+        };
+        if let Some(lease) = placed {
+            self.retain_placed(lease).map_err(device)?;
         }
-        .map_err(|error| match error {
-            OuterError::Lane(error) => *error,
-            error => BinaryJoltProverError::Device(Box::new(error)),
-        })?;
-        if let Some(result) = outer_proof {
-            if let Some(lease) = placed {
-                if !result.used_resident {
-                    return Err(device(BitzError::Shape));
-                }
-                self.retain_placed(lease).map_err(device)?;
-            }
-            if !result.used_resident {
-                self.allow_host("cuda.outer.split")?;
-            }
-            telemetry::phase(Phase::Publication);
-            kernels
-                .apply_state(PublishHosted {
-                    batch: BATCH,
-                    outcomes: result.outcomes,
-                })
-                .map_err(self::device)?;
-            self.record(3);
-            if result.used_resident {
-                self.record(RESIDENT_OUTER_WORK);
-            }
-            Ok(result.proof.1)
-        } else {
-            restore(kernels, members)?;
-            self.allow_host("spartan.outer")?;
-            spartan_outer::prove_drawn_stream(&batch, &challenges, kernels, transcript, wire)
-        }
+        telemetry::phase(Phase::Publication);
+        kernels
+            .apply_state(PublishHosted {
+                batch: BATCH,
+                outcomes: result.outcomes,
+            })
+            .map_err(self::device)?;
+        self.record(3);
+        self.record(RESIDENT_OUTER_WORK);
+        Ok(result.proof.1)
     }
 }
 
@@ -2173,37 +1924,27 @@ impl PlacedOuterAdmission {
 mod tests;
 
 #[cfg(test)]
-#[path = "backend/tests/proof.rs"]
-mod proof;
-
-#[cfg(test)]
 mod proof_tests {
-    use super::proof::{check_pair_refusal, proof_bytes};
-    use super::{CpuBackend, CudaBackend, Device, PlacedOuterAdmission, Shape};
+    use super::{observe_batch, telemetry, PlacedOuterAdmission, Producer, Stage};
     use binary_jolt_prover::stages::hosted::device::HostedDeviceSpec;
-    use std::error::Error;
 
-    // keep: (a) a whole proof through CudaBackend serializes exactly as through CpuBackend.
-    // The backend keeps every CPU default, so its device is never used and holds no resources.
+    // keep: (b) even a nested submission inside a witness producer counts only once.
     #[test]
-    fn cuda_backend_proof_bytes_match_the_cpu_backend() -> Result<(), Box<dyn Error>> {
-        let device = Device::unallocated(&Shape::new(10, 1, Vec::new()))?;
-        let expected = proof_bytes(&CpuBackend)?;
-        assert_ne!(expected, Vec::<u8>::new());
-        assert_eq!(proof_bytes(&CudaBackend { device })?, expected);
-        Ok(())
-    }
-
-    // keep: (a) an unexecuted pair instruction still requires an unsupported static lane
-    #[test]
-    fn cuda_refuses_unoccupied_pair_configuration() -> Result<(), Box<dyn Error>> {
-        check_pair_refusal(false)
-    }
-
-    // keep: (a) an executed pair instruction is refused before CUDA work
-    #[test]
-    fn cuda_refuses_occupied_pair_configuration() -> Result<(), Box<dyn Error>> {
-        check_pair_refusal(true)
+    fn nested_batches_do_not_charge_the_parent_producer() {
+        let (_, events) = observe_batch(Stage::Bitz, || {
+            telemetry::child(Stage::Bitz, Producer::WitnessPayload, || {
+                telemetry::called("bjg_payload");
+                let (_, inner) = observe_batch(Stage::Commit, || {
+                    telemetry::called("bjg_commit");
+                    Ok::<(), ()>(())
+                });
+                assert_eq!(inner[0].traffic.launches, 1);
+                Ok::<(), ()>(())
+            })
+        });
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].traffic.launches, 1);
+        assert_eq!(events[1].traffic.launches, 0);
     }
 
     // keep: (b) placed M without sparse members admits ResidentAuxiliary on CUDA and refuses other hosted members.
@@ -2242,26 +1983,6 @@ mod proof_tests {
         assert!(!ok.admits([Some(HostedDeviceSpec::ResidentAuxiliary), None]));
     }
 }
-
-#[cfg(all(test, not(feature = "cuda")))]
-use binary_jolt_prover::test_programs::asm;
-
-#[cfg(all(test, not(feature = "cuda")))]
-#[path = "../../binary-jolt-prover/tests/support/binary_multiply.rs"]
-#[expect(
-    dead_code,
-    clippy::unwrap_used,
-    reason = "the shared ELF fixture uses checked geometry and offers other constructors"
-)]
-mod integer_fixture;
-
-#[cfg(all(test, not(feature = "cuda")))]
-#[path = "backend/tests/overlap.rs"]
-mod overlap_tests;
-
-#[cfg(test)]
-#[path = "backend/tests/cpu_fallback.rs"]
-mod cpu_fallback_tests;
 
 #[cfg(test)]
 #[path = "backend/tests/resident.rs"]

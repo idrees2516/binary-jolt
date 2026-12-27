@@ -3,7 +3,7 @@ use super::{
     WitnessAdmission,
 };
 use crate::{
-    commitment::BitsCommitmentProver,
+    commitment::driver::BitsCommitmentDriver,
     error::BinaryJoltProverError,
     plane::{BinaryJoltWitness, TraceRef, WitnessTrace},
     prover::{advice::AdviceReplay, ProverPreprocessing},
@@ -20,24 +20,26 @@ use std::sync::Arc;
 impl WitnessAdmission {
     /// Admits an owned narrow witness in place, reusing its `BitsRow` slab
     /// whenever the committed table height matches and the buffer is unique.
-    pub(super) fn with_rows_owned<'a, S: BitsCommitmentProver>(
+    pub(super) fn with_rows_owned<'a, S: BitsCommitmentDriver>(
         preprocessing: &'a ProverPreprocessing<S>,
         statement: &'a Statement,
         witness: BinaryJoltWitness,
         storage: AdmissionRows,
         purpose: IntegerAdmission<'_>,
-    ) -> Result<(CheckedInputs<'a, S>, BinaryJoltWitness, Self), BinaryJoltProverError> {
+    ) -> Result<(CheckedInputs<'a, S::Scheme>, BinaryJoltWitness, Self), BinaryJoltProverError>
+    {
         Self::with_rows_owned_in_pool(preprocessing, statement, witness, storage, purpose, None)
     }
 
-    fn with_rows_owned_in_pool<'a, S: BitsCommitmentProver>(
+    fn with_rows_owned_in_pool<'a, S: BitsCommitmentDriver>(
         preprocessing: &'a ProverPreprocessing<S>,
         statement: &'a Statement,
         mut witness: BinaryJoltWitness,
         storage: AdmissionRows,
         purpose: IntegerAdmission<'_>,
         pool: Option<&ThreadPool>,
-    ) -> Result<(CheckedInputs<'a, S>, BinaryJoltWitness, Self), BinaryJoltProverError> {
+    ) -> Result<(CheckedInputs<'a, S::Scheme>, BinaryJoltWitness, Self), BinaryJoltProverError>
+    {
         let can_reuse_in_place = Arc::strong_count(witness.bits()) == 1;
         let ((checked, log_K_ram, _trace, mut family), selection, preallocated_rows) =
             admit_owned_with_base_in_pool(
@@ -226,11 +228,12 @@ impl WitnessAdmission {
 
     /// Admits an owned narrow witness directly for immediate proving, reusing
     /// its `BitsRow` allocation in place when unique.
-    pub(crate) fn admit_for_prove<'a, S: BitsCommitmentProver>(
+    pub(crate) fn admit_for_prove<'a, S: BitsCommitmentDriver>(
         preprocessing: &'a ProverPreprocessing<S>,
         statement: &'a Statement,
         witness: BinaryJoltWitness,
-    ) -> Result<(CheckedInputs<'a, S>, BinaryJoltWitness, Self), BinaryJoltProverError> {
+    ) -> Result<(CheckedInputs<'a, S::Scheme>, BinaryJoltWitness, Self), BinaryJoltProverError>
+    {
         Self::with_rows_owned(
             preprocessing,
             statement,
@@ -240,13 +243,14 @@ impl WitnessAdmission {
         )
     }
 
-    pub(crate) fn admit_genesis_for_prove<'a, S: BitsCommitmentProver>(
+    pub(crate) fn admit_genesis_for_prove<'a, S: BitsCommitmentDriver>(
         preprocessing: &'a ProverPreprocessing<S>,
         statement: &'a Statement,
         witness: BinaryJoltWitness,
         source: &AdviceReplay,
         context: &CheckedAdvisedExecution,
-    ) -> Result<(CheckedInputs<'a, S>, BinaryJoltWitness, Self), BinaryJoltProverError> {
+    ) -> Result<(CheckedInputs<'a, S::Scheme>, BinaryJoltWitness, Self), BinaryJoltProverError>
+    {
         let (checked, witness, mut admission) = Self::with_rows_owned(
             preprocessing,
             statement,
@@ -258,12 +262,13 @@ impl WitnessAdmission {
         Ok((checked, witness, admission))
     }
 
-    pub(crate) fn admit_resident_genesis_for_prove<'a, S: BitsCommitmentProver>(
+    pub(crate) fn admit_resident_genesis_for_prove<'a, S: BitsCommitmentDriver>(
         preprocessing: &'a ProverPreprocessing<S>,
         statement: &'a Statement,
         witness: BinaryJoltWitness,
         context: &CheckedAdvisedExecution,
-    ) -> Result<(CheckedInputs<'a, S>, BinaryJoltWitness, Self), BinaryJoltProverError> {
+    ) -> Result<(CheckedInputs<'a, S::Scheme>, BinaryJoltWitness, Self), BinaryJoltProverError>
+    {
         if statement
             .continuation
             .as_ref()
@@ -282,12 +287,13 @@ impl WitnessAdmission {
         Ok((checked, witness, admission))
     }
 
-    pub(crate) fn admit_imported_for_prove<'a, S: BitsCommitmentProver>(
+    pub(crate) fn admit_imported_for_prove<'a, S: BitsCommitmentDriver>(
         preprocessing: &'a ProverPreprocessing<S>,
         statement: &'a Statement,
         witness: BinaryJoltWitness,
         context: &CheckedAdvisedExecution,
-    ) -> Result<(CheckedInputs<'a, S>, BinaryJoltWitness, Self), BinaryJoltProverError> {
+    ) -> Result<(CheckedInputs<'a, S::Scheme>, BinaryJoltWitness, Self), BinaryJoltProverError>
+    {
         if !statement
             .continuation
             .as_ref()
@@ -307,7 +313,7 @@ impl WitnessAdmission {
     }
 
     /// Reuses the ordinary producer admission and recodes one genesis trace in place.
-    pub(crate) fn admit_genesis<S: BitsCommitmentProver>(
+    pub(crate) fn admit_genesis<S: BitsCommitmentDriver>(
         preprocessing: &ProverPreprocessing<S>,
         statement: &Statement,
         witness: BinaryJoltWitness,
@@ -326,7 +332,7 @@ impl WitnessAdmission {
     }
 
     /// Admits a device-resident genesis chunk without requiring host advice replay rows.
-    pub(crate) fn admit_resident_genesis<S: BitsCommitmentProver>(
+    pub(crate) fn admit_resident_genesis<S: BitsCommitmentDriver>(
         preprocessing: &ProverPreprocessing<S>,
         statement: &Statement,
         witness: BinaryJoltWitness,
@@ -350,7 +356,7 @@ impl WitnessAdmission {
         Ok((witness, admission))
     }
 
-    pub(crate) fn admit_imported<S: BitsCommitmentProver>(
+    pub(crate) fn admit_imported<S: BitsCommitmentDriver>(
         preprocessing: &ProverPreprocessing<S>,
         statement: &Statement,
         witness: BinaryJoltWitness,
@@ -378,7 +384,7 @@ impl WitnessAdmission {
 
     /// Admits an opaque assembled streaming chunk, mutating its unique
     /// `BitsRow` slab in place for the committed family table.
-    pub(crate) fn admit_assembled<S: BitsCommitmentProver>(
+    pub(crate) fn admit_assembled<S: BitsCommitmentDriver>(
         preprocessing: &ProverPreprocessing<S>,
         statement: &Statement,
         witness: BinaryJoltWitness,
@@ -398,7 +404,7 @@ impl WitnessAdmission {
     /// Admits `witness`, reusing its `BitsRow` slab in place when unique and
     /// matching the committed height, and replaces its layout/trace when the
     /// selected layout differs. The admission binds the returned witness.
-    pub(crate) fn admit<S: BitsCommitmentProver>(
+    pub(crate) fn admit<S: BitsCommitmentDriver>(
         preprocessing: &ProverPreprocessing<S>,
         statement: &Statement,
         witness: BinaryJoltWitness,

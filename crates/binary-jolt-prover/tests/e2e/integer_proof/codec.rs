@@ -15,7 +15,8 @@ use binary_jolt_prover::test_programs::asm;
 use binary_jolt_transcript::schedule::Item;
 use binary_jolt_transcript::LaneKeccak;
 use binary_jolt_verifier::admission::Admission;
-use binary_jolt_verifier::bitz::auxiliary::{self, reduce::AuxMember, AuxSource};
+use binary_jolt_verifier::bitz::auxiliary::reduce::{AuxDraw, AuxHost};
+use binary_jolt_verifier::bitz::auxiliary::{self, AuxSource};
 use binary_jolt_verifier::bitz::bridge::certificate::PointerCertificate;
 use binary_jolt_verifier::bitz::bridge::claims::SourceId;
 use binary_jolt_verifier::bitz::bridge::committed::CoverageProof;
@@ -31,17 +32,20 @@ use binary_jolt_verifier::bitz::prime;
 use binary_jolt_verifier::bitz::proof::{
     ArithmeticProof, AuxiliaryProof, IntegerContext, IntegerProof,
 };
-use binary_jolt_verifier::bitz::sparse::{SparseGeometry, SparsePrologue};
+use binary_jolt_verifier::bitz::sparse::{SparseGeometry, SparseHost, SparsePrologue};
 use binary_jolt_verifier::error::ProofDecodeError;
 use binary_jolt_verifier::points::equality_table;
 use binary_jolt_verifier::program::ProgramMode;
-use binary_jolt_verifier::stages::hosted::{verify_standalone, HostSchedule, HostedMember};
+use binary_jolt_verifier::stages::engine::{HostedOnly, Member};
+use binary_jolt_verifier::stages::hosted::HostSchedule;
 use binary_jolt_verifier::stages::reduce::cycles::columns::ColumnsClaim;
+use binary_jolt_verifier::stages::reduce::cycles::columns::PARTIALS;
 use binary_jolt_verifier::transcript::BinaryJoltTranscript;
 use binary_jolt_verifier::whir::WhirBits;
 use jolt_field::F128;
 use jolt_sumcheck::{round_pow_bits, CompressedSumcheckProof};
-use jolt_transcript::{protocol_tag, verifier_transcript};
+use jolt_transcript::{protocol_tag, verifier_transcript, ClearDomain};
+use std::mem::discriminant;
 use tracer::emulator::elf_analyzer::test_elf::{build_elf64, StrtabOrder};
 
 const SESSION: &[u8] = b"integer-proof-codec";
@@ -409,36 +413,39 @@ fn verify_arithmetic(
                 &mut verifier,
             )
             .unwrap();
-            let sparse = prologue.checks(&proof.sparse_endpoints).unwrap();
+            let shapes = (prologue.members().iter()).map(|m| discriminant(m.endpoint_shape()));
+            assert!(shapes.eq(proof.sparse_endpoints.iter().map(discriminant)));
+            let sparse = (prologue.members().iter().enumerate())
+                .map(|(index, member)| SparseHost { member, index })
+                .collect::<Vec<_>>();
             let mut members = sparse
                 .iter()
-                .map(|check| check as &dyn HostedMember)
+                .zip(&proof.sparse_endpoints)
+                .map(|(host, values)| {
+                    let claim = host.member.input_claim();
+                    (host as Member<_>, claim, values.values().len())
+                })
                 .collect::<Vec<_>>();
-            let auxiliary = committed
+            let mut fields = (proof.sparse_endpoints.iter())
+                .flat_map(|values| values.values().to_vec())
+                .collect::<Vec<_>>();
+            let draw = committed
                 .as_ref()
                 .zip(proof.auxiliary.as_ref())
                 .map(|(root, aux)| {
-                    AuxMember::draw(
-                        root.source(),
-                        &normalized.auxiliary,
-                        &aux.partials,
-                        &mut verifier,
-                    )
-                    .unwrap()
+                    fields.extend(aux.partials);
+                    AuxDraw::new(root.source(), &normalized.auxiliary, &mut verifier).unwrap()
                 });
-            if let Some(auxiliary) = &auxiliary {
-                members.push(auxiliary);
+            let auxiliary = draw.as_ref().map(|draw| AuxHost { draw, index: 0 });
+            if let Some(host) = &auxiliary {
+                members.push((host, host.draw.input_in(&ClearDomain), PARTIALS));
             }
             let schedule =
                 HostSchedule::standalone(&geometry.degrees().collect::<Vec<_>>()).unwrap();
-            let endpoints = verify_standalone(
-                "outer-fixture",
-                &members,
-                &schedule.into_schedule(),
-                rounds,
-                &mut verifier,
-            )
-            .unwrap();
+            let schedule = schedule.into_schedule();
+            let endpoints = HostedOnly::new("outer-fixture", &schedule, members)
+                .verify(&mut verifier, rounds, fields)
+                .unwrap();
             if let (Some(committed), Some(aux)) = (committed, &proof.auxiliary) {
                 let pending = committed
                     .into_pending(&endpoints.last().unwrap().point, aux.partials)

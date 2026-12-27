@@ -35,6 +35,7 @@ pub mod keccak;
 pub mod lanes;
 pub mod layout;
 pub mod lift;
+pub mod linear;
 pub mod mirror;
 pub mod recipe;
 pub mod records;

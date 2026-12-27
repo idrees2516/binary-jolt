@@ -1,5 +1,5 @@
 import BinaryJoltQed.Piop.Keccak.Defs.Chain
-import BinaryJoltQed.Piop.Keccak.Proofs.Opening
+import BinaryJoltQed.Piop.Keccak.Proofs.Opening.Tail
 
 /-!
 # Completeness and soundness of the Keccak GKR chain and reduction
@@ -72,22 +72,29 @@ section Prefix
 
 variable [DecidableEq F] (params : Params F) {shape : Shape} (claim : Claim shape F)
 
-/-- Verifier state after the first `k` layers, retaining failure as `none`. -/
-private def chainPrefix (prover : ChainProver shape F params.rmfe.productBits)
+/-- **The chain verifier after its first `k` layers.** It runs `verifyLayer` on layers `0` to
+`k - 1` from `claim`, with the prover's messages and the challenges `r`. It returns the claim
+after layer `k - 1`, or `none` if some layer rejected. At `k = depth` it is `verifyChain`
+(`chainPrefix_depth`).
+`crates/binary-jolt-keccak-gkr/src/verify.rs::layer_term` -/
+def chainPrefix (prover : ChainProver shape F params.rmfe.productBits)
     (r : Fin shape.depth → LayerChallenges shape F) (k : ℕ) : Option (Claim shape F) :=
   ((List.finRange shape.depth).take k).foldlM
     (fun c j => verifyLayer params j c (prover.messages r j) (r j)) claim
 
-/-- At full depth the prefix is exactly the chain verifier. -/
-private theorem chainPrefix_depth (prover : ChainProver shape F params.rmfe.productBits)
+/-- **At full depth the prefix is the chain verifier.** After all `depth` layers, `chainPrefix`
+equals `verifyChain` on the same messages and challenges. -/
+theorem chainPrefix_depth (prover : ChainProver shape F params.rmfe.productBits)
     (r : Fin shape.depth → LayerChallenges shape F) :
     chainPrefix params claim prover r shape.depth =
       verifyChain params claim (prover.messages r) r := by
   unfold chainPrefix verifyChain
   rw [List.take_of_length_le (by simp)]
 
-/-- A new layer runs only if the preceding prefix has not rejected. -/
-private theorem chainPrefix_succ (prover : ChainProver shape F params.rmfe.productBits)
+/-- **One more layer of the prefix.** The prefix after `k + 1` layers runs layer `k` on the
+claim after `k` layers. It rejects if the shorter prefix rejected. The premise `k < depth` makes
+layer `k` exist. -/
+theorem chainPrefix_succ (prover : ChainProver shape F params.rmfe.productBits)
     (r : Fin shape.depth → LayerChallenges shape F) (k : ℕ) (hk : k < shape.depth) :
     chainPrefix params claim prover r (k + 1) =
       (chainPrefix params claim prover r k).bind fun c =>
@@ -231,15 +238,20 @@ theorem chain_sound [Fintype F] [DecidableEq F] [CharP F 2] (params : Params F)
     · simp [uniformProb, fun y => show ¬transition i (Function.update r i y) from
         fun hy => hex ⟨y, hy⟩]
 
-/-- The table of expected segment ends uses the next start, then the caller's final lanes. -/
-private def expectedLanes (params : Params F) {shape : Shape} (output : OutputClaim shape F)
+/-- **The expected lane words at the end of segment `m`.** Segment `m` ends where segment
+`m + 1` starts, so these are the lane words of the next start at the output point. The last
+segment ends at the caller's output lanes.
+`crates/binary-jolt-keccak-gkr/src/verify.rs::verify_head` -/
+def expectedLanes (params : Params F) {shape : Shape} (output : OutputClaim shape F)
     (start : States) (m : ℕ) (lane : Fin 25) : F :=
   if m + 1 < shape.segments then
     laneValue params.wordBasis output.point (fun inst => start inst (m + 1)) lane
   else output.lanes lane
 
-/-- A true middle scalar makes the first claim exactly the batched table equality. -/
-private theorem head_iff (params : Params F) {shape : Shape} (output : OutputClaim shape F)
+/-- **The first claim with the true middle scalar.** When the committed scalar is `middleValue`,
+the first claim holds on the segment ends iff two head-weighted sums agree. The first sums the
+expected lane words (`expectedLanes`). The second sums the lane words of the segment ends. -/
+theorem firstClaim_middleValue_iff (params : Params F) {shape : Shape} (output : OutputClaim shape F)
     (start : States) (head : HeadChallenges shape F) :
     (firstClaim params output (middleValue params output start head) head).Holds
         (levelStates shape start 0) ↔
@@ -264,8 +276,10 @@ private theorem head_iff (params : Params F) {shape : Shape} (output : OutputCla
     simp [f, expectedLanes, show m.val + 1 < shape.segments by omega]
   · simp [f, expectedLanes, Nat.sub_add_cancel hp]
 
-/-- With one segment both the verifier scalar and the true middle sum vanish. -/
-private theorem committed_eq_middle (params : Params F) {shape : Shape}
+/-- **The committed scalar equals the middle sum.** The premise gives this for more than one
+segment. With one segment both sides are zero: the verifier uses zero and the middle sum is
+empty. -/
+theorem committedScalar_eq_middleValue (params : Params F) {shape : Shape}
     (output : OutputClaim shape F) (start : States) (head : HeadChallenges shape F)
     (message : Fin shape.middleCount → F)
     (h : 1 < shape.segments →
@@ -275,8 +289,11 @@ private theorem committed_eq_middle (params : Params F) {shape : Shape}
   · exact h hm
   · simp [committedScalar, hm, middleValue, show shape.segments - 1 = 0 by omega]
 
-/-- The output opening is fixed by the head and the caller on every successful tail. -/
-private theorem tail_output [DecidableEq F] (params : Params F) {shape : Shape}
+/-- **The output opening of an accepting tail.** Whenever `verifyTail` accepts, its output
+opening is the caller's output lanes, batched by the head's lane point. It does not depend on
+the tail messages or challenges.
+`crates/binary-jolt-keccak-gkr/src/verify.rs::VerificationClaim::verify_tail_inner` -/
+theorem verifyTail_output [DecidableEq F] (params : Params F) {shape : Shape}
     (output : OutputClaim shape F) (head : HeadChallenges shape F) (committed : F)
     (claim : Claim shape F) (messages : TailMessages shape F) (challenges : TailChallenges shape F)
     {claims : Claims shape F}
@@ -309,11 +326,11 @@ theorem reduction_complete [DecidableEq F] [CharP F 2] (params : Params F)
     middleValue params output start head
   have hmiddle (head) : committedScalar shape (message head) =
       middleValue params output start head :=
-    committed_eq_middle _ _ _ _ _ (fun h => by simp [committedScalar, message, h])
+    committedScalar_eq_middleValue _ _ _ _ _ (fun h => by simp [committedScalar, message, h])
   let first (head) := firstClaim params output (committedScalar shape (message head)) head
   have hfirst (head) : (first head).Holds (levelStates shape start 0) := by
     unfold first
-    rw [hmiddle, head_iff]
+    rw [hmiddle, firstClaim_middleValue_iff]
     refine Finset.sum_congr rfl fun m _ => congrArg (_ * ·) (Finset.sum_congr rfl fun lane _ => ?_)
     unfold expectedLanes
     split
@@ -332,7 +349,7 @@ theorem reduction_complete [DecidableEq F] [CharP F 2] (params : Params F)
   · have hrun := hlast head r
     unfold first at hrun
     simpa only [verifyReduction, ReductionProver.messages, hrun] using hv
-  · rw [tail_output _ _ _ _ _ _ _ hv]
+  · rw [verifyTail_output _ _ _ _ _ _ _ hv]
     exact output_opening_complete params htail output outputs hholds.2 head.2
 
 /-- Two different rectangular tables can collide only in the segment batch of a
@@ -363,8 +380,10 @@ private theorem head_collision [Fintype F] [DecidableEq F] {shape : Shape}
       exact Finset.sum_congr rfl fun i _ => Finset.sum_congr rfl fun j _ => mul_left_comm _ _ _
     exact (hsum a).symm.trans (hy.trans (hsum b))
 
-/-- Honest committed scalars bind the head to the segment relation. -/
-private theorem head_sound [Fintype F] [DecidableEq F] (params : Params F) {shape : Shape}
+/-- **The head challenges against a false segment relation.** If the segment relation
+of the output claim fails, the first layer claim at the true middle value holds for at most a
+`(segLog + 5) / |F|` share of head challenges. -/
+theorem head_sound [Fintype F] [DecidableEq F] (params : Params F) {shape : Shape}
     (output : OutputClaim shape F) (start : States) (hfalse : ¬ output.SegmentsHold params start) :
     uniformProb Finset.univ (fun head : HeadChallenges shape F =>
       (firstClaim params output (middleValue params output start head) head).Holds
@@ -384,7 +403,7 @@ private theorem head_sound [Fintype F] [DecidableEq F] (params : Params F) {shap
       have hp := shape.segments_pos
       have he := congrFun (congrFun h ⟨shape.segments - 1, by omega⟩) lane
       simpa [a, b, expectedLanes, Nat.sub_add_cancel hp] using he.symm
-  exact (uniformProb_mono (fun head => (head_iff params output start head).mp)).trans
+  exact (uniformProb_mono (fun head => (firstClaim_middleValue_iff params output start head).mp)).trans
     (head_collision (shape := shape) a b hne)
 
 /-- Suppose the segment part of the output claim is false. Then against challenges from
@@ -438,7 +457,7 @@ theorem reduction_sound_boundary [Fintype F] [DecidableEq F] [CharP F 2] (params
             fun he => hbad ⟨he, last, hr, ht⟩
           exact Or.inr ⟨by
             by_contra hn
-            exact hne (committed_eq_middle params output start head (prover.committed head)
+            exact hne (committedScalar_eq_middleValue params output start head (prover.committed head)
               (fun h => (hn h).elim)), hne⟩
         · exact Or.inl ht
       unfold run first committed at hr
@@ -487,7 +506,7 @@ theorem reduction_sound [Fintype F] [DecidableEq F] [CharP F 2] (params : Params
       dsimp only [verifyReduction, ReductionProver.messages] at hv
       split at hv
       · contradiction
-      · rw [tail_output _ _ _ _ _ _ _ hv] at hout
+      · rw [verifyTail_output _ _ _ _ _ _ _ hv] at hout
         exact hbad hout
     simp [uniformProb, hfail]
   · refine (uniformProb_mono ?_).trans

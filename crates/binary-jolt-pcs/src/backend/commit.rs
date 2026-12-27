@@ -1,4 +1,7 @@
 use super::*;
+use crate::ntt::EncoderGeometry;
+use binary_jolt_verifier::whir::error::checked_product;
+use binary_jolt_verifier::whir::lanes::{LaneDimensions, SamplePrefix};
 
 /// Level-zero commit geometry after the schedule and initial-lane checks.
 #[derive(Clone, Debug)]
@@ -10,6 +13,10 @@ pub struct CommitPlan {
     message_log: usize,
     code_log: usize,
     lanes: usize,
+    /// `E`: the coefficients past each level-zero lane's message.
+    extra: usize,
+    /// `N = l·K + carry` of private level-zero lanes.
+    sample_prefix: Option<SamplePrefix>,
     leaf_bytes: usize,
     commit_samples: usize,
 }
@@ -26,12 +33,15 @@ impl CommitPlan {
         let schedule = context.schedule();
         let first = schedule.validate_geometry(geometry)?;
         let lanes = first.initial_lanes()?;
+        let level_zero = schedule.private_level(0)?;
         Ok(Self {
             geometry,
             statics: None,
             message_log: first.c,
             code_log: first.d,
             lanes,
+            extra: level_zero.as_ref().map_or(0, LaneDimensions::extra),
+            sample_prefix: level_zero.as_ref().map(LaneDimensions::prefix),
             leaf_bytes: first.leaf_bytes,
             commit_samples: schedule.commit_samples(),
             context: Arc::new(context),
@@ -78,7 +88,26 @@ impl CommitPlan {
         Self::new(geometry, OracleContext::Geometry(schedule))
     }
 
+    /// Checks that `len` rows fill every coefficient: no lane holds extra ones.
     pub(crate) fn check_rows(&self, len: usize) -> Result<(), WhirError> {
+        self.check_row_count(len)?;
+        self.check_extras(0)
+    }
+
+    /// Checks that `len` extra coefficients fill every lane past its message.
+    fn check_extras(&self, len: usize) -> Result<(), WhirError> {
+        let count = checked_product(WhirPart::LaneValues, &[self.extra, self.lanes])?;
+        if len != count {
+            return Err(WhirError::Shape {
+                part: WhirPart::LaneValues,
+                expected: count,
+                actual: len,
+            });
+        }
+        Ok(())
+    }
+
+    fn check_row_count(&self, len: usize) -> Result<(), WhirError> {
         let count = power(WhirPart::Rows, self.geometry.log_rows)?;
         if len != count {
             return Err(WhirError::Shape {
@@ -92,9 +121,12 @@ impl CommitPlan {
 
     /// Builds the domain constants and checks that they cover every level.
     pub(crate) fn domain(&self) -> Result<DomainTable, WhirError> {
-        let table = DomainTable::new(self.message_log, self.code_log)?;
-        for level in self.context.schedule().levels() {
-            table.validate_dimensions(level.c, level.d)?;
+        let schedule = self.schedule();
+        let spans = schedule.transform_logs()?;
+        let span = spans.iter().copied().max().unwrap_or(self.message_log);
+        let table = DomainTable::for_domain(schedule.domain(), span, self.code_log)?;
+        for (level, span) in schedule.levels().iter().zip(spans) {
+            table.validate_dimensions(span, level.d)?;
         }
         Ok(table)
     }
@@ -104,10 +136,7 @@ impl CommitPlan {
         &self,
         table: &'a DomainTable,
     ) -> Result<Encoder<'a, F128>, WhirError> {
-        Ok(
-            Encoder::new(table, self.message_log, self.code_log, self.lanes)?
-                .with_hash_suite(self.hash_suite),
-        )
+        Encoder::for_geometry(table, self.encoding()?, self.hash_suite)
     }
 
     /// The opening context this commitment is made for.
@@ -132,6 +161,25 @@ impl CommitPlan {
         }
     }
 
+    /// The level-zero code for this plan, with no extra coefficients unless
+    /// its schedule's lanes are private.
+    pub fn encoding(&self) -> Result<EncoderGeometry, WhirError> {
+        self.extended()?.map_or_else(
+            || EncoderGeometry::clear(self.message_log, self.code_log, self.lanes),
+            Ok,
+        )
+    }
+
+    /// The level-zero code of a plan whose lanes hold extra coefficients.
+    fn extended(&self) -> Result<Option<EncoderGeometry>, WhirError> {
+        if self.extra == 0 {
+            return Ok(None);
+        }
+        let positions = |log| power(WhirPart::Leaves, log);
+        let (message, code) = (positions(self.message_log)?, positions(self.code_log)?);
+        EncoderGeometry::new(message, self.extra, self.lanes, code).map(Some)
+    }
+
     /// `c`: the message has `2^c` positions per lane.
     pub fn message_log(&self) -> usize {
         self.message_log
@@ -152,6 +200,25 @@ impl CommitPlan {
 
     pub fn commit_samples(&self) -> usize {
         self.commit_samples
+    }
+
+    /// `N` of private level-zero lanes, whose commit samples are padded.
+    pub(crate) fn sample_prefix(&self) -> Option<SamplePrefix> {
+        self.sample_prefix
+    }
+
+    /// `l·K`: the flat coefficients of the main block.
+    pub(crate) fn message_len(&self) -> Result<u64, WhirError> {
+        let len = checked_product(
+            WhirPart::CommitSamples,
+            &[
+                self.lanes,
+                power(WhirPart::CommitSamples, self.message_log)?,
+            ],
+        )?;
+        u64::try_from(len).map_err(|_| WhirError::LengthOverflow {
+            part: WhirPart::CommitSamples,
+        })
     }
 
     /// Bounds on the opening's level-zero query of this plan's oracle. Its
@@ -267,18 +334,23 @@ impl CheckedCommitShape {
     /// caller retains ownership of its row allocation.
     pub fn attach_rows(self, rows: &Arc<[[u64; 4]]>) -> Result<OwnedCommitInput, WhirError> {
         self.plan.check_rows(rows.len())?;
+        Ok(self.attach(rows, Arc::from([])))
+    }
+
+    fn attach(self, rows: &Arc<[[u64; 4]]>, extras: Arc<[F128]>) -> OwnedCommitInput {
         let oracle = OracleBinding(Arc::new(OracleShape {
             level: 0,
             leaves: self.leaves,
             capacity: self.capacity,
         }));
-        Ok(OwnedCommitInput {
+        OwnedCommitInput {
             checked: Arc::new(CheckedCommit {
                 shape: self,
                 rows: CommitRows::Host(Arc::clone(rows)),
+                extras,
                 oracle,
             }),
-        })
+        }
     }
 
     /// Attaches an existing backend producer's immutable row identity. The
@@ -298,6 +370,7 @@ impl CheckedCommitShape {
             checked: Arc::new(CheckedCommit {
                 shape: self,
                 rows: CommitRows::BackendOracle { rows, source },
+                extras: Arc::from([]),
                 oracle,
             }),
         })
@@ -345,6 +418,8 @@ impl CommitRows {
 pub(crate) struct CheckedCommit {
     shape: CheckedCommitShape,
     pub(crate) rows: CommitRows,
+    /// Empty unless the plan's lanes are private.
+    pub(crate) extras: Arc<[F128]>,
     pub(crate) oracle: OracleBinding,
 }
 
@@ -365,8 +440,19 @@ impl OwnedCommitInput {
     /// Every canonical check a commit makes before encoding: the row count,
     /// then the domain and its coverage of every level, then the encoder shape.
     pub(crate) fn new(plan: CommitPlan, rows: &Arc<[[u64; 4]]>) -> Result<Self, WhirError> {
-        plan.check_rows(rows.len())?;
-        CheckedCommitShape::new(plan)?.attach_rows(rows)
+        Self::with_extras(plan, rows, Arc::from([]))
+    }
+
+    /// [`Self::new`] with the coefficients past each lane's message, in the
+    /// encoder's position-major order after the rows.
+    pub(crate) fn with_extras(
+        plan: CommitPlan,
+        rows: &Arc<[[u64; 4]]>,
+        extras: Arc<[F128]>,
+    ) -> Result<Self, WhirError> {
+        plan.check_row_count(rows.len())?;
+        plan.check_extras(extras.len())?;
+        Ok(CheckedCommitShape::new(plan)?.attach(rows, extras))
     }
 
     /// [`Self::new`] of the canonical trace plan of `geometry` and `parameters`:
@@ -463,6 +549,12 @@ impl EncodeCommitRequest {
     }
     pub fn row_count(&self) -> usize {
         self.checked.rows.len()
+    }
+
+    /// The coefficients past each lane's message, after the rows in the
+    /// encoder's position-major order; empty for a clear plan.
+    pub fn extras(&self) -> &[F128] {
+        &self.checked.extras
     }
 
     /// Field elements in the position-major codeword.

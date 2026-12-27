@@ -1,17 +1,59 @@
 use super::*;
 #[cfg(feature = "test-utils")]
 use crate::continuation::ChunkSealer;
-use crate::prover::{CpuBackend, ProvingBackend, TraceRows};
+use crate::prover::{ClearSends, CpuBackend, ProvingBackend, TraceRows};
 use crate::{backend::BinaryJoltBackend, commitment::BitsCommitmentProver};
 use crate::{continuation::ProvenChunk, error::BinaryJoltProverError};
 use binary_jolt_verifier::{commitment::BitsCommitmentScheme as Scheme, statement::CheckedInputs};
 use std::cell::Cell;
+
+// keep: (b) the by-value CPU path skipped WHIR codeword deferral for continuation chunks
+#[test]
+fn cpu_defers_whir_once_per_continuation_commit() {
+    use crate::commitment::whir::TRACE_DEFERRALS;
+    use crate::continuation::chunk_execution;
+    use crate::prover::{prove, prove_owned};
+
+    let cfg = Configuration::RV64I.with(Addon::M);
+    let mut words = vec![asm::addi(0, 0, 0); 35];
+    words.push(asm::jolt_success());
+    let (prep, stmt, facts) = committed_program(&words, cfg, Some(&rows::fixture(cfg, 2).unwrap()));
+    let params = prep.registered_parameters().unwrap();
+    let kernels = BinaryJoltBackend::optimized();
+    for (log_t, count) in [
+        (TraceExponent::literal::<5>(), 2),
+        (TraceExponent::literal::<6>(), 1),
+    ] {
+        let run =
+            chunk_execution(&prep, &stmt, log_t, &facts[..words.len()], None, &params).unwrap();
+        assert_eq!(run.chunks.len(), count);
+        for chunk in run.chunks {
+            let statement = &chunk.statement;
+            let expected = usize::from(count > 1);
+            TRACE_DEFERRALS.set(0);
+            let ordinary = prove(&prep, statement, &chunk.witness, &kernels).unwrap();
+            assert_eq!(TRACE_DEFERRALS.replace(0), expected);
+            let explicit = prove_owned(
+                &prep,
+                statement,
+                chunk.witness,
+                &kernels,
+                &CpuBackend,
+                |_| {},
+            )
+            .unwrap();
+            assert_eq!(TRACE_DEFERRALS.replace(0), expected);
+            assert_eq!(ordinary, explicit);
+        }
+    }
+}
 
 type State<S> = <S as BitsCommitmentProver>::DispatchState;
 type Ingress<'a> = Result<TraceRows<'a>, BinaryJoltProverError>;
 struct CountingBackend(Cell<(usize, usize)>);
 
 impl ProvingBackend for CountingBackend {
+    type Sink = ClearSends;
     type Oracle<S: BitsCommitmentProver> = State<S>;
     type Resident = ();
 

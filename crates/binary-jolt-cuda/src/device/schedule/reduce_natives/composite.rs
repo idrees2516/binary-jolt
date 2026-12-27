@@ -1074,7 +1074,7 @@ impl CompositeDeclaration {
             &mut trial_values,
             &mut PrologueSink,
             (&mut reduction, &mut records),
-            None,
+            &mut (),
         )
         .map_err(|error| ScheduleError::at(error.op_index, error.kind))?;
         let mut betas = [F128::from_raw(0); MEMBERS];

@@ -8,7 +8,7 @@ import BinaryJoltQed.Verifier.Stages.Batch
 Batch `reduce.cycles` reads the openings of the virtual chunk tables `bytecodeRaChunk`,
 `ramRaChunk`, `mirrorChunk` and `mirrorFlip` at the round point $r_6$. They are not on the wire:
 the verifier computes them from the 256 column values
-(`crates/binary-jolt-verifier/src/stages/reduce/cycles/mod.rs::ReduceCyclesBatchSumchecks::expand`).
+(`crates/binary-jolt-verifier/src/stages/reduce/cycles/mod.rs::ReduceCyclesBatchSumchecks::project`).
 Chunk $c$ with start column $s$ and width $k$ stores digits $1, \ldots, 2^k - 1$ in the columns
 $s + v - 1$ and restores digit 0 as one plus their sum (`Tables.restoredEntry`), so its opening
 at a digit point $u$ and $r_6$ is

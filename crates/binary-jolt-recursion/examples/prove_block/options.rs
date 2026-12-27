@@ -61,10 +61,35 @@ fn parse_policy(value: &str) -> Result<Policy, &'static str> {
 
 #[derive(Parser)]
 #[command(
+    bin_name = "prove_block build-node-guest",
+    about = "Build a prebuilt recursion node guest directory and manifest for any block"
+)]
+pub struct BuildNodeGuestArgs {
+    /// Continuation chunk horizon compiled into the node guest (default 256 works for every block).
+    #[arg(long, default_value_t = 256, value_parser = clap::value_parser!(u32).range(2..=256))]
+    pub chunk_cap: u32,
+    /// Cargo target directory for the RISC-V guest build.
+    #[arg(long, value_name = "DIR")]
+    pub target: Option<PathBuf>,
+    /// Wrapper command for build-guest.sh.
+    #[arg(long, default_value = "/usr/bin/env", value_name = "PATH")]
+    pub build_runner: PathBuf,
+    /// Path to llvm-objdump (defaults to $LLVM_OBJDUMP or the 1.99.1 sysroot tool).
+    #[arg(long, value_name = "PATH")]
+    pub llvm_objdump: Option<PathBuf>,
+    /// Output directory to write node.elf, traps.json, key.bin, build.json, and manifest.json.
+    pub output: PathBuf,
+}
+
+#[derive(Parser)]
+#[command(
     about = "Prove a jeth block or an indexed chunk export and verify the recursion root",
-    override_usage = "prove_block [OPTIONS] ELF INPUT EXPECTED TARGET BUILD_RUNNER LLVM_OBJDUMP OUTPUT\n       prove_block [OPTIONS] --export DIR TARGET BUILD_RUNNER LLVM_OBJDUMP OUTPUT"
+    override_usage = "prove_block [OPTIONS] --node-guest DIR ELF INPUT EXPECTED OUTPUT\n       prove_block [OPTIONS] --node-guest DIR --export DIR OUTPUT\n       prove_block build-node-guest [OPTIONS] OUTPUT"
 )]
 pub struct Args {
+    /// Directory of prebuilt recursion node guest files written by `prove_block build-node-guest`.
+    #[arg(long, value_name = "DIR")]
+    pub node_guest: PathBuf,
     /// Prove base chunks and recursion nodes sequentially on CUDA.
     #[arg(long)]
     pub cuda: bool,
@@ -74,8 +99,7 @@ pub struct Args {
     pub retain_scout: bool,
     #[arg(long, value_parser = clap::value_parser!(u8).range(1..=i64::from(LOG_T_MAX)))]
     pub log_t: Option<u8>,
-    /// Both rows admit chunks with the continuation opt-in; the benchmark row also has no
-    /// certified continuation profile.
+    /// Both rows have certified continuation profiles.
     #[arg(long, value_enum, default_value = "benchmark")]
     pub row: Row,
     #[arg(long, value_parser = clap::value_parser!(u32).range(2..=256))]
@@ -97,7 +121,10 @@ pub struct Args {
     pub export_cuts: Option<PathBuf>,
     #[arg(long, value_name = "DIR")]
     pub replay_cuts: Option<PathBuf>,
-    #[arg(num_args = 4..=7, required = true)]
+    /// Directory holding the prebuilt native scout object and manifest.
+    #[arg(long, value_name = "DIR", conflicts_with = "export")]
+    pub native_scout: Option<PathBuf>,
+    #[arg(num_args = 1..=4, required = true)]
     pub paths: Vec<PathBuf>,
 }
 
@@ -243,7 +270,7 @@ mod tests {
     #[test]
     fn replay_and_export_are_distinct_inputs() -> PipelineResult<()> {
         let run = "prove_block --row production --log-t 24 --capacity-policy k=3 \
-                   --run-profile log24.json --replay-cuts control elf input expected target env objdump output"
+                   --run-profile log24.json --replay-cuts control --node-guest guests elf input expected output"
             .split_whitespace();
         let mut args = Args::try_parse_from(run.clone())?;
         assert_eq!(args.row, Row::Production);
@@ -287,6 +314,14 @@ mod tests {
             )?
             .retain_scout
         );
+        let build = BuildNodeGuestArgs::try_parse_from([
+            "prove_block build-node-guest",
+            "--chunk-cap",
+            "64",
+            "guest-out",
+        ])?;
+        assert_eq!(build.chunk_cap, 64);
+        assert_eq!(build.output, PathBuf::from("guest-out"));
         Ok(())
     }
 }

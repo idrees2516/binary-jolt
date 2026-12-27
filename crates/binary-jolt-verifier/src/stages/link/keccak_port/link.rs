@@ -7,20 +7,24 @@ pub use members::{LinkCheck, LinkColumn, LinkMember};
 
 use super::{KeccakPortError, KeccakPortShape, KeccakSegment};
 use crate::bitz::bridge::ports::prefix::PortExit;
+use crate::domain::{StageDomain, Sum, Tally};
 use crate::error::BinaryJoltVerifierError;
 use crate::grinding::{GroupKind, PhaseGroups, PhaseSite, VectorChallenges};
 use crate::points::EqualityWindows;
 use crate::program::ProgramShape;
-use crate::stages::hosted::HostedEndpoint;
+use crate::stages::engine::Endpoint;
 use crate::stages::link::keccak::{PartitionGeometry, Proof, Routing};
 use crate::stages::link::pointer::{AuxRead, MirrorCertificate, MirrorCoefficients, PointerFactor};
+use crate::stages::link::record::RecordRelation;
 use crate::stages::reduce::cycles::family::TensorClaim;
 use crate::stages::reduce::ports::{
     LinkSelector, LinkTerm, PointerSegments, PortFamily, PortGeometry, PortLink,
 };
 use crate::stages::router::cycles::ports::FlagLinkDraw;
+use binary_jolt_arith::keccak::KeccakPartition;
+use binary_jolt_transcript::event::{Encoding, EventId, Message};
 use jolt_field::{Zero, F128};
-use jolt_transcript::FieldTranscript;
+use jolt_transcript::{ClearDomain, FieldTranscript};
 use jolt_verifier::VerifierError;
 
 pub(crate) fn error(reason: impl ToString) -> VerifierError {
@@ -123,15 +127,16 @@ impl KeccakPortShape {
     }
 }
 
-/// The early link's public inputs: the family's flag-link draws, the router's
-/// `z_{link,P}`, `W_f(r_3)` and `count_P(r_3)`, and the points `r_bit`, `r_3`.
+/// The early link's inputs: the family's public flag-link draws and points
+/// `r_bit`, `r_3`, and the router's private `z_{link,P}`, `W_f(r_3)` and
+/// `count_P(r_3)`.
 #[derive(Clone, Copy, Debug)]
-pub struct EarlyLink<'a> {
+pub struct EarlyLink<'a, V = F128> {
     pub draw: &'a FlagLinkDraw,
-    pub z_link: F128,
+    pub z_link: V,
     /// `W_f(r_3)` in flavour order.
-    pub weights: &'a [F128],
-    pub count: F128,
+    pub weights: &'a [V],
+    pub count: V,
     pub r_bit: &'a [F128],
     pub r_3: &'a [F128],
 }
@@ -188,19 +193,32 @@ impl KeccakPortShape {
         Ok(self.link_group_lengths().into_iter().sum())
     }
 
-    /// The early members' degrees in host order.
-    pub fn link_degrees(&self) -> Result<Vec<Vec<usize>>, VerifierError> {
+    /// The early members' relations and degrees in host order.
+    pub fn link_checks(&self) -> Result<Vec<(RecordRelation, Vec<usize>)>, VerifierError> {
+        Ok((self.zero_template()?.iter())
+            .map(|member| (member.check().relation(), member.check().degrees()))
+            .collect())
+    }
+
+    /// The products the early members' terminals define over an opaque
+    /// domain, from the shape alone: the partition's intermediate count.
+    pub fn link_products(&self) -> Result<usize, BinaryJoltVerifierError> {
+        let (wire, mut tally) = (self.link_outputs(), Tally(0));
+        let (sent, point) = (vec![(); wire.len()], vec![F128::zero(); self.record_bits()]);
+        for member in self.zero_template()? {
+            let _: Sum<()> = member.terminal_in((&wire, &sent), &point, &mut tally)?;
+        }
+        Ok(tally.0)
+    }
+
+    fn zero_template(&self) -> Result<Vec<LinkMember>, VerifierError> {
         let zero = F128::zero();
         let draw = KeccakPortLinkDraw {
             rho: [zero; 2],
             prefix: zero,
             certificate: MirrorCoefficients::zero(self.cycle_layout()),
         };
-        let members = self.link_template(&draw, zero, zero)?;
-        Ok(members
-            .iter()
-            .map(|member| member.check().degrees())
-            .collect())
+        self.link_template(&draw, zero, zero)
     }
 
     /// Draws the early parameter block in one challenge vector.
@@ -353,7 +371,7 @@ impl KeccakPortShape {
         vectors: &mut impl VectorChallenges<T>,
     ) -> Result<(KeccakPortLinkDraw, Vec<LinkCheck>), BinaryJoltVerifierError> {
         let draw = self.open_link(proof.address, transcript, vectors)?;
-        let members = self.early_members(link, proof.address, &draw)?;
+        let members = self.early_members(link, proof.address, &draw, &ClearDomain)?;
         let outputs = &proof.outputs;
         let wire = self.link_outputs();
         if outputs.len() != wire.len() {
@@ -365,52 +383,52 @@ impl KeccakPortShape {
         Ok((draw, checks))
     }
 
-    pub(crate) fn early_members(
+    pub(crate) fn early_members<D: StageDomain>(
         &self,
-        link: &EarlyLink<'_>,
-        address: F128,
+        link: &EarlyLink<'_, D::Value>,
+        address: D::Value,
         draw: &KeccakPortLinkDraw,
-    ) -> Result<Vec<(LinkMember, F128)>, BinaryJoltVerifierError> {
+        domain: &D,
+    ) -> Result<Vec<(LinkMember, D::Value)>, BinaryJoltVerifierError> {
         let members = self.link_members(draw, link.draw, link.r_3)?;
-        let weights = link
-            .weights
-            .try_into()
-            .map_err(|_| error("Keccak early link dimensions"))?;
-        let inputs = draw.input_terms(weights, link.count, link.z_link, address);
+        let [a, b] = link.weights else {
+            return Err(error("Keccak early link dimensions").into());
+        };
+        let inputs = draw.input_terms([a, b], &link.count, &link.z_link, &address);
         Ok(members
             .into_iter()
             .zip(inputs)
             .map(|(member, terms)| {
-                let input = terms.into_iter().flatten().map(|(c, v)| c * v).sum();
+                let zero = domain.constant(F128::zero());
+                let input = (terms.into_iter().flatten())
+                    .fold(zero, |sum, (c, v)| domain.add_scaled(&sum, v, c));
                 (member, input)
             })
             .collect())
     }
 
     /// Binds the early outputs at the five members' common record endpoint.
-    pub fn finish_link(
+    pub fn finish_link<E, D: StageDomain>(
         &self,
         geometry: &LinkGeometry,
         r_3: &[F128],
         draw: &KeccakPortLinkDraw,
-        endpoints: &[HostedEndpoint],
-        outputs: &[F128],
-    ) -> Result<Vec<TensorClaim>, VerifierError> {
+        endpoints: &[Endpoint<E>],
+        outputs: &[D::Value],
+        domain: &mut D,
+    ) -> Result<Vec<TensorClaim<D::Value>>, BinaryJoltVerifierError> {
         let point = &endpoints
             .last()
             .filter(|_| endpoints.len() == LINK_MEMBER_COUNT)
             .ok_or_else(|| error("Keccak early endpoint inventory"))?
             .point;
         if point.len() != self.record_bits() {
-            return Err(error("Keccak early endpoint dimensions"));
+            return Err(error("Keccak early endpoint dimensions").into());
         }
-        if endpoints
-            .iter()
-            .any(|endpoint| endpoint.point != *point || endpoint.residual.is_some())
-        {
-            return Err(error("Keccak early endpoints end at one point"));
+        if endpoints.iter().any(|endpoint| endpoint.point != *point) {
+            return Err(error("Keccak early endpoints end at one point").into());
         }
-        self.link_claims(geometry, draw, r_3, point, outputs)
+        self.link_claims(geometry, (draw, r_3), point, outputs, domain)
     }
 
     /// Draws the instance point after the trace root and before the outer batch.
@@ -420,6 +438,18 @@ impl KeccakPortShape {
         (transcript, vectors): (&mut T, &mut impl VectorChallenges<T>),
     ) -> Result<Routing, BinaryJoltVerifierError> {
         Routing::joint([geometry.routing(self)?], (transcript, vectors))
+    }
+}
+
+/// The identity of partition `partition`'s sent address `z_{addr,P}`.
+pub fn keccak_address_event(partition: KeccakPartition) -> EventId<'static> {
+    EventId {
+        stage: "bytecode.keccak_address",
+        message: Message::Input,
+        member: 0,
+        occurrence: partition.index(),
+        encoding: Encoding::Claims,
+        width: 1,
     }
 }
 

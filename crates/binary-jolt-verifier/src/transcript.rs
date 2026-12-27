@@ -1,25 +1,31 @@
 //! Binary protocol sessions and their exact positional preambles.
 
 mod session;
+pub(crate) mod tag;
 #[cfg(feature = "prover")]
 pub use session::PreparedTranscript;
+#[cfg(any(test, feature = "shape-replay"))]
+pub use session::ShapeReplayTranscript;
 pub use session::{
     absorb, BinaryJoltTranscript, BinaryJoltVerifierTranscript, Digest256, Fields128, Identity,
     Integers128, PaddedBytes, Payload, PayloadBuffer, PayloadError, ProgramMode, ProtocolTag,
     Session, SessionTranscript, Word,
 };
+pub use tag::{absorb_send, absorb_tag, tag};
 
 use crate::{
     admission::descriptor::{DescriptorDigest, ENVELOPE_VERSION},
     commitment::{BitsCommitmentScheme, Face},
     continuation::Continuation,
     hash_suite::HashSuite,
-    program::Program,
     statement::CheckedInputs,
     whir::params::ParameterSet,
 };
-use binary_jolt_arith::{family::capacity::RecordEntries, Configuration, LOG_SHEET_COLUMNS};
-use common::jolt_device::MemoryLayout;
+use binary_jolt_arith::{
+    family::capacity::{Declared, RecordEntries},
+    Configuration, LOG_SHEET_COLUMNS,
+};
+use common::jolt_device::{JoltDevice, MemoryLayout};
 use jolt_field::F128;
 use jolt_transcript::{FieldTranscript, VerificationError};
 
@@ -30,11 +36,35 @@ pub fn bind_derived_clear_hook<T: jolt_transcript::Transcript, F>(_transcript: &
 
 impl PayloadBuffer {
     /// Append the complete checked declaration list, including context-only
-    /// integer counts. The length word is present even for a family-free key.
-    pub fn push_records(&mut self, records: &RecordEntries) -> Result<(), PayloadError> {
+    /// integer counts, or reservations without them (`V` of `specs/zk-formats.md`).
+    /// The length word is present even for a family-free key.
+    pub fn push_records<E: Declared>(
+        &mut self,
+        records: &RecordEntries<E>,
+    ) -> Result<(), PayloadError> {
         for word in records.statement_words() {
             self.push(&Word::new(word, u64::MAX)?);
         }
+        Ok(())
+    }
+
+    /// `S` of `specs/zk-formats.md`: the dimensions `log_T, log_K_bytecode, log_K_ram,
+    /// lowest_address, entry_pc`, the layout words, the public inputs and outputs, the
+    /// panic bit and the program or key digest.
+    pub fn push_statement(
+        &mut self,
+        dimensions: [u64; 5],
+        device: &JoltDevice,
+        program: &[u8; 32],
+    ) -> Result<(), PayloadError> {
+        let m = &device.memory_layout;
+        for value in dimensions.into_iter().chain(memory_layout_words(m)) {
+            self.push(&Word::new(value, u64::MAX)?);
+        }
+        self.push(&PaddedBytes::new(&device.inputs, m.max_input_size)?);
+        self.push(&PaddedBytes::new(&device.outputs, m.max_output_size)?);
+        self.push(&Word::new(u64::from(device.panic), 1)?);
+        self.push(&Digest256(*program));
         Ok(())
     }
 }
@@ -57,6 +87,11 @@ pub fn preamble<S: BitsCommitmentScheme, T: SessionTranscript>(
         parameters.id(),
     )
     .with_hash_suite(checked.preprocessing().hash_suite());
+    #[cfg(any(test, feature = "shape-replay"))]
+    if checked.families().reservations().is_some() {
+        let empty = PayloadBuffer::new();
+        return Ok(T::from_session(&Session::new(identity, false, empty)));
+    }
     let instance = statement_instance(checked)?;
     Ok(T::from_session(&Session::new(identity, false, instance)))
 }
@@ -75,35 +110,23 @@ pub fn statement_digest<S: BitsCommitmentScheme>(
 /// The `commit` instance in transcript inventory order: the statement, the
 /// program or key digest, `final_pc`, the continuation block when present,
 /// then the registration digest for registered configurations without M or Xbigint,
-/// and the sparse record declarations.
+/// and the sparse record declarations. Shape replay ignores the instance; only a
+/// shape header that reserves counted records, and so has no live counts, skips
+/// building it in [`preamble`]. The zero-knowledge entry builds its own.
 pub(crate) fn statement_instance<S: BitsCommitmentScheme>(
     checked: &CheckedInputs<'_, S>,
 ) -> Result<PayloadBuffer, PayloadError> {
-    let program = checked.preprocessing().program();
     let mut instance = PayloadBuffer::new();
-    let statement = checked.statement();
-    let device = &statement.device;
-    let m = &device.memory_layout;
-    for value in [
+    let dimensions = [
         checked.log_T() as u64,
         checked.log_K_bytecode() as u64,
         checked.log_K_ram() as u64,
         checked.layout().lowest_address(),
         checked.entry_pc(),
-    ]
-    .into_iter()
-    .chain(memory_layout_words(m))
-    {
-        instance.push(&Word::new(value, u64::MAX)?);
-    }
-    instance.push(&PaddedBytes::new(&device.inputs, m.max_input_size)?);
-    instance.push(&PaddedBytes::new(&device.outputs, m.max_output_size)?);
-    instance.push(&Word::new(u64::from(device.panic), 1)?);
-    let program_digest = match program {
-        Program::Public(p) => *p.digest(),
-        Program::Committed(k) => *k.digest(),
-    };
-    instance.push(&Digest256(program_digest));
+    ];
+    let device = &checked.statement().device;
+    let program = checked.preprocessing().program().binding_digest();
+    instance.push_statement(dimensions, device, program)?;
     instance.push(&Word::new(checked.final_pc(), u64::MAX)?);
     if let Some(block) = checked.continuation() {
         continuation_payload(&mut instance, block)?;

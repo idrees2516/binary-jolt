@@ -11,6 +11,7 @@ use binary_jolt_arith::family::capacity::RecordType;
 use binary_jolt_arith::family::dyadic_tiles::DyadicTiledTable;
 use binary_jolt_kernels::link::{FusedRecordKernel, ProductTerm, RecordColumn};
 use binary_jolt_verifier::stages::link::binary::gf::RecordReduction;
+use binary_jolt_verifier::stages::memory::bytecode::verify::{Family, Member as Hosted};
 use jolt_field::{One, Zero, F128};
 use jolt_poly::UnivariatePoly;
 use jolt_sumcheck::{ProveRounds, RoundGroupKey, SumcheckError};
@@ -209,6 +210,14 @@ impl ProveRounds<F128> for Member {
 }
 
 impl HostedProver for Member {
+    fn bytecode_member(&self) -> Option<Hosted> {
+        let kind = self.reduction.shape().kind();
+        Some(Hosted {
+            family: Family::Binary { kind },
+            relation: None,
+            degrees: self.degrees().to_vec(),
+        })
+    }
     fn serial_group(&self) -> Option<&RoundGroupKey> {
         Some(self.kernel.serial_group())
     }

@@ -63,13 +63,11 @@ pub use self::arena::{admits, trace_retains_codeword};
 use self::arena::{bytes, Span, WhirArena, WhirRegions};
 use self::fold::DeviceFold;
 use self::grind::grind_on;
-#[cfg(feature = "cuda")]
-pub(crate) use self::grind::search_suffix;
 pub(crate) use self::grind::GRIND_FIELDS;
 #[cfg(feature = "cuda")]
 pub(crate) use self::ingress::{
-    broadcast_staging_pack_pool, spawn_staged_ingress, stage_rows_compact_or_staged,
-    PendingIngress, ReduceGate, StagedIngress, StagedIngressTarget,
+    spawn_staged_ingress, stage_rows_compact_or_staged, PendingIngress, ReduceGate, StagedIngress,
+    StagedIngressTarget,
 };
 use self::launch::{ArenaLaunch, Bank};
 use self::levels::sample_parts;
@@ -98,19 +96,6 @@ pub(crate) use self::static_rows::{ImageFace, StaticRows};
 pub(super) const STATIC_ROWS: &str = "static WHIR rows";
 pub(super) const STATIC_CODEWORD: &str = "static WHIR codeword";
 pub(super) const STATIC_TREE: &str = "static WHIR tree";
-
-/// Initializes the process-wide staged ingress packing thread pool
-/// deterministically at warm runner setup.
-pub fn prime_staging_pack_pool() -> Result<(), &'static str> {
-    #[cfg(feature = "cuda")]
-    {
-        self::ingress::prime_staging_pack_pool()
-    }
-    #[cfg(not(feature = "cuda"))]
-    {
-        Ok(())
-    }
-}
 pub(super) const STATIC_OPEN: &str = "static WHIR open";
 pub(super) const STATIC_GROUPS: &str = "static WHIR leaves";
 
@@ -980,40 +965,3 @@ mod stream;
 
 #[cfg(test)]
 mod tests;
-
-#[cfg(all(test, not(feature = "cuda")))]
-use self::tests::Model;
-
-#[cfg(all(test, not(feature = "cuda")))]
-pub(crate) struct TraceModel(Arc<Model>);
-
-#[cfg(all(test, not(feature = "cuda")))]
-impl TraceModel {
-    pub(crate) fn new(ctx: &ProofContext) -> Self {
-        Self(Model::new(&ctx.device().plan))
-    }
-
-    pub(crate) fn commit<T: FieldTranscript<F128>>(
-        &self,
-        ctx: &ProofContext,
-        rows: ClaimedRows,
-        host: &[BitsRow],
-        shape: CheckedCommitShape,
-        transcript: &mut T,
-    ) -> Result<(WhirCommitment, FoldedWhirOracle), Failure> {
-        let plan = &ctx.device().plan;
-        let offset =
-            rows_offset(plan, host.len()).ok_or_else(|| backend(FoldedWhirError::Geometry))?;
-        self.0
-            .upload(offset, host.as_flattened())
-            .map_err(backend)?;
-        commit_claimed_on(
-            self.0.clone(),
-            plan,
-            ctx.whir_workspace(),
-            rows,
-            shape,
-            transcript,
-        )
-    }
-}

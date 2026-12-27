@@ -82,8 +82,6 @@ variable (native : Bytecode.NativeConfiguration admitted) (placement : PortPlace
   (trace : bundle.Data → BitTable admitted) (router : RouterClaims admitted geometry)
   (data : bundle.Data) (records : List Rv64i.StraddleRecord)
 
--- The four router projections unfold the native tables and both descriptions of RAM.
-set_option maxHeartbeats 800000 in
 /-- The router's honest values and the run's RAM equations establish the memory read input. -/
 theorem memory_input
     (values : router.values = nativeValues native records router.slot router.cycle (trace data))

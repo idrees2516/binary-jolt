@@ -1,4 +1,5 @@
 import BinaryJoltQed.Piop.Composition.Defs.Arithmetic
+import BinaryJoltQed.Piop.Composition.Defs.SampledArithmetic
 import BinaryJoltQed.Piop.Composition.Proofs.Honest.Batches
 import BinaryJoltQed.Piop.Integer.Proofs.Single
 import BinaryJoltQed.Piop.Integer.Records.Proofs.Admission.Plan
@@ -15,7 +16,7 @@ the actual auxiliary message, retaining the sheets as the first component.
 namespace BinaryJoltQed.Piop.Composition
 
 open Interactive Interaction OracleComp Integer Integer.Records Spec
-open private Integer.terminal_complete Integer.finish_eval Integer.eval_keep
+open private Integer.terminal_complete Integer.finish_eval
   from BinaryJoltQed.Piop.Integer.Proofs.Single
 open private Integer.Records.acceptedPlan
   from BinaryJoltQed.Piop.Integer.Records.Proofs.Selected.Packing
@@ -32,15 +33,20 @@ private structure PrefixCorrect (stage : IntegerStage)
   /-- The returned data is the input commitment. -/
   kept : ∀ earlier data tr, ((first earlier).eval data tr).2.2 = data
 
+/-- The fixed prime of a rank fits every level whose largest row exponent is one more than it. -/
+private theorem fixed_admits (stage : IntegerStage) (rank : Fin 12)
+    (rows : stage.levels.maxRowLog = rank.val + 1) :
+    stage.levels.AdmitsSource (fixedSource rank) := by
+  change fixedPrimeAt rank < 2 ^ (128 - stage.levels.maxRowLog)
+  rw [rows]
+  exact (show ∀ r, fixedPrimeAt r < modulusHighAt r by decide) rank
+
 /-- The fixed source has zero abort probability. -/
 private theorem fixed_prefix (stage : IntegerStage) (rank : Fin 12)
     (rows : stage.levels.maxRowLog = rank.val + 1) :
     PrefixCorrect stage (stage.modularPrefix (fixedSource rank)) := by
-  have fit : stage.levels.AdmitsSource (fixedSource rank) := by
-    change fixedPrimeAt rank < 2 ^ (128 - stage.levels.maxRowLog)
-    rw [rows]
-    exact (show ∀ r, fixedPrimeAt r < modulusHighAt r by decide) rank
-  refine ⟨perfect_of_uniform _ _ _ (prefix_complete stage (fixedSource rank) fit), ?_⟩
+  refine ⟨perfect_of_uniform _ _ _
+    (prefix_complete stage (fixedSource rank) (fixed_admits stage rank rows)), ?_⟩
   intro earlier data tr
   exact (frontContext_bitzFront_preserves _ (StageProof.context stage)
     (fixedSource rank) earlier data tr).1
@@ -57,6 +63,42 @@ private theorem sampled_prefix (stage : IntegerStage) (rank : Fin 12) (choice : 
   intro earlier data tr
   exact (frontContext_idealBitzFront_preserves _ (StageProof.context stage)
     (idealInterval rank choice) earlier data tr).1
+
+/-- **The modular prefix is complete up to an error and keeps the committed data.** Under
+uniformly random verifier challenges, an honest run of `first` from a statement and data in the
+stage's input language ends in the query language, except with probability at most `err`; and
+every run returns the input commitment unchanged. With `err = 0` this is the completeness part
+of `PrefixCorrect`. -/
+structure PrefixWithin (stage : IntegerStage) [Choreo.HasUniformChallenges spec]
+    (first : Choreo.OracleScript stage.Stage stage.bundle
+      (stage.Stage × BitQuery stage.plan.system) stage.bundle spec) (err : ENNReal) : Prop where
+  /-- The query is true on the returned data, except with probability at most `err`. -/
+  within : (Choreo.oracleReduction first).completeness
+    (.ofStateless ⟨Choreo.uniformDraw spec⟩)
+    {input | input.1 ∈ stage.inputLanguage} {output | output.1 ∈ stage.queryLanguage} err
+  /-- The returned data is the input commitment. -/
+  kept : ∀ earlier data tr, ((first earlier).eval data tr).2.2 = data
+
+/-- **The modular prefix with Rust's prime sampler fails only when the sampler aborts.** For a
+plan whose largest row exponent is one more than its rank, and for every lane cursor at which
+the prime phase starts, the prefix with the plan's prime source `sampledSource` is complete with
+error the probability that one run of the sampler aborts (`primeAbortProbability`; zero for a
+fixed prime), and keeps the committed data. The meter enters only through that probability, so
+no bound on the cursor or on the meter's allowance is assumed.
+`crates/binary-jolt-verifier/src/bitz/prime/sampler.rs::sample` -/
+theorem sampled_prefix_within (stage : IntegerStage) (plan : Spec.BitzPlan) (cursor : LaneCursor)
+    (rows : stage.levels.maxRowLog = plan.rank.val + 1) :
+    PrefixWithin stage (stage.modularPrefix (sampledSource plan stage.plan.system cursor))
+      (primeAbortProbability (sampledSource plan stage.plan.system cursor)) := by
+  have fit : stage.levels.AdmitsSource (sampledSource plan stage.plan.system cursor) := by
+    unfold sampledSource
+    split
+    · exact fixed_admits stage plan.rank rows
+    · change modulusHighAt plan.rank ≤ 2 ^ (128 - stage.levels.maxRowLog)
+      rw [rows]
+      exact le_rfl
+  refine ⟨prefix_complete stage _ fit, fun earlier data tr => ?_⟩
+  exact (frontContext_bitzFront_preserves _ (StageProof.context stage) _ earlier data tr).1
 
 variable {first : Choreo.OracleScript stage.Stage stage.bundle
     (stage.Stage × BitQuery stage.plan.system) stage.bundle spec}
@@ -111,7 +153,7 @@ private theorem multiple_complete (correct : PrefixCorrect stage first) (earlier
     rw [Choreo.eval_bind]
     simp only [correct.kept]
     erw [Integer.finish_eval stage _ data payload rest]
-    simp only [IntegerStage.openPartials, Choreo.eval_check, Integer.eval_keep, OracleMap.id]
+    simp only [IntegerStage.openPartials, Choreo.eval_check, Integer.eval_keepOracles, OracleMap.id]
   have same : o.2.1.1.2.1 = data :=
     (congrArg Prod.fst (congrArg Prod.snd (Choreo.jointRunAux_claim_eq_evalClaim
       ((first earlier).bind stage.finishFront) () data true o ho))).trans (preserved o.1)
@@ -147,8 +189,6 @@ private theorem prime_rows : live.front.stage.levels.maxRowLog = live.plan.rank.
   rw [(acceptedFields inst).1, Integer.Records.acceptedPlan inst, live.selected] at valid
   exact Admission.selected_rank valid live.recovered
 
--- The four prime and level branches specialize the dependent split and prologue shapes.
-set_option maxHeartbeats 800000 in
 /-- Every live plan reaches the sparse members with true split claims on the supplied sheets. -/
 theorem arithmetic_complete
     (single : live.front.levels.nonterminalCount = 0 → (split : live.front.stage.Split) →

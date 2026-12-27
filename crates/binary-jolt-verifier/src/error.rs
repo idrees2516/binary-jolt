@@ -175,6 +175,9 @@ pub enum BinaryJoltVerifierError {
     ContinuationRequiresJoin,
     #[error("snapshot exponent is outside the chunk RAM domain")]
     ContinuationSnapshotSize,
+    /// A check that the stage domain cannot express on its values.
+    #[error("{check} needs clear values")]
+    HiddenValue { check: &'static str },
 }
 
 /// The protocol label of a generated batch type name, such as `spartan.outer`

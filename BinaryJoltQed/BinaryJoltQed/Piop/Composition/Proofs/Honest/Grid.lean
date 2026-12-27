@@ -87,7 +87,7 @@ private theorem slot_block (n a m : ℕ) :
   apply List.ext_getElem
   · simp
   · intro i _ _
-    simp [Nat.add_comm]
+    simp
 
 /-- The upper span list has one span per dyadic block of slots, each one word wide. -/
 theorem upper_spans (n : ℕ) :

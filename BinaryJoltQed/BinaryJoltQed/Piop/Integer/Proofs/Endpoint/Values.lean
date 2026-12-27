@@ -13,19 +13,6 @@ open Interactive Hosted Records Bridge Verifier.Transcript
 
 namespace Endpoints
 
-/-- The equality weights of all Boolean inputs sum to one. -/
-private theorem cubeTotal {R : Type} [CommRing R] {n : ℕ} (x : Fin n → R) :
-    (∑ i ∈ Finset.range (2 ^ n), cubeWeight x i) = 1 := by
-  let f (j : Fin n) (b : Fin 2) := if b.val = 1 then x j else 1 - x j
-  calc
-    _ = ∑ i : Fin (2 ^ n), ∏ j, f j (finFunctionFinEquiv.symm i j) := by
-      rw [← Fin.sum_univ_eq_sum_range (cubeWeight x)]
-      simp [cubeWeight, f, Nat.testBit_eq_decide_div_mod_eq, finFunctionFinEquiv_symm_apply_val]
-    _ = ∏ j, ∑ b, f j b := by
-      rw [Fintype.prod_sum]
-      exact finFunctionFinEquiv.symm.sum_comp (fun b => ∏ j, f j (b j))
-    _ = 1 := by simp [Fin.sum_univ_two, f]
-
 /-- Admitted blocks have the census count and enough space for it in either placement.
 `crates/binary-jolt-verifier/src/bitz/sparse.rs::SparseGeometry` -/
 theorem dimensions (plan : ConfiguredLayout) (block : Block) (mem : block ∈ plan.layout.classBlocks) :
@@ -51,7 +38,7 @@ private theorem paddedSum (fits : plan.layout.counts block.opcode ≤ 2 ^ block.
       intro i _ outside
       simp [recordAt, show ¬i < plan.layout.counts block.opcode by simpa using outside,
         dummy, CharTwo.add_self_eq_zero])
-  simp only [mul_add, Finset.sum_add_distrib, ← Finset.sum_mul, cubeTotal, one_mul] at delta
+  simp only [mul_add, Finset.sum_add_distrib, ← Finset.sum_mul, sum_cubeWeight_eq_one, one_mul] at delta
   have prefix_eq : (∑ i ∈ Finset.range (plan.layout.counts block.opcode), cubeWeight point i *
       f (recordAt plan.layout.counts records block.opcode i)) =
       ∑ i ∈ Finset.range (plan.layout.counts block.opcode), cubeWeight point i *

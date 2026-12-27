@@ -53,7 +53,7 @@ fn separate_site(draw: &RecordedDraw) -> Option<&'static str> {
         "bitz/bridge/gather.rs",
         "bitz/bridge/verify.rs",
         "bitz/bridge/ports.rs",
-        "bitz/bridge/slots.rs",
+        "stages/engine.rs",
         "bitz/leaves.rs",
         "bitz/exponent/gkr.rs",
         "bitz/prime/sampler.rs",
@@ -96,6 +96,9 @@ fn logical_width(phase: &SqueezePhase<'_>) -> Option<usize> {
                 if is_seal(b) || starts_register_reads(a, b)
                     || (!is_ram_protection(a) && is_ram_protection(b))
                     || separate_site(a) != separate_site(b)
+                    // The outer hosted coefficients follow the F2 points in one squeeze.
+                    || (a.caller.file().ends_with("grinding/vector.rs")
+                        && b.caller.file().ends_with("stages/engine.rs"))
                     || (a.caller.file().ends_with("bitz/bridge/reads.rs")
                         && a.caller.file() != b.caller.file())
                     || (a.caller.file().ends_with("stages/reduce/cycles/columns.rs")
@@ -271,7 +274,7 @@ pub(super) fn classify_native<S: BitsCommitmentScheme>(
         if slots.is_empty() {
             groups.push(group(Kind::Linear, 5, 0));
         } else if counts("relations.rs").iter().sum::<usize>() == 2
-            && counts("bitz/bridge/slots.rs") == [1, 1]
+            && counts("stages/engine.rs") == [1, 1]
         {
             groups.push(group(Kind::Linear, 7, 0));
             groups.push(group(Kind::Linear, 2, 0));
@@ -314,7 +317,7 @@ pub(super) fn classify_native<S: BitsCommitmentScheme>(
         match (width, total, phase.bits) {
             (3, 7, 1)
                 if counts("relations.rs").iter().sum::<usize>() == 2
-                    && counts("bitz/bridge/slots.rs") == [1, 1] =>
+                    && counts("stages/engine.rs") == [1, 1] =>
             {
                 groups.push(group(Kind::Linear, 5, 0));
                 groups.push(group(Kind::Linear, 2, 0));

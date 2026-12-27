@@ -10,7 +10,7 @@ contribute zero decoder bits.
 
 namespace BinaryJoltQed.Piop.Integer.Records.LeafProof
 
-open private viewWidth offset_succ value_lt packed_prefix from
+open private viewWidth offset_succ value_lt from
   BinaryJoltQed.Piop.Integer.Records.Proofs.Layout.Forms
 
 /-- All bits past the last packed view are zero. -/
@@ -27,7 +27,7 @@ theorem packed_bits (op : MOpcode) (r : MRecord) :
     | some kind =>
       have hw : 0 < cls.width := by rcases op with op | op <;> cases op <;> decide
       exact value_lt _ hw _ kind
-  have h := packed_prefix cls.viewOffset (cls.viewValues r) (viewWidth cls)
+  have h := packedViews_lt_and_testBit cls.viewOffset (cls.viewValues r) (viewWidth cls)
     (offset_succ cls) fits cls.views.length
   have e : cls.viewOffset cls.views.length = cls.logicalBits := by
     simp [IntegerClass.viewOffset, IntegerClass.logicalBits]

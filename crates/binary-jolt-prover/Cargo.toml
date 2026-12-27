@@ -114,6 +114,7 @@ num-bigint = { workspace = true, features = ["std"] }
 continuation-guests = { path = "benches/guests/continuations" }
 ecrecover-guest = { path = "benches/guests/ecrecover", features = ["host"] }
 object.workspace = true
+rustc-demangle.workspace = true
 tracer = { workspace = true, features = ["std", "test-utils"] }
 libc.workspace = true
 jolt = { workspace = true, features = ["default", "host"] }

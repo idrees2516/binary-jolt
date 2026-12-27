@@ -18,8 +18,9 @@ theorem cell_lt {col width row height : ℕ} (hc : col < width) (hr : row < heig
   rw [Nat.mul_succ] at h
   omega
 
-/-- The low digit and the quotient are unique. -/
-private theorem cell_inj {a b i j w : ℕ} (ha : a < w) (hb : b < w)
+/-- **The low digit and the quotient are unique**: a column below the width and a row
+determine their cell. -/
+theorem cell_inj {a b i j w : ℕ} (ha : a < w) (hb : b < w)
     (he : a + w * i = b + w * j) : i = j ∧ a = b := by
   have eq : i = j := by
     rcases lt_trichotomy i j with h | h | h
@@ -31,7 +32,7 @@ private theorem cell_inj {a b i j w : ℕ} (ha : a < w) (hb : b < w)
   exact ⟨eq, by subst j; omega⟩
 
 /-- The physical position of a cell in a full-height rectangle. -/
-theorem rectangle_position (hp : l.placement = .perClass rs) (ha : l.Admitted)
+theorem rectangle_position (hp : l.placement = .perClass rs) (ha : l.Placed)
     (get : l.blocks[i]? = some b) (hj : j < 2 ^ b.logCapacity)
     {r : Rectangle} (hr : r ∈ rs.filter fun x => decide (x.block = i))
     {c : ℕ} (hc : c < 2 ^ r.logWidth) :
@@ -82,7 +83,7 @@ private theorem locate (hp : l.placement = .perClass rs)
 
 /-- Occupied slots have a physical position for every logical bit.
 `crates/binary-jolt-verifier/src/bitz/piop/weight/mod.rs::coefficient_at` -/
-theorem position_exists (ha : l.Admitted) {op : MOpcode} (hs : s < 2 ^ l.logSlots)
+theorem position_exists (ha : l.Placed) {op : MOpcode} (hs : s < 2 ^ l.logSlots)
     (hrec : l.slotRecord s = some (op, i)) (hbit : bit < op.integerClass.logicalBits) :
     ∃ p < 2 ^ l.logBits, l.bitPosition s bit = some p := by
   cases hp : l.placement with
@@ -116,7 +117,7 @@ theorem position_exists (ha : l.Admitted) {op : MOpcode} (hs : s < 2 ^ l.logSlot
     exact ⟨_, bound.trans_le ((per_geometry hp ha).2.2.1.bound member), pos⟩
 
 /-- Even padded columns cannot alias another cell. -/
-theorem position_injective (ha : l.Admitted) {s' bit' : ℕ}
+theorem position_injective (ha : l.Placed) {s' bit' : ℕ}
     (h : l.bitPosition s bit = some pos) (h' : l.bitPosition s' bit' = some pos) :
     s = s' ∧ bit = bit' := by
   cases hp : l.placement with

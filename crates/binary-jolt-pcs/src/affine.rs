@@ -1,7 +1,9 @@
 //! Affine fold rounds of a Johnson level (`docs/book/src/02-commitment.md`).
-//! The message index is `w·L + u` for `L` lanes, so `N` of
-//! [`Projection`] acts on rows `w` of `L` contiguous lanes and a fold pairs the
-//! adjacent lanes `2u', 2u' + 1` of one row.
+//! The message index is `w·L + u` for `L` lanes, so `N_D` of
+//! [`Projection`] acts on rows `w < D` of `L` contiguous lanes and a fold
+//! pairs the adjacent lanes `2u', 2u' + 1` of one row. A clear level has
+//! `D = K = 2^c` rows; a private level's `D` follows the layout law, and its
+//! folded rows in index order are the next level's flat prefix.
 
 use super::{FoldBuffers, ProductAccumulator, RoundState};
 use binary_jolt_verifier::whir::error::{try_vec, WhirError, WhirPart};
@@ -39,6 +41,16 @@ pub fn affine_level(
     c: usize,
     rounds: &[AffineResponse<F128>],
 ) -> Result<AffineFolds, WhirError> {
+    if !message.len().is_power_of_two() {
+        return Err(WhirError::Shape {
+            part: WhirPart::FinalValues,
+            expected: message
+                .len()
+                .checked_next_power_of_two()
+                .unwrap_or(usize::MAX),
+            actual: message.len(),
+        });
+    }
     let mut state = RoundState::new(message, weight)?;
     let mut records = Vec::with_capacity(rounds.len());
     let mut responses = rounds.iter().copied();
@@ -65,19 +77,23 @@ const BLOCK_LEN: usize = 1 << 15;
 /// Smallest values per block when [`BLOCKS_PER_THREAD`] shrinks the blocks.
 const MIN_BLOCK_LEN: usize = 1 << 12;
 /// Blocks per thread that a level aims for, so short levels stay parallel.
-/// A level of at most [`BLOCK_LEN`] values runs as one block, since waking
-/// the pool costs more than the work it would share.
+/// A clear level of at most [`BLOCK_LEN`] values runs as one block, since
+/// waking the pool costs more than the work it would share. A private level's
+/// block height divides `D`, so a short one can still span several blocks.
 const BLOCKS_PER_THREAD: usize = 4;
 
-/// `K = 2^c` message rows of `L` lanes, in blocks of `B` rows. Block `β`
-/// keeps its rows in place at `β·B·L`: after `j` rounds they are its first
-/// `B·L_j` values, with `L_j = L/2^j` lanes per row, so no round moves a
-/// block and the level gathers the blocks once at its end.
+/// `D` rows of `L` lanes, in blocks of `B` rows for a power of two `B`
+/// dividing `D`. Block `β` keeps its rows in place at `β·B·L`: after `j`
+/// rounds they are its first `B·L_j` values, with `L_j = L/2^j` lanes per
+/// row, so no round moves a block and the level gathers the blocks once at
+/// its end.
 ///
-/// A row `w` reads its previous row and its partner. Within a block, both are
-/// at or after the row, except for the block's first row, whose previous and
-/// partner are the last rows of other blocks: `B` divides `w` and
-/// `w − 1 + 2^tz(w)`. Row `w`'s scale is `κ̄_tz(w)`, `scales[tz(w)]`.
+/// A row `w` reads its previous row `w − 1` and its partner
+/// `w − 1 + 2^tz(w)`. For any row but a block's first, both lie in its
+/// block, the partner at or after the row. A block's first row reads the
+/// last rows of other blocks: `B` divides `w` and `w + 2^tz(w)`. Only that
+/// partner can reach `D`, where it reads as zero. Row `w`'s scale is
+/// `κ̄_tz(w)`, `scales[tz(w)]`.
 struct Blocks<F: OpeningField> {
     projection: Projection<F>,
     scales: Vec<F>,
@@ -148,7 +164,7 @@ fn merge_sums<F: OpeningField>(
 }
 
 impl<F: OpeningField> RoundState<F> {
-    /// Runs `count` affine rounds and returns the overflow
+    /// Runs `count` affine rounds over `K = 2^c` rows and returns the overflow
     /// `h_K, …, h_(K+count−1)`. `respond` receives each record
     /// `u_0, u_2, e_0, e_1`. A level boundary returns the previous
     /// allocations. After an error the message and weight hold the rounds
@@ -162,24 +178,24 @@ impl<F: OpeningField> RoundState<F> {
         respond: &mut impl FnMut([F; 4]) -> Result<AffineResponse<F>, WhirError>,
     ) -> Result<(Vec<F>, Option<FoldBuffers<F>>), WhirError> {
         let block_len = level_block_len(self.message.len());
-        self.run_affine_blocks(c, count, release, block_len, respond)
+        self.run_affine_blocks(level_rows(c)?, count, release, block_len, respond)
     }
 
-    /// [`RoundState::run_affine_level`] in blocks of about `block_len` values.
-    #[cfg(any(test, feature = "test-utils"))]
-    fn run_affine_blocks(
+    /// [`RoundState::run_affine_level`] over `D = rows` rows, in blocks of
+    /// about `block_len` values.
+    pub(crate) fn run_affine_blocks(
         &mut self,
-        c: usize,
+        rows: usize,
         count: usize,
         release: bool,
         block_len: usize,
         respond: &mut impl FnMut([F; 4]) -> Result<AffineResponse<F>, WhirError>,
     ) -> Result<(Vec<F>, Option<FoldBuffers<F>>), WhirError> {
         if count == 0 {
-            let _ = level_rows(c, count, self.message.len())?;
+            check_rows(rows, count, self.message.len())?;
             return Ok((Vec::new(), None));
         }
-        let (mut level, first) = self.start_affine_blocks(c, count, release, block_len)?;
+        let (mut level, first) = self.start_affine_blocks(rows, count, release, block_len)?;
         let mut record = Some(first);
         while let Some(current) = record {
             match respond(current).and_then(|challenge| level.bind_round(self, challenge)) {
@@ -199,27 +215,22 @@ impl<F: OpeningField> RoundState<F> {
         count: usize,
         release: bool,
     ) -> Result<(AffineLevel<F>, [F; 4]), WhirError> {
-        self.start_affine_blocks(c, count, release, level_block_len(self.message.len()))
+        let block_len = level_block_len(self.message.len());
+        self.start_affine_blocks(level_rows(c)?, count, release, block_len)
     }
 
     fn start_affine_blocks(
         &self,
-        c: usize,
+        rows: usize,
         count: usize,
         release: bool,
         block_len: usize,
     ) -> Result<(AffineLevel<F>, [F; 4]), WhirError> {
-        let rows = level_rows(c, count, self.message.len())?;
-        self.validate_round()?;
+        check_rows(rows, count, self.message.len())?;
+        check_rows(rows, count, self.weight.len())?;
         let buffers = self.level_buffers(release, count)?;
-        let mut level = AffineLevel::new(
-            c,
-            rows,
-            self.message.len() / rows,
-            block_len,
-            count,
-            buffers,
-        )?;
+        let mut level =
+            AffineLevel::new(rows, self.message.len() / rows, block_len, count, buffers)?;
         let record = level.first_record(self)?;
         Ok((level, record))
     }
@@ -251,23 +262,34 @@ pub(crate) fn level_block_len(len: usize) -> usize {
     }
 }
 
-/// `K = 2^c` for a level of `len` values that `count` rounds fold to `K`.
-fn level_rows(c: usize, count: usize, len: usize) -> Result<usize, WhirError> {
-    let rows = u32::try_from(c)
+/// `K = 2^c`, the rows of a clear level.
+fn level_rows(c: usize) -> Result<usize, WhirError> {
+    u32::try_from(c)
         .ok()
         .and_then(|c| 1usize.checked_shl(c))
         .ok_or(WhirError::LengthOverflow {
             part: WhirPart::Overflow,
-        })?;
-    let available = len.trailing_zeros() as usize;
-    if !len.is_power_of_two() || count.checked_add(c) != Some(available) {
+        })
+}
+
+/// Checks that `count` rounds fold `len` values to `rows` rows, with `rows`
+/// one or even so that blocks of at least two rows divide a level of several.
+fn check_rows(rows: usize, count: usize, len: usize) -> Result<(), WhirError> {
+    let folded = u32::try_from(count)
+        .ok()
+        .and_then(|count| 1usize.checked_shl(count))
+        .and_then(|lanes| lanes.checked_mul(rows));
+    if folded != Some(len) || (rows > 1 && !rows.is_multiple_of(2)) {
         return Err(WhirError::Shape {
             part: WhirPart::Rounds,
-            expected: available.saturating_sub(c),
+            expected: len
+                .checked_div(rows)
+                .filter(|&lanes| lanes > 0)
+                .map_or(0, |lanes| lanes.trailing_zeros() as usize),
             actual: count,
         });
     }
-    Ok(rows)
+    Ok(())
 }
 
 impl<F: OpeningField> Blocks<F> {
@@ -289,6 +311,12 @@ impl<F: OpeningField> Blocks<F> {
     fn edge<'a>(&self, edges: &'a [F], row: usize, half: usize) -> &'a [F] {
         let start = row / self.block_rows * half;
         &edges[start..start + half]
+    }
+
+    /// [`Blocks::edge`] for a block's first row's partner, or `None` when it
+    /// is at or above `D` and reads as zero.
+    fn partner_edge<'a>(&self, edges: &'a [F], partner: usize, half: usize) -> Option<&'a [F]> {
+        (partner < self.rows).then(|| self.edge(edges, partner, half))
     }
 
     /// `κ̄` of `block`'s last row, which has a gather unless it is row 0.
@@ -394,11 +422,11 @@ impl<F: OpeningField> Blocks<F> {
             if l == 0 {
                 touched |= 1 << z;
                 let p = self.edge(edges, previous, half);
-                let q = self.edge(edges, partner, half);
-                for (u, (((&[f0, f1], &[w0, w1]), p), q)) in pairs.zip(p).zip(q).enumerate() {
+                let q = self.partner_edge(edges, partner, half);
+                for (u, ((&[f0, f1], &[w0, w1]), p)) in pairs.zip(p).enumerate() {
                     sums[0].fmadd(f0, w0);
                     sums[1].fmadd(f0 + f1, w0 + w1);
-                    let n = *p + *q;
+                    let n = q.map_or(*p, |q| *p + q[u]);
                     if STORE {
                         stored[out + u] = n;
                     }
@@ -478,10 +506,11 @@ impl<F: OpeningField> Blocks<F> {
             match self.projection.gather(w).map(|g| (g.previous, g.partner)) {
                 Some((previous, partner)) if l == 0 => {
                     let p = self.edge(edges, previous, half);
-                    let q = self.edge(edges, partner, half);
+                    let q = self.partner_edge(edges, partner, half);
                     for u in 0..half {
                         let (e, o) = (message[2 * u], message[2 * u + 1]);
-                        message[u] = add_products(e, [[a, e + o], [bs, p[u] + q[u]]]);
+                        let n = q.map_or(p[u], |q| p[u] + q[u]);
+                        message[u] = add_products(e, [[a, e + o], [bs, n]]);
                     }
                 }
                 Some((_, partner)) if l == 1 => {
@@ -579,7 +608,6 @@ impl<F: OpeningField> AffineLevel<F> {
     /// Constructs a level whose first-round record and cross-block `edges` are
     /// computed alongside the caller's fused bridge fold, with strided `weight`.
     pub(crate) fn new_strided_first(
-        c: usize,
         rows: usize,
         lanes: usize,
         count: usize,
@@ -596,7 +624,7 @@ impl<F: OpeningField> AffineLevel<F> {
         } else {
             None
         };
-        let mut level = Self::new(c, rows, lanes, level_block_len(len), count, buffers)?;
+        let mut level = Self::new(rows, lanes, level_block_len(len), count, buffers)?;
         level.wt_stride = level.blocks.block_len() * wt_stride_factor;
         Ok(level)
     }
@@ -624,7 +652,6 @@ impl<F: OpeningField> AffineLevel<F> {
     }
 
     fn new(
-        c: usize,
         rows: usize,
         lanes: usize,
         block_len: usize,
@@ -638,10 +665,11 @@ impl<F: OpeningField> AffineLevel<F> {
                 actual: lanes,
             });
         }
+        let projection = Projection::new(rows)?;
         let target = (block_len / lanes).max(1);
-        let block_rows = (1usize << target.ilog2()).clamp(rows.min(2), rows);
-        let projection = Projection::new(c)?;
-        let scales = (0..=c)
+        let aligned = 1usize << rows.trailing_zeros();
+        let block_rows = (1usize << target.ilog2()).clamp(aligned.min(2), aligned);
+        let scales = (0..=rows.ilog2())
             .map(|z| projection.gather(1 << z).map(|g| g.scale))
             .collect::<Option<Vec<F>>>()
             .ok_or(WhirError::LengthOverflow {
@@ -806,10 +834,10 @@ impl<F: OpeningField> AffineLevel<F> {
             .extend(self.blocks.scales.iter().map(|&scale| b * scale));
     }
 
-    /// `h' = (1+a)·h_e + a·h_o + b·(N(h_o) + κ̄_c·m_o[K−1]·[s = 0])`,
-    /// with `N` untruncated: `X_{K+s} = Ŵ_c·X_s` for `s < K`, so `Y` acts on
-    /// the overflow by the message rule, and `X_K` gains the term `N` drops.
-    /// `last` is the message row `K − 1` before this round's fold.
+    /// `h' = (1+a)·h_e + a·h_o + b·(N(h_o) + κ̄_tz(D)·m_o[D−1]·[s = 0])`,
+    /// with `N` untruncated: the overflow is `H = X_D·Σ h_s X_s`, so `Y` acts
+    /// on it by the message rule, and `X_D` gains the term `N_D` drops.
+    /// `last` is the message row `D − 1` before this round's fold.
     fn fold_overflow(&mut self, last: &[F], [a, b]: [F; 2]) -> Result<(), WhirError> {
         let lanes = last.len();
         let half = lanes / 2;

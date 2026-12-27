@@ -2,7 +2,8 @@
 //! folded coefficient tables, and `W(r)` equals the dense weight.
 
 use binary_jolt_arith::integer::MOpcode;
-use binary_jolt_integer::{with_modulus, ProofPrime, Residue};
+use binary_jolt_integer::{with_modulus, Modulus, ProofPrime, Residue};
+use jolt_transcript::ClearDomain;
 
 use super::super::claims::{block_constant, eq_at_index, rectangle_coefficients};
 use super::super::layout::{
@@ -213,7 +214,7 @@ fn bigint_fixture_weight_matches_the_dense_weight() {
         IntegerLayout::from_bigint_plan(&mul, &mulmod, &slots.layout).unwrap(),
         IntegerLayout::new_bigint(511).unwrap(),
     ] {
-        with_modulus(Q, |fq| {
+        Modulus::with_lease(&Modulus::new(Q).unwrap(), |fq| {
             let mut draws = Draws(13);
             let rho = draws.residues(&fq, layout.log_slots());
             let lambdas = draws.residues(&fq, 3 * layout.equation_slots());
@@ -245,12 +246,13 @@ fn bigint_fixture_weight_matches_the_dense_weight() {
             });
             assert_eq!(
                 batched_claim(
-                    &fq,
+                    (&fq, &ClearDomain),
                     &layout,
                     &weights,
                     &lambdas,
                     &vec![fq.zero(); lambdas.len()]
-                ),
+                )
+                .unwrap(),
                 constants
             );
             assert_eq!(

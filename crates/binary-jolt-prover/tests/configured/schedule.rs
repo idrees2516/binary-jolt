@@ -19,6 +19,7 @@ use binary_jolt_verifier::{
     proof::{inspect, inspect_checked},
 };
 use jolt_field::{CanonicalBytes, F128};
+use jolt_transcript::ClearDomain;
 
 use std::slice::Iter;
 
@@ -133,7 +134,7 @@ fn configured_transcript_follows_the_prescribed_schedule() {
             let checked = inspect_checked(&proof, preprocessing.verifier(), &statement).unwrap();
             let values = read_router::<_, RecordedTranscript>(&checked, &header, None, &[])
                 .unwrap()
-                .read_cycles(&checked)
+                .read_cycles(&checked, &mut ClearDomain)
                 .unwrap()
                 .values;
             assert_eq!(values.exit, None);

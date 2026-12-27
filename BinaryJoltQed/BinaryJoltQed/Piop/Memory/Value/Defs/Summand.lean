@@ -274,7 +274,7 @@ def memberSummand (config : ValueConfig) (member : Fin 2) : Summand F128 4 where
 combination $\beta_R \cdot (\text{register}) + \beta_M \cdot (\text{RAM})$ with the weights in the
 statement, except that both members read one shared copy of the oracle data. `Summand.sumOf` keeps
 one copy per member (`OracleBundle.indexed`), and Rust runs both members over one committed table.
-`crates/binary-jolt-verifier/src/stages/memory/value/verify.rs::verify_with_advice` -/
+`crates/binary-jolt-verifier/src/stages/memory/value/verify.rs::verify_stream` -/
 def valueSummand (config : ValueConfig) : Summand F128 4 where
   Stmt remaining := (Summand.sumOf (memberSummand config)).Stmt remaining
   Oracle _ := config.Oracle

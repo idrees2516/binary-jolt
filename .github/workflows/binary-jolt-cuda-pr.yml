@@ -4,9 +4,9 @@ on:
   pull_request:
     # Push a new commit after retargeting to start checks for the new base.
     types: [opened, synchronize, reopened]
-    branches: [feat/binary-jolt, 'epoch/**']
+    branches: [main]
   push:
-    branches: [feat/binary-jolt]
+    branches: [main]
 
 permissions:
   contents: read
@@ -38,11 +38,10 @@ jobs:
   toolkit:
     needs: changes
     if: needs.changes.outputs.cuda == 'true'
-    name: CUDA toolkit and parity
+    name: CUDA toolkit lint and build
     runs-on: ubuntu-24.04
     env:
       CUDA_HOME: /usr/local/cuda-13.4
-      BINARY_JOLT_CUDA_ARCHS: sm_120
       BINARY_JOLT_NVCC_CACHE: ${{ github.workspace }}/.cache/binary-jolt-nvcc
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -76,23 +75,12 @@ jobs:
           restore-keys: |
             nvcc-pr-sm120-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolkit.outputs.version }}-
             nvcc-pr-sm120-${{ runner.os }}-${{ runner.arch }}-cuda13.4-
-      # Clippy also lints path dependencies, so this covers the prover without test-utils.
-      - name: Lint the CUDA crate and prover without test-utils
-        run: cargo clippy --locked -p binary-jolt-cuda --lib -- -D warnings
       - name: Build production CUDA (nvcc)
         run: cargo build --locked -p binary-jolt-cuda --lib --features cuda
-      - name: Clippy production CUDA
-        # --all-targets enables test-utils through the crate's dev-dependency on itself. The build
-        # above rejects rustc warnings in the library without test-utils.
+      - name: Clippy CUDA
         run: cargo clippy --locked -p binary-jolt-cuda --all-targets --features cuda -- -D warnings
-      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2
-        with:
-          tool: nextest
-      # The runner has the CUDA runtime and no driver. The test's device holds no CUDA resources,
-      # and its drop ignores the no-driver status, so the linked CudaBackend proof runs here.
-      # The test takes milliseconds, so the dev profile keeps the compile short.
-      - name: Test CudaBackend whole-proof parity in the CUDA-linked build
-        run: cargo nextest run --locked --cargo-profile dev -p binary-jolt-cuda --lib --features cuda,test-utils --no-tests=fail -E 'test(=backend::proof_tests::cuda_backend_proof_bytes_match_the_cpu_backend)'
+      - name: Link CUDA test binaries against the toolkit
+        run: cargo build --locked -p binary-jolt-cuda --tests --features cuda
       - name: Save nvcc objects
         if: github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && steps.nvcc-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -103,7 +91,7 @@ jobs:
   prover:
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    name: Prover library tests
+    name: CPU proof goldens
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -112,20 +100,20 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2
         with:
           cache: false
-      # The wire suite in rust-binary-jolt-pr.yml saves this cache on feat/binary-jolt pushes.
+      # The wire suite in rust-binary-jolt-pr.yml saves this cache on main pushes.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           prefix-key: v0-rust-ubuntu24
           shared-key: proof-suites
           save-if: false
-      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2
+      - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2
         with:
           tool: nextest
-      - name: Test the prover library
-        run: cargo nextest run --locked -p binary-jolt-prover --lib --features test-utils
+      - name: Run CPU proof golden tests
+        run: cargo nextest run --locked -p binary-jolt-prover --features test-utils --test proof_golden --no-tests=fail
 
   cuda-gate:
-    name: Binary Jolt ${{ (github.base_ref || github.ref_name) == 'feat/binary-jolt' && 'feat' || 'epoch' }} fast CUDA
+    name: Binary Jolt fast CUDA
     runs-on: ubuntu-24.04
     needs: [changes, toolkit, prover]
     if: always()

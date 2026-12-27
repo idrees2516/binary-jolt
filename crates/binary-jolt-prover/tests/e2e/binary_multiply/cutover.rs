@@ -6,6 +6,7 @@ use binary_jolt_verifier::grinding::RoundBatch;
 use binary_jolt_verifier::stages::link::binary::shapes;
 use binary_jolt_verifier::test_utils::grind_audit::{check_phase_table, record};
 use binary_jolt_verifier::verifier::{read_router, CycleSession};
+use jolt_transcript::ClearDomain;
 
 pub(super) fn cycles<S: BitsCommitmentProver>(
     prepared: &Prepared<S>,
@@ -14,7 +15,7 @@ pub(super) fn cycles<S: BitsCommitmentProver>(
     let header = header(prepared, proof);
     let checked = checked(prepared, proof);
     let mut router = read_router::<_, RecordedTranscript>(&checked, &header, None, &[]).unwrap();
-    router.read_cycles(&checked).unwrap()
+    router.read_cycles(&checked, &mut ClearDomain).unwrap()
 }
 
 pub(super) fn gather_cells(

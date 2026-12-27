@@ -4,6 +4,8 @@ import BinaryJoltQed.Protocol.Tables.States
 /-!
 # Configured whole runs: the RAM update of the straddle records
 
+This file models epoch 5. `Constraints/Run/Defs/Records/Epoch1.lean` models epoch 1.
+
 Under Zicclsm the native row of a straddling store writes no RAM word, and the records of the
 `StraddleStore` family write both words (`crates/binary-jolt-arith/src/decode.rs::store_form_for`,
 `docs/book/src/04-families.md`, section "Zicclsm"). A cycle can be named by an odd

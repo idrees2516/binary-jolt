@@ -38,7 +38,7 @@ variable {inputLogBits : ℕ} {schedule : ExponentSchedule inputLogBits}
     {level : Fin schedule.nonterminalCount} (claim : AuxiliaryClaim schedule level)
 
 /-- The weight on the whole payload, zero before the level and after its last bit.
-`crates/binary-jolt-verifier/src/bitz/auxiliary/reduce.rs::AuxMember` -/
+`crates/binary-jolt-verifier/src/bitz/auxiliary/reduce.rs::AuxHost` -/
 def payloadWeight (index : ℕ) : ConcreteBF128Ghash :=
   let start := schedule.auxiliaryOffset level
   if start ≤ index then pointAt claim.weight (index - start) else 0
@@ -49,7 +49,7 @@ def Holds (payload : schedule.AuxiliaryPayload) : Prop :=
 
 end AuxiliaryClaim
 
-variable (sources : LeafSources) (schedule : ExponentSchedule sources.system.logBits)
+variable (sources : SplitSources) (schedule : ExponentSchedule sources.system.logBits)
 
 /-- The verifier retains the combined logical weight and exactly one value per source. This
 fixes every original claim's identity and weight before routing. Auxiliary claims are indexed
@@ -59,7 +59,7 @@ structure ExponentClaims where
   /-- The logical weight of table zero. -/
   weight : Fin (2 ^ sources.system.logBits) → ConcreteBF128Ghash
   /-- Each source's value in first-use order. -/
-  original : Fin sources.classes.length → ConcreteBF128Ghash
+  original : Fin sources.classCount → ConcreteBF128Ghash
   /-- The claim on each table of partial bits. -/
   auxiliary : (level : Fin schedule.nonterminalCount) → AuxiliaryClaim schedule level
 
@@ -67,16 +67,27 @@ namespace ExponentClaims
 
 variable {sources schedule} (claims : ExponentClaims sources schedule)
 
+/-- Every configured source claim and every auxiliary claim holds. Each class value is the
+honest value of its own class under the retained weight. Indexing all the classes before
+routing precludes omitting a claim or substituting one source for another.
+`crates/binary-jolt-verifier/src/bitz/leaves.rs::CompiledLeaves::bind` -/
+def Holds (data : sources.bundle.Data) (payload : schedule.AuxiliaryPayload) : Prop :=
+  (∀ index, claims.original index = sources.honestSplit data claims.weight index) ∧
+    ∀ level, (claims.auxiliary level).Holds payload
+
+end ExponentClaims
+
+noncomputable section
+
+namespace ExponentClaims
+
+variable {sources : LeafSources} {schedule : ExponentSchedule sources.system.logBits}
+  (claims : ExponentClaims sources schedule)
+
 /-- Each value is paired with the weight compiled for its own opcode and source.
 `crates/binary-jolt-verifier/src/bitz/leaves.rs::CompiledLeaves::bind` -/
 def boundPiece (index : Fin sources.classes.length) : OriginalClaim sources :=
   ⟨index, sources.sourceWeight claims.weight (sources.classes.get index), claims.original index⟩
-
-/-- Every configured source claim and every auxiliary claim holds. Indexing all the classes
-before routing precludes omitting a claim or substituting one source for another. -/
-def Holds (data : sources.bundle.Data) (payload : schedule.AuxiliaryPayload) : Prop :=
-  (∀ index, (claims.boundPiece index).Holds data) ∧
-    ∀ level, (claims.auxiliary level).Holds payload
 
 /-- The original pieces in the order of the prover's values. -/
 def boundPieces : List (OriginalClaim sources) :=
@@ -128,6 +139,8 @@ def sparseSources (data : sources.bundle.Data) (payload : schedule.AuxiliaryPayl
 
 end ExponentClaims
 
+end
+
 /-- The honest values in split order. The prover sends this vector only for multiple pieces. -/
 def honestSplits (weight : ℕ → ℕ → ConcreteBF128Ghash)
     (data : sources.bundle.Data) (payload : schedule.AuxiliaryPayload) :
@@ -152,6 +165,6 @@ def exponentClaims (weight : ℕ → ℕ → ConcreteBF128Ghash)
   weight index := weight 0 index
   original index := values (index.castAdd schedule.nonterminalCount)
   auxiliary level := ⟨fun index => weight (level.val + 1) index,
-    values (Fin.natAdd sources.classes.length level)⟩
+    values (Fin.natAdd sources.classCount level)⟩
 
 end BinaryJoltQed.Piop.Integer

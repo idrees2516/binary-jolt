@@ -29,7 +29,7 @@ shared definitions and tables `A` and `W`, which the test does not fold.
 3. `EvalContext.bytecodeFolds` against `BytecodeWeights::from_columns` applied to
    `packed_bytecode_columns` at $a_{\rm bc}$, after `BytecodeReadAddress::public_weights`
    (`crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs::finish`, called from
-   `verify.rs::Inputs::finish_stream`). Both the verifier and this test's generator call
+   `verify.rs::finish`). Both the verifier and this test's generator call
    `crates/binary-jolt-verifier/src/public/bytecode.rs::BytecodeWeights::from_columns` directly.
    The optional wrapper `public/bytecode.rs::BytecodeWeights::from_columns_with_capture`
    calls the same method and pairs its five folds with `None`. The test also compares the

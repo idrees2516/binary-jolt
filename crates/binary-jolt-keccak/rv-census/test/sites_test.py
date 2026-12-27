@@ -91,28 +91,40 @@ class VerifierStageTest(unittest.TestCase):
     # keep: (b) a family setup caller previously masked the inlined outer
     def test_outer_inside_arithmetic_front(self):
         frames = [
-            self.frame("verifier/outer.rs", "let rounds = hosted::reduce_stream("),
+            self.frame("verifier/outer.rs",
+                       "let checked = engine::verify(Instance::new(&outer)?, channel, domain)?;"),
             self.frame("verifier/commitments/stream.rs",
-                       "let (outer, auxiliary, product) = verify_outer_with_products("),
+                       "let (outer, auxiliary, product, sparse) = outer_stream("),
+            self.frame("verifier/commitments/stream.rs",
+                       "read_body(checked, trace, stream, log_rows, geometry, domain)"),
             self.frame("verifier.rs",
-                       "let mut router = commitments::stream::read_body::<S, T>(checked, body, common, &geometry)?;"),
+                       "let router = commitments::stream::read_execution(checked, body, common, &geometry, domain)?;"),
         ]
         self.assertEqual(ledger_sites.stage_for_frames(frames, self.boundaries), ("direct", "spartan.outer"))
+
+    # keep: (b) the clear trace binding previously counted toward router.slots
+    def test_trace_binding_inside_setup(self):
+        frames = [
+            self.frame("verifier/commitments/stream.rs", "let log_rows = commitment_geometry(checked)?;"),
+            self.frame("verifier.rs",
+                       "let router = commitments::stream::read_execution(checked, body, common, &geometry, domain)?;"),
+        ]
+        self.assertEqual(ledger_sites.stage_for_frames(frames, self.boundaries), ("direct", "verification setup"))
 
     # keep: (b) the prefix previously counted toward the preceding outer stage
     def test_slots_prefix_inside_slots(self):
         frames = [
             self.frame("bitz/bridge/slots/stream.rs",
-                       "let reduced = channel.reduce_prefix(STAGE, &schedule, claimed, providers)?;"),
+                       "let verified = engine::verify(Instance::new(&slots)?, channel, domain)?;"),
             self.frame("verifier/commitments/stream.rs",
-                       "let (slots, prefix) = slots::verify_stream(checked, &mut channel, &outer, &gathers, providers)"),
+                       "let (slots, prefix) = slots::verify_stream("),
         ]
         self.assertEqual(ledger_sites.stage_for_frames(frames, self.boundaries), ("direct", "router.slots"))
 
     # keep: (b) bytecode round evidence previously counted toward memory.value
     def test_bytecode_rounds_inside_memory_bytecode(self):
-        for source in ("let reduced = prepared.reduce_stream(checked, &challenges, &hosts, channel)?;",
-                       "let prepared = memory_bytecode::verify::from_upstream("):
+        for source in ("let (output, spans, endpoints) = memory_bytecode::verify::verify(",
+                       "let points = memory_bytecode::verify::input_points(&batch);"):
             frame = self.frame("verifier/memory/stream.rs", source)
             with self.subTest(source=source):
                 self.assertEqual(ledger_sites.stage_for_frames([frame], self.boundaries),

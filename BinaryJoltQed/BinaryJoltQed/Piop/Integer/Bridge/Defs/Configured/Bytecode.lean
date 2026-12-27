@@ -96,7 +96,7 @@ def polynomial (input : batch.Input) (coefficients : Fin batch.coefficientCount 
 
 /-- The native address claim, with the host applying its batching coefficient and idle
 scale. Only the address opening is sent for public bytecode.
-`crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs::Inputs::finish_stream` -/
+`crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs::finish` -/
 def native (input : batch.Input) (coefficients : Fin batch.coefficientCount → F128) :
     NativePart O batch.shape where
   summand _ data := boundedPolynomial 2 (batch.polynomial input coefficients data)
@@ -144,7 +144,7 @@ abbrev Output := batch.Input × (Fin batch.coefficientCount → F128) ×
 weights. Every stage uses the same oracle data.
 `crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs::draw_host_challenges`,
 `crates/binary-jolt-verifier/src/stages/reduce/ports/batch/pipeline.rs::prepare_ports`,
-`crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs::Inputs::finish_stream` -/
+`crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs::finish` -/
 def run : Choreo.OracleScript batch.Input O batch.Output O
     (OracleProtocolSpec.challenge (Fin batch.coefficientCount → F128)
       batch.afterCoefficientsSpec) Unit Unit :=

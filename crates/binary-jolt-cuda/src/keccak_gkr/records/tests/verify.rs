@@ -152,7 +152,7 @@ pub(super) fn tape(d: &mut dyn Driver, f: &Fixture) -> u64 {
     for (p, (_, _, bits)) in parts.iter().zip(phases(&parts).phases()) {
         assert_eq!(p.shape.record_bits(), f.rounds());
         header[1 + p.shape.partition().index()] = bits.map_or(0, |v| v.get().into());
-        degrees.extend(p.shape.link_degrees().unwrap());
+        degrees.extend(p.shape.link_checks().unwrap().into_iter().map(|(_, d)| d));
     }
     let schedule =
         HostSchedule::standalone(&degrees.iter().map(Vec::as_slice).collect::<Vec<_>>()).unwrap();

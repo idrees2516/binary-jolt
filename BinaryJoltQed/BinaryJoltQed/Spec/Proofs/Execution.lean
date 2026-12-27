@@ -17,7 +17,7 @@ noncomputable section
 namespace BinaryJoltQed.Spec
 
 open Rv64i
-open private execute_simulates fetch_decode Represents.finish
+open private execute_simulates fetch_decode
   from BinaryJoltQed.Refinement.Simulation
 
 variable {K : ℕ} {prog : Program} {image : ℕ → Option (BitVec 8)}

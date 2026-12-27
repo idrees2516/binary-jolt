@@ -2,6 +2,7 @@
 //! additive-code columns.
 //! The certified schedule binds every folding, batching, and query phase.
 
+pub mod base;
 pub mod bridge;
 pub mod challenge;
 mod claim_batch;
@@ -12,8 +13,11 @@ pub mod fold;
 pub mod join;
 pub mod join_schedule;
 mod join_wire;
+pub mod lanes;
+pub mod mask;
 pub mod merkle;
 pub mod params;
+pub mod private_leaves;
 pub mod projection;
 pub mod sample;
 pub mod verify;

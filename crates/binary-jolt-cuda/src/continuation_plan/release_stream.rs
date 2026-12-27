@@ -5,9 +5,8 @@
 
 use std::{
     error::Error,
-    slice,
-    sync::{Arc, Mutex, PoisonError},
-    thread,
+    mem, slice,
+    sync::{Arc, Mutex, PoisonError, Weak},
 };
 
 #[cfg(feature = "cuda")]
@@ -15,9 +14,7 @@ use binary_jolt_arith::family::segments::Rect;
 #[cfg(feature = "cuda")]
 use binary_jolt_prover::continuation::CompactIngressSource;
 use binary_jolt_prover::{
-    continuation::AssembledChunk,
-    plane::BinaryJoltWitness,
-    prover::{enter_warm_teardown_lease, latch_warm_teardown, ProverPreprocessing},
+    continuation::AssembledChunk, plane::BinaryJoltWitness, prover::ProverPreprocessing,
 };
 use binary_jolt_verifier::{
     admission::{descriptor::rows, DescriptorPolicy},
@@ -36,9 +33,9 @@ use crate::device::{
 };
 use crate::{
     capability::{strict_release_configuration_capability, RELEASE_CONFIGURATION},
-    device::{whir, EarlyPrebuildSlot, ExpandCapacity, StreamInputs},
+    device::{whir, DeviceHandles, EarlyPrebuildSlot, ExpandCapacity, StreamInputs},
     fits, virtual_operand_capability, CapabilityMiss, ContinuationPlanError, CudaBackend,
-    CudaSession, GpuError, Refusal, Shape, WarmPool,
+    CudaSession, GpuError, Refusal, Shape,
 };
 
 /// Device arena plan for a strict release continuation stream across masks
@@ -214,32 +211,9 @@ impl ReleaseOracles {
         advice: AdviceRegion,
         max_log_words: u8,
     ) -> Result<Self, Box<dyn Error>> {
-        Self::new_with_policy(preprocessing, advice, max_log_words, false)
-    }
-
-    /// Allocates request-local oracle storage for a persistent warm runner with
-    /// fail-closed teardown checks on the oracle and rotating snapshot devices.
-    pub fn new_warm(
-        preprocessing: &ProverPreprocessing<WhirBits>,
-        advice: AdviceRegion,
-        max_log_words: u8,
-    ) -> Result<Self, Box<dyn Error>> {
-        Self::new_with_policy(preprocessing, advice, max_log_words, true)
-    }
-
-    fn new_with_policy(
-        preprocessing: &ProverPreprocessing<WhirBits>,
-        advice: AdviceRegion,
-        max_log_words: u8,
-        strict_teardown: bool,
-    ) -> Result<Self, Box<dyn Error>> {
         StrictReleaseStreamPlan::check_program(preprocessing)?;
         let shape = Shape::release_oracles(preprocessing, advice)?;
-        let backend = if strict_teardown {
-            CudaBackend::new_strict(0, &shape)?
-        } else {
-            CudaBackend::new(0, &shape)?
-        };
+        let backend = CudaBackend::new(0, &shape)?;
         Ok(Self {
             shape,
             backend,
@@ -247,17 +221,14 @@ impl ReleaseOracles {
         })
     }
 
-    pub fn stream(&self, warm: WarmPool) -> Result<ReleaseStream<'_>, GpuError> {
+    pub fn stream(&self, handles: DeviceHandles) -> Result<ReleaseStream<'_>, GpuError> {
         Ok(ReleaseStream {
             oracles: self.backend.session(&self.shape)?,
             oracle_bytes: self.backend.arena_bytes(),
             max_log_words: self.max_log_words,
             #[cfg(feature = "cuda")]
             staging: IngressStagingSlot::default(),
-            working: Mutex::new(WorkingArena {
-                warm,
-                backend: None,
-            }),
+            working: Mutex::new(WorkingArena::Handles(handles)),
         })
     }
 
@@ -402,15 +373,49 @@ pub struct ReleaseStream<'a> {
     oracle_bytes: u64,
     max_log_words: u8,
     // Declared before `working` so any staging worker is cancelled and joined
-    // before `working` drops its parked `CudaBackend` and `WarmPool`.
+    // before `working` drops its parked `CudaBackend` or unused `DeviceHandles`.
     #[cfg(feature = "cuda")]
     staging: IngressStagingSlot,
     working: Mutex<WorkingArena>,
 }
 
-struct WorkingArena {
-    warm: WarmPool,
-    backend: Option<CudaBackend>,
+enum WorkingArena {
+    Handles(DeviceHandles),
+    Parked(CudaBackend),
+    Closed(Option<GpuError>),
+}
+
+impl WorkingArena {
+    fn record_fault(&mut self, error: &GpuError) {
+        if !matches!(self, Self::Closed(Some(_))) {
+            *self = Self::Closed(Some(error.clone()));
+        }
+    }
+
+    fn close_live(&mut self, live: LiveWorking) -> Result<(), GpuError> {
+        if let Err(error) = live.close() {
+            self.record_fault(&error);
+            return Err(error);
+        }
+        Ok(())
+    }
+}
+
+enum LiveWorking {
+    Handles(DeviceHandles),
+    Parked(CudaBackend),
+}
+
+impl LiveWorking {
+    fn close(self) -> Result<(), GpuError> {
+        match self {
+            Self::Handles(handles) => {
+                drop(handles);
+                Ok(())
+            }
+            Self::Parked(backend) => backend.finish_idle(),
+        }
+    }
 }
 
 pub struct WorkingCut {
@@ -419,8 +424,7 @@ pub struct WorkingCut {
     shape: Box<Shape>,
     oracle_bytes: u64,
     inputs: Option<Arc<StreamInputs>>,
-    early: Arc<Mutex<Option<EarlyPrebuildSlot>>>,
-    strict_teardown: bool,
+    early: Weak<Mutex<Option<EarlyPrebuildSlot>>>,
     #[cfg(feature = "cuda")]
     rects: Vec<Rect>,
     #[cfg(feature = "cuda")]
@@ -434,10 +438,12 @@ impl WorkingCut {
             return;
         }
         if let (Some(inputs), Some(layout)) = (&self.inputs, self.shape.expand_layout()) {
-            if EarlyPrebuildSlot::adopt(&self.early, self.index, inputs, witness) {
-                return;
+            if let Some(early) = self.early.upgrade() {
+                if EarlyPrebuildSlot::adopt(&early, self.index, inputs, witness) {
+                    return;
+                }
             }
-            inputs.start_prebuild(layout, witness, self.index, self.strict_teardown);
+            inputs.start_prebuild(layout, witness, self.index);
         }
     }
 }
@@ -447,15 +453,11 @@ impl ReleaseStream<'_> {
         &self.oracles
     }
 
-    pub fn is_strict_teardown(&self) -> bool {
-        self.oracles.context().is_strict_teardown()
-    }
-
-    /// Drops any parked working arena and the request-local oracle session
+    /// Releases any parked working arena and the request-local oracle session
     /// (including snapshot registries, host scratch, and crossing maps),
-    /// returning the [`WarmPool`] and any device-teardown error so a persistent
-    /// runner fails closed on any failed fence, graph destroy, or CUDA free.
-    pub fn finish(self) -> (WarmPool, Result<(), GpuError>) {
+    /// returning the first device teardown error if any fence, graph destroy,
+    /// or CUDA free failed.
+    pub fn finish(self) -> Result<(), GpuError> {
         let Self {
             oracles,
             #[cfg(feature = "cuda")]
@@ -465,13 +467,20 @@ impl ReleaseStream<'_> {
         } = self;
         #[cfg(feature = "cuda")]
         drop(staging);
-        let WorkingArena { warm, backend } =
-            working.into_inner().unwrap_or_else(PoisonError::into_inner);
+        oracles.clear_early_prebuild();
+        let working = working.into_inner().unwrap_or_else(PoisonError::into_inner);
         let mut first_error = None;
-        if let Some(backend) = backend {
-            if let Err(error) = backend.finish_idle() {
+        match working {
+            WorkingArena::Handles(handles) => drop(handles),
+            WorkingArena::Parked(backend) => {
+                if let Err(error) = backend.finish_idle() {
+                    let _ = first_error.get_or_insert(error);
+                }
+            }
+            WorkingArena::Closed(Some(error)) => {
                 let _ = first_error.get_or_insert(error);
             }
+            WorkingArena::Closed(None) => {}
         }
         let snapshots = oracles.snapshots();
         drop(oracles);
@@ -479,11 +488,7 @@ impl ReleaseStream<'_> {
             let _ = first_error.get_or_insert(error);
         }
         drop(snapshots);
-        let status = match first_error {
-            None => Ok(()),
-            Some(error) => Err(error),
-        };
-        (warm, status)
+        first_error.map_or(Ok(()), Err)
     }
 
     fn oracle_budget(&self, role: Role) -> Result<u64, Refusal> {
@@ -538,10 +543,11 @@ impl ReleaseStream<'_> {
         )?;
         let inputs = self.oracles.working_inputs(&plan.shape);
         let early = self.oracles.early_prebuild_slot();
-        let strict_teardown = self.is_strict_teardown();
         if index > 0 {
             if let (Some(inputs), Some(layout)) = (&inputs, plan.shape.expand_layout()) {
-                EarlyPrebuildSlot::register(&early, index, inputs, layout, strict_teardown);
+                if let Some(slot) = early.upgrade() {
+                    EarlyPrebuildSlot::register(&slot, index, inputs, layout);
+                }
             }
         }
         Ok(WorkingCut {
@@ -551,7 +557,6 @@ impl ReleaseStream<'_> {
             early,
             shape: Box::new(plan.shape),
             oracle_bytes,
-            strict_teardown,
             #[cfg(feature = "cuda")]
             rects: cut.families.placement().rects().to_vec(),
             #[cfg(feature = "cuda")]
@@ -590,149 +595,160 @@ impl ReleaseStream<'_> {
             .working
             .try_lock()
             .map_err(|_| GpuError::Busy { ordinal: 0 })?;
-        let strict_teardown = self.is_strict_teardown();
-        struct CutUnwindGuard;
-        impl Drop for CutUnwindGuard {
-            fn drop(&mut self) {
-                if thread::panicking() {
-                    latch_warm_teardown(true);
-                }
+        let live = match mem::replace(&mut *working, WorkingArena::Closed(None)) {
+            WorkingArena::Handles(handles) => LiveWorking::Handles(handles),
+            WorkingArena::Parked(backend) => LiveWorking::Parked(backend),
+            WorkingArena::Closed(Some(error)) => {
+                *working = WorkingArena::Closed(Some(error.clone()));
+                return Err(error.into());
             }
-        }
+            WorkingArena::Closed(None) => {
+                return Err(ContinuationPlanError::StreamCut {
+                    index: cut.index,
+                    reason: "release stream is closed".to_owned(),
+                }
+                .into());
+            }
+        };
         #[cfg(feature = "cuda")]
         let staged = match self.staging.take_pending(false) {
-            Some(pending) => pending.join().inspect_err(|_| {
-                if strict_teardown {
-                    latch_warm_teardown(true);
+            Some(pending) => match pending.join() {
+                Ok(staged) => staged,
+                Err(error) => {
+                    let _ = working.close_live(live);
+                    return Err(error.into());
                 }
-            })?,
+            },
             None => None,
         };
-        let parked = working.backend.take();
-        let _parked_unwind = if strict_teardown {
-            Some(CutUnwindGuard)
-        } else {
-            None
+        let oracle_budget = match self.oracle_budget(cut.role) {
+            Ok(budget) => budget,
+            Err(error) => {
+                working.close_live(live)?;
+                return Err(error.into());
+            }
         };
-        let oracle_budget = self.oracle_budget(cut.role).inspect_err(|_| {
-            if strict_teardown {
-                latch_warm_teardown(true);
-            }
-        })?;
         if cut.oracle_bytes != oracle_budget {
-            if strict_teardown {
-                latch_warm_teardown(true);
-            }
+            working.close_live(live)?;
             return Err(CapabilityMiss::Continuation.into());
         }
-        let backend = if let Some(backend) = parked {
-            backend.replan(&cut.shape).inspect_err(|_| {
-                if strict_teardown {
-                    latch_warm_teardown(true);
-                }
-            })?
-        } else {
-            working.warm.require_idle()?;
-            CudaBackend::new_from_warm(&working.warm, &cut.shape)?
-        };
-        let _backend_unwind = if strict_teardown {
-            Some(CutUnwindGuard)
-        } else {
-            None
-        };
-        let session = backend
-            .session_with_oracles(&cut.shape, Some(&self.oracles), cut.inputs)
-            .inspect_err(|_| {
-                if strict_teardown {
-                    latch_warm_teardown(true);
-                }
-            })?;
-        let _unwind_guard = if strict_teardown {
-            Some(CutUnwindGuard)
-        } else {
-            None
-        };
-        if !session.stage_image(preprocessing) {
-            if strict_teardown {
-                latch_warm_teardown(true);
+        let backend = match live {
+            LiveWorking::Parked(backend) => backend.replan(&cut.shape),
+            LiveWorking::Handles(handles) => CudaBackend::from_handles(handles, &cut.shape),
+        }
+        .inspect_err(|error| {
+            working.record_fault(error);
+        })?;
+        enum CutRun<T, E> {
+            Ran {
+                result: Result<T, E>,
+                finish: Result<(), GpuError>,
+            },
+            SessionFault(GpuError),
+            StageImage,
+        }
+        let run = (|| {
+            let session =
+                match backend.session_with_oracles(&cut.shape, Some(&self.oracles), cut.inputs) {
+                    Ok(session) => session,
+                    Err(error) => return CutRun::SessionFault(error),
+                };
+            if !session.stage_image(preprocessing) {
+                return CutRun::StageImage;
             }
-            return Err(CapabilityMiss::Stage {
-                stage: "memory.image",
-            }
-            .into());
-        }
-        #[cfg(feature = "cuda")]
-        let expand_gate =
-            (staged.is_some() && cut.role.has_output()).then(|| Arc::new(ReduceGate::new()));
-        #[cfg(feature = "cuda")]
-        session.set_staged_ingress(staged, expand_gate.clone());
-        #[cfg(feature = "cuda")]
-        let active_guard = if cut.role.has_output() {
-            let gate = Arc::new(ReduceGate::new());
-            session.set_reduce_gate(Some(Arc::clone(&gate)));
-            Some(ActiveArenaGuard::new(
-                &self.staging,
-                ActiveArena {
-                    chunk: cut.index,
-                    device: session.context().device_inner(),
-                    plan_bytes: backend.arena_bytes(),
-                    open_high_water: backend.open_high_water(),
-                    gate,
-                    prior_expand: expand_gate,
-                },
-            ))
-        } else {
-            None
-        };
-        #[cfg(feature = "cuda")]
-        let _active_unwind = if strict_teardown {
-            Some(CutUnwindGuard)
-        } else {
-            None
-        };
-        drop(setup);
-        // All non-single roles reserve the same snapshot rotation, even on a smaller cut.
-        let capacity = session.context().arena_capacity();
-        let arenas = tracing::info_span!(
-            "continuation.cut.arenas",
-            chunk = cut.index,
-            advice_bytes = self.oracle_bytes,
-            oracle_budget_bytes = cut.oracle_bytes,
-            working_bytes = backend.arena_bytes(),
-            working_capacity_bytes = capacity,
-            admitted_peak_bytes = cut.oracle_bytes + capacity,
-        )
-        .entered();
-        let result = seal(&session);
-        drop(arenas);
-        if strict_teardown && result.is_err() {
-            latch_warm_teardown(true);
-        }
-        #[cfg(feature = "cuda")]
-        if let Some(mut guard) = active_guard {
-            if result.is_ok() {
-                guard.mark_ok();
-            }
-        }
-        let _teardown =
-            tracing::info_span!("continuation.cut.teardown", chunk = cut.index).entered();
-        let _cut_lease = (strict_teardown && result.is_ok())
-            .then(|| enter_warm_teardown_lease(false))
-            .flatten();
-        let context = session.context().clone();
-        drop(session);
-        let finish = context.finish_cut();
-        if strict_teardown && finish.is_err() {
-            latch_warm_teardown(true);
-        }
-        if cut.role.has_output() && result.is_ok() && finish.is_ok() {
-            working.backend = Some(backend);
-        } else {
             #[cfg(feature = "cuda")]
-            drop(self.staging.take_pending(true));
-            drop(backend);
+            let expand_gate =
+                (staged.is_some() && cut.role.has_output()).then(|| Arc::new(ReduceGate::new()));
+            #[cfg(feature = "cuda")]
+            session.set_staged_ingress(staged, expand_gate.clone());
+            #[cfg(feature = "cuda")]
+            let active_guard = if cut.role.has_output() {
+                let gate = Arc::new(ReduceGate::new());
+                session.set_reduce_gate(Some(Arc::clone(&gate)));
+                Some(ActiveArenaGuard::new(
+                    &self.staging,
+                    ActiveArena {
+                        chunk: cut.index,
+                        device: session.context().device_inner(),
+                        plan_bytes: backend.arena_bytes(),
+                        open_high_water: backend.open_high_water(),
+                        gate,
+                        prior_expand: expand_gate,
+                    },
+                ))
+            } else {
+                None
+            };
+            drop(setup);
+            // All non-single roles reserve the same snapshot rotation, even on a smaller cut.
+            let capacity = session.context().arena_capacity();
+            let arenas = tracing::info_span!(
+                "continuation.cut.arenas",
+                chunk = cut.index,
+                advice_bytes = self.oracle_bytes,
+                oracle_budget_bytes = cut.oracle_bytes,
+                working_bytes = backend.arena_bytes(),
+                working_capacity_bytes = capacity,
+                admitted_peak_bytes = cut.oracle_bytes + capacity,
+            )
+            .entered();
+            let result = seal(&session);
+            drop(arenas);
+            #[cfg(feature = "cuda")]
+            if let Some(mut guard) = active_guard {
+                if result.is_ok() {
+                    guard.mark_ok();
+                }
+            }
+            let _teardown =
+                tracing::info_span!("continuation.cut.teardown", chunk = cut.index).entered();
+            let context = session.context().clone();
+            drop(session);
+            CutRun::Ran {
+                result,
+                finish: context.finish_cut(),
+            }
+        })();
+        match run {
+            CutRun::Ran { result, finish }
+                if cut.role.has_output() && result.is_ok() && finish.is_ok() =>
+            {
+                *working = WorkingArena::Parked(backend);
+                Ok(result)
+            }
+            CutRun::Ran { result, finish } => {
+                #[cfg(feature = "cuda")]
+                drop(self.staging.take_pending(true));
+                let released = backend.finish_idle();
+                if let Err(error) = finish {
+                    working.record_fault(&error);
+                    return Err(error.into());
+                }
+                if let Err(error) = released {
+                    working.record_fault(&error);
+                    return Err(error.into());
+                }
+                Ok(result)
+            }
+            CutRun::SessionFault(error) => {
+                #[cfg(feature = "cuda")]
+                drop(self.staging.take_pending(true));
+                working.record_fault(&error);
+                let _ = backend.finish_idle();
+                Err(error.into())
+            }
+            CutRun::StageImage => {
+                #[cfg(feature = "cuda")]
+                drop(self.staging.take_pending(true));
+                if let Err(error) = backend.finish_idle() {
+                    working.record_fault(&error);
+                    return Err(error.into());
+                }
+                Err(CapabilityMiss::Stage {
+                    stage: "memory.image",
+                }
+                .into())
+            }
         }
-        finish?;
-        Ok(result)
     }
 }

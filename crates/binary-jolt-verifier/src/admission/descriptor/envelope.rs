@@ -11,7 +11,10 @@ pub const REGISTERED_PREFIX_BYTES: usize = PREFIX_BYTES + 32;
 
 pub(super) fn check_registration(kind: ProofKind, present: bool) -> Result<(), FormatError> {
     let allowed = match kind {
-        ProofKind::RegisteredNative | ProofKind::Integer | ProofKind::Bigint => present,
+        ProofKind::RegisteredNative
+        | ProofKind::Integer
+        | ProofKind::Bigint
+        | ProofKind::ZkExecution => present,
         ProofKind::Advised => !present,
         ProofKind::StagedNative | ProofKind::Arithmetic => true,
     };
@@ -57,10 +60,8 @@ pub(crate) fn read_context_prefix<'a>(
     read_prefix(bytes, context.families().registration_digest(), kind)
 }
 
-pub(crate) fn read_digest(
-    payload: &[u8],
-    expected: DescriptorDigest,
-) -> Result<&[u8], ProofDecodeError> {
+/// Requires the 32-byte registration digest at the start of `payload` to equal `expected`.
+pub fn read_digest(payload: &[u8], expected: DescriptorDigest) -> Result<&[u8], ProofDecodeError> {
     let (digest, body) = payload
         .split_first_chunk::<32>()
         .ok_or(ProofDecodeError::Truncated)?;

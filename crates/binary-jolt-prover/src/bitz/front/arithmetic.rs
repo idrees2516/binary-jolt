@@ -73,7 +73,7 @@ impl IntegerRun {
             prepared,
             proving,
             transcript,
-            None,
+            (None, &mut ClearSends),
             #[cfg(not(target_os = "zkvm"))]
             chains,
         )
@@ -84,7 +84,7 @@ impl IntegerRun {
         prepared: &PreparedInteger,
         proving: &(impl ProvingBackend + ?Sized),
         transcript: &mut T,
-        output: Option<&mut Output>,
+        output: Stream<'_>,
         #[cfg(not(target_os = "zkvm"))] chains: ChainInput<'_, '_>,
     ) -> Result<Self, BinaryJoltProverError> {
         if prepared.plan().is_none() {
@@ -151,7 +151,7 @@ impl IntegerRun {
         reader: &CycleReader<'_, D>,
         prepared: &PreparedInteger,
         proving: &(impl ProvingBackend + ?Sized),
-        (transcript, output): (&mut T, Option<&mut Output>),
+        (transcript, output): (&mut T, Stream<'_>),
         #[cfg(not(target_os = "zkvm"))] chains: ChainInput<'_, '_>,
     ) -> Result<Self, BinaryJoltProverError> {
         let logical = if let Some(logical) = logical {
@@ -179,7 +179,7 @@ impl IntegerRun {
         records: &dyn RecordSource,
         prepared: &PreparedInteger,
         proving: &(impl ProvingBackend + ?Sized),
-        (transcript, output): (&mut T, Option<&mut Output>),
+        (transcript, output): (&mut T, Stream<'_>),
         #[cfg(not(target_os = "zkvm"))] chains: ChainInput<'_, '_>,
     ) -> Result<Self, BinaryJoltProverError> {
         if prepared.layout() != Some(logical.layout()) {
@@ -215,7 +215,7 @@ impl IntegerRun {
             witness,
             proving,
             transcript,
-            None,
+            (None, &mut ClearSends),
             #[cfg(not(target_os = "zkvm"))]
             chains,
         )
@@ -230,7 +230,7 @@ impl IntegerRun {
         witness: &BinaryJoltWitness,
         proving: &(impl ProvingBackend + ?Sized),
         transcript: &mut T,
-        output: Option<&mut Output>,
+        output: Stream<'_>,
         #[cfg(not(target_os = "zkvm"))] chains: ChainInput<'_, '_>,
     ) -> Result<Self, BinaryJoltProverError> {
         let mut run = Self::prove_bigint_source(
@@ -253,7 +253,7 @@ impl IntegerRun {
         rows: &[BigintRows; BIGINT_CLASSES],
         records: &dyn RecordSource,
         proving: &(impl ProvingBackend + ?Sized),
-        (transcript, output): (&mut T, Option<&mut Output>),
+        (transcript, output): (&mut T, Stream<'_>),
         #[cfg(not(target_os = "zkvm"))] chains: ChainInput<'_, '_>,
     ) -> Result<Self, BinaryJoltProverError> {
         let logical =
@@ -280,7 +280,7 @@ impl IntegerRun {
         rows: &[BigintRows; BIGINT_CLASSES],
         records: &dyn RecordSource,
         proving: &(impl ProvingBackend + ?Sized),
-        (transcript, output): (&mut T, Option<&mut Output>),
+        (transcript, output): (&mut T, Stream<'_>),
         #[cfg(not(target_os = "zkvm"))] chains: ChainInput<'_, '_>,
     ) -> Result<Self, BinaryJoltProverError> {
         Self::prove_arithmetic(
@@ -350,7 +350,7 @@ impl IntegerRun {
             &BitzWitness<'_>,
         ) -> Result<Vec<F128>, BinaryJoltProverError>,
         proving: &(impl ProvingBackend + ?Sized),
-        (transcript, mut output): (&mut T, Option<&mut Output>),
+        (transcript, (mut output, sends)): (&mut T, Stream<'_>),
         #[cfg(not(target_os = "zkvm"))] chains: ChainInput<'_, '_>,
     ) -> Result<Self, BinaryJoltProverError> {
         let layout = logical.layout();
@@ -399,28 +399,36 @@ impl IntegerRun {
                         Ok::<_, BinaryJoltProverError>(committed)
                     })
                     .transpose()?;
-                let finish =
-                    |exponent: BitzProof, transcript: &mut T, output: Option<&mut Output>| {
-                        BoundArithmetic::bind(
-                            layout,
-                            plan,
-                            exponent,
-                            |compiled| Ok((split(compiled, &tables)?, ())),
-                            transcript,
-                            output,
-                        )
-                    };
+                let finish = |exponent: BitzProof, transcript: &mut T, output: Stream<'_>| {
+                    BoundArithmetic::bind(
+                        layout,
+                        plan,
+                        exponent,
+                        |compiled| Ok((split(compiled, &tables)?, ())),
+                        transcript,
+                        output,
+                    )
+                };
                 let (bound, ()) = tracing::info_span!("bitz.exponent").in_scope(|| {
                     #[cfg(not(target_os = "zkvm"))]
                     if let Some(chains) = chains {
                         return exponent::prove_ticked(
-                            &input, &tables, chains, transcript, output, finish,
+                            &input,
+                            &tables,
+                            chains,
+                            transcript,
+                            (output, sends),
+                            finish,
                         );
                     }
-                    let exponent =
-                        exponent::prove_stream(&input, &tables, transcript, output.as_deref_mut())
-                            .map_err(error)?;
-                    finish(exponent, transcript, output)
+                    let exponent = exponent::prove_stream(
+                        &input,
+                        &tables,
+                        transcript,
+                        (output.as_deref_mut(), &mut *sends),
+                    )
+                    .map_err(error)?;
+                    finish(exponent, transcript, (output, sends))
                 })?;
                 bound.finish(
                     selected.nonce,
@@ -466,7 +474,9 @@ mod tests {
         statement::FamilyDescriptor,
         transcript::{BinaryJoltTranscript, Integers128},
     };
-    use jolt_transcript::{protocol_tag, prover_transcript, verifier_transcript, FieldTranscript};
+    use jolt_transcript::{
+        protocol_tag, prover_transcript, verifier_transcript, ClearDomain, FieldTranscript,
+    };
 
     // keep: (d) The ordered front must bind the same splits and reach the same next draw.
     #[test]
@@ -505,7 +515,7 @@ mod tests {
             &prepared,
             &CpuBackend,
             &mut prover,
-            Some(&mut output),
+            (Some(&mut output), &mut ClearSends),
             None,
         )
         .unwrap();
@@ -520,8 +530,14 @@ mod tests {
         assert_eq!(offset, bytes.len());
         let mut stream = Stream::new(&bytes, 0);
         let mut verifier = verifier_transcript::<LaneKeccak>(&tag, &preamble, &[]);
-        let checked =
-            verify_prepared_stream(&families, &prepared, &mut stream, &mut verifier, None).unwrap();
+        let checked = verify_prepared_stream(
+            &families,
+            &prepared,
+            (&mut stream, &mut ClearDomain),
+            &mut verifier,
+            None,
+        )
+        .unwrap();
         stream.finish().unwrap();
         assert_eq!(run.host_normalized().unwrap(), &checked.normalized);
         let expected: F128 = prover.challenge().unwrap();

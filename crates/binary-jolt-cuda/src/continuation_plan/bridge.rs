@@ -36,6 +36,7 @@ use binary_jolt_verifier::stages::reduce::cycles::family::FamilyMember;
 use binary_jolt_verifier::statement::FamilyDescriptor;
 use binary_jolt_verifier::transcript::BinaryJoltTranscript;
 use jolt_field::{One, Zero, F128};
+use jolt_transcript::ClearDomain;
 
 use crate::device::schedule::{
     ram::ports::Prefix,
@@ -103,17 +104,6 @@ pub(crate) struct IntegerBridgeCapacity {
 }
 
 impl IntegerBridgeCapacity {
-    pub(crate) fn new(
-        placement: &RecordPlacement,
-        integer: &PreparedInteger,
-    ) -> Result<Self, Box<dyn Error>> {
-        Self::plan(
-            Some((placement, integer)),
-            None,
-            HostedMembers::from_hosting(integer.hosting()),
-        )
-    }
-
     pub(crate) fn for_families(families: &FamilyDescriptor) -> Result<Self, Box<dyn Error>> {
         let mut capacity = Self::for_arithmetic(families)?;
         if !families.binary().is_empty() {
@@ -188,6 +178,7 @@ impl IntegerBridgeCapacity {
             let phases = PhaseTable::for_phases([registration_phase(placement)])?;
             let mut vectors = VectorProver::for_statement(phases.planned_phases());
             let registered = RegisteredBigint::register(
+                &ClearDomain,
                 placement,
                 &normalized.bigint_native,
                 (&mut transcript, &mut vectors),
@@ -203,6 +194,7 @@ impl IntegerBridgeCapacity {
         let phases = PhaseTable::for_phases(membership_phase(placement))?;
         let mut membership = VectorProver::for_statement(phases.planned_phases());
         let bridge = RegisteredCoverage::register(
+            &ClearDomain,
             placement,
             &normalized.native,
             (&mut transcript, &mut membership),
@@ -290,15 +282,20 @@ impl IntegerBridgeCapacity {
                     value: F128::zero(),
                     weights: Vec::new(),
                 };
-                point.add_input(&mut pre, F128::one(), F128::one(), flags)?;
+                point.add_input(&ClearDomain, &mut pre, (F128::one(), F128::one()), &flags)?;
                 endpoints.push(pre);
             }
             let bits = [F128::zero(); WORD_BITS];
             let output = RamGatherPoint::new(shape.partition(), &record, &lane, &bits)?;
-            endpoints.push(output.output(F128::one(), flags, &[F128::zero(); 25])?);
+            let lanes = [F128::zero(); 25];
+            endpoints.push(output.output(&ClearDomain, F128::one(), &flags, &lanes)?);
         }
         let mut transcript = BinaryJoltTranscript::new_with_seed(&[0; 32].into(), &0_u64, [0; 32]);
-        self.add_offsets(&register_port_gathers(&endpoints, &mut transcript)?);
+        self.add_offsets(&register_port_gathers(
+            &ClearDomain,
+            &endpoints,
+            &mut transcript,
+        )?);
         Ok(())
     }
 
@@ -540,7 +537,7 @@ pub(crate) fn arithmetic_endpoints_with(
         .iter()
         .map(|member| &point[rounds - member.degrees().len()..]);
     Ok((
-        leaves.normalize_endpoints(prologue.register(points, &endpoints)?)?,
+        leaves.normalize_endpoints(prologue.register(points, &endpoints, &ClearDomain)?)?,
         prologue,
     ))
 }

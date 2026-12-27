@@ -39,8 +39,6 @@ def RoutesAll :=
     (d : O.Data) (input : Slots.Input ⟨view.logT⟩) coverage,
     RoutesGather view p reads d input coverage
 
-set_option maxRecDepth 4096 in
-set_option maxHeartbeats 1200000 in
 private theorem outer_bridge (routesOk : live.RoutesAll) {read : B.Data → Witness s}
     (view : BridgeView B) (matched : live.Matches read view) (certificate : PointerCertificateView view)
     (extend : B.Data → live.front.stage.extended.Data) (split : live.front.stage.Split)

@@ -38,8 +38,6 @@ use records::{
 pub(super) use stream::{
     Chunk0StreamConfig, Chunk0StreamExpander, PendingPreExpandedChunk, STREAM_BATCH_SEGMENTS,
 };
-#[cfg(feature = "test-utils")]
-pub(crate) use table::expand_table_caches_empty;
 pub(super) use table::ExpandTableCache;
 use table::{ExpandCacheSlot, ExpandPortEvent, ExpandTable};
 
@@ -540,7 +538,7 @@ pub(super) mod stream {
             mpsc::{channel, Receiver, Sender, SyncSender},
             Arc,
         },
-        thread::{self, Builder, JoinHandle},
+        thread::{Builder, JoinHandle},
     };
 
     use binary_jolt_arith::{
@@ -619,7 +617,6 @@ pub(super) mod stream {
         pub(in crate::continuation::scout) verifier: Option<VerifierPreprocessing<WhirBits>>,
         pub(in crate::continuation::scout) genesis: Box<Statement>,
         pub(in crate::continuation::scout) log_T: TraceExponent,
-        pub(in crate::continuation::scout) warm_teardown: bool,
     }
 
     enum StreamMessage {
@@ -662,68 +659,29 @@ pub(super) mod stream {
     /// Handle to chunk-0 expansion finishing asynchronously after scout handoff.
     pub(in crate::continuation::scout) struct PendingPreExpandedChunk {
         worker: Option<JoinHandle<Result<PreExpandedChunk, ChunkingError>>>,
-        warm_teardown: bool,
     }
 
     impl PendingPreExpandedChunk {
         pub(in crate::continuation::scout) fn join(
             mut self,
         ) -> Result<PreExpandedChunk, ChunkingError> {
-            if !self.warm_teardown {
-                let handle = self.worker.take().ok_or(ChunkingError::Dimension)?;
-                return info_span!("trace.expand.stream_join")
-                    .in_scope(|| handle.join())
-                    .map_err(|_| ChunkingError::Dimension)?;
-            }
-            let _span = info_span!("trace.expand.stream_join").entered();
             let handle = self.worker.take().ok_or(ChunkingError::Dimension)?;
-            let join_latch = crate::prover::latch_warm_teardown_join();
-            match handle.join() {
-                Ok(result) => {
-                    if let Some(latch) = join_latch {
-                        latch.release();
-                    }
-                    result
-                }
-                Err(payload) => {
-                    crate::prover::latch_warm_teardown(true);
-                    crate::prover::record_warm_teardown_fault(|| {
-                        "chunk-0 pre-expansion worker panicked".to_owned()
-                    });
-                    crate::prover::dispose_panic_payload(payload);
-                    Err(ChunkingError::Dimension)
-                }
-            }
+            info_span!("trace.expand.stream_join")
+                .in_scope(|| handle.join())
+                .map_err(|_| ChunkingError::Dimension)?
         }
     }
 
     impl Drop for PendingPreExpandedChunk {
         fn drop(&mut self) {
             if let Some(handle) = self.worker.take() {
-                if !self.warm_teardown {
-                    match handle.join() {
-                        Ok(Ok(_)) => {}
-                        Ok(Err(error)) => {
-                            warn!(%error, "discarded chunk-0 pre-expansion failed");
-                        }
-                        Err(_) => {
-                            warn!("discarded chunk-0 pre-expansion worker panicked");
-                        }
-                    }
-                    return;
-                }
-                let _lease = crate::prover::enter_warm_teardown_lease(thread::panicking());
                 match handle.join() {
                     Ok(Ok(_)) => {}
                     Ok(Err(error)) => {
                         warn!(%error, "discarded chunk-0 pre-expansion failed");
                     }
-                    Err(payload) => {
+                    Err(_) => {
                         warn!("discarded chunk-0 pre-expansion worker panicked");
-                        crate::prover::record_warm_teardown_fault(|| {
-                            "chunk-0 pre-expansion worker panicked".to_owned()
-                        });
-                        crate::prover::dispose_panic_payload(payload);
                     }
                 }
             }
@@ -736,19 +694,16 @@ pub(super) mod stream {
         worker: Option<JoinHandle<Result<PreExpandedChunk, ChunkingError>>>,
         next_start_row: usize,
         active: bool,
-        warm_teardown: bool,
     }
 
     impl Chunk0StreamExpander {
         pub(in crate::continuation::scout) fn new(config: Box<Chunk0StreamConfig>) -> Self {
-            let warm_teardown = config.warm_teardown;
             Self {
                 config: Some(config),
                 sender: None,
                 worker: None,
                 next_start_row: 0,
                 active: false,
-                warm_teardown,
             }
         }
 
@@ -819,23 +774,8 @@ pub(super) mod stream {
                 .is_err()
             {
                 if let Some(handle) = self.worker.take() {
-                    if !self.warm_teardown {
-                        match handle.join() {
-                            Ok(Err(error)) => return Err(error),
-                            _ => return Err(ChunkingError::Dimension),
-                        }
-                    }
-                    let _lease = crate::prover::enter_warm_teardown_lease(true);
-                    match handle.join() {
-                        Ok(Err(error)) => return Err(error),
-                        Ok(Ok(_)) => return Err(ChunkingError::Dimension),
-                        Err(payload) => {
-                            crate::prover::record_warm_teardown_fault(|| {
-                                "chunk-0 stream expander worker panicked".to_owned()
-                            });
-                            crate::prover::dispose_panic_payload(payload);
-                            return Err(ChunkingError::Dimension);
-                        }
+                    if let Ok(Err(error)) = handle.join() {
+                        return Err(error);
                     }
                 }
                 return Err(ChunkingError::Dimension);
@@ -880,34 +820,19 @@ pub(super) mod stream {
             let worker = self.worker.take().ok_or(ChunkingError::Dimension)?;
             Ok(Some(PendingPreExpandedChunk {
                 worker: Some(worker),
-                warm_teardown: self.warm_teardown,
             }))
         }
     }
 
     impl Drop for Chunk0StreamExpander {
         fn drop(&mut self) {
-            if !self.warm_teardown {
-                drop(self.sender.take());
-                if self
-                    .worker
-                    .take()
-                    .is_some_and(|handle| handle.join().is_err())
-                {
-                    warn!("discarded chunk-0 streaming expansion worker panicked");
-                }
-                return;
-            }
-            let _lease = crate::prover::enter_warm_teardown_lease(thread::panicking());
             drop(self.sender.take());
-            if let Some(handle) = self.worker.take() {
-                if let Err(payload) = handle.join() {
-                    warn!("discarded chunk-0 streaming expansion worker panicked");
-                    crate::prover::record_warm_teardown_fault(|| {
-                        "chunk-0 stream expander worker panicked".to_owned()
-                    });
-                    crate::prover::dispose_panic_payload(payload);
-                }
+            if self
+                .worker
+                .take()
+                .is_some_and(|handle| handle.join().is_err())
+            {
+                warn!("discarded chunk-0 streaming expansion worker panicked");
             }
         }
     }

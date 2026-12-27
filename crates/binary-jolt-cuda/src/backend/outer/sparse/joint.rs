@@ -14,19 +14,24 @@ use binary_jolt_prover::stages::hosted::HostedProver;
 use binary_jolt_transcript::schedule::{
     EndState, Failure, Op, Output as WireOutput, Schedule, ValueRange,
 };
-use binary_jolt_verifier::bitz::auxiliary::{reduce::AuxMember, AuxSource};
+use binary_jolt_verifier::bitz::auxiliary::{reduce::AuxDraw, AuxSource};
 use binary_jolt_verifier::bitz::leaves::AuxiliaryEndpoint;
 use binary_jolt_verifier::bitz::sparse::{SparseGeometry, SparsePrologue};
+use binary_jolt_verifier::error::ProofDecodeError;
 use binary_jolt_verifier::proof::BatchProof;
-use binary_jolt_verifier::stages::hosted::{boolean_rounds, gf, HostedMember};
+use binary_jolt_verifier::stages::engine::{verify, Decoded, Hosted, Instance};
+use binary_jolt_verifier::stages::hosted::boolean_rounds;
+use binary_jolt_verifier::stages::hosted::gf::{self, ProductHost};
 use binary_jolt_verifier::stages::reduce::cycles::columns::PARTIALS;
 use binary_jolt_verifier::stages::spartan::lane::{
-    verify::expand, Output, SpartanLaneBatchChallenges, SpartanLaneBatchInputClaims,
-    SpartanLaneBatchSumchecks, SpartanOuterOutputClaims,
+    verify::expand, Output, SpartanLaneBatchChallenges, SpartanLaneBatchSumchecks,
+    SpartanOuterOutputClaims,
 };
 use binary_jolt_verifier::transcript::BinaryJoltTranscript;
+use binary_jolt_verifier::verifier::{Outer, OuterShape};
 use jolt_field::F128;
 use jolt_sumcheck::SumcheckError;
+use jolt_transcript::ClearDomain;
 
 use super::super::{DeviceOuterProof, OuterError, OUTPUTS};
 use super::{
@@ -34,7 +39,7 @@ use super::{
 };
 use crate::backend::{
     bitz::BitzError,
-    memory::{replay_verifier, run_batch},
+    memory::{replay_verifier, run_batch, send_all},
 };
 use crate::bitz::aux_reduce::FoldedReduction;
 use crate::device::encoding::{from_limbs, limbs};
@@ -43,7 +48,7 @@ use crate::device::schedule::hosted_records::{
     Cuda, RecordBuffers, RecordCore, RecordIds, RecordImage, RecordStep,
 };
 use crate::device::schedule::outer::{FoldedOuter, FoldedOuterRows, ProductRounds};
-use crate::device::schedule::ram::batch::{Batch, BoundMember, LocalStep};
+use crate::device::schedule::ram::batch::{Batch, BoundMember, LocalStep, Member};
 use crate::device::schedule::{ScheduleError, SchedulePlan};
 use crate::device::{DeviceTable, ProofContext, Shape, TableId, OUTER};
 #[cfg(feature = "cuda")]
@@ -84,6 +89,7 @@ unsafe extern "C" {
 pub(crate) struct JointBatch {
     driver: Driver,
     products: Vec<ProductSlot>,
+    records: RecordEntries,
 }
 
 #[derive(Debug)]
@@ -162,6 +168,7 @@ impl JointBatch {
                 return Ok(Self {
                     driver: Driver::Hosted { prefix, tables },
                     products,
+                    records: records.cloned().unwrap_or_default(),
                 });
             }
         }
@@ -181,6 +188,7 @@ impl JointBatch {
         Ok(Self {
             driver: Driver::Scheduled(Box::new((schedule, batch))),
             products,
+            records: records.cloned().unwrap_or_default(),
         })
     }
 
@@ -210,6 +218,18 @@ impl JointBatch {
                         && member.input_claim() == F128::default()
                 })
             })
+    }
+
+    /// Each hosted member the scheduled driver replays, as its degrees and
+    /// output width in member order.
+    pub(in crate::backend) fn windows(&self) -> Option<Vec<(Vec<usize>, usize)>> {
+        let Driver::Scheduled(driver) = &self.driver else {
+            return None;
+        };
+        let members = driver.0.members().skip(1);
+        let window =
+            |(_, m): (_, &Member)| (m.degrees.iter().map(|&d| d.into()).collect(), m.outputs);
+        Some(members.map(window).collect())
     }
 
     pub(in crate::backend) fn lower_hosted(
@@ -626,7 +646,7 @@ impl JointBatch {
     pub(in crate::backend) fn prove(
         &self,
         ctx: &ProofContext,
-        (native, used_resident): (&FoldedOuter<'_, FoldedOuterRows<'_>>, bool),
+        native: &FoldedOuter<'_, FoldedOuterRows<'_>>,
         mut writer: Option<SparseWriter<'_>>,
         queued: Vec<Box<dyn HostedProver>>,
         batch: &SpartanLaneBatchSumchecks<F128>,
@@ -691,7 +711,7 @@ impl JointBatch {
         let (rounds, reduced, _) = run_batch(
             device_batch,
             ctx,
-            (transcript, out, 0..0),
+            (transcript, out, send_all),
             &mut values,
             &members,
             tracing::info_span!("cuda.outer.joint"),
@@ -714,81 +734,92 @@ impl JointBatch {
             Some(w) => (Some(&w.bound.prologue), w.bound.auxiliary.as_mut()),
             None => (None, None),
         };
-        let endpoints = prologue
-            .into_iter()
-            .flat_map(SparsePrologue::members)
-            .zip(placed_wires)
-            .map(|(m, w)| m.endpoint_shape().from_values(w))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(SumcheckError::backend)?;
-        let sparse = prologue
-            .map(|p| p.checks(&endpoints))
+        let draw = aux
+            .map(|aux| AuxDraw::new(&aux.source, &aux.claims, &mut aux.before))
             .transpose()
-            .map_err(SumcheckError::backend)?
-            .unwrap_or_default();
-        let mut checks = sparse
-            .iter()
-            .map(|s| s as &dyn HostedMember)
-            .collect::<Vec<_>>();
-        let aux_check;
-        if let Some(aux) = aux {
-            let partials = (*placed_wires.last().ok_or(OuterError::Relation)?)
-                .try_into()
-                .map_err(|_| OuterError::Relation)?;
-            aux_check = AuxMember::draw(&aux.source, &aux.claims, partials, &mut aux.before)
-                .map_err(SumcheckError::backend)?;
-            checks.push(&aux_check);
-        }
-        let product_checks = queued
-            .iter()
-            .zip(product_wires)
-            .map(|(member, &wire)| {
-                let product = member.outer_product().ok_or(OuterError::Relation)?;
-                Ok(product.check(wire.try_into().map_err(|_| OuterError::Relation)?))
-            })
-            .collect::<Result<Vec<_>, OuterError>>()?;
-        checks.extend(product_checks.iter().map(|p| p as &dyn HostedMember));
-        let (points, mut outputs) = batch
-            .verify_hosted(
-                &SpartanLaneBatchInputClaims {
-                    spartan_outer: Default::default(),
-                },
-                &batch.empty_input_points(),
-                challenges,
-                &claims,
-                &rounds,
-                &checks,
-                &mut verifier,
-                wire,
-            )
             .map_err(SumcheckError::backend)?;
+        let taus = queued
+            .iter()
+            .map(|member| Some(member.outer_product()?.tau.to_vec()))
+            .collect::<Option<Vec<_>>>()
+            .ok_or(OuterError::Relation)?;
+        let shape = OuterShape {
+            sparse: prologue.map_or(&[][..], SparsePrologue::members),
+            auxiliary: draw.as_ref(),
+            records: &self.records,
+        };
+        let outer = Outer::new(batch.clone(), challenges.clone(), taus, shape)
+            .map_err(SumcheckError::backend)?;
+        let fields = [az, bz, cz]
+            .into_iter()
+            .chain(wires.iter().flat_map(|w| w.iter().copied()))
+            .collect();
+        let mut evidence = Decoded::hosted("spartan.outer", &mut verifier, &rounds, fields);
+        let instance = Instance::new(&outer).map_err(SumcheckError::backend)?;
+        let checked = verify(instance, &mut evidence, &mut ClearDomain);
+        let checked = checked.map_err(SumcheckError::backend)?;
         let state = |t: &BinaryJoltTranscript| {
             EndState::capture(t).map_err(|kind| ScheduleError::at(0, kind))
         };
-        if state(&verifier)? != state(transcript)? || outputs.len() != wires.len() {
+        if state(&verifier)? != state(transcript)? || checked.endpoints.len() != wires.len() {
             return Err(OuterError::Relation);
         }
-        let outcomes = outputs
+        let slots = schedule
+            .schedule()
+            .batch_claim()
+            .ok_or(OuterError::Relation)?;
+        let positions = schedule
+            .members()
+            .map(|(source, _)| source)
+            .collect::<Vec<_>>();
+        let coefficient = |index: usize| {
+            let position = positions.iter().position(|&s| s == Source::Record(index));
+            let slot = u32::try_from(position.ok_or(OuterError::Relation)?)
+                .map_err(|_| OuterError::Relation)?;
+            values
+                .read_field(slots.coefficients.start + slot)
+                .map_err(|kind| OuterError::from(ScheduleError::at(0, kind)))
+        };
+        let mut endpoints = checked.endpoints;
+        let outcomes = endpoints
             .drain(placed..)
             .zip(queued)
-            .zip(product_checks)
-            .map(|((endpoint, member), check)| {
-                let final_claim = check
-                    .expected_final_claim(&endpoint.point)
-                    .map_err(SumcheckError::backend)?;
+            .zip(product_wires)
+            .enumerate()
+            .map(|(index, ((endpoint, member), wire))| {
+                let product = member.outer_product().ok_or(OuterError::Relation)?;
+                let host = ProductHost {
+                    tau: product.tau,
+                    degrees: &[],
+                    index: 0,
+                };
+                let final_claim = Hosted::<ClearDomain, (), Vec<F128>>::terminal(
+                    &host,
+                    &wire.to_vec(),
+                    &endpoint.point,
+                    &mut ClearDomain,
+                )
+                .and_then(|sum| sum.ok_or_else(|| ProofDecodeError::ProofShape.into()))
+                .map_err(SumcheckError::backend)?
+                .affine;
+                let coefficient = coefficient(placed + index)?;
                 let terminal = DeviceMemberTerminal {
-                    coefficient: endpoint.coefficient,
+                    coefficient,
                     final_claim,
-                    output_claims: check.output_claims().to_vec(),
+                    output_claims: wire.to_vec(),
                     completion: DeviceCompletion::Wire,
                 };
                 let outcome = terminal.complete(member, &reduced.point, None)?;
-                if outcome.point != endpoint.point || outcome.scale != endpoint.scale {
+                if outcome.point != endpoint.point
+                    || outcome.coefficient * outcome.scale != endpoint.weight
+                {
                     return Err(OuterError::Relation);
                 }
                 Ok(outcome)
             })
             .collect::<Result<Vec<_>, OuterError>>()?;
+        let outputs = endpoints;
+        let points = checked.points;
         if let Some(w) = writer {
             let placed = outputs
                 .into_iter()
@@ -809,10 +840,12 @@ impl JointBatch {
                     rounds,
                     values: lane,
                 },
-                Output { claims, points },
+                Output {
+                    claims: claims.into(),
+                    points,
+                },
             ),
             outcomes,
-            used_resident,
         })
     }
 }
@@ -1032,13 +1065,6 @@ impl ResidentMember<'_> {
 
 #[cfg(any(test, feature = "cuda"))]
 type Matrix = [[[u64; 2]; NODES]; NODES];
-
-pub fn prime_sparse_round_matrices() {
-    #[cfg(any(test, feature = "cuda"))]
-    for degree in 1..NODES {
-        let _ = matrix(degree);
-    }
-}
 
 #[cfg(any(test, feature = "cuda"))]
 fn matrix(degree: usize) -> Result<&'static Matrix, Failure> {

@@ -7,6 +7,9 @@ use binary_jolt_integer::{ProofPrime, Residue};
 
 use super::claims::{block_constant, eq_at_index, recipe};
 use super::layout::{Block, IntegerLayout};
+use super::verify::require_lease;
+use super::PiopError;
+use crate::domain::PrimeDomain;
 
 /// `eq(rho_high, offset >> log_capacity)`: the zerocheck point's weight on a
 /// whole block, which the block's low coordinates sum away.
@@ -113,21 +116,30 @@ pub(super) fn times<'q>(
 }
 
 /// `v = sum_f lambda_f (claim_f - const_f(rho))`, the bit query's input, with
-/// `weights` from [`block_weights`].
-pub fn batched_claim<'q>(
-    fq: &ProofPrime<'q>,
+/// `weights` from [`block_weights`]. Fails with [`PiopError::Lease`] unless the
+/// thread leases `fq`'s modulus.
+pub fn batched_claim<'q, P: PrimeDomain<'q>>(
+    (fq, domain): (&ProofPrime<'q>, &P),
     layout: &IntegerLayout,
     weights: &[Option<Residue<'q>>],
     lambdas: &[Residue<'q>],
-    claims: &[Residue<'q>],
-) -> Residue<'q> {
-    let claimed = lambdas
-        .iter()
-        .zip(claims)
-        .fold(fq.zero(), |sum, (&lambda, &claim)| {
-            recipe::accumulate(sum, lambda, claim, |x, y| fq.mul(x, y), |x, y| fq.add(x, y))
-        });
-    layout
+    claims: &[P::Value],
+) -> Result<P::Value, PiopError> {
+    require_lease(fq)?;
+    let claimed =
+        lambdas
+            .iter()
+            .zip(claims)
+            .fold(domain.constant(fq.zero()), |sum, (&lambda, claim)| {
+                recipe::accumulate(
+                    sum,
+                    lambda,
+                    claim.clone(),
+                    |l, x| domain.scale(&x, l),
+                    |x, y| domain.add(&x, &y),
+                )
+            });
+    Ok(layout
         .blocks()
         .iter()
         .zip(weights)
@@ -141,18 +153,58 @@ pub fn batched_claim<'q>(
                     constant,
                     weight,
                     |x, y| fq.mul(x, y),
-                    |x, y| fq.sub(x, y),
+                    |x, mass| domain.sub(&x, &domain.constant(mass)),
                 )
             }
-        })
+        }))
 }
 
 #[cfg(test)]
 #[expect(clippy::unwrap_used, reason = "admitted test layout and prime")]
 mod tests {
-    use super::{shared_masses, IntegerLayout, MOpcode};
-    use crate::bitz::piop::eq_at_index;
-    use binary_jolt_integer::with_modulus;
+    use super::{batched_claim, shared_masses, IntegerLayout, MOpcode};
+    use crate::bitz::piop::verify::verify_stream;
+    use crate::bitz::piop::{eq_at_index, verify, OuterChallenges, PiopError, PiopProof};
+    use crate::proof::stream::Stream;
+    use binary_jolt_integer::{with_modulus, Modulus, ProofPrime, Residue};
+    use binary_jolt_transcript::LaneKeccak;
+    use jolt_transcript::{ClearDomain, FieldTranscript, ShapeTranscript};
+
+    // keep: (e) The clear PIOP entry points fail closed unless the thread leases fq's modulus.
+    #[test]
+    fn clear_helpers_reject_a_missing_or_foreign_lease() {
+        let layout = IntegerLayout::new_bigint(1).unwrap();
+        let helpers = |fq: ProofPrime<'_>| {
+            let ones = [fq.one(); 3];
+            let challenges = OuterChallenges::new(&fq, vec![], 0);
+            let residual = challenges.check_residual((&fq, &mut ClearDomain), 1, &ones, fq.zero());
+            let claim = batched_claim((&fq, &ClearDomain), &layout, &[], &ones, &ones);
+            let mut transcript = ShapeTranscript::<LaneKeccak>::new();
+            let mut stream = Stream::new(&[0; 64], 0);
+            let read = verify_stream(&fq, &layout, &mut stream, &mut transcript, &mut ClearDomain);
+            let query = verify(&fq, &layout, &PiopProof::default(), &mut transcript);
+            let results = [
+                residual.map_err(PiopError::from),
+                claim.map(drop),
+                read.map(drop).map_err(PiopError::from),
+                query.map(drop),
+            ];
+            (results, stream.position(), transcript)
+        };
+        let rejected = ([Err(PiopError::Lease); 4], 0);
+        let (results, position, _) = with_modulus((1 << 118) - 5, helpers).unwrap();
+        assert_eq!((results, position), rejected);
+        let foreign = Modulus::new((1 << 127) - 1).unwrap();
+        let leased = foreign.with_lease(|_| with_modulus((1 << 118) - 5, helpers));
+        let (results, position, transcript) = leased.unwrap().unwrap();
+        assert_eq!((results, position), rejected);
+        let draws = foreign.with_lease(|_| {
+            [transcript, ShapeTranscript::<LaneKeccak>::new()]
+                .map(|mut t| FieldTranscript::<Residue>::challenge_vector(&mut t, 2).unwrap())
+        });
+        let [used, fresh] = draws.unwrap();
+        assert_eq!(used, fresh);
+    }
 
     // keep: (c) Interleaved classes have the explicit Boolean masses at points in and outside the cube
     #[test]

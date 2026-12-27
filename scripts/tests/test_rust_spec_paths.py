@@ -150,7 +150,7 @@ class RustReadSpecTests(unittest.TestCase):
                 ["crates/binary-jolt-prover/src/lib.rs", *lean], ["BinaryJoltQed/BinaryJoltQed/Lane/Table.lean"],
                 [".github/workflows/rust.yml"], ["crates/binary-jolt-bench-prod/Cargo.toml"])
         cuda = (["crates/binary-jolt-cuda/cuda/whir/ntt.cu"], ["Cargo.lock"], ["rust-toolchain.toml"],
-                ["scripts/binary-jolt-cuda-native.sh"], ["scripts/binary_jolt_cuda_coverage.py"],
+                ["scripts/binary-jolt-cuda-native.sh"],
                 ["ci/proof-selections.json"], ["scripts/ci/epoch_stale.py"],
                 ["scripts/ci/binary_jolt_changes.py"], ["scripts/ci/run_binary_proof_tests.py"],
                 [".github/workflows/binary-jolt-cuda-pr.yml"], [".github/workflows/rust-binary-jolt-pr.yml"],

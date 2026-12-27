@@ -120,14 +120,14 @@ pub(crate) fn join_source_weights<'a>(
 #[expect(clippy::unwrap_used, reason = "tests assert checked protocol inputs")]
 mod tests {
     use super::*;
-    use binary_jolt_verifier::whir::code::{encode_by_definition, DomainTable};
+    use binary_jolt_verifier::whir::code::{encode_by_definition, Domain, DomainTable};
 
     // keep: (c) sparse join weights against direct codeword evaluation
     #[test]
     fn join_sparse_weights_contract_against_direct_code_symbols() {
         let tables = [
-            DomainTable::new(3, 5).unwrap(),
-            DomainTable::new(2, 4).unwrap(),
+            DomainTable::for_domain(Domain::Clear, 3, 5).unwrap(),
+            DomainTable::for_domain(Domain::Clear, 2, 4).unwrap(),
         ];
         let positions: [&[usize]; 2] = [&[0, 7, 19, 31], &[2, 5, 11]];
         let messages: [Vec<_>; 2] = std::array::from_fn(|slice| {
@@ -190,7 +190,7 @@ mod tests {
     // keep: (b) both source orders require a joined message wide enough for each source
     #[test]
     fn join_weights_check_both_source_lengths() {
-        let domain = DomainTable::new(3, 5).unwrap();
+        let domain = DomainTable::for_domain(Domain::Clear, 3, 5).unwrap();
         for len in (0..=32).chain([usize::MAX]) {
             for [first, second] in [[2, 3], [3, 2]] {
                 let encoders = [

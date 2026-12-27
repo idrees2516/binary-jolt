@@ -1,13 +1,14 @@
 use std::{
     ffi::{c_int, c_void},
-    ptr::{self, null},
+    fs::DirBuilder,
+    os::unix::fs::DirBuilderExt,
+    path::{self, Path, PathBuf},
+    ptr::null,
     sync::Arc,
 };
 
 use binary_jolt_arith::Bytecode;
-use binary_jolt_isa::{
-    DecodeMode, PortCall, PortWords, Profile, SourceExecutionError, SourceTraceError,
-};
+use binary_jolt_isa::{DecodeMode, PortCall, PortWords, SourceExecutionError, SourceTraceError};
 use common::protected_words::ProtectedWords;
 use jolt_program::execution::TraceInputs;
 
@@ -22,13 +23,15 @@ use crate::{
         base_packets::{
             has_segments,
             segment_cache::{
-                is_safe_cached_library, segment_optimization, SegmentKey, GENERATOR_FINGERPRINT,
+                segment_optimization, sha256_file_hex, verify_prebuilt_dir, write_manifest_atomic,
+                PrebuiltScoutManifest, PREBUILT_OBJECT_FILE,
             },
             segment_key,
         },
+        compile::compile_flags,
         loaded::checked_device,
         CaptureAbi, CaptureBuild, CompileTimings, Context, NativeBasePlan, NativeOutput,
-        NativeStop, Optimization, PrebuiltBinary, TranspileError, TranspiledProgram,
+        NativeStop, Optimization, TranspileError, TranspiledProgram,
     },
     BinaryJoltProgram,
 };
@@ -60,27 +63,15 @@ impl Default for NativeSegmentOptions<'_> {
     }
 }
 
-/// Precomputed exact translation identity for a native segment scout.
-/// Computing this hashes the ELF, bytecode plan, and domains without loading or
-/// executing any shared library.
-#[derive(Clone)]
-pub struct PreparedSegmentKey<'a> {
-    key: SegmentKey,
-    profile: Profile,
-    mode: DecodeMode,
-    plan: NativeBasePlan<'a>,
-    protected_words: Option<&'a ProtectedWords>,
-    domains: Arc<RecordDomains>,
-    optimization: Optimization,
-    native_tuning: bool,
-    hot_regions: Vec<u64>,
-}
-
-impl PreparedSegmentKey<'_> {
-    /// Returns the record-domain table bound to this prepared key.
-    pub fn domains(&self) -> &RecordDomains {
-        &self.domains
-    }
+/// Output metadata from building a prebuilt native scout directory.
+#[derive(Clone, Debug)]
+pub struct PrebuiltScoutArtifact {
+    pub directory: PathBuf,
+    pub manifest_path: PathBuf,
+    pub object_path: PathBuf,
+    pub object_bytes: u64,
+    pub manifest: PrebuiltScoutManifest,
+    pub timings: CompileTimings,
 }
 
 /// A compiled scout bound to an ELF and its source and census classifications.
@@ -94,13 +85,18 @@ pub struct NativeSegmentProgram {
     words_per_row: usize,
 }
 
-enum SegmentCache {
-    Process,
-    Disk,
-    Lookup,
-}
-
 impl NativeSegmentProgram {
+    /// Returns the compiler flags used to build a sharded native segment object.
+    pub fn compile_flags_for(options: NativeSegmentOptions<'_>) -> Vec<&'static str> {
+        let optimization = segment_optimization(options.optimization);
+        let mut flags: Vec<&'static str> = compile_flags(optimization, options.native_tuning)
+            .filter(|flag| *flag != "-shared")
+            .collect();
+        flags.push("-fno-asynchronous-unwind-tables");
+        flags.push("-fno-unwind-tables");
+        flags
+    }
+
     pub fn compile<'a>(
         program: &BinaryJoltProgram,
         mode: DecodeMode,
@@ -109,91 +105,100 @@ impl NativeSegmentProgram {
         domains: &RecordDomains,
         options: NativeSegmentOptions<'_>,
     ) -> Result<Self, TranspileError> {
-        Self::prepare(
-            program,
-            mode,
-            plan.into(),
-            protected_words,
-            domains,
-            options,
-            SegmentCache::Process,
-        )
-    }
-
-    /// Loads the compiled native scout from the process or disk cache, compiling
-    /// and persisting it atomically on a cold miss.
-    pub fn warm_disk_cached<'a>(
-        program: &BinaryJoltProgram,
-        mode: DecodeMode,
-        plan: impl Into<NativeBasePlan<'a>>,
-        protected_words: Option<ProtectedWords>,
-        domains: &RecordDomains,
-        options: NativeSegmentOptions<'_>,
-    ) -> Result<Self, TranspileError> {
-        Self::prepare(
-            program,
-            mode,
-            plan.into(),
-            protected_words,
-            domains,
-            options,
-            SegmentCache::Disk,
-        )
-    }
-
-    /// Loads a compatible process or disk translation without generating guest code.
-    /// Missing, unsafe and unloadable entries all leave the caller free to interpret.
-    pub fn load_disk_cached<'a>(
-        program: &BinaryJoltProgram,
-        mode: DecodeMode,
-        plan: impl Into<NativeBasePlan<'a>>,
-        protected_words: Option<ProtectedWords>,
-        domains: &RecordDomains,
-        options: NativeSegmentOptions<'_>,
-    ) -> Result<Self, TranspileError> {
-        Self::prepare(
-            program,
-            mode,
-            plan.into(),
-            protected_words,
-            domains,
-            options,
-            SegmentCache::Lookup,
-        )
-    }
-
-    /// Computes the exact translation identity for `program`, `plan`, and `domains`
-    /// without touching the disk cache, spawning a compiler, or loading a shared library.
-    pub fn prepare_key<'a>(
-        program: &BinaryJoltProgram,
-        mode: DecodeMode,
-        plan: impl Into<NativeBasePlan<'a>>,
-        protected_words: Option<&'a ProtectedWords>,
-        domains: impl Into<Arc<RecordDomains>>,
-        options: NativeSegmentOptions<'_>,
-    ) -> Result<PreparedSegmentKey<'a>, TranspileError> {
         let plan = plan.into();
         let optimization = Self::validate_inputs(program, plan, options)?;
-        let _ = *GENERATOR_FINGERPRINT;
-        let domains = domains.into();
-        let key = segment_key(program, mode, plan, protected_words, &domains, options);
-        Ok(PreparedSegmentKey {
-            key,
-            profile: program.profile(),
+        let key = segment_key(
+            program,
+            mode,
+            plan,
+            protected_words.as_ref(),
+            domains,
+            options,
+        );
+        let (native, timings) = key.get_or_load(|| {
+            let hot_regions = options.hot_regions();
+            TranspiledProgram::prepare_execution(
+                program,
+                mode,
+                plan,
+                protected_words.clone(),
+                None,
+                Some(CaptureBuild {
+                    abi: CaptureAbi::Segment(plan, domains),
+                    optimization,
+                    retain_binary: false,
+                    hot_regions: &hot_regions,
+                    native_tuning: options.native_tuning,
+                    persist_to: None,
+                }),
+            )
+        })?;
+        Ok(Self::bind(program, plan, domains, native, timings))
+    }
+
+    /// Builds a portable prebuilt native scout shared object and its binding manifest
+    /// into `dir`.
+    pub fn build_prebuilt_dir<'a>(
+        dir: &Path,
+        program: &BinaryJoltProgram,
+        mode: DecodeMode,
+        plan: impl Into<NativeBasePlan<'a>>,
+        protected_words: Option<ProtectedWords>,
+        domains: &RecordDomains,
+        options: NativeSegmentOptions<'_>,
+    ) -> Result<PrebuiltScoutArtifact, TranspileError> {
+        let plan = plan.into();
+        let optimization = Self::validate_inputs(program, plan, options)?;
+        let key = segment_key(
+            program,
+            mode,
+            plan,
+            protected_words.as_ref(),
+            domains,
+            options,
+        );
+        let directory = path::absolute(dir)?;
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o755)
+            .create(&directory)?;
+        let object_path = directory.join(PREBUILT_OBJECT_FILE);
+        let hot_regions = options.hot_regions();
+        let native = TranspiledProgram::prepare_execution(
+            program,
             mode,
             plan,
             protected_words,
-            domains,
-            optimization,
-            native_tuning: options.native_tuning,
-            hot_regions: options.hot_regions(),
+            None,
+            Some(CaptureBuild {
+                abi: CaptureAbi::Segment(plan, domains),
+                optimization,
+                retain_binary: false,
+                hot_regions: &hot_regions,
+                native_tuning: options.native_tuning,
+                persist_to: Some(&object_path),
+            }),
+        )?;
+        let timings = native.timings();
+        let (object_sha256, object_bytes) = sha256_file_hex(&object_path)?;
+        let manifest =
+            PrebuiltScoutManifest::for_key(key, PREBUILT_OBJECT_FILE.to_owned(), object_sha256);
+        let manifest_path = write_manifest_atomic(&directory, &manifest)?;
+        Ok(PrebuiltScoutArtifact {
+            directory,
+            manifest_path,
+            object_path,
+            object_bytes,
+            manifest,
+            timings,
         })
     }
 
-    /// Loads the compiled native scout using a precomputed [`PreparedSegmentKey`],
-    /// compiling and persisting it atomically on a cold miss.
-    pub fn warm_disk_cached_with_key<'a>(
-        prepared: &PreparedSegmentKey<'_>,
+    /// Verifies `dir`'s manifest and object SHA-256 against `program`, `plan`,
+    /// `protected_words`, `domains`, and `options`, then loads the shared object
+    /// without invoking a compiler. Fails closed on any missing or mismatched artifact.
+    pub fn load_prebuilt_dir<'a>(
+        dir: &Path,
         program: &BinaryJoltProgram,
         mode: DecodeMode,
         plan: impl Into<NativeBasePlan<'a>>,
@@ -201,37 +206,37 @@ impl NativeSegmentProgram {
         domains: &RecordDomains,
         options: NativeSegmentOptions<'_>,
     ) -> Result<Self, TranspileError> {
-        Self::prepare_with_key(
-            prepared,
+        let plan = plan.into();
+        let optimization = Self::validate_inputs(program, plan, options)?;
+        let key = segment_key(
             program,
             mode,
-            plan.into(),
-            protected_words,
+            plan,
+            protected_words.as_ref(),
             domains,
-            (options, SegmentCache::Disk),
-        )
-    }
-
-    /// Loads a compatible process or disk translation using a precomputed
-    /// [`PreparedSegmentKey`] without generating guest code.
-    pub fn load_disk_cached_with_key<'a>(
-        prepared: &PreparedSegmentKey<'_>,
-        program: &BinaryJoltProgram,
-        mode: DecodeMode,
-        plan: impl Into<NativeBasePlan<'a>>,
-        protected_words: Option<ProtectedWords>,
-        domains: &RecordDomains,
-        options: NativeSegmentOptions<'_>,
-    ) -> Result<Self, TranspileError> {
-        Self::prepare_with_key(
-            prepared,
-            program,
-            mode,
-            plan.into(),
-            protected_words,
-            domains,
-            (options, SegmentCache::Lookup),
-        )
+            options,
+        );
+        let (object_bytes, object_sha256, _) = verify_prebuilt_dir(dir, key)?;
+        let cache_key = key.with_object_sha256(object_sha256);
+        let (native, timings) = cache_key.get_or_load(|| {
+            let hot_regions = options.hot_regions();
+            TranspiledProgram::prepare_execution(
+                program,
+                mode,
+                plan,
+                protected_words.clone(),
+                Some(object_bytes.as_slice()),
+                Some(CaptureBuild {
+                    abi: CaptureAbi::Segment(plan, domains),
+                    optimization,
+                    retain_binary: false,
+                    hot_regions: &hot_regions,
+                    native_tuning: options.native_tuning,
+                    persist_to: None,
+                }),
+            )
+        })?;
+        Ok(Self::bind(program, plan, domains, native, timings))
     }
 
     fn validate_inputs(
@@ -250,142 +255,6 @@ impl NativeSegmentProgram {
             return Err(TranspileError::Identity);
         }
         Ok(segment_optimization(options.optimization))
-    }
-
-    fn prepare(
-        program: &BinaryJoltProgram,
-        mode: DecodeMode,
-        plan: NativeBasePlan<'_>,
-        protected_words: Option<ProtectedWords>,
-        domains: &RecordDomains,
-        options: NativeSegmentOptions<'_>,
-        cache: SegmentCache,
-    ) -> Result<Self, TranspileError> {
-        let _ = Self::validate_inputs(program, plan, options)?;
-        let key = segment_key(
-            program,
-            mode,
-            plan,
-            protected_words.as_ref(),
-            domains,
-            options,
-        );
-        Self::load_with_validated_key(
-            key,
-            program,
-            mode,
-            plan,
-            protected_words,
-            domains,
-            (options, cache),
-        )
-    }
-
-    fn prepare_with_key(
-        prepared: &PreparedSegmentKey<'_>,
-        program: &BinaryJoltProgram,
-        mode: DecodeMode,
-        plan: NativeBasePlan<'_>,
-        protected_words: Option<ProtectedWords>,
-        domains: &RecordDomains,
-        (options, cache): (NativeSegmentOptions<'_>, SegmentCache),
-    ) -> Result<Self, TranspileError> {
-        let optimization = segment_optimization(options.optimization);
-        if prepared.optimization != optimization
-            || prepared.native_tuning != options.native_tuning
-            || prepared.profile != program.profile()
-            || prepared.mode != mode
-            || prepared.key.image_hash() != program.elf_hash()
-            || !same_protected_words(prepared.protected_words, protected_words.as_ref())
-            || !same_hot_regions(&prepared.hot_regions, options)
-            || !same_domains(&prepared.domains, domains)
-        {
-            return Err(TranspileError::Identity);
-        }
-        if !same_plan(prepared.plan, plan) {
-            if program.profile() != plan.configuration().source_profile() {
-                return Err(TranspileError::Identity);
-            }
-            let key = segment_key(
-                program,
-                mode,
-                plan,
-                protected_words.as_ref(),
-                domains,
-                options,
-            );
-            if prepared.key != key {
-                return Err(TranspileError::Identity);
-            }
-        }
-        Self::load_with_validated_key(
-            prepared.key,
-            program,
-            mode,
-            plan,
-            protected_words,
-            domains,
-            (options, cache),
-        )
-    }
-
-    fn load_with_validated_key(
-        key: SegmentKey,
-        program: &BinaryJoltProgram,
-        mode: DecodeMode,
-        plan: NativeBasePlan<'_>,
-        protected_words: Option<ProtectedWords>,
-        domains: &RecordDomains,
-        (options, cache): (NativeSegmentOptions<'_>, SegmentCache),
-    ) -> Result<Self, TranspileError> {
-        let optimization = segment_optimization(options.optimization);
-        let (native, timings) = key.get_or_load(|| {
-            let hot_regions = options.hot_regions();
-            let cache_path = match cache {
-                SegmentCache::Process => None,
-                SegmentCache::Disk | SegmentCache::Lookup => key
-                    .disk_cache_path(
-                        optimization,
-                        options.native_tuning,
-                        matches!(cache, SegmentCache::Disk),
-                    )
-                    .ok()
-                    .flatten(),
-            };
-            let prepare = |binary, persist_to| {
-                TranspiledProgram::prepare_execution(
-                    program,
-                    mode,
-                    plan,
-                    protected_words.clone(),
-                    binary,
-                    Some(CaptureBuild {
-                        abi: CaptureAbi::Segment(plan, domains),
-                        optimization,
-                        retain_binary: false,
-                        hot_regions: &hot_regions,
-                        native_tuning: options.native_tuning,
-                        persist_to,
-                    }),
-                )
-            };
-            if let Some(path) = cache_path.as_deref().filter(|p| is_safe_cached_library(p)) {
-                let loaded = prepare(Some(PrebuiltBinary::Path(path)), None);
-                if loaded.is_ok()
-                    || matches!(
-                        (&cache, &loaded),
-                        (SegmentCache::Lookup, _) | (_, Err(TranspileError::WorkerPanicked(_)))
-                    )
-                {
-                    return loaded;
-                }
-            }
-            if matches!(cache, SegmentCache::Lookup) {
-                return Err(TranspileError::Load("no cached native scout".into()));
-            }
-            prepare(None, cache_path.as_deref())
-        })?;
-        Ok(Self::bind(program, plan, domains, native, timings))
     }
 
     pub(crate) fn cached(
@@ -625,31 +494,6 @@ impl NativeSegmentProgram {
             }
         }
     }
-}
-
-fn same_plan(lhs: NativeBasePlan<'_>, rhs: NativeBasePlan<'_>) -> bool {
-    match (lhs, rhs) {
-        (NativeBasePlan::Registered(lhs), NativeBasePlan::Registered(rhs)) => ptr::eq(lhs, rhs),
-        (NativeBasePlan::Fixture(lhs), NativeBasePlan::Fixture(rhs)) => ptr::eq(lhs, rhs),
-        (NativeBasePlan::Registered(_), NativeBasePlan::Fixture(_))
-        | (NativeBasePlan::Fixture(_), NativeBasePlan::Registered(_)) => false,
-    }
-}
-
-fn same_protected_words(lhs: Option<&ProtectedWords>, rhs: Option<&ProtectedWords>) -> bool {
-    lhs.map(ProtectedWords::ranges) == rhs.map(ProtectedWords::ranges)
-}
-
-fn same_hot_regions(prepared: &[u64], options: NativeSegmentOptions<'_>) -> bool {
-    if options.hot_pcs.is_empty() {
-        prepared.is_empty()
-    } else {
-        prepared == options.hot_regions().as_slice()
-    }
-}
-
-fn same_domains(lhs: &RecordDomains, rhs: &RecordDomains) -> bool {
-    lhs.count() == rhs.count() && lhs.straddles() == rhs.straddles() && lhs.starts() == rhs.starts()
 }
 
 fn reserve<T>(slab: &mut Vec<T>, additional: usize) -> Result<(), TranspileError> {

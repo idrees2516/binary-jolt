@@ -23,7 +23,7 @@ For each run the test:
 * flips the first byte of the Variant fold, which lies in the last 80 bytes of the section. Rust
   absorbs the folds only after the terminal check
   (`crates/binary-jolt-verifier/src/bitz/bridge/slots/stream.rs::verify_stream` calls
-  `crates/binary-jolt-verifier/src/bitz/bridge/slots/stream.rs::verify_inputs`, which compares
+  `crates/binary-jolt-verifier/src/bitz/bridge/slots/stream.rs::verify_stream`, which compares
   `coefficient * term` with the reduced claim before `append_output_values`), so the rounds still
   accept and Rust fails the terminal equation with `StageClaimOutputMismatch { stage: 3 }`. The
   Lean run must reject it with `outputMismatch 3` after Rust's

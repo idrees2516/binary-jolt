@@ -18,31 +18,38 @@ use crate::error::BinaryJoltVerifierError;
 use crate::grinding::{
     register_read_coefficients, GroupKind, PhaseGroups, PhaseSite, StreamPhases, VectorChallenges,
 };
-use crate::ids::{ChallengeId, DerivedId, FamilyExpr, OpeningId};
+use crate::domain::{affine, affine_with, cell, terminal, Factor, StageDomain, Sum};
+use crate::ids::{
+    ChallengeId, DerivedId, FamilyExpr, OpeningId, ReadCheckingDerived, RelationId,
+    VirtualPolynomial,
+};
 use crate::points::PointsError;
 use crate::proof::stream::{Channel, Source};
-#[cfg(any(test, feature = "test-utils"))]
-use crate::proof::BatchProof;
 use crate::proof::{ReadCheckingValues, ReadPortValues};
+use crate::stages::engine::{self, Batch, Checked, Evidence, Instance, Wire};
 use crate::stages::router::cycles::Output as RouterCyclesBatchOutput;
 use crate::stages::router::slots::Output as RouterSlotsBatchOutput;
-use crate::stages::{append_output_values, hosted};
+use crate::stages::wire::Part;
 use crate::statement::{CheckedInputs, LOG_T_MAX};
 use binary_jolt_arith::{word_mask::WordMask, Configuration};
+use binary_jolt_transcript::event::Action;
 use common::protected_words::ProtectedWords;
-use jolt_field::{JoltField, F128};
+use jolt_field::{JoltField, Zero, F128};
 use jolt_protocol_traits::claims::{OutputClaims, SumcheckChallenges};
+use jolt_protocol_traits::expr::SymbolicSumcheck;
+use jolt_sumcheck::BatchPrelude;
 use jolt_transcript::FieldTranscript;
+use jolt_verifier::stages::relations::ConcreteSumcheck;
 use jolt_verifier::VerifierError;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// Read-checking cells and their low-variable-first points, consumed by batches `memory.value`, `memory.bytecode` and `reduce.cycles`.
-pub struct Output {
+pub struct Output<V = F128> {
     pub log_K_ram: usize,
     /// Register selectors and state values read by batches `memory.value` and `memory.bytecode`; RAM selector read by batch `reduce.cycles`.
     /// The RAM value cell is the protected endpoint `Z = Val + γ C(a_ram) U(r_4)`.
-    pub claims: MemoryReadBatchOutputClaims<F128>,
+    pub claims: ReadClaims<V>,
     /// Address-first points, followed by bit and/or cycle coordinates, read by batches `memory.value`, `memory.bytecode` and `reduce.cycles`.
     pub points: MemoryReadBatchOutputPoints<F128>,
     /// The virtual read fold and protection point `reduce.ports` reads.
@@ -51,7 +58,7 @@ pub struct Output {
     /// authenticates the protected term of `Z`.
     pub protection_weight: F128,
 }
-impl Output {
+impl<V> Output<V> {
     /// The low-variable-first RAM address point consumed by batches `memory.value`, `memory.bytecode` and `reduce.cycles`.
     pub fn a_ram(&self) -> Result<&[F128], PointsError> {
         ram_address(&self.points, self.log_K_ram)
@@ -115,12 +122,12 @@ pub struct Inputs {
 /// Draws register coefficients, RAM protection and the shared virtual read fold.
 pub fn finish_read<const INSTALL_MEMORY: bool, T: FieldTranscript<F128>>(
     checked: &CheckedInputs<'_, impl BitsCommitmentScheme>,
-    inputs: &mut Inputs,
-    memory: Option<RamMemoryRead<F128>>,
+    batch: &mut MemoryReadBatchSumchecks<F128>,
+    memory: Option<RamMemoryRead<F128, impl Into<Option<F128>>>>,
     transcript: &mut T,
     vectors: &mut impl VectorChallenges<T>,
 ) -> Result<(MemoryReadBatchChallenges<F128>, RamProtection), BinaryJoltVerifierError> {
-    let pair = inputs.batch.registers_read_checking.has_pair_reads();
+    let pair = batch.registers_read_checking.has_pair_reads();
     let coefficients = vectors.phase(transcript, PhaseSite::RegisterRead, |draws| {
         draws.linear_scalars(register_read_coefficients(pair))
     })?;
@@ -131,13 +138,9 @@ pub fn finish_read<const INSTALL_MEMORY: bool, T: FieldTranscript<F128>>(
         )
         .map_err(VerifierError::from)?,
         ram_read_checking: Default::default(),
-        ram_output_check: inputs
-            .batch
-            .ram_output_check
-            .as_ref()
-            .map(|_| Default::default()),
+        ram_output_check: batch.ram_output_check.as_ref().map(|_| Default::default()),
     };
-    let read = &mut inputs.batch.ram_read_checking;
+    let read = &mut batch.ram_read_checking;
     let protection =
         RamProtection::draw::<INSTALL_MEMORY, _>(checked, read, memory, transcript, vectors)?;
     Ok((challenges, protection))
@@ -155,7 +158,7 @@ impl RamProtection {
     fn draw<const INSTALL_MEMORY: bool, T: FieldTranscript<F128>>(
         checked: &CheckedInputs<'_, impl BitsCommitmentScheme>,
         read: &mut RamReadChecking<F128>,
-        memory_read: Option<RamMemoryRead<F128>>,
+        memory_read: Option<RamMemoryRead<F128, impl Into<Option<F128>>>>,
         transcript: &mut T,
         vectors: &mut impl VectorChallenges<T>,
     ) -> Result<Self, BinaryJoltVerifierError> {
@@ -231,13 +234,25 @@ impl RamProtection {
 
     /// The output of `read`, with the protection weight `γ C(a_ram)` at its
     /// RAM address point.
-    pub fn output(
-        mut self,
+    pub fn output<V>(
+        self,
         read: &RamReadChecking<F128>,
-        claims: MemoryReadBatchOutputClaims<F128>,
+        claims: ReadClaims<V>,
         points: MemoryReadBatchOutputPoints<F128>,
-    ) -> Result<Output, BinaryJoltVerifierError> {
-        let log_K_ram = read.a();
+    ) -> Result<Output<V>, BinaryJoltVerifierError> {
+        let ports = read.ports().output_metadata();
+        self.output_with(read.a(), ports, claims, points)
+    }
+
+    /// [`Self::output`] for a caller done with its relation, which moves the
+    /// ports instead of copying them.
+    fn output_with<V>(
+        mut self,
+        log_K_ram: usize,
+        ports: RamReadPorts<F128>,
+        claims: ReadClaims<V>,
+        points: MemoryReadBatchOutputPoints<F128>,
+    ) -> Result<Output<V>, BinaryJoltVerifierError> {
         for &coordinate in ram_address(&points, log_K_ram).map_err(term_error)? {
             self.mask.bind_low(coordinate);
         }
@@ -245,7 +260,7 @@ impl RamProtection {
             log_K_ram,
             claims,
             points,
-            ports: read.ports().output_metadata(),
+            ports,
             protection_weight: self.gamma * self.mask.at_suffix(0),
         })
     }
@@ -260,6 +275,36 @@ pub fn from_upstream<S: BitsCommitmentScheme, T: FieldTranscript<F128>>(
     router_slots: &RouterSlotsBatchOutput,
     router_cycles: &RouterCyclesBatchOutput,
 ) -> Result<Inputs, BinaryJoltVerifierError> {
+    let (batch, points) = upstream_batch(checked, transcript, vectors, router_slots, router_cycles)?;
+    let cells = ReadInputs::upstream(router_slots, router_cycles);
+    let claims = MemoryReadBatchInputClaims {
+        registers_read_checking: cells.registers,
+        ram_read_checking: RamReadCheckingInputClaims {
+            ram_read_value: cells.ram_read_value,
+        },
+        ram_output_check: batch.ram_output_check.as_ref().map(|_| Default::default()),
+    };
+    Ok(Inputs {
+        batch,
+        claims,
+        points,
+    })
+}
+
+/// [`from_upstream`]'s batch and input points, over any value domain.
+fn upstream_batch<S: BitsCommitmentScheme, T: FieldTranscript<F128>, V>(
+    checked: &CheckedInputs<'_, S>,
+    transcript: &mut T,
+    vectors: &mut impl VectorChallenges<T>,
+    router_slots: &RouterSlotsBatchOutput<V>,
+    router_cycles: &RouterCyclesBatchOutput<V>,
+) -> Result<
+    (
+        MemoryReadBatchSumchecks<F128>,
+        MemoryReadBatchInputPoints<F128>,
+    ),
+    BinaryJoltVerifierError,
+> {
     let bit = router_slots.x.get(..6).ok_or_else(|| {
         term_error(PointsError::Dimension {
             expected: 6,
@@ -315,157 +360,69 @@ pub fn from_upstream<S: BitsCommitmentScheme, T: FieldTranscript<F128>>(
         checked.port_plan().clone(),
     )
     .map_err(term_error)?;
-    let pair = router_cycles.reflected;
     batch.registers_read_checking = batch
         .registers_read_checking
-        .with_pair_reads(pair.is_some());
+        .with_pair_reads(router_cycles.reflected.is_some());
     let points = MemoryReadBatchInputPoints {
         registers_read_checking: batch.registers_read_checking.input_points(),
         ram_read_checking: batch.ram_read_checking.input_points(),
         ram_output_check: batch.ram_output_check.as_ref().map(|_| Default::default()),
     };
-    let claims = MemoryReadBatchInputClaims {
-        registers_read_checking: RegistersReadCheckingInputClaims {
-            rs1_value: router_cycles.claims.variant.rs1_value,
-            rs2_value: router_cycles.claims.variant.rs2_value,
-            rd_pre_value: router_cycles.claims.variant.rd_pre_value,
-            rs1_hi_value: pair.map(|[rs1, _, _]| rs1),
-            rs2_hi_value: pair.map(|[_, rs2, _]| rs2),
-            rd_hi_pre_value: pair.map(|[_, _, rd]| rd),
-        },
-        ram_read_checking: RamReadCheckingInputClaims {
-            ram_read_value: router_cycles.claims.memory.ram_read_value,
-        },
-        ram_output_check: batch.ram_output_check.as_ref().map(|_| Default::default()),
-    };
-    Ok(Inputs {
-        batch,
-        claims,
-        points,
-    })
+    Ok((batch, points))
 }
 
-/// Verifies the read and public output checks from batches `router.slots` and `router.cycles` at their verified points.
-#[cfg(any(test, feature = "test-utils"))]
-pub fn verify<S: BitsCommitmentScheme, T: FieldTranscript<F128>>(
-    checked: &CheckedInputs<'_, S>,
-    proof: &BatchProof<ReadCheckingValues>,
-    transcript: &mut T,
-    vectors: &mut impl VectorChallenges<T>,
-    router_slots: &RouterSlotsBatchOutput,
-    router_cycles: &RouterCyclesBatchOutput,
-) -> Result<Output, BinaryJoltVerifierError> {
-    if !proof.values.ports.fits(checked.port_plan().fields(true)) {
-        return Err(VerifierError::StageClaimSumcheckFailed {
-            stage: "memory.read".to_owned(),
-            reason: "port values differ from the plan's sections".to_owned(),
-        }
-        .into());
-    }
-    let mut inputs = from_upstream(checked, transcript, vectors, router_slots, router_cycles)?;
-    let (challenges, protection) = finish_read::<true, _>(
-        checked,
-        &mut inputs,
-        router_slots.memory.clone(),
-        transcript,
-        vectors,
-    )?;
-    let claims = MemoryReadBatchOutputClaims::from_wire(&proof.values);
-    let (points, _) = inputs.batch.verify_hosted(
-        &inputs.claims,
-        &inputs.points,
-        &challenges,
-        &claims,
-        &proof.rounds,
-        &[],
-        transcript,
-        &claims.native_values(),
-    )?;
-    append_output_values(transcript, &claims.ram_read_checking.port_ra);
-    append_output_values(transcript, &claims.ram_read_checking.port_wa);
-    protection.output(&inputs.batch.ram_read_checking, claims, points)
-}
-
-pub struct VerifiedRead {
-    pub output: Output,
+pub struct VerifiedRead<V = F128> {
+    pub output: Output<V>,
     pub(crate) input_evaluation: Option<PublicInputEvaluation<F128>>,
 }
 
-pub fn verify_stream<'a, B: BitsCommitmentScheme, S: Source<'a>, T: FieldTranscript<F128>>(
+pub fn verify_stream<
+    'a,
+    B: BitsCommitmentScheme,
+    S: Source<'a>,
+    T: FieldTranscript<F128>,
+    D: StageDomain,
+>(
     checked: &CheckedInputs<'_, B>,
     channel: &mut Channel<'a, S, T>,
     phases: &mut StreamPhases,
-    router_slots: &RouterSlotsBatchOutput,
-    router_cycles: &RouterCyclesBatchOutput,
-) -> Result<VerifiedRead, BinaryJoltVerifierError> {
-    let mut inputs = phases.with(
+    router_slots: &RouterSlotsBatchOutput<D::Value>,
+    router_cycles: &RouterCyclesBatchOutput<D::Value>,
+    cells: ReadInputs<D::Value>,
+    domain: &mut D,
+) -> Result<VerifiedRead<D::Value>, BinaryJoltVerifierError> {
+    let (mut batch, points) = phases.with(
         &mut channel.stream,
         &mut channel.transcript,
         |transcript, vectors| {
-            from_upstream(checked, transcript, vectors, router_slots, router_cycles)
+            upstream_batch(checked, transcript, vectors, router_slots, router_cycles)
         },
     )?;
-    if let Some(output) = &mut inputs.batch.ram_output_check {
+    if let Some(output) = &mut batch.ram_output_check {
         output.capture_public_input(&checked.statement().device.inputs);
     }
     let (challenges, protection) = phases.with(
         &mut channel.stream,
         &mut channel.transcript,
         |transcript, vectors| {
-            finish_read::<true, _>(
-                checked,
-                &mut inputs,
-                router_slots.memory.clone(),
-                transcript,
-                vectors,
-            )
+            let memory = (router_slots.memory.as_ref()).map(|_| RamMemoryRead {
+                fold: F128::zero(),
+                target: None,
+                words: Vec::new(),
+            });
+            finish_read::<true, _>(checked, &mut batch, memory, transcript, vectors)
         },
     )?;
-    let batch = &mut inputs.batch;
-    let native = batch.native_claims(&inputs.claims, &challenges)?;
-    let rounds = hosted::reduce_stream("memory.read", &batch.geometry()?, &native, &[], channel)?;
-    let points = batch.derive_opening_points(rounds.native_point(), &inputs.points)?;
-    let [rs1_ra, rs2_ra, rd_wa, registers_val] = channel.stream.values()?;
-    let [pair, rs1_reflected, rs2_reflected, rd_reflected] =
-        if batch.registers_read_checking.has_pair_reads() {
-            channel.stream.values()?.map(Some)
-        } else {
-            [None; 4]
-        };
-    let [ram_ra, ram_val] = channel.stream.values()?;
-    let ram_output_check = if batch.ram_output_check.is_some() {
-        let [ram_final] = channel.stream.values()?;
-        Some(RamOutputCheckOutputClaims { ram_final })
-    } else {
-        None
-    };
-    let ports = checked.port_plan().fields(true);
-    let claims = MemoryReadBatchOutputClaims {
-        registers_read_checking: RegistersReadCheckingOutputClaims {
-            rs1_ra,
-            rs2_ra,
-            rd_wa,
-            registers_val,
-            pair,
-            rs1_reflected,
-            rs2_reflected,
-            rd_reflected,
-        },
-        ram_read_checking: RamReadCheckingOutputClaims {
-            ram_ra,
-            ram_val,
-            port_ra: channel.stream.vector(ports.ra())?,
-            port_wa: channel.stream.vector(ports.read_writers)?,
-        },
-        ram_output_check,
-    };
-    let _endpoints =
-        batch.check_outputs(&inputs.points, &claims, &points, &challenges, &rounds, &[])?;
-    append_output_values(&mut channel.transcript, &claims.native_values());
-    append_output_values(&mut channel.transcript, &claims.ram_read_checking.port_ra);
-    append_output_values(&mut channel.transcript, &claims.ram_read_checking.port_wa);
+    let declared = Prepared::new(&batch, &points, &challenges, cells);
+    let Checked {
+        outputs: claims,
+        points,
+        ..
+    } = engine::verify(Instance::new(&declared)?, channel, domain)?;
+    let read = &mut batch.ram_read_checking;
+    let ports = std::mem::take(read.ports_mut());
     Ok(VerifiedRead {
-        output: protection.output(&batch.ram_read_checking, claims, points)?,
+        output: protection.output_with(read.a(), ports, claims, points)?,
         input_evaluation: batch
             .ram_output_check
             .as_mut()
@@ -473,65 +430,349 @@ pub fn verify_stream<'a, B: BitsCommitmentScheme, S: Source<'a>, T: FieldTranscr
     })
 }
 
-#[cfg(any(test, feature = "test-utils"))]
-pub use converted::verify_inputs;
+/// Read-checking cells over any value domain.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadClaims<V = F128> {
+    pub registers_read_checking: RegistersReadCheckingOutputClaims<V>,
+    pub ram_read_checking: RamReadCheckingOutputClaims<V>,
+    pub ram_output_check: Option<RamOutputCheckOutputClaims<V>>,
+}
 
-#[cfg(any(test, feature = "test-utils"))]
-mod converted {
-    use super::*;
-
-    /// Runs the same verification from converted low-variable-first inputs of
-    /// a batch without the protection draw, returning its claims and points.
-    /// Batch-local callers establish bounds through `MemoryReadBatchSumchecks::new` before drawing member challenges.
-    pub fn verify_inputs<T: FieldTranscript<F128>>(
-        batch: &MemoryReadBatchSumchecks<F128>,
-        proof: &BatchProof<ReadCheckingValues>,
-        transcript: &mut T,
-        inputs: &MemoryReadBatchInputClaims<F128>,
-        input_points: &MemoryReadBatchInputPoints<F128>,
-    ) -> Result<
-        (
-            MemoryReadBatchOutputClaims<F128>,
-            MemoryReadBatchOutputPoints<F128>,
-        ),
-        BinaryJoltVerifierError,
-    > {
-        let challenges = batch.draw_challenges(transcript)?;
-        let points = batch.verify(inputs, input_points, &challenges, proof, transcript)?;
-        Ok((
-            MemoryReadBatchOutputClaims::from_wire(&proof.values),
-            points,
-        ))
+impl<V: Clone> ReadClaims<V> {
+    /// The output cells in plan order: the natives, then RA, then WA.
+    pub fn cells(&self) -> Vec<V> {
+        let registers = &self.registers_read_checking;
+        let ram = &self.ram_read_checking;
+        let pair = [
+            &registers.pair,
+            &registers.rs1_reflected,
+            &registers.rs2_reflected,
+            &registers.rd_reflected,
+        ];
+        [
+            &registers.rs1_ra,
+            &registers.rs2_ra,
+            &registers.rd_wa,
+            &registers.registers_val,
+        ]
+        .into_iter()
+        .chain(pair.into_iter().flatten())
+        .chain([&ram.ram_ra, &ram.ram_val])
+        .chain(self.ram_output_check.iter().map(|output| &output.ram_final))
+        .chain(&ram.port_ra)
+        .chain(&ram.port_wa)
+        .cloned()
+        .collect()
     }
+}
 
-    impl MemoryReadBatchSumchecks<F128> {
-        /// Runs the batch driver with no hosted member and absorbs the native
-        /// output values, without the port openings.
-        pub fn verify<T: FieldTranscript<F128>>(
-            &self,
-            inputs: &MemoryReadBatchInputClaims<F128>,
-            input_points: &MemoryReadBatchInputPoints<F128>,
-            challenges: &MemoryReadBatchChallenges<F128>,
-            proof: &BatchProof<ReadCheckingValues>,
-            transcript: &mut T,
-        ) -> Result<MemoryReadBatchOutputPoints<F128>, BinaryJoltVerifierError> {
-            let outputs = MemoryReadBatchOutputClaims::from_wire(&proof.values);
-            self.verify_hosted(
-                inputs,
-                input_points,
-                challenges,
-                &outputs,
-                &proof.rounds,
-                &[],
-                transcript,
-                &outputs.native_values(),
-            )
-            .map(|(points, _)| points)
+impl<F: JoltField> From<MemoryReadBatchOutputClaims<F>> for ReadClaims<F> {
+    fn from(claims: MemoryReadBatchOutputClaims<F>) -> Self {
+        Self {
+            registers_read_checking: claims.registers_read_checking,
+            ram_read_checking: claims.ram_read_checking,
+            ram_output_check: claims.ram_output_check,
         }
     }
 }
 
-impl MemoryReadBatchOutputClaims<F128> {
+/// The private input cells of batch `memory.read`: those of batch
+/// `router.cycles` and the bridge's `c_mem`.
+#[derive(Clone)]
+pub struct ReadInputs<V = F128> {
+    pub registers: RegistersReadCheckingInputClaims<V>,
+    pub ram_read_value: V,
+    pub c_mem: Option<V>,
+}
+
+impl<V: Clone> ReadInputs<V> {
+    /// The router cells of batches `router.slots` and `router.cycles`.
+    pub fn upstream(slots: &RouterSlotsBatchOutput<V>, cycles: &RouterCyclesBatchOutput<V>) -> Self {
+        let (claims, pair) = (&cycles.claims, cycles.reflected.as_ref());
+        Self {
+            registers: RegistersReadCheckingInputClaims {
+                rs1_value: claims.variant.rs1_value.clone(),
+                rs2_value: claims.variant.rs2_value.clone(),
+                rd_pre_value: claims.variant.rd_pre_value.clone(),
+                rs1_hi_value: pair.map(|[rs1, _, _]| rs1.clone()),
+                rs2_hi_value: pair.map(|[_, rs2, _]| rs2.clone()),
+                rd_hi_pre_value: pair.map(|[_, _, rd]| rd.clone()),
+            },
+            ram_read_value: claims.memory.ram_read_value.clone(),
+            c_mem: slots.memory.as_ref().map(|memory| memory.target.clone()),
+        }
+    }
+}
+
+impl ReadInputs {
+
+    /// The cells of `claims`, with the `c_mem` installed in `batch`.
+    pub fn installed(
+        batch: &MemoryReadBatchSumchecks<F128>,
+        claims: &MemoryReadBatchInputClaims<F128>,
+    ) -> Self {
+        let memory = batch.ram_read_checking.ports().memory.as_ref();
+        Self {
+            registers: claims.registers_read_checking.clone(),
+            ram_read_value: claims.ram_read_checking.ram_read_value,
+            c_mem: memory.and_then(|memory| memory.target),
+        }
+    }
+}
+
+/// A structured caller's check of its typed claims, run where the hosted
+/// expansion checked them: after the rounds, before the terminal check and
+/// the output appends.
+pub type TypedCheck<'a> = &'a dyn Fn() -> Result<(), BinaryJoltVerifierError>;
+
+/// The declaration of batch `memory.read`: the checked instance and its
+/// challenges, with its private input cells.
+pub struct Prepared<'a, V = F128> {
+    batch: &'a MemoryReadBatchSumchecks<F128>,
+    points: &'a MemoryReadBatchInputPoints<F128>,
+    challenges: &'a MemoryReadBatchChallenges<F128>,
+    inputs: ReadInputs<V>,
+    check: Option<TypedCheck<'a>>,
+}
+
+impl<'a, V> Prepared<'a, V> {
+    pub fn new(
+        batch: &'a MemoryReadBatchSumchecks<F128>,
+        points: &'a MemoryReadBatchInputPoints<F128>,
+        challenges: &'a MemoryReadBatchChallenges<F128>,
+        inputs: ReadInputs<V>,
+    ) -> Self {
+        Self {
+            batch,
+            points,
+            challenges,
+            inputs,
+            check: None,
+        }
+    }
+
+    pub fn checking(self, check: TypedCheck<'a>) -> Self {
+        Self {
+            check: Some(check),
+            ..self
+        }
+    }
+}
+
+pub(crate) fn cells_error(stage: &str) -> VerifierError {
+    VerifierError::StageClaimSumcheckFailed {
+        stage: stage.to_owned(),
+        reason: "output cells do not match the plan".to_owned(),
+    }
+}
+
+impl<V> Prepared<'_, V> {
+    /// Splits the output cells, in plan order, into the read claims.
+    fn claims<C>(&self, cells: impl IntoIterator<Item = C>) -> Option<ReadClaims<C>> {
+        let mut cells = cells.into_iter();
+        let mut take = |width: usize| cells.by_ref().take(width).collect::<Vec<_>>();
+        let [rs1_ra, rs2_ra, rd_wa, registers_val]: [C; 4] = take(4).try_into().ok()?;
+        let [pair, rs1_reflected, rs2_reflected, rd_reflected] =
+            if self.batch.registers_read_checking.has_pair_reads() {
+                <[C; 4]>::try_from(take(4)).ok()?.map(Some)
+            } else {
+                [None, None, None, None]
+            };
+        let [ram_ra, ram_val]: [C; 2] = take(2).try_into().ok()?;
+        let ram_output_check = match self.batch.ram_output_check {
+            Some(_) => {
+                let [ram_final]: [C; 1] = take(1).try_into().ok()?;
+                Some(RamOutputCheckOutputClaims { ram_final })
+            }
+            None => None,
+        };
+        let ports = self.batch.ram_read_checking.ports().plan().fields(true);
+        Some(ReadClaims {
+            registers_read_checking: RegistersReadCheckingOutputClaims {
+                rs1_ra,
+                rs2_ra,
+                rd_wa,
+                registers_val,
+                pair,
+                rs1_reflected,
+                rs2_reflected,
+                rd_reflected,
+            },
+            ram_read_checking: RamReadCheckingOutputClaims {
+                ram_ra,
+                ram_val,
+                port_ra: take(ports.ra()),
+                port_wa: take(ports.read_writers),
+            },
+            ram_output_check,
+        })
+    }
+}
+
+impl<D: StageDomain> Batch<D> for Prepared<'_, D::Value> {
+    const STAGE: &'static str = "memory.read";
+    type Inputs = ();
+    type Points = MemoryReadBatchOutputPoints<F128>;
+    type Outputs = ReadClaims<D::Value>;
+
+    fn prelude(&self) -> Result<BatchPrelude<F128>, BinaryJoltVerifierError> {
+        Ok(self.batch.geometry()?)
+    }
+
+    fn parts(&self) -> Result<(Part, Part), BinaryJoltVerifierError> {
+        let pair = 4 * usize::from(self.batch.registers_read_checking.has_pair_reads());
+        let output = usize::from(self.batch.ram_output_check.is_some());
+        let ports = self.batch.ram_read_checking.ports().plan().fields(true);
+        let nonzero = |widths: Vec<usize>| widths.into_iter().filter(|&width| width > 0);
+        let inputs = Part {
+            reads: Vec::new(),
+            events: vec![(Action::Skip, 2 + output)],
+        };
+        let outputs = Part {
+            reads: nonzero(vec![4, pair, 2, output, ports.ra(), ports.read_writers]).collect(),
+            events: nonzero(vec![6 + pair + output, ports.ra(), ports.read_writers])
+                .map(|width| (Action::Send, width))
+                .collect(),
+        };
+        Ok((inputs, outputs))
+    }
+
+    /// The input claims are derived; `c_mem` enters `PortTargets` privately.
+    fn inputs<E: Evidence<D>>(
+        &self,
+        wire: &mut Wire<'_, D, E>,
+    ) -> Result<((), Vec<D::Value>), BinaryJoltVerifierError> {
+        let domain: &D = wire.domain();
+        let (batch, challenges) = (self.batch, self.challenges);
+        let registers = &batch.registers_read_checking;
+        let mut claims = vec![affine(
+            domain,
+            &registers.symbolic().input_expression(),
+            |id| self.inputs.registers.cell(id),
+            &challenges.registers_read_checking,
+            |id| registers.derive_input_term(id, &challenges.registers_read_checking),
+        )?];
+        let read = &batch.ram_read_checking;
+        let value = OpeningId::virtual_polynomial(
+            VirtualPolynomial::RamReadValue,
+            RelationId::RouterCycleMemory,
+        );
+        claims.push(affine_with(
+            domain,
+            &read.symbolic().input_expression(),
+            |id| (*id == value).then(|| self.inputs.ram_read_value.clone()),
+            &challenges.ram_read_checking,
+            |id| {
+                if *id != DerivedId::RamReadChecking(ReadCheckingDerived::PortTargets) {
+                    let term = read.derive_input_term(id, &challenges.ram_read_checking);
+                    return term.map(Factor::Public);
+                }
+                let memory = read.ports().memory.as_ref().zip(self.inputs.c_mem.as_ref());
+                Ok(memory.map_or(Factor::Public(F128::zero()), |(memory, c_mem)| {
+                    Factor::Private(domain.scale(c_mem, memory.fold))
+                }))
+            },
+        )?);
+        if let Some((output, challenges)) = batch
+            .ram_output_check
+            .as_ref()
+            .zip(challenges.ram_output_check.as_ref())
+        {
+            claims.push(affine(
+                domain,
+                &output.symbolic().input_expression(),
+                |_| None,
+                challenges,
+                |id| output.derive_input_term(id, challenges),
+            )?);
+        }
+        Ok(((), claims))
+    }
+
+    fn points(
+        &self,
+        native_point: &[F128],
+    ) -> Result<MemoryReadBatchOutputPoints<F128>, BinaryJoltVerifierError> {
+        Ok(self
+            .batch
+            .derive_opening_points(native_point, self.points)?)
+    }
+
+    fn outputs<E: Evidence<D>>(
+        &self,
+        wire: &mut Wire<'_, D, E>,
+        (): &(),
+        _points: &MemoryReadBatchOutputPoints<F128>,
+    ) -> Result<ReadClaims<D::Value>, BinaryJoltVerifierError> {
+        self.check.map_or(Ok(()), |check| check())?;
+        let sent = wire.read_all()?;
+        record!(openings(&self.claims(sent.iter().copied()), _points));
+        let width = sent.len();
+        Ok(self.claims(wire.decode(width)?).ok_or_else(|| cells_error("memory.read"))?)
+    }
+
+    fn native_terminal(
+        &self,
+        claims: &ReadClaims<D::Value>,
+        points: &MemoryReadBatchOutputPoints<F128>,
+        domain: &mut D,
+    ) -> Result<Vec<Sum<D::Value>>, BinaryJoltVerifierError> {
+        let (batch, challenges, inputs) = (self.batch, self.challenges, self.points);
+        let registers = &batch.registers_read_checking;
+        let read = &batch.ram_read_checking;
+        let mut terms = vec![
+            terminal(
+                domain,
+                &registers.symbolic().output_expression(),
+                |id| cell(&claims.registers_read_checking, id),
+                &challenges.registers_read_checking,
+                |id| {
+                    registers.derive_output_term(
+                        id,
+                        &inputs.registers_read_checking,
+                        &points.registers_read_checking,
+                        &challenges.registers_read_checking,
+                    )
+                },
+            )?,
+            terminal(
+                domain,
+                &read.symbolic().output_expression(),
+                |id| cell(&claims.ram_read_checking, id),
+                &challenges.ram_read_checking,
+                |id| {
+                    read.derive_output_term(
+                        id,
+                        &inputs.ram_read_checking,
+                        &points.ram_read_checking,
+                        &challenges.ram_read_checking,
+                    )
+                },
+            )?,
+        ];
+        if let (Some(output), Some(values), Some(input), Some(point), Some(challenges)) = (
+            &batch.ram_output_check,
+            &claims.ram_output_check,
+            &inputs.ram_output_check,
+            &points.ram_output_check,
+            &challenges.ram_output_check,
+        ) {
+            terms.push(terminal(
+                domain,
+                &output.symbolic().output_expression(),
+                |id| cell(values, id),
+                challenges,
+                |id| output.derive_output_term(id, input, point, challenges),
+            )?);
+        }
+        for term in &terms {
+            domain.record_scalar("claim.output", &term.affine);
+        }
+        Ok(terms)
+    }
+}
+
+impl ReadClaims {
     pub fn into_wire(self) -> ReadCheckingValues {
         ReadCheckingValues {
             rs1_ra: self.registers_read_checking.rs1_ra,
@@ -572,9 +813,10 @@ impl MemoryReadBatchOutputClaims<F128> {
                 registers_val: values.registers_val,
             },
             ram_read_checking: RamReadCheckingOutputClaims {
+                ram_ra: values.ram_ra,
+                ram_val: values.ram_val,
                 port_ra: values.ports.ra.clone(),
                 port_wa: values.ports.wa.clone(),
-                ..RamReadCheckingOutputClaims::native(values.ram_ra, values.ram_val)
             },
             ram_output_check: values
                 .ram_final

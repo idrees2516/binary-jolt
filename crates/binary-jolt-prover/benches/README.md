@@ -27,11 +27,10 @@ is idle, holds an exclusive lock, and then runs the command after `--`. Its
 directory take the same command as `--lock-command` (default `$BENCHLOCK`). A compilation on the same
 host skews timing, so build before acquiring the lock.
 
-For count/seed workloads, select `--guest` from `fibonacci`, `sha2-chain`,
-`secp256k1-ecdsa`, `btreemap`,
-`merkle-tree`, and `large-alloc`. Their ELF names respectively are `fibonacci`,
-`software-sha2-chain`, `software-secp256k1-ecdsa-verify`, `btreemap`,
-`software-merkle-tree`, and `portable-large-alloc`.
+For count/seed workloads, pair each `--guest` with its ELF from the
+[long-run matrix](#sized-inputs-for-the-long-run-matrix). To exercise misaligned
+loads and stores, run [straddle-mix on the CPU](#straddle-mix-on-the-cpu).
+The CUDA benchmark does not yet support Zicclsm.
 
 Without a scale option, the bench uses the original two-word ELF interface:
 count and seed in a 16-byte input region. `--chunks N` stops after N full
@@ -63,8 +62,8 @@ Scaled and `--complete` runs reject a different chunk count.
   > "$runs/sha2-chain-t22-n16.jsonl"
 ```
 
-Use the second command for all six guests at `--log-t 22 --chunks 16`, then
-SHA-2 and ECDSA at `--log-t 22 --chunks 64`. Size each input separately. For
+Use the second command for the six guests in the matrix at `--log-t 22 --chunks 16`,
+then SHA-2 and ECDSA at `--log-t 22 --chunks 64`. Size each input separately. For
 SHA-2, the final two requested shapes are `--log-t 25 --chunks 32` and
 `--log-t 26 --chunks 1`. The first shape proves 1,073,741,824 padded cycles;
 JSON reports actual guest cycles separately.
@@ -366,11 +365,15 @@ For the Keccak variant, build this bench with `test-utils,trace-timing`, add
 `--keccak` and supply the variant ELF. The flag adds xkeccak to the
 configuration, `rv64im_zicclsm` by default. Its census reports physical source instructions, source rows including
 call blocks, adapted proving rows, complete call counts in flavour order,
-exact chunk cuts, and checked output. Run census with `--chunks 256` as an upper
-bound, then use its returned `chunks` value with `--complete` for the CPU proof.
+exact chunk cuts, and checked output. The default configuration has M, so a
+Keccak stream needs `--family-protocol staged` with either `--complete` or
+`--sample-chunks` and `--chunks`. A staged census also needs `--complete
+--untrusted-advice`. Run it with `--chunks 256` as an upper bound, then use its
+returned `chunks` value with `--complete` for the CPU proof.
 The adapter retains bounded source batches and delivers each batch's complete
-records before its facts. Keccak runs use the retained family protocol on the CPU
-under an explicit scope for provisional benchmark rows.
+records before its facts. Without `--scoped-row` the stream registers the
+configuration's fixture row, or its advised continuation row with
+`--untrusted-advice`, under experimental admission.
 Keccak streaming accepts `--parallel-trace`; the parallel tracer ends each
 chunk after a whole call, so a batch never splits one.
 
@@ -389,7 +392,9 @@ a producer thread traces and builds the next one, as the streaming pipeline
 does. Window chunks are proved in isolation, without the certificate link
 between them. Each sample reports `pipelined`, and `received_s` and
 `proved_s` measured from the run's start. Build with the `nvtx` feature to
-mirror every span as an NVTX range for Nsight Systems.
+mirror every span as an NVTX range for Nsight Systems. The bench refuses window
+sampling for the default configuration under every family protocol, because
+staged sampling takes only `--sample-chunks`.
 
 Replace `--command census` with `--complete` to prove and join all 249 chunks.
 Use `--chunks 2` without either option to prove a two-chunk prefix. Jeth requires
@@ -422,6 +427,26 @@ For each row, use the measured-run command above with its ELF, guest, count,
 scale, log-t and chunks values. Completed run arguments are also recorded in
 the measurement metadata beside the JSON output. The two codec entry points
 retain the existing proof format; no benchmark-specific wire format is used.
+
+### Straddle-mix on the CPU
+
+Each `straddle-mix` iteration combines RV64M multiplication with three loads
+(`ld`, `lwu`, `lhu`) and three stores (`sd`, `sw`, `sh`). Each access crosses an
+eight-byte boundary. Run this two-chunk check with `continuations_cpu`.
+
+```sh
+"$lock" --wait-quiet -- "$bench" --stream --device cpu --guest straddle-mix \
+  --elf "$runs/elf/straddle-mix.elf" --configuration rv64im_zicclsm \
+  --count 8500 --input-scale 1 --log-t 18 --chunks 2
+```
+
+The parser requires `rv64im_zicclsm` for `--guest straddle-mix`. It does not
+check that `--elf` matches `--guest`. If you omit `--guest` or select another
+guest with this ELF, the tracer rejects the first misaligned access under
+plain `rv64im`.
+
+For 16 chunks at `--log-t 22`, start with `--count 16384`. Use `--command census`
+without `--stream` or `--chunks` to choose the input scale before proving.
 
 ## Controls matched to full chunks at log_T 22
 
@@ -461,8 +486,8 @@ real-guest ELFs support prefix measurements, including memory attribution:
 ## Streaming pipeline
 
 `continuations_cpu` measures the CPU prover only and accepts only `--device cpu`.
-The CUDA prover runs native and continuation proofs on the device, from trace
-ingress through the opening, in a `CudaSession`; this bench does not use `CudaSession`.
+The CUDA prover runs strict release proofs on the device in a `CudaSession`;
+`continuations_cpu` does not use `CudaSession`.
 
 The trace producer constructs the next witness while the ordered proof consumer
 proves the preceding chunk. A rendezvous channel limits the pipeline to two
@@ -477,7 +502,26 @@ complete output. A witness prefix reports `output_checked:false`.
 
 The JSON log separates `host_setup` and per-chunk costs. Each chunk reports
 `host_build_s`, `trace_s`, proof spans, and start/finish times relative to the
-pipeline start. `device_times` is null on the CPU route.
+pipeline start. `device_times` is null on the CPU route and holds device
+telemetry on the CUDA route.
+
+Before opening a CUDA device, `--device cuda` refuses `--command` values other
+than `sample`, `Zicclsm` (`CapabilityMiss::ZicclsmControl`), other extensions
+(`Zbc`, `Xgf128`, `Xkeccak`, `Xbigint`, as `CapabilityMiss::Configuration`),
+public runs without `--elf` (`CapabilityMiss::Continuation`),
+`--untrusted-advice`, `--scoped-row`, `--sample-chunks`, `--window-chunks`,
+`JOLT_CONTINUATION_PROVE_CUTS`, and runs without `--stream`.
+
+The scout runs once, overlapping CUDA warmup. The benchmark plans each cut
+as the witness is assembled and grows the arena when needed. A zero
+`scout_s` means there is no separate scouting pass. The `host_setup` row
+reports `cuda_setup_s` and the first cut's `planned_arena_bytes`. The
+`total` row reports the maximum in `cuda.planned_arena_bytes` along with
+`cuda.replans` and `cuda.arena_grows`. Each chunk records `device_times`.
+Any CPU memory fallback fails the CUDA run.
+
+Compare `process_s` for whole requests. CUDA includes setup in `wall_s`
+and chunk timestamps. CPU starts those clocks after prover and builder setup.
 
 Use the `real_programs` benchmark target below for replay measurements.
 

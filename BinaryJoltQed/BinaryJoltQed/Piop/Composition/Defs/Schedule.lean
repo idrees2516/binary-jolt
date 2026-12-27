@@ -1,4 +1,5 @@
 import BinaryJoltQed.Piop.Composition.Defs.Registration
+import BinaryJoltQed.Piop.Composition.Defs.SampledArithmetic
 
 /-!
 # The schedule fixed by a mask-3 header
@@ -12,6 +13,8 @@ No message or draw supplies data to this construction.
 * `frontMoves` selects the prime and exponent protocols.
 * `liveMoves` joins the arithmetic and sparse batches to the native windows.
 * `headerMoves` selects the full schedule after the original commitment.
+* `Epoch1.modularMoves` and `Epoch1.frontMoves` are the same front schedule with Rust's prime
+  sampler, as the epoch-1 verifier runs it. The mask-3 schedule above keeps the ideal sampler.
 
 ## Main results
 
@@ -24,8 +27,8 @@ namespace BinaryJoltQed.Piop.Composition
 
 open Interactive Interaction Integer Integer.Records
 
-/-- A sampled plan draws uniformly among primes of the selected interval.
-Both prime sources use the same modular equations.
+/-- A sampled plan draws uniformly among primes of the selected interval: the ideal sampler of
+the mask-3 schedule. Both prime sources use the same modular equations.
 `crates/binary-jolt-verifier/src/bitz/plan/prime.rs::PrimeSource::choose` -/
 def modularMoves (plan : Spec.BitzPlan) (system : IntegerSystem) : Moves :=
   match plan.prime with
@@ -82,5 +85,31 @@ def headerMoves (shape : Spec.Shape) (mask : shape.configuration.mask = 3) : Mov
         exact live.valid.bounded
       liveMoves shape possible plan integer sparse bounded
   else .done
+
+namespace Epoch1
+
+/-- A sampled plan draws the raw values of Rust's sampler for the selected interval as one
+challenge. Both prime sources use the same modular equations. The wire does not depend on the
+sampler's work meter, so it is stated at the meter of the zero cursor; the verifier runs the
+sampler with the meter of its actual cursor (`SparseReport.selected`).
+`crates/binary-jolt-verifier/src/bitz/plan/prime.rs::PrimeSource::choose`,
+`crates/binary-jolt-verifier/src/bitz/prime/sampler.rs::sample` -/
+def modularMoves (plan : Spec.BitzPlan) (system : IntegerSystem) : Moves :=
+  match plan.prime with
+  | .fixed => Moves.batch (bitzFrontProtocolSpec (fixedSource plan.rank) system)
+  | .sampled choice => Moves.batch (bitzFrontProtocolSpec
+      (.sampled (idealInterval plan.rank choice) (sampledWork plan system ⟨0, 0⟩)) system)
+
+/-- The epoch-1 front: `Composition.frontMoves` with Rust's prime sampler (`modularMoves`).
+`crates/binary-jolt-verifier/src/bitz/front.rs::verify_arithmetic` -/
+def frontMoves (plan : Spec.BitzPlan) (sparse : SparsePlan)
+    (bounded : sparse.layout.ResidualBounded) (auxiliary : Bool) : Moves :=
+  let start := modularMoves plan (sparse.layout.toIntegerSystem bounded)
+  start.followedBy <| if auxiliary then
+    Moves.batch (configuredPayloadProtocolSpec sparse.schedule sparse.leafSources)
+  else
+    Moves.batch (logicalArgumentProtocolSpec sparse.schedule sparse.leafSources)
+
+end Epoch1
 
 end BinaryJoltQed.Piop.Composition

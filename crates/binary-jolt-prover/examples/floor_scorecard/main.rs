@@ -60,7 +60,7 @@ mod driver {
                 rows::{self, RV64IM_ALL_XBIGINT},
                 ContinuationScope, RegistrationDescriptor,
             },
-            Admission, AdmissionError, DescriptorPolicy,
+            Admission, DescriptorPolicy,
         },
         advice::AdviceRegion,
         commitment::BitsGeometry,
@@ -285,31 +285,22 @@ mod driver {
             })
     }
 
-    /// The benchmark row admits traces through log T 26, but the certificate covers
-    /// it only for configurations without Xbigint. Under release admission the
-    /// others register their certified fixture row, which admits traces through log T 22.
-    /// A non-default trace parameter set registers through the same benchmark row.
+    /// The fixture row of `configuration` and `mode`, which admits traces through log T 28.
+    /// A non-default trace parameter set registers through the same fixture row.
     fn single_row(
         configuration: Configuration,
         mode: ProgramMode,
         policy: DescriptorPolicy,
         whir_set: u8,
     ) -> DynResult<(RegistrationDescriptor, &'static str, Admission)> {
-        let benchmark = rows::benchmark_for_configuration_with_set(
+        let fixture = rows::fixture_for_scope_with_set(
             configuration,
             mode,
             ContinuationScope::SingleOnly,
             whir_set,
         )?;
-        match Admission::admit(policy, &benchmark.encode()) {
-            Ok(admission) => Ok((benchmark, "benchmark", admission)),
-            Err(AdmissionError::RouteUndefined) if policy == DescriptorPolicy::release() => {
-                let fixture = rows::fixture(configuration, 1 << mode as u8)?;
-                let admission = Admission::admit(policy, &fixture.encode())?;
-                Ok((fixture, "fixture", admission))
-            }
-            Err(error) => Err(error.into()),
-        }
+        let admission = Admission::admit(policy, &fixture.encode())?;
+        Ok((fixture, "fixture", admission))
     }
 
     fn measure_and_print(spec: WorkloadSpec, cli: &Cli) -> DynResult<()> {

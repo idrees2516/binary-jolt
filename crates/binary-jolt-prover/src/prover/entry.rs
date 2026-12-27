@@ -21,12 +21,12 @@ pub fn prove_staged<S: BitsCommitmentProver>(
     let parameters = preprocessing.registered_parameters()?;
     if witness.layout().configuration().xbigint() && matches!(&witness.trace, WitnessTrace::Wide(_))
     {
-        return bigint::prove_with_input::<S, BinaryJoltTranscript, _>(
+        return bigint::prove_with_input::<S, BinaryJoltTranscript, _, _>(
             preprocessing,
             statement,
             witness,
             backend,
-            &CpuBackend,
+            (&CpuBackend, &mut ClearSends),
             None,
             None,
             &parameters,
@@ -49,6 +49,55 @@ pub fn prove_staged<S: BitsCommitmentProver>(
         header,
         |_| {},
     )
+}
+
+/// Proves on the CPU an execution without M or Xbigint, which `admission`
+/// admitted under `statement` and `preprocessing`, and whose caller writes the
+/// front: `header` holds the bytes before the trace commitment and
+/// `transcript` binds them, `commit` commits the trace rows on it and returns
+/// the commitment's bytes and the trace state, and every stage send passes
+/// through `sends`. `S` writes the openings.
+pub fn prove_with_front<S: BitsCommitmentDriver, T: PreparedTranscript, E: StageSink>(
+    preprocessing: &ProverPreprocessing<S>,
+    (statement, admission): (&Statement, &WitnessAdmission),
+    witness: &BinaryJoltWitness,
+    backend: &BinaryJoltBackend,
+    sends: &mut E,
+    (header, transcript): (Vec<u8>, T),
+    commit: impl FnOnce(&[BitsRow], &mut T) -> Result<(Vec<u8>, S::TraceState), BinaryJoltProverError>,
+) -> Result<Vec<u8>, BinaryJoltProverError> {
+    if !admission.admits(preprocessing, statement, witness)? {
+        return Err(BinaryJoltProverError::AdmissionMismatch);
+    }
+    let checked = admission.checked(preprocessing, statement, witness)?;
+    let configuration = checked.layout().configuration();
+    if configuration.m() || configuration.xbigint() {
+        let unsupported = DomainError::Context("configuration");
+        return Err(BinaryJoltVerifierError::Descriptor(unsupported).into());
+    }
+    let parameters = preprocessing.registered_parameters()?;
+    let trace = admission.trace(witness)?;
+    let front: Front<'_, T, S::TraceState> = Box::new(|rows, transcript| {
+        let (frame, state) = commit(rows, transcript)?;
+        Ok(([header, frame].concat(), state))
+    });
+    let proved = ProofExecution::new(SourcePreparation::Cpu).run(|execution| {
+        prove_in_execution_with(
+            preprocessing,
+            checked,
+            admission.log_K_ram(),
+            trace,
+            admission.family(),
+            backend,
+            (SinkBackend::default(), sends),
+            &parameters,
+            execution,
+            (Some(transcript), Some(front)),
+            (),
+            |_| {},
+        )
+    });
+    proved.map(|(proof, _)| proof)
 }
 
 /// Proves a committed-program Single with a prover-selected untrusted genesis stream.
@@ -77,7 +126,7 @@ pub fn prove_with_untrusted_advice_in<S: BitsCommitmentProver>(
     statement: &Statement,
     witness: &BinaryJoltWitness,
     backend: &BinaryJoltBackend<F128>,
-    proving: &impl ProvingBackend,
+    proving: &impl ProvingBackend<Sink = ClearSends>,
     bytes: &[u8],
     preparation: SourcePreparation,
 ) -> Result<Vec<u8>, BinaryJoltProverError> {
@@ -136,18 +185,18 @@ pub fn prove_admitted_in<S: BitsCommitmentProver>(
     witness: &BinaryJoltWitness,
     admission: Option<&WitnessAdmission>,
     backend: &BinaryJoltBackend,
-    proving: &impl ProvingBackend,
+    proving: &impl ProvingBackend<Sink = ClearSends>,
     parameters: &S::TraceParameters,
     preparation: SourcePreparation,
     observe: impl FnMut(&'static str),
 ) -> Result<Vec<u8>, BinaryJoltProverError> {
-    prove_inner::<S, BinaryJoltTranscript>(
+    prove_inner::<S, BinaryJoltTranscript, _>(
         preprocessing,
         statement,
         witness,
         admission,
         backend,
-        proving,
+        (proving, &mut ClearSends),
         parameters,
         preparation,
         observe,
@@ -162,7 +211,7 @@ pub fn prove_owned<S: BitsCommitmentProver>(
     statement: &Statement,
     witness: BinaryJoltWitness,
     backend: &BinaryJoltBackend,
-    proving: &impl ProvingBackend,
+    proving: &impl ProvingBackend<Sink = ClearSends>,
     observe: impl FnMut(&'static str),
 ) -> Result<Vec<u8>, BinaryJoltProverError> {
     prove_cpu_owned(
@@ -174,6 +223,25 @@ pub fn prove_owned<S: BitsCommitmentProver>(
         proving,
         &preprocessing.registered_parameters()?,
         observe,
+        |admission, witness| {
+            let _drop = tracing::info_span!("rv64i.witness_drop").entered();
+            // Release bits inline and defer only unshared replay columns.
+            #[cfg(target_os = "linux")]
+            let columns = match &witness.trace {
+                WitnessTrace::Narrow(trace)
+                    if statement.continuation.is_none() && witness.cycle_count() >= 1 << 20 =>
+                {
+                    trace.trace.column_identity().upgrade()
+                }
+                _ => None,
+            };
+            drop(admission);
+            drop(witness);
+            #[cfg(target_os = "linux")]
+            if let Some(columns) = columns.and_then(Arc::into_inner) {
+                execution::defer_drop(columns);
+            }
+        },
     )
 }
 
@@ -187,9 +255,10 @@ pub(crate) fn prove_cpu_owned<S: BitsCommitmentProver>(
     witness: BinaryJoltWitness,
     admission: Option<WitnessAdmission>,
     backend: &BinaryJoltBackend,
-    proving: &impl ProvingBackend,
+    proving: &impl ProvingBackend<Sink = ClearSends>,
     parameters: &S::TraceParameters,
     mut observe: impl FnMut(&'static str),
+    retire: impl FnOnce(WitnessAdmission, BinaryJoltWitness),
 ) -> Result<Vec<u8>, BinaryJoltProverError> {
     if matches!(&witness.trace, WitnessTrace::Wide(_)) {
         return prove_admitted_in(
@@ -220,7 +289,7 @@ pub(crate) fn prove_cpu_owned<S: BitsCommitmentProver>(
         _ => WitnessAdmission::admit_for_prove(preprocessing, statement, witness)?,
     };
     let result = if configuration.xbigint() {
-        bigint::prove_checked::<S, BinaryJoltTranscript, u64>(
+        bigint::prove_checked::<S, BinaryJoltTranscript, u64, _>(
             preprocessing,
             (
                 checked,
@@ -229,21 +298,21 @@ pub(crate) fn prove_cpu_owned<S: BitsCommitmentProver>(
                 admission.family(),
             ),
             backend,
-            proving,
+            (proving, &mut ClearSends),
             parameters,
             (),
             observe,
         )
         .map(|(proof, _)| proof)
     } else if configuration.m() {
-        execution::bridged::prove_integer_checked::<S, BinaryJoltTranscript, u64>(
+        execution::bridged::prove_integer_checked::<S, BinaryJoltTranscript, u64, _>(
             preprocessing,
             checked,
             &witness,
             admission.trace(&witness)?,
             admission.family(),
             backend,
-            proving,
+            (proving, &mut ClearSends),
             parameters,
             observe,
         )
@@ -259,7 +328,7 @@ pub(crate) fn prove_cpu_owned<S: BitsCommitmentProver>(
                     trace,
                     admission.family(),
                     backend,
-                    proving,
+                    (proving, &mut ClearSends),
                     parameters,
                     execution,
                     None::<BinaryJoltTranscript>,
@@ -268,9 +337,7 @@ pub(crate) fn prove_cpu_owned<S: BitsCommitmentProver>(
             })
             .map(|(proof, _)| proof)
     };
-    let _drop = tracing::info_span!("rv64i.witness_drop").entered();
-    drop(admission);
-    drop(witness);
+    retire(admission, witness);
     result
 }
 
@@ -278,13 +345,13 @@ pub(crate) fn prove_cpu_owned<S: BitsCommitmentProver>(
     clippy::too_many_arguments,
     reason = "the statement, its witness and admission, and the proof's execution"
 )]
-pub(super) fn prove_inner<S: BitsCommitmentProver, T: PreparedTranscript>(
+pub(super) fn prove_inner<S: BitsCommitmentDriver, T: PreparedTranscript, E: StageSink>(
     preprocessing: &ProverPreprocessing<S>,
     statement: &Statement,
     witness: &BinaryJoltWitness,
     admission: Option<&WitnessAdmission>,
     backend: &BinaryJoltBackend,
-    proving: &impl ProvingBackend,
+    (proving, sends): (impl DriverBackend<S, E>, &mut E),
     parameters: &S::TraceParameters,
     preparation: SourcePreparation,
     mut observe: impl FnMut(&'static str),
@@ -298,12 +365,12 @@ pub(super) fn prove_inner<S: BitsCommitmentProver, T: PreparedTranscript>(
     let configuration = witness.layout().configuration();
     let bigint = configuration.xbigint();
     if bigint && matches!(&witness.trace, WitnessTrace::Wide(_)) {
-        return bigint::prove_with_input::<S, T, _>(
+        return bigint::prove_with_input::<S, T, _, E>(
             preprocessing,
             statement,
             witness,
             backend,
-            proving,
+            (proving, sends),
             None,
             None,
             parameters,
@@ -312,13 +379,13 @@ pub(super) fn prove_inner<S: BitsCommitmentProver, T: PreparedTranscript>(
         );
     }
     if configuration.m() && !bigint {
-        return prove_integer_admitted::<S, T>(
+        return prove_integer_admitted::<S, T, E>(
             preprocessing,
             statement,
             witness,
             admission,
             backend,
-            proving,
+            (proving, sends),
             parameters,
             &mut observe,
         );
@@ -340,7 +407,7 @@ pub(super) fn prove_inner<S: BitsCommitmentProver, T: PreparedTranscript>(
             preprocessing,
             (checked, admission.log_K_ram(), trace, admission.family()),
             backend,
-            proving,
+            (proving, sends),
             parameters,
             (),
             observe,
@@ -355,7 +422,7 @@ pub(super) fn prove_inner<S: BitsCommitmentProver, T: PreparedTranscript>(
                 trace,
                 admission.family(),
                 backend,
-                proving,
+                (proving, sends),
                 parameters,
                 execution,
                 None,
@@ -376,7 +443,7 @@ pub fn prove_wide<S: BitsCommitmentProver>(
     statement: &Statement,
     witness: &BinaryJoltWitness,
     backend: &BinaryJoltBackend<F128, u128>,
-    proving: &impl ProvingBackend,
+    proving: &impl ProvingBackend<Sink = ClearSends>,
 ) -> Result<Vec<u8>, BinaryJoltProverError> {
     let _prove = tracing::info_span!("rv64i.prove").entered();
     preprocessing
@@ -395,10 +462,10 @@ pub fn prove_wide<S: BitsCommitmentProver>(
         None,
     )?;
     if checked.layout().configuration().xbigint() {
-        return bigint::prove_fresh::<S, BinaryJoltTranscript, _, u128>(
+        return bigint::prove_fresh::<S, BinaryJoltTranscript, _, u128, _>(
             preprocessing,
             backend,
-            proving,
+            (proving, &mut ClearSends),
             (checked, log_K_ram, trace, family),
             &preprocessing.registered_parameters()?,
             |_, _| Ok(()),
@@ -407,27 +474,27 @@ pub fn prove_wide<S: BitsCommitmentProver>(
         .map(|(proof, _)| proof);
     }
     if checked.layout().configuration().m() {
-        return execution::bridged::prove_integer_checked::<S, BinaryJoltTranscript, u128>(
+        return execution::bridged::prove_integer_checked::<S, BinaryJoltTranscript, u128, _>(
             preprocessing,
             checked,
             witness,
             trace,
             family.as_ref().map(|family| (family, None)),
             backend,
-            proving,
+            (proving, &mut ClearSends),
             &preprocessing.registered_parameters()?,
             |_| {},
         )
         .map(|(proof, _)| proof);
     }
-    prove_typed::<S, BinaryJoltTranscript, u128>(
+    prove_typed::<S, BinaryJoltTranscript, u128, _>(
         preprocessing,
         checked,
         log_K_ram,
         trace,
         family,
         backend,
-        proving,
+        (proving, &mut ClearSends),
         &preprocessing.registered_parameters()?,
         SourcePreparation::Cpu,
         |_| {},

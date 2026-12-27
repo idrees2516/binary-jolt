@@ -1,4 +1,7 @@
 use super::*;
+use crate::proof::shape_header;
+use binary_jolt_arith::family::capacity::{RecordType, Reservation, Reservations};
+use binary_jolt_arith::integer::MOpcode;
 
 // keep: (b) a typed scoped hit repeats no placement search and reports the final state before the counts
 #[test]
@@ -289,6 +292,106 @@ fn continuation_advice_requirement_uses_exact_key_identity() {
     advised.check_advice_profile(true).unwrap();
 }
 
+// keep: (e) an advised shape requires advice, sizes it by the capacity `A` and reads only capacities
+#[test]
+fn shape_replay_requires_advice_on_an_advised_key() {
+    use crate::{advice::ShapeAdvice, domain::Tally, proof::header_probe};
+    let configuration = RV64IM_ZICCLSM_XKECCAK.with(Addon::Zbc);
+    let benchmark = rows::continuation_advice_benchmark(configuration).unwrap();
+    let mut fields = benchmark.fields().clone();
+    fields.statement_caps.chunk_count_max = 1;
+    let row = RegistrationDescriptor::new(fields).unwrap().encode();
+    let admission = Admission::admit(DescriptorPolicy::experimental(), &row).unwrap();
+    let (preprocessing, statement) = fixture(configuration, &admission);
+    let layout = &statement.device.memory_layout;
+    let region = AdviceRegion::new(layout, layout.max_untrusted_advice_size).unwrap();
+    let capacity = region.capacity_bytes();
+    let advice = |n_max, digest, capacity| ShapeAdvice {
+        n_max,
+        digest,
+        capacity,
+        commitment: commitment(region),
+    };
+    let dimensions = (BLOCK_TRACE, 25);
+    let replay = |advice| {
+        let mut tally = Tally(0);
+        crate::verifier::replay_shape_in(
+            &preprocessing,
+            &statement,
+            dimensions,
+            Default::default(),
+            advice,
+            &mut tally,
+        )
+        .map(|()| tally.0)
+    };
+    assert!(matches!(
+        replay(None),
+        Err(BinaryJoltVerifierError::Advice(AdviceError::Required))
+    ));
+    let reserve = |ty, n| Reservations::new([Reservation::new(ty, n).unwrap()]).unwrap();
+    let (cold, probe) = header_probe::observe(|| {
+        let records = reserve(RecordType::CarrylessMultiply(0), 3);
+        let advice = Some(advice(1, [0; 32], capacity));
+        shape_header(&preprocessing, &statement, dimensions, records, advice).map(drop)
+    });
+    assert!(matches!((cold, probe.reconstructions), (Ok(()), 0)));
+    let configuration = Configuration::RV64I.with(Addon::M).with(Addon::Xbigint);
+    let node = rows::advice_fixture(configuration).unwrap().encode();
+    let admission = Admission::admit(DescriptorPolicy::experimental(), &node).unwrap();
+    for host in [3, 4] {
+        let (node, statement) = fixture(configuration, &admission);
+        let counts = MOpcode::ALL.map(|op| u64::from(op == MOpcode::MUL) * host);
+        let node = node.with_required_scoped_node_counts(counts, 1 << 26);
+        let records = reserve(RecordType::M(MOpcode::MUL), 4);
+        let advice = Some(advice(1, [0; 32], capacity));
+        let dimensions = (TraceExponent::literal::<26>(), 25);
+        let refused = shape_header(&node, &statement, dimensions, records, advice);
+        assert!(matches!(
+            refused,
+            Err(BinaryJoltVerifierError::HiddenValue {
+                check: "scoped node counts"
+            })
+        ));
+    }
+    let shape = shape_header(
+        &preprocessing,
+        &statement,
+        dimensions,
+        Default::default(),
+        Some(advice(1, [0; 32], capacity)),
+    );
+    let (header, checked) = shape.unwrap();
+    let binding = header.advice().unwrap();
+    assert_eq!(binding.identity.region(), region);
+    let row = checked.admitted_registration().unwrap();
+    let set = header.parameter_set();
+    let execution =
+        CheckedAdvisedExecution::new(&checked, row, 1, set, binding.identity.clone(), false);
+    let digest = *execution.unwrap().digest();
+    let mut extra = advice(1, digest, capacity);
+    extra.commitment.samples.push(F128::zero());
+    let mut flipped = advice(1, digest, capacity);
+    flipped.digest[0] ^= 1;
+    for (advice, expected) in [
+        (advice(1, digest, capacity / 2), AdviceError::Region),
+        (advice(0, digest, capacity), AdviceError::Encoding),
+        (extra, AdviceError::Identity),
+        (advice(2, digest, capacity), AdviceError::Admission),
+    ] {
+        let refused = replay(Some(advice));
+        let variant = |error| std::mem::discriminant(error) == std::mem::discriminant(&expected);
+        assert!(matches!(&refused, Err(BinaryJoltVerifierError::Advice(error)) if variant(error)));
+    }
+    assert!(matches!(
+        replay(Some(flipped)),
+        Err(BinaryJoltVerifierError::AdvisedExecution(
+            AdvisedExecutionError::Binding
+        ))
+    ));
+    assert!(matches!(replay(Some(advice(1, digest, capacity))), Ok(23)));
+}
+
 // keep: (e) rejects bare decoding for an advised descriptor
 #[test]
 fn continuation_advice_row_rejects_bare_integer_context_before_payload() {
@@ -540,5 +643,56 @@ fn every_stream_role_rejects_a_malformed_prefix_identically() {
         Err(BinaryJoltVerifierError::Descriptor(DomainError::Context(
             "advised continuation registration"
         )))
+    ));
+}
+
+// keep: (e) a shape header reserves capacities without live counts, refuses every clear read of them
+#[test]
+fn shape_header_reserves_without_live_counts() {
+    let configuration = (Configuration::RV64I.with(Addon::M).with(Addon::Zbc)).with(Addon::Zicclsm);
+    let row = rows::fixture(configuration, 2).unwrap();
+    let admission = Admission::admit(DescriptorPolicy::experimental(), &row.encode()).unwrap();
+    let (preprocessing, statement) = fixture(configuration, &admission);
+    let dimensions = (TraceExponent::literal::<4>(), 25);
+    for ty in [RecordType::StraddleLoad(0), RecordType::StraddleStore(0)] {
+        let straddle = Reservations::new([Reservation::new(ty, 1).unwrap()]).unwrap();
+        let (refused, probe) = crate::proof::header_probe::observe(|| {
+            shape_header(&preprocessing, &statement, dimensions, straddle, None).map(drop)
+        });
+        assert!(matches!(
+            refused,
+            Err(BinaryJoltVerifierError::HiddenValue {
+                check: "straddle live counts"
+            })
+        ));
+        assert_eq!(probe.count_geometry, 0);
+    }
+    let reserve = |mul| {
+        let types = [
+            (RecordType::CarrylessMultiply(0), 8),
+            (RecordType::M(MOpcode::MUL), mul),
+        ];
+        Reservations::new(types.map(|(ty, capacity)| Reservation::new(ty, capacity).unwrap()))
+            .unwrap()
+    };
+    let shape = |records| shape_header(&preprocessing, &statement, dimensions, records, None);
+    let (header, checked) = shape(reserve(8)).unwrap();
+    assert!(header.counts().is_none());
+    assert_eq!(header.records(), &reserve(8));
+    let placement = checked.families().integer_placement().unwrap();
+    assert_eq!(placement.capacities()[MOpcode::MUL as usize], 8);
+    assert!(matches!(
+        checked.records(),
+        Err(ProofDecodeError::ProofShape)
+    ));
+    assert!(matches!(
+        checked.families().records(),
+        Err(ProofDecodeError::ProofShape)
+    ));
+    assert!(matches!(
+        shape(reserve(9)).map(drop),
+        Err(BinaryJoltVerifierError::InvalidHeader(
+            DomainError::Resource("live cycles")
+        ))
     ));
 }

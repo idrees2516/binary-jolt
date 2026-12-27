@@ -28,8 +28,6 @@ open private skip from BinaryJoltQed.Piop.Composition.Configured.Proofs.Zicclsm.
 
 variable {s : Spec.Shape} {inst : Spec.Instance s} {B : OracleBundle}
 
-set_option maxRecDepth 4096
-set_option maxHeartbeats 800000
 
 /-- The native slot protocol preserves the oracle. M step 1 applies this to the
 fixed advice table checked by the following cycle batch. -/
@@ -45,7 +43,7 @@ private theorem through_slots {dom : Router.Slots.TraceDomain} (r : Slots.Native
   exact tail out
 
 /-- M step 1 for an enabled extension with no reservation. The case split in
-`afterCommit` supplies `empty`, and `m_batches_sound` supplies scope and the M flag.
+`afterCommit` supplies `empty`, and the caller supplies scope and the M flag.
 `absence` drops the record quantifier. The empty preparation and `empty_memory`
 test advice at the same cycle, and `prove_empty` supplies the one-hot chunks.
 `crates/binary-jolt-verifier/src/bitz/bridge/coverage.rs::check_coverage` -/

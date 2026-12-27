@@ -1,6 +1,6 @@
 use super::{
     batch_error, batch_rejection, column_error, copy, inspect, inspect_checked, preamble,
-    prove_with_transcript, rejection, replay_bytes, support, terminal_batch, terminal_rounds,
+    prove_with_transcript, rejection, replay_bytes, support, terminal_batch, terminal_point,
     verify, wire, Arc, BinaryJoltBackend, BinaryJoltTranscript, BinaryJoltVerifierError,
     BitsCommitmentProver, BitsCommitmentScheme, BitsGeometry, BitsOpening, ByteAdmission, Event,
     FieldTranscript, HashSuite, Item, MachineConfig, NativeTranscriptExt, ProgramMode,
@@ -199,23 +199,13 @@ fn forced_join_tampering_and_format_mismatch_reject() {
     let (_, mut transcript, inputs, (image, bytecode), _) =
         terminal_batch(&preprocessing, &statement, &proof);
     let columns = wire::outputs(&proof, &items, "reduce.cycles");
-    let challenges = inputs.batch.draw_challenges(&mut transcript).unwrap();
-    let claims = inputs.batch.expand(&columns).unwrap();
-    let (points, _) = inputs
-        .batch
-        .verify_hosted(
-            &inputs.claims,
-            &inputs.points,
-            &challenges,
-            &claims,
-            &terminal_rounds(&proof, &items),
-            &[],
-            &mut transcript,
-            &[],
-        )
-        .unwrap();
-    inputs.batch.append_output_claims(&mut transcript, &claims);
-    let row_point = &points.bits_reduction.columns[0];
+    let row_point = &terminal_point(
+        &checked,
+        &mut transcript,
+        inputs,
+        (&proof, &items),
+        &columns,
+    );
     let _ = SheetFold::new(witness.layout(), &columns, row_point, &mut transcript).unwrap();
     let rho = transcript.challenge_vector(8).unwrap();
     let trace = BitsOpening {
@@ -483,29 +473,14 @@ fn optimized_whir_binds_every_terminal_column_and_authenticated_commitment() {
         .unwrap();
     let (_, mut transcript, inputs, (image, bytecode), _) =
         terminal_batch(&preprocessing, &statement, &proof);
-    let challenges = inputs.batch.draw_challenges(&mut transcript).unwrap();
-    let claims = inputs.batch.expand(&terminal).unwrap();
-    let (points, _) = inputs
-        .batch
-        .verify_hosted(
-            &inputs.claims,
-            &inputs.points,
-            &challenges,
-            &claims,
-            &terminal_rounds(&proof, &items),
-            &[],
-            &mut transcript,
-            &[],
-        )
-        .unwrap();
-    inputs.batch.append_output_claims(&mut transcript, &claims);
-    let _ = SheetFold::new(
-        witness.layout(),
-        &terminal,
-        &points.bits_reduction.columns[0],
+    let row_point = terminal_point(
+        &checked,
         &mut transcript,
-    )
-    .unwrap();
+        inputs,
+        (&proof, &items),
+        &terminal,
+    );
+    let _ = SheetFold::new(witness.layout(), &terminal, &row_point, &mut transcript).unwrap();
     let rho = transcript.challenge_vector(8).unwrap();
     let opening_event = prover.batch_event_ends()[7] + 1;
     assert_eq!(
@@ -516,7 +491,7 @@ fn optimized_whir_binds_every_terminal_column_and_authenticated_commitment() {
     let opening = BitsOpening {
         geometry,
         column_point: &rho,
-        row_point: &points.bits_reduction.columns[0],
+        row_point: &row_point,
         columns: &terminal,
     };
     let statics = || StaticOpening {

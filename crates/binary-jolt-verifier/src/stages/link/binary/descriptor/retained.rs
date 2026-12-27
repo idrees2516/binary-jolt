@@ -3,7 +3,7 @@ use crate::error::BinaryJoltVerifierError;
 use crate::key::FamilyEntry;
 use crate::stages::link::keccak_port::{KeccakPortShape, PackedPointer};
 use crate::statement::{straddle, KeccakPortFamily};
-use binary_jolt_arith::family::capacity::{spans, RecordEntries, RecordType};
+use binary_jolt_arith::family::capacity::{spans, Declared, RecordEntries, RecordType};
 use binary_jolt_arith::family::pointer::Pointer;
 use binary_jolt_arith::keccak::KeccakPartition;
 use binary_jolt_arith::straddle::Family;
@@ -79,12 +79,12 @@ pub(crate) trait RetainedInput {
     fn capacity(&self, key: RetainedFamily) -> Result<Option<u64>, VerifierError>;
 }
 
-impl RetainedInput for RecordEntries {
+impl<E: Declared> RetainedInput for RecordEntries<E> {
     fn capacity(&self, key: RetainedFamily) -> Result<Option<u64>, VerifierError> {
         Ok(match key {
             RetainedFamily::Keccak(partition) => self
                 .get(RecordType::Keccak(partition))
-                .map(|entry| u64::from(entry.capacity())),
+                .map(|entry| u64::from(entry.reservation().capacity())),
             RetainedFamily::Native(kind) => FamilyKind::from_code(kind)
                 .map(|family| self.family_capacity(family))
                 .filter(|&capacity| capacity != 0),

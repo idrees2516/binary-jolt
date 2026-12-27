@@ -16,9 +16,7 @@ RV64I_Zicclsm or RV64IM_Zicclsm.
 * `binaryJoltNodeError` prices each challenge node by the shared ledger.
 * `binaryJoltVerifierAt` restricts the verifier to one admitted instance.
 
-## Main results
-
-`Proofs/Agreement.lean` shows that each definition equals the mask-3 one under mask 3.
+This tree no longer proves that each definition equals the mask-3 one under mask 3.
 -/
 
 noncomputable section

@@ -63,7 +63,7 @@ impl<F: JoltField> RegistersValEvaluation<F> {
             final_state: None,
         })
     }
-    pub(crate) fn with_pair_writes(mut self, occupied: bool) -> Self {
+    pub fn with_pair_writes(mut self, occupied: bool) -> Self {
         self.symbolic.pair = occupied;
         self
     }
@@ -208,6 +208,7 @@ pub struct RamValEvaluation<F: JoltField> {
     r_bit: Vec<F>,
     r_4: Vec<F>,
     ram_initial_input: F,
+    advice: Option<F>,
     snapshot_input: Option<F>,
     snapshot_output: Option<F>,
     protection_weight: Option<F>,
@@ -240,6 +241,7 @@ impl<F: JoltField> RamValEvaluation<F> {
             r_bit,
             r_4,
             ram_initial_input,
+            advice: None,
             snapshot_input: None,
             snapshot_output: None,
             protection_weight: None,
@@ -248,11 +250,16 @@ impl<F: JoltField> RamValEvaluation<F> {
     }
     /// Selects the RAM boundary sources authenticated by the snapshot certificates.
     pub fn with_snapshots(mut self, input: Option<F>, output: Option<F>) -> Self {
-        self.symbolic = self
-            .symbolic
-            .with_snapshots(input.is_some(), output.is_some());
+        self = self.with_snapshot_sources(input.is_some(), output.is_some());
         self.snapshot_input = input;
         self.snapshot_output = output;
+        self
+    }
+
+    /// Selects the RAM boundary sources without their values, which a stream
+    /// declaration supplies privately.
+    pub(crate) fn with_snapshot_sources(mut self, input: bool, output: bool) -> Self {
+        self.symbolic = self.symbolic.with_snapshots(input, output);
         self
     }
 
@@ -283,10 +290,13 @@ impl<F: JoltField> RamValEvaluation<F> {
 
     /// Adds the authenticated non-image genesis contribution at the same address and bit point.
     pub(crate) fn with_advice_eval(mut self, evaluation: Option<F>) -> Self {
-        if let Some(evaluation) = evaluation {
-            self.ram_initial_input += evaluation;
-        }
+        self.advice = evaluation;
         self
+    }
+
+    /// The public input evaluation, without the advice contribution.
+    pub(crate) fn ram_initial_input(&self) -> F {
+        self.ram_initial_input
     }
 
     /// The low-variable-first RAM address point verified by batch `memory.read`.
@@ -352,7 +362,9 @@ impl<F: JoltField> ConcreteSumcheck<F> for RamValEvaluation<F> {
         _challenges: &RamValEvaluationChallenges<F>,
     ) -> Result<F, VerifierError> {
         match id {
-            DerivedId::RamValEvaluation(RamValEvaluationDerived::RamInitialInput) => Ok(self.ram_initial_input),
+            DerivedId::RamValEvaluation(RamValEvaluationDerived::RamInitialInput) => {
+                Ok(self.ram_initial_input + self.advice.unwrap_or_else(F::zero))
+            }
             DerivedId::RamValEvaluation(RamValEvaluationDerived::RamInitialSnapshot) => self
                 .snapshot_input
                 .ok_or(VerifierError::MissingStageClaimDerived { id: (*id).into() }),

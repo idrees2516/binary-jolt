@@ -161,7 +161,6 @@ private lemma input_ok (hIn : RegisteredSlotsInputIff)
   exact ⟨fun _ => rfl, hg⟩
 
 -- The dependent transcript splits unfold both prefixed scripts and their oracle maps.
-set_option maxHeartbeats 400000 in
 /-- Simulate the registered transcript on the native trace, retaining both committed tables. -/
 private lemma simulate (hOut : RegisteredSlotsOutputIff)
     (tr : OracleTranscript (prefixedProtocolSpec (gatherShapes v.sourceCount))) :

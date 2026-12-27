@@ -1,8 +1,8 @@
 //! Bytecode folds reconstruct the codec lanes and unmasked PC geometry.
 
 mod halt;
-pub use halt::HaltSuccessor;
 pub(crate) use halt::HALT_COEFFICIENT_MAX;
+pub use halt::{endpoint_target, HaltSuccessor, HaltTables};
 
 use binary_jolt_arith::lanes::LaneLayout;
 use binary_jolt_arith::{
@@ -10,6 +10,7 @@ use binary_jolt_arith::{
     SHEET_COLUMNS,
 };
 use jolt_field::JoltField;
+use jolt_transcript::{ClaimDomain, ClearDomain};
 #[cfg(not(target_os = "zkvm"))]
 use rayon::prelude::{IndexedParallelIterator, ParallelIterator, ParallelSlice};
 
@@ -624,6 +625,16 @@ impl<F: JoltField> BytecodeWeights<F> {
         codec: &Codec,
         a_bc: &[F],
     ) -> Result<[F; 5], PointsError> {
+        self.fold_columns_in(&ClearDomain, columns, codec, a_bc)
+    }
+
+    pub(crate) fn fold_columns_in<D: ClaimDomain<F>>(
+        &self,
+        domain: &D,
+        columns: &[D::Value],
+        codec: &Codec,
+        a_bc: &[F],
+    ) -> Result<[D::Value; 5], PointsError> {
         let configuration = self.configuration;
         if columns.len() != SHEET_COLUMNS {
             return Err(PointsError::Dimension {
@@ -637,62 +648,81 @@ impl<F: JoltField> BytecodeWeights<F> {
             });
         }
         let layout = LaneLayout::new(configuration);
-        let lane = |index| Self::selector(columns, index);
-        let valid = layout
-            .variant
-            .clone()
-            .map(|position| columns.get(position).copied().unwrap_or_else(F::zero))
-            .fold(F::zero(), |sum, cell| sum + cell);
-        let mut access = F::zero();
-        let mut router = F::zero();
-        let mut val = F::zero();
+        let lane = |index: usize| {
+            columns.get(index).ok_or(PointsError::TableIndex {
+                index,
+                entries: columns.len(),
+            })
+        };
+        let zero = || domain.constant(F::zero());
+        let add_scaled = |target: &mut D::Value, weight: F, value: &D::Value| {
+            *target = domain.add(target, &domain.scale(value, weight));
+        };
+        let mut valid = zero();
+        let mut access = zero();
+        let mut router = zero();
+        let mut val = zero();
         for (variant, position) in configuration.variants().zip(layout.variant.clone()) {
             let column = lane(position)?;
+            valid = domain.add(&valid, column);
             if variant.line_for(configuration).access.is_some() {
-                access += column;
+                access = domain.add(&access, column);
             }
             let [kind, store] = Self::selector(&self.variant, variant.index())?;
-            router += kind * column;
-            val += store * column;
+            add_scaled(&mut router, kind, column);
+            add_scaled(&mut val, store, column);
         }
         let register = |start: usize, names: &mut dyn Iterator<Item = u8>, table: &[F]| {
             let zero = Self::selector(table, 0)?;
-            let mut value = zero * valid;
+            let mut value = domain.scale(&valid, zero);
             for (offset, name) in names.skip(1).enumerate() {
-                value += (zero + Self::selector(table, usize::from(name))?) * lane(start + offset)?;
+                add_scaled(
+                    &mut value,
+                    zero + Self::selector(table, usize::from(name))?,
+                    lane(start + offset)?,
+                );
             }
             Ok::<_, PointsError>(value)
         };
         let rd =
             |table: &[F]| register(layout.rd.start, &mut configuration.register_names(), table);
-        let mut read = register(layout.rs1.start, &mut (0..32), &self.rs1)?
-            + register(
+        let mut read = domain.add(
+            &register(layout.rs1.start, &mut (0..32), &self.rs1)?,
+            &register(
                 layout.rs2.start,
                 &mut configuration.register_names(),
                 &self.rs2,
-            )?
-            + rd(&self.rd_read)?;
+            )?,
+        );
+        read = domain.add(&read, &rd(&self.rd_read)?);
         if let Some(coefficient) = self.pair {
-            read += coefficient * lane(layout.pair.start)?;
+            add_scaled(&mut read, coefficient, lane(layout.pair.start)?);
         }
-        val += rd(&self.rd_write)?;
+        val = domain.add(&val, &rd(&self.rd_write)?);
         let (imm_low, imm_high) = self.imm.weights().split_at(32);
         for (weight, position) in imm_low.iter().zip(layout.imm_low.clone()) {
-            router += *weight * lane(position)?;
+            add_scaled(&mut router, *weight, lane(position)?);
         }
         let (upper, wrapped) = codec.upper_words();
         for (bit, weight) in imm_high.iter().enumerate() {
-            let high = lane(layout.sign_nonmem)?
-                + F::from_u64(u64::from((upper >> bit) & 1)) * access
-                + F::from_u64(u64::from(((upper ^ wrapped) >> bit) & 1))
-                    * lane(layout.mem_upper_wrap)?;
-            router += *weight * high;
+            let mut high = lane(layout.sign_nonmem)?.clone();
+            add_scaled(
+                &mut high,
+                F::from_u64(u64::from((upper >> bit) & 1)),
+                &access,
+            );
+            add_scaled(
+                &mut high,
+                F::from_u64(u64::from(((upper ^ wrapped) >> bit) & 1)),
+                lane(layout.mem_upper_wrap)?,
+            );
+            add_scaled(&mut router, *weight, &high);
         }
         // High bit j of PCPlusImm is bit_j(W_0)·Valid + Σ_d (bit_j(W_0) ⊕ bit_j(W_d))·flag_d
         // for the codec's high words W_d, so each term weighs a public subset of bits.
         let (pc_imm_low, pc_imm_high) = self.pc_plus_imm.weights().split_at(32);
         for (weight, position) in pc_imm_low.iter().zip(layout.pc_plus_imm_low.clone()) {
-            router += *weight * lane(position)?;
+            add_scaled(&mut router, *weight, lane(position)?);
         }
         let [below, flagged @ ..] = codec.pc_plus_imm_high_words();
         let subset = |bits: u32| {
@@ -702,18 +732,32 @@ impl<F: JoltField> BytecodeWeights<F> {
                 .filter(|&(bit, _)| (bits >> bit) & 1 == 1)
                 .fold(F::zero(), |sum, (_, weight)| sum + *weight)
         };
-        router += subset(below) * valid;
+        add_scaled(&mut router, subset(below), &valid);
         for (word, position) in flagged.into_iter().zip(layout.pc_plus_imm_high.clone()) {
-            router += subset(below ^ word) * lane(position)?;
+            add_scaled(&mut router, subset(below ^ word), lane(position)?);
         }
         for (claim, coefficient) in &self.consumers {
             for (bit, position) in claim.lanes(&layout, configuration).enumerate() {
-                router += *coefficient * tag_lift::<F>(1 << bit) * lane(position)?;
+                add_scaled(
+                    &mut router,
+                    *coefficient * tag_lift::<F>(1 << bit),
+                    lane(position)?,
+                );
             }
         }
         let [pc, ft] = self.geometry(codec.pc_base(), a_bc, configuration, self.extent)?;
-        router += self.coefficient_pc * pc + self.coefficient_ft * ft;
-        Ok(self.fold_pc([router, read, val, pc]))
+        router = domain.add(
+            &router,
+            &domain.constant(self.coefficient_pc * pc + self.coefficient_ft * ft),
+        );
+        let [entry, next] = self.pc_folds;
+        Ok([
+            router,
+            read,
+            val,
+            domain.constant(entry * pc),
+            domain.constant(next * pc),
+        ])
     }
 
     /// The five folds of [`Self::from_columns`] and an absent capture fold.

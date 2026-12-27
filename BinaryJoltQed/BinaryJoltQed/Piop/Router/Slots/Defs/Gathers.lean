@@ -7,14 +7,14 @@ import Mathlib.Tactic.IrreducibleDef
 # The router slots batch with hosted gathers
 
 Under mask 3 the router slots batch hosts the grouped source gathers of the BitZ bridge in a
-six-round prefix (`docs/executable-layer/mask3-events.md`). After the lane coefficients
-$(c_A, c_B)$, the verifier draws the native coefficient $\beta$ and one coefficient $\alpha_j$
-per gather. The first six rounds run on $\beta$ times the native summand, summed over the last
-eleven slot coordinates, plus $\sum_j \alpha_j G_j$, where $G_j$ is the summand of gather $j$ in
-the six word-bit coordinates, at degree two. The prover then sends the exit value
-$c_{\mathrm{native}}$, the native claim at the prefix point, and the eleven native rounds
-continue from it. The residual $c_{\mathrm{prefix}} - c_{\mathrm{native}}$ becomes a pending
-cycle claim at the word-bit point $x[0:6]$.
+six-round prefix (`docs/arklib-model/epoch1-events.md`, section "Registration and router slots").
+After the lane coefficients $(c_A, c_B)$, the verifier draws the native coefficient $\beta$ and one
+coefficient $\alpha_j$ per gather. The first six rounds run on $\beta$ times the native summand,
+summed over the last eleven slot coordinates, plus $\sum_j \alpha_j G_j$, where $G_j$ is the summand
+of gather $j$ in the six word-bit coordinates, at degree two. The prover then sends the exit value
+$c_{\mathrm{native}}$, the native claim at the prefix point, and the eleven native rounds continue
+from it. The residual $c_{\mathrm{prefix}} - c_{\mathrm{native}}$ becomes a pending cycle claim at
+the word-bit point $x[0:6]$.
 
 This file builds that batch from the shared host construction (`Hosted.prefixProtocol`): the
 native part is `slotsNative`, built from a routing of the configuration and occupancy, and the

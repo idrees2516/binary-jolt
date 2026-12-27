@@ -58,8 +58,9 @@ it refuses a statement that none of its plans admits ([CUDA backend](../implemen
   but it proves the chunk proofs of a recursive run on the CPU
   ([Recursion and signature aggregation](recursion.md)).
 - **CPU prover work.** A lane evaluator that computes only the outer sum-check's inputs, a cheaper
-  Keccak port reduction and witness encoding, and Keccak tables that are not a power of two. In one
-  run, 44% of the Keccak records for 1,300 leanXMSS signatures were padding.
+  Keccak port reduction and witness encoding, and Keccak tables that are not a power of two. By
+  calculation, 1,300 leanXMSS signatures need about 164,600 Keccak calls, 126.6 each, and a table
+  padded to \\(2^{18}\\) records leaves 37% of its records as padding.
 
 ## Formal verification
 
@@ -67,11 +68,10 @@ The Lean development states completeness, round-by-round knowledge soundness and
 bound for RV64I, RV64IM and their Zicclsm variants over ideal commitments, with a halting run of
 the Sail RISC-V model as the witness ([Formal verification](../security/formal-verification.md)).
 
-- **Porting to the current format.** The Lean model and the executable Lean verifier follow a
-  different format version from the Rust verifier: their straddle records commit the two RAM words
-  that a misaligned access touches, while the Rust verifier reads those words virtually. Porting
-  both to the current format and its virtual straddle reads remains. No proof is owed, and the
-  soundness theorem assumes a published bound on primes in an interval.
+- **Comparison with Rust.** The Lean model and the executable Lean verifier are meant to follow the
+  current proof format, epoch 1. No theorem relates the Lean protocol to the Rust verifier, and no one has
+  recorded a full comparison of the two. No proof is owed, and the soundness theorem assumes a
+  published bound on primes in an interval.
 - **The executable verifier.** It covers public RV64I proofs without advice or hosted families,
   with a transparent opening in place of WHIR. Lean proves the WHIR verifier's kernels, Merkle check
   and wire format correct, but not yet the opening check that combines them. Extending the

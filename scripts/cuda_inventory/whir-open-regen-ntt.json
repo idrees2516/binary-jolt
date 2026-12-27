@@ -1,8 +1,0 @@
-{
-  "cuda": [
-    [
-      "binary-jolt-cuda",
-      "device::whir::tests::levels::device_kept_levels_open_like_cpu_large"
-    ]
-  ]
-}

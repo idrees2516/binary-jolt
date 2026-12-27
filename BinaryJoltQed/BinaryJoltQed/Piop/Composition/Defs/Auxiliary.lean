@@ -38,7 +38,7 @@ variable (levels : ExponentSchedule logBits)
 abbrev partialSlot := auxiliarySlot (levels.payloadVariables - 7)
 
 /-- The low bits index consecutive partials in the physical payload.
-`crates/binary-jolt-verifier/src/bitz/auxiliary/reduce.rs::AuxDraw::terminal` -/
+`crates/binary-jolt-verifier/src/bitz/auxiliary/reduce.rs::AuxDraw::terminal_in` -/
 def partialTable (payload : levels.Payload) : (partialSlot levels).X :=
   fun low high => levels.payloadBit payload (low.val + 128 * high.val)
 

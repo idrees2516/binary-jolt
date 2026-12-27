@@ -278,7 +278,8 @@ fn public_bounds<S: BitsCommitmentScheme>(
     statement: &Statement,
     log_K_ram: u8,
 ) -> Result<(), JoinError> {
-    CheckedInputs::check_public_memory_bounds(preprocessing, statement, log_K_ram)
+    statement
+        .check_device(preprocessing.program().metadata().lowest_address, log_K_ram)
         .map_err(|_| JoinError::Shape)
 }
 

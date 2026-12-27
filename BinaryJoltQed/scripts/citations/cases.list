@@ -130,3 +130,11 @@ See `crates/a/src/decode.rs::Kind::Store`.
 /-- See `upstream/stages/` and `verify.rs:75`. -/
 == upstream directory anchor rejects local-only directory | Case.lean | does not settle
 /-- See `upstream/crates/a/src/stages/` and `verify.rs:3`. -/
+== lines inside the item named after them | Case.lean | pass 2
+/-- See `crates/a/src/decode.rs:12-30` (`lower`) and `crates/a/src/decode.rs:74`, `Codec::check`. -/
+== lines outside the item named after them | Case.lean | outside crates/a/src/decode.rs::lower
+/-- See `crates/a/src/decode.rs:35-44` (`lower`). -/
+== bare lines outside the item named after them | Case.lean | outside crates/a/src/decode.rs::check
+/-- See `crates/a/src/decode.rs::lower` and `:30` (`check`). -/
+== lines followed by a name that two items share | Case.lean | pass 1
+/-- See `crates/a/src/decode.rs:300` (`new`). -/

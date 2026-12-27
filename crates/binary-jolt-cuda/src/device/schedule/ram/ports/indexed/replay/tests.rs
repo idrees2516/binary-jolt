@@ -1,110 +1,37 @@
-use super::super::mixed::{plans, source, Scenario};
+use super::super::mixed::{plans, Scenario};
 use super::super::{ReplayColumns, TRACE_COLUMNS};
 use super::*;
+use crate::device::MEMORY_VALUE;
+use std::error::Error;
 
-// keep: (b) A cached projection cannot certify a retry with the same cut and generation.
-#[test]
-fn cached_image_requires_the_reserved_invocation() -> Result<(), Box<dyn Error>> {
-    check_cached_projection()
-}
+#[expect(
+    clippy::unwrap_used,
+    reason = "test trace creates an authentic proof scope"
+)]
+fn fixture_identity() -> HistoryIdentity {
+    use binary_jolt_prover::plane::WitnessTraceRef;
+    use binary_jolt_prover::state::BinaryProofState;
+    use binary_jolt_prover::test_programs::{program_fixture, Program};
+    use binary_jolt_verifier::HashSuite;
 
-// keep: (b) Empty partitions keep verifier slots and counters without shifting live leases.
-#[test]
-fn authenticated_empty_partitions() -> Result<(), Box<dyn Error>> {
-    use super::super::Layout;
-    use binary_jolt_arith::{Addon, Configuration};
-    use binary_jolt_prover::test_programs::{program_fixture_under, Program};
-    use binary_jolt_verifier::program::ProgramMode;
-    use binary_jolt_verifier::statement::CheckedInputs;
-
-    let (statement, pp, witness) = program_fixture_under(
-        Program::CountingLoop,
-        12,
-        ProgramMode::Public,
-        Configuration::RV64I.with(Addon::Xkeccak),
-    );
-    let bits = witness.layout().log_K_ram();
-    let id = HistoryIdentity {
-        log_t: 12,
-        address_bits: bits as u32,
-        ..fixture_identity()
+    let (_, _, witness) = program_fixture(Program::CountingLoop, 6);
+    let proof = match witness.trace() {
+        WitnessTraceRef::Narrow(t) => BinaryProofState::for_witness(t).unwrap().proof_scope(),
+        WitnessTraceRef::Wide(t) => BinaryProofState::for_witness(t).unwrap().proof_scope(),
     };
-    for (slots, live) in [
-        ([10, 0], [0, 0]),
-        ([0, 10], [0, 0]),
-        ([10, 10], [0, 0]),
-        ([10, 10], [0, 1]),
-        ([10, 10], [1, 0]),
-    ] {
-        let checked = CheckedInputs::of_header(
-            pp.verifier(),
-            &statement,
-            witness.trace_exponent()?,
-            bits as u8,
-            &slots,
-            witness.final_pc(),
-        )?;
-        let plan = checked.port_plan();
-        let geometry = checked.port_families();
-        let n = slots.iter().filter(|&&v| v != 0).count();
-        let mut populations = Vec::new();
-        for (family, f) in plan.families().iter().enumerate() {
-            for flag in f.lowering.active_flavours() {
-                populations.push(Population {
-                    family,
-                    flag,
-                    live: if flag == 1 { live[family] } else { 0 },
-                });
-            }
-        }
-        let build = |p: &[Population]| ReplayPlan::new(id.log_t, bits, plan, geometry, p);
-        let replay = build(&populations)?;
-        let counts = replay.counts();
-        assert_eq!((counts.families, counts.writer_families), (n, n));
-        assert!(counts.protected);
-        assert_eq!(counts.groups, live.iter().sum::<usize>());
-        assert_eq!(replay.recipes().len(), 2 * n);
-        assert_eq!(replay.population(), populations);
-        assert!(build(&populations[1..]).is_err());
-        populations.swap(0, 1);
-        assert!(build(&populations).is_err());
-        let overlay = replay.overlay(0)?;
-        let mut shape = Shape::new(id.log_t, 1, Vec::new());
-        let ports = Layout::declare(&mut shape, bits, plan, geometry, counts, 0)?;
-        let layout = replay.declare(&mut shape, MEMORY_VALUE + 1)?;
-        let image = shape.table(1, 0..=MEMORY_VALUE)?;
-        let prefixes = shape.table(2 * n, 0..=MEMORY_VALUE)?;
-        let ctx = ProofContext::unsubmitted(&shape)?;
-        let targets = layout.reserve(&ctx, id)?;
-        let replay = targets.plan();
-        for (slot, &rows) in live[..n].iter().enumerate() {
-            let first = live[..slot].iter().sum::<usize>();
-            assert_eq!(replay.rank_range(slot)?, first..first + rows);
-            assert_eq!(replay.expected()[2 * slot..2 * slot + 2], [0, rows as u32]);
-            let pair = targets.directory.leases[slot].as_ref();
-            assert_eq!(pair.is_some(), rows != 0);
-            assert_eq!(overlay.get(Buffer::Payload(slot)).is_some(), rows != 0);
-            if let Some((headers, data)) = pair {
-                let RetainedHeaders::Call(h) = headers else {
-                    return Err(invalid().into());
-                };
-                assert_eq!(h.len(), 4 * rows);
-                assert_eq!(data.len(), rows * replay.family_shape(slot)?.1);
-            }
-        }
-        assert_eq!(ports.records.is_some(), counts.groups != 0);
-        for buffer in [Buffer::Records, Buffer::Ordinals] {
-            assert_eq!(overlay.get(buffer).is_some(), counts.groups != 0);
-        }
-        if counts.groups == 0 {
-            assert!(replay.payloads().next().is_none());
-            let prefixes = ctx.reserve(prefixes, 2 * n)?;
-            let (ranges, inputs) = source(2, &prefixes, [None; 3]);
-            let image = IncomingImage::new(ctx.reserve(image, 1)?, 2)?;
-            let _ = targets.scatter(&ctx, id, &ranges, inputs, &image)?;
-        }
+    HistoryIdentity {
+        proof,
+        cut: 1,
+        generation: 1,
+        statement: [1; 32],
+        program: [2; 32],
+        descriptor: [3; 32],
+        suite: HashSuite::Sha3_256,
+        incoming: [4; 32],
+        lowest_address: 0,
+        address_bits: 8,
+        log_t: 9,
     }
-    Ok(())
 }
 
 // keep: (e) A packed last field does not determine how many incoming words were admitted.

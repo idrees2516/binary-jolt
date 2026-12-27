@@ -15,6 +15,12 @@ use std::marker::PhantomData;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ChunkMirrorInputClaims<C>(PhantomData<C>);
 
+impl<C> ChunkMirrorInputClaims<C> {
+    pub const fn new() -> Self {
+        Self(PhantomData)
+    }
+}
+
 impl<F: JoltField> InputClaims<F, OpeningId> for ChunkMirrorInputClaims<F> {
     fn canonical_order(&self) -> Vec<OpeningId> {
         Vec::new()
@@ -29,7 +35,7 @@ impl<F: JoltField> InputClaims<F, OpeningId> for ChunkMirrorInputClaims<F> {
 #[derive(Clone, Debug, PartialEq, Eq, OutputClaims, Serialize, Deserialize)]
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 #[protocol(ids = crate::ids)]
-#[claims(crate = "jolt_protocol_traits::claims")]
+#[claims(crate = "jolt_protocol_traits::claims", map_cells)]
 #[relation(ChunkMirror)]
 pub struct ChunkMirrorOutputClaims<C> {
     #[opening(MirrorChunk)]

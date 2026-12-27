@@ -1,0 +1,250 @@
+import BinaryJoltQed.Spec.Defs.Plan
+
+/-!
+# Rust's frontier table for the Xbigint configuration
+
+Rust keeps two frontier tables, one per configuration. `Spec/Defs/Plan.lean` holds the Default
+table in `frontier`. This module holds the Xbigint table in the same format.
+
+Each word lists the row exponents of one chain in hexadecimal, first level first. The words for a
+bit exponent come grouped by largest row exponent, from 1 to 12. Within a group they follow
+Rust's order in `INDICES`. The text was generated from `schedule/frontier.rs::START`, from the
+second half of `START`, and checked against it word by word.
+
+## Main definitions
+
+* `xbigintFrontier`: the table, as text.
+* `xbigintFrontierChains`: the table, as row chains.
+-/
+
+namespace BinaryJoltQed.Spec.Full.Epoch1
+
+/-- **Rust's Xbigint frontier, as text.** Each word gives the row exponents of a chain in
+hexadecimal, first level first. Words are grouped by largest row exponent, in increasing order.
+
+Read `xbigintFrontier logBits`. It is empty outside the bit exponents 1 to 36.
+
+`crates/binary-jolt-verifier/src/bitz/plan/schedule/frontier.rs::START` (Xbigint half),
+`crates/binary-jolt-verifier/src/bitz/plan/schedule/frontier.rs::INDICES`,
+`crates/binary-jolt-verifier/src/bitz/plan/schedule/frontier.rs::ROWS` -/
+def xbigintFrontier : ℕ → List String
+  | 1 =>
+    ["1"]
+  | 2 =>
+    ["1 2"]
+  | 3 =>
+    ["1 2 3"]
+  | 4 =>
+    ["1 2 3 4"]
+  | 5 =>
+    ["1 2 3 4 5"]
+  | 6 =>
+    ["1 2 3 4 5 6"]
+  | 7 =>
+    ["1 2 3 4 5 6 7"]
+  | 8 =>
+    ["1 2 3 4 5 6 7 8"]
+  | 9 =>
+    ["1 2 3 4 5 6 7 8 9"]
+  | 10 =>
+    ["1 2 3 4 5 6 7 8 9 89 a"]
+  | 11 =>
+    ["1 2 3 4 5 6 7 8 9 89 a 8a b"]
+  | 12 =>
+    ["1 2 3 4 5 6 7 8 9 89 a 9a 8a b 8b c"]
+  | 13 =>
+    ["1 2 3 4 5 6 7 8 9 89 a 9a 8a b 9b 8b c 8c"]
+  | 14 =>
+    ["2 3 4 5 6 7 8 9 89 a 9a 8a b ab 9b 8b c 9c 8c"]
+  | 15 =>
+    ["3 4 5 6 7 8 9 89 a 9a 8a b ab 9b 8b c ac 9c 8c"]
+  | 16 =>
+    ["4 5 6 7 8 88 9 89 a 9a 8a b ab 9b 8b c bc ac 9c 8c"]
+  | 17 =>
+    ["5 6 7 8 88 8888 888 9 99 89 a 9a 8a b ab 9b 8b c bc ac 9c 8c"]
+  | 18 =>
+    ["6 7 8 88888888 8888888 888888 88888 8888 9 99 8999 8899 899 a a9 9a 8aa 889a 89a 8a b ab",
+     "9b 8b c bc ac 9c 8c"]
+  | 19 =>
+    ["7 88888888 8888888 888888 88888 9 9999 9899 999 8999 8899 899 a aa a9 99aa 999a 9aa 989a",
+     "99a 9a 899a 8aa 889a 89a b b9 ab 9b 8b c bc ac 9c 8c"]
+  | 20 =>
+    ["88888888888 8888888888 88888888 8888888 888888 999999 989999 99999 9999 9899 999 89999",
+     "88999 8999 a aaaa a9aa a99a aaa a999 a9a a899 aa a99 9aaa 99aa 999a 9aa 989a 99a 89aa",
+     "899a 889a 89a b ba b9 ab 9b 8b 889b 89b c c9 bc ac 9c 8c"]
+  | 21 =>
+    ["888888888888 88888888888 8888888888 888888888 88888888 8888888 999999 989999 99999 98999",
+     "9999 889999 89999 88999 8999 aaaa a9aa a99a aaa a999 a899 a99 9aaa 99aa 999a 989a 99a",
+     "89aa 8899a 899a b bb b99a baa b999 b9a b899 ba b99 ab 9b 989b 99b 89ab 899b 889b 89b c",
+     "ca c9 bc ac 9c 8c 889c 89c"]
+  | 22 =>
+    ["8888888888888 888888888888 88888888888 8888888888 888888888 88888888 9999999 9899999",
+     "999999 989999 99999 98999 9999 899999 889999 89999 aaaa a9aa a99a a8999 a999 9aaa 99aa",
+     "9899a 999a 8aaa 88999a 8999a 8899a 899a bb b99a baa b999 b899 b99 ab a89b a9b 9b 9aab",
+     "99ab 999b 989b 99b 89ab 8899b 899b c cc cb c99a caa c999 c9a c899 ca bc ac 9c 989c 99c",
+     "89ac 899c 889c 89c"]
+  | 23 =>
+    ["88888888888888 8888888888888 888888888888 88888888888 8888888888 888888888 9999999",
+     "9899999 999999 989999 99999 8999999 8899999 899999 889999 89999 aaaa a9aa a89999 a9999",
+     "a8999 a999 9999aa 99aaa 9aaa 98999a 9999a 9899a 999a 89999a 899aa 88999a 8999a bb b9aa",
+     "b99a b8999 b999 ab aaab a9ab a99b a89b a9b 9aab 99ab 9899b 999b 8aab 88999b 8999b 89ab",
+     "8899b 899b cc cb c99a caa c999 c899 bc ac a89c a9c 9c 9aac 99ac 999c 989c 99c 89ac 8899c",
+     "899c"]
+  | 24 =>
+    ["888888888888888 88888888888888 8888888888888 888888888888 88888888888 8888888888",
+     "99999999 98999999 9999999 9899999 999999 989999 99999 8999999 8899999 899999 aaaaa",
+     "a999aa a9aaa aaaa a899999 a99999 a999a a89999 a9999 999aaa 9aaaa 999999a 9999aa 989999a",
+     "99999a 999aa 98999a 9999a 899999a 8999aa 889999a 89999a 88999a 8999a bb baab baaa b9aa",
+     "b89999 b9999 b99a b8999 b999 aabb aaab a9ab a899b a99b 9abb 9aab 98999b 9999b 99ab 9899b",
+     "999b 89999b 899ab 88999b 8999b cc cb c9aa c99a c8999 c999 bc b89c b9c ac aaac a9ac a99c",
+     "a89c a9c 9aac 99ac 9899c 999c 8aac 88999c 8999c 89ac 8899c 899c"]
+  | 25 =>
+    ["8888888888888888 888888888888888 88888888888888 8888888888888 888888888888 88888888888",
+     "99999999 98999999 9999999 9899999 999999 89999999 88999999 8999999 8899999 899999 aaaaaa",
+     "a9aaaa a99aaa aaaaa a99999a a999aa a8999999 a999999 a9999a a899999 a99999 a89999 a9999",
+     "99999aa 999aaa 9899999a 999999a 9999aa 989999a 99999a 98999a 9999a 899999a 8999aa",
+     "889999a 89999a bbbb babb baab baaa b899999 b99999 b999a b89999 b9999 abbb aabb aaab",
+     "a8999b a999b a9ab a899b a99b 9abb 999999b 9999ab 989999b 99999b 999ab 98999b 9999b",
+     "899999b 8999ab 889999b 89999b 88999b 8999b cc cb caab caaa c9aa c89999 c9999 c99a c8999",
+     "c999 bc baac b9ac b99c b89c b9c abbc aabc aaac a9ac a899c a99c 9abc 9aac 98999c 9999c",
+     "99ac 9899c 999c 89999c 899ac 88999c 8999c"]
+  | 26 =>
+    ["8888888888888888 888888888888888 88888888888888 8888888888888 888888888888 99999999",
+     "98999999 9999999 9899999 999999 89999999 88999999 8999999 aaaaaa a9aaaa a9999aa a99aaa",
+     "a9999999 a99999a a8999999 a999999 a9999a a899999 a99999 9999aaa 99aaaa 9999999a 99999aa",
+     "9899999a 999999a 9999aa 989999a 99999a 8999999a 89999aa 8899999a 899999a 889999a 89999a",
+     "bbbb babb baab b99999a b999aa b8999999 b999999 b9999a b899999 b99999 b89999 b9999 abbb",
+     "aabb a99999b a999ab a89999b a9999b a99ab a8999b a999b 99aaab 99999ab 999aab 9899999b",
+     "999999b 9999ab 989999b 99999b 98999b 9999b 899999b 8999ab 889999b 89999b cc cbbb cabb",
+     "caab caaa c899999 c99999 c999a c89999 c9999 bbcc bbbc babc baac b9ac b899c b99c abbc",
+     "aabc aaac a8999c a999c a9ac a899c a99c 9abc 999999c 9999ac 989999c 99999c 999ac 98999c",
+     "9999c 899999c 8999ac 889999c 89999c 88999c 8999c"]
+  | 27 =>
+    ["8888888888888888 888888888888888 88888888888888 8888888888888 99999999 98999999 9999999",
+     "89999999 88999999 8999999 aaaaaa a999aaa a9aaaa a999999a a9999aa a9999999 a99999a",
+     "a8999999 a999999 a899999 a99999 999999aa 9999aaa 9999999a 99999aa 9899999a 999999a",
+     "989999a 99999a 8999999a 89999aa 8899999a 899999a bbbb babb b9aaaa b9999aa b99aaa",
+     "b9999999 b99999a b8999999 b999999 b9999a b899999 b99999 abbb a9aaab a9999ab a99aab",
+     "a899999b a99999b a999ab a89999b a9999b a8999b a999b 9999aab 99aaab 9999999b 99999ab",
+     "9899999b 999999b 9999ab 989999b 99999b 8999999b 89999ab 8899999b 899999b 889999b 89999b",
+     "cbbc cbbb cabb caab c99999a c999aa c8999999 c999999 c9999a c899999 c99999 c89999 c9999",
+     "bbcc bbbc babc baac b8999c b999c b9ac b899c b99c abbc aabc a99999c a999ac a89999c a9999c",
+     "a99ac a8999c a999c 99aaac 99999ac 999aac 9899999c 999999c 9999ac 989999c 99999c 98999c",
+     "9999c 899999c 8999ac 889999c 89999c"]
+  | 28 =>
+    ["8888888888888888888 888888888888888888 8888888888888888 888888888888888 88888888888888",
+     "9999999999 9899999999 999999999 99999999 98999999 9999999 899999999 889999999 89999999",
+     "aaaaaaa a9aaaaa a99aaaa aaaaaa a99999aa a999aaa a999999a a9999aa a9999999 a99999a",
+     "a8999999 a999999 99999aaa 999aaaa 999999aa 9999aaa 9999999a 99999aa 9899999a 999999a",
+     "899999aa 8999aaa 8999999a 8899999a 899999a bbbbb babbb bbbb baaaaa b999aaa b9aaaa",
+     "b999999a b9999aa b9999999 b99999a b8999999 b999999 b899999 b99999 aaaaab a999aab a9aaab",
+     "a999999b a9999ab a899999b a99999b a999ab a89999b a9999b 999aaab 9aaaab 999999ab 9999aab",
+     "9999999b 99999ab 9899999b 999999b 989999b 99999b 8999999b 89999ab 8899999b 899999b cbbc",
+     "cbbb cabb c9aaaa c9999aa c99aaa c9999999 c99999a c8999999 c999999 c9999a c899999 c99999",
+     "bbcc bbbc babc b99999c b999ac b89999c b9999c b99ac b8999c b999c aabbc abbc a9aaac",
+     "a9999ac a99aac a899999c a99999c a999ac a89999c a9999c a8999c a999c 9999aac 99aaac",
+     "9999999c 99999ac 9899999c 999999c 9999ac 989999c 99999c 8999999c 89999ac 8899999c",
+     "899999c 889999c 89999c"]
+  | 29 =>
+    ["88888888888888888888 8888888888888888888 888888888888888888 88888888888888888",
+     "8888888888888888 888888888888888 9999999999 9899999999 999999999 989999999 99999999",
+     "8899999999 899999999 889999999 89999999 aaaaaaa a9aaaaa a9999aaa a99aaaa a99999aa",
+     "a999aaa a999999a a9999aa a9999999 a8999999 a999999 99999aaa 999aaaa 999999aa 9999aaa",
+     "9999999a 9899999a 999999a 899999aa 88999999a 8999999a bbbbb baaabb baaaab b9aaaaa",
+     "b99aaaa baaaaa b99999aa b999aaa b999999a b9999aa b9999999 b99999a b8999999 b999999",
+     "aaaabb a9aaaab a99aaab aaaaab a99999ab a999aab a999999b a9999ab a899999b a99999b a89999b",
+     "a9999b 99999aab 999aaab 999999ab 9999aab 9999999b 99999ab 9899999b 999999b 899999ab",
+     "8999aab 8999999b 8899999b 899999b cbbc cabbb cbbb caaaaa c999aaa c9aaaa c999999a c9999aa",
+     "c9999999 c99999a c8999999 c999999 c899999 c99999 bbcc babbc bbbc b9aaac b9999ac b99aac",
+     "b899999c b99999c b999ac b89999c b9999c b8999c b999c aaaabc aaaaac a999aac a9aaac",
+     "a999999c a9999ac a899999c a99999c a999ac a89999c a9999c 999aaac 9aaaac 999999ac 9999aac",
+     "9999999c 99999ac 9899999c 999999c 989999c 99999c 8999999c 89999ac 8899999c 899999c"]
+  | 30 =>
+    ["888888888888888888888 88888888888888888888 8888888888888888888 888888888888888888",
+     "88888888888888888 8888888888888888 99999999999 98999999999 9999999999 9899999999",
+     "999999999 989999999 99999999 8999999999 8899999999 899999999 aaaaaaa a999aaaa a9aaaaa",
+     "a9999aaa a99aaaa a99999aa a999aaa a999999a a89999999 a9999999 9999aaaa 99aaaaa 99999aaa",
+     "999aaaa 999999aa 98999999a 9999999a 89999aaa 889999999a 89999999a 88999999a 8999999a",
+     "babbbb baabbb baaabb baaaaaa b9aaaaa b9999aaa b99aaaa b99999aa b999aaa b999999a b9999aa",
+     "b9999999 b8999999 b999999 aaaaaab a9aaaab a9999aab a99aaab a99999ab a999aab a999999b",
+     "a9999ab a899999b a99999b 9999aaab 99aaaab 99999aab 999aaab 999999ab 9999aab 9999999b",
+     "9899999b 999999b 899999ab 88999999b 8999999b cbbbb caaabb caaaab c9aaaaa c99aaaa caaaaa",
+     "c99999aa c999aaa c999999a c9999aa c9999999 c99999a c8999999 c999999 bbbbc baaabc baaaac",
+     "b999aac b9aaac b999999c b9999ac b899999c b99999c b999ac b89999c b9999c aaabbc aaaabc",
+     "a9aaaac a99aaac aaaaac a99999ac a999aac a999999c a9999ac a899999c a99999c a89999c a9999c",
+     "99999aac 999aaac 999999ac 9999aac 9999999c 99999ac 9899999c 999999c 899999ac 8999aac",
+     "8999999c 8899999c 899999c"]
+  | 31 =>
+    ["8888888888888888888888 888888888888888888888 88888888888888888888 8888888888888888888",
+     "888888888888888888 88888888888888888 99999999999 98999999999 9999999999 9899999999",
+     "999999999 89999999999 88999999999 8999999999 8899999999 899999999 aaaaaaaa a9aaaaaa",
+     "a99aaaaa aaaaaaa a999aaaa a9aaaaa a9999aaa a99aaaa a99999aa a899999999 a99999999",
+     "a89999999 a9999999 9999aaaa 99aaaaa 99999aaa 989999999a 99999999a 98999999a 9999999a",
+     "899999999a 8999999aa 889999999a 89999999a bbbbbb babbbb baabbb baaaaab baaaaaa b999aaaa",
+     "b9aaaaa b9999aaa b99aaaa b99999aa b999aaa b999999a b89999999 b9999999 aaaaaab a999aaab",
+     "a9aaaab a9999aab a99aaab a99999ab a999aab a999999b a899999b a99999b 9999aaab 99aaaab",
+     "99999aab 999aaab 999999ab 98999999b 9999999b 89999aab 889999999b 89999999b 899999ab",
+     "88999999b 8999999b caabbb caaabb caaaaaa c9aaaaa c9999aaa c99aaaa c99999aa c999aaa",
+     "c999999a c9999aa c9999999 c8999999 c999999 babbbc baabbc baaabc b9aaaac b99aaac baaaac",
+     "b99999ac b999aac b999999c b9999ac b899999c b99999c b89999c b9999c aaabbc aaaaaac a9aaaac",
+     "a9999aac a99aaac a99999ac a999aac a999999c a9999ac a899999c a99999c 9999aaac 99aaaac",
+     "99999aac 999aaac 999999ac 9999aac 9999999c 9899999c 999999c 899999ac 88999999c 8999999c"]
+  | 32 =>
+    ["88888888888888888888888 8888888888888888888888 888888888888888888888",
+     "88888888888888888888 8888888888888888888 888888888888888888 999999999999 989999999999",
+     "99999999999 98999999999 9999999999 9899999999 999999999 89999999999 88999999999",
+     "8999999999 aaaaaaaa a9aaaaaa a99aaaaa aaaaaaa a999aaaa a9aaaaa a9999aaa a8999999999",
+     "a999999999 a9999999a a899999999 a99999999 999aaaaa 9aaaaaa 9999aaaa 9899999999a",
+     "999999999a 9999999aa 989999999a 99999999a 8999999999a 89999999aa 8899999999a 899999999a",
+     "889999999a 89999999a bbbbbb babbbb baaaabb baaaaab b9aaaaaa b99aaaaa baaaaaa b999aaaa",
+     "b9aaaaa b9999aaa b99aaaa b99999aa b899999999 b99999999 b999999a b89999999 b9999999",
+     "a9aaaaab a99aaaab aaaaaab a999aaab a9aaaab a9999aab a99aaab a99999ab a8999999b a999999b",
+     "999aaaab 9aaaaab 9999aaab 99aaaab 99999aab 989999999b 99999999b 999999ab 98999999b",
+     "9999999b 899999999b 8999999ab 889999999b 89999999b caabbb caaaaab caaaaaa c999aaaa",
+     "c9aaaaa c9999aaa c99aaaa c99999aa c999aaa c999999a c89999999 c9999999 babbbc baabbc",
+     "baaaaac b9aaaac b9999aac b99aaac b99999ac b999aac b999999c b9999ac b899999c b99999c",
+     "aaaaabc aaaaaac a999aaac a9aaaac a9999aac a99aaac a99999ac a999aac a999999c a899999c",
+     "a99999c 9999aaac 99aaaac 99999aac 999aaac 999999ac 98999999c 9999999c 89999aac",
+     "889999999c 89999999c 899999ac 88999999c 8999999c"]
+  | 33 =>
+    ["999999999999 989999999999 99999999999 98999999999 9999999999 aaaaaaaa a9aaaaaa a99aaaaa",
+     "aaaaaaa a999aaaa a89999999999 a9999999999 a99999999a a8999999999 a999999999 a899999999",
+     "a99999999 99aaaaaa 999aaaaa 98999999999a 9999999999a 99999999aa 9899999999a 999999999a",
+     "989999999a 99999999a bbbbbb baaabbb baaaabb baaaaaaa b9aaaaaa b99aaaaa baaaaaa b999aaaa",
+     "b9aaaaa b9999aaa b8999999999 b999999999 b9999999a b899999999 b99999999 aaaaaaab a9aaaaab",
+     "a99aaaab aaaaaab a999aaab a9aaaab a9999aab a89999999b a9999999b a99999ab a8999999b",
+     "a999999b 999aaaab 9aaaaab 9999aaab 9899999999b 999999999b 9999999ab 989999999b 99999999b",
+     "caaaaab c9aaaaaa c99aaaaa caaaaaa c999aaaa c9aaaaa c9999aaa c99aaaa c99999aa c899999999",
+     "c99999999 c999999a c89999999 c9999999 babbbc baaaabc baaaaac b999aaac b9aaaac b9999aac",
+     "b99aaac b99999ac b999aac b999999c b899999c b99999c aaaaabc a9aaaaac a99aaaac aaaaaac",
+     "a999aaac a9aaaac a9999aac a99aaac a99999ac a8999999c a999999c 999aaaac 9aaaaac 9999aaac",
+     "99aaaac 99999aac 989999999c 99999999c 999999ac 98999999c 9999999c"]
+  | 34 =>
+    ["aaaaaaaa a9aaaaaa a99aaaaa a99999999999 a999999999a a89999999999 a9999999999 a99999999a",
+     "a8999999999 a999999999 babbbbb baabbbb baaabbb baaaaaab baaaaaaa b9aaaaaa b99aaaaa",
+     "baaaaaa b999aaaa b89999999999 b9999999999 b99999999a b8999999999 b999999999 b899999999",
+     "b99999999 aaaaaaab a9aaaaab a99aaaab aaaaaab a999aaab a899999999b a99999999b a999999ab",
+     "a89999999b a9999999b caaaaaaa c9aaaaaa c99aaaaa caaaaaa c999aaaa c9aaaaa c9999aaa",
+     "c8999999999 c999999999 c9999999a c899999999 c99999999 bbbbbc baaabbc baaaabc b9aaaaac",
+     "b99aaaac baaaaac b999aaac b9aaaac b9999aac b99aaac b99999ac b8999999c b999999c aaaabbc",
+     "aaaaaaac a9aaaaac a99aaaac aaaaaac a999aaac a9aaaac a9999aac a89999999c a9999999c",
+     "a99999ac a8999999c a999999c"]
+  | 35 =>
+    ["bbbbbbb babbbbb baabbbb baaaaabb baaaaaab baaaaaaa b9aaaaaa b99aaaaa b99999999999",
+     "b999999999a b89999999999 b9999999999 b99999999a b8999999999 b999999999 caaaaaaa c9aaaaaa",
+     "c99aaaaa caaaaaa c999aaaa c89999999999 c9999999999 c99999999a c8999999999 c999999999",
+     "c899999999 c99999999 baabbbc baaabbc baaaaaac b9aaaaac b99aaaac baaaaac b999aaac b9aaaac",
+     "b9999aac b89999999c b9999999c b99999ac b8999999c b999999c"]
+  | 36 =>
+    ["caaaaaaa c9aaaaaa c99aaaaa c99999999999 c999999999a c89999999999 c9999999999 c99999999a",
+     "c8999999999 c999999999"]
+  | _ => []
+
+/-- **Rust's Xbigint frontier, as row chains.** It parses each word as `frontierChains` does for
+the Default table.
+
+`crates/binary-jolt-verifier/src/bitz/plan/schedule/generate.rs::tabled_bucket` -/
+def xbigintFrontierChains (logBits : ℕ) : List (List ℕ) :=
+  ((xbigintFrontier logBits).flatMap fun line => line.splitOn " ").map frontierWordRows
+
+end BinaryJoltQed.Spec.Full.Epoch1

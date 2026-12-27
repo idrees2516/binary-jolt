@@ -198,7 +198,7 @@ private theorem degreeLeftOf_le {n bound : ℕ} (schedule : Fin n → ℕ)
   exact fits _
 
 /-- Absorbing outputs one field at a time leaves the challenge stream untouched.
-`crates/binary-jolt-verifier/src/stages/hosted.rs::append_outputs` -/
+`crates/binary-jolt-verifier/src/stages/mod.rs::append_output_values` -/
 private theorem replay_absorb_outputs (values stream : List F128) :
     (absorbValues (ε := ReplayFailure) values).runReplay stream = .ok ((), stream) := by
   induction values with
@@ -246,7 +246,7 @@ private theorem prefixPoint_blocks {n exit : ℕ} (inside : exit < n)
         simp [prefixPoint, early]
 
 /-- Every accepted host replay passes the interactive checks with the same output.
-`crates/binary-jolt-verifier/src/stages/hosted.rs::HostedRounds::check_terminal` -/
+`crates/binary-jolt-verifier/src/stages/engine.rs::verify` -/
 theorem host_replay_refines : HostReplayRefines := by
   intro oracles shape shapes native members claims messages challenges unused output data accepted
   unfold runHost at accepted
@@ -284,7 +284,7 @@ theorem host_replay_refines : HostReplayRefines := by
   exact List.forall_mem_cons.mpr ⟨decide_eq_true terminal, fun _ h => nomatch h⟩
 
 /-- Every accepted prefix replay leaves the same pending claim as the interactive protocol.
-`crates/binary-jolt-verifier/src/sumcheck/stream.rs::Channel::reduce_prefix` -/
+`crates/binary-jolt-verifier/src/sumcheck/stream.rs::Channel::reduce_prefix_in` -/
 theorem prefix_replay_refines : PrefixReplayRefines := by
   intro oracles shape shapes native members exit claims messages challenges unused output data accepted
   unfold runPrefix at accepted

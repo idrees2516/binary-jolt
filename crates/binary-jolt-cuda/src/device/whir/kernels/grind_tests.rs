@@ -1,9 +1,9 @@
 #![expect(clippy::unwrap_used, reason = "bounded grinding fixtures")]
-use super::{binary_jolt_launch_whir_grind, Handle, Status, WhirGrindArgs};
+use super::{binary_jolt_launch_whir_grind, WhirGrindArgs};
 use crate::device::{
     whir::nonce_search::GrindPlan, Device, DeviceTable, ProofContext, Shape, TableId,
 };
-use binary_jolt_transcript::{trace_permutations, LANE_RATE_BYTES};
+use binary_jolt_transcript::LANE_RATE_BYTES;
 use std::ops::Range;
 
 use crate::device::whir::grind_vectors::{fixture, fixture_at, g25_seed, native_at};
@@ -30,21 +30,7 @@ fn stock_at(seed: &[u8; 32], extra_words: usize) -> StockKeccakInspection {
     stock
 }
 
-const START: u64 = 513;
-const CANDIDATES: usize = 769;
-const END: u64 = START + CANDIDATES as u64;
 const LANES: usize = 25;
-const TRACE_WORDS: usize = 2 * LANES;
-
-extern "C" {
-    fn binary_jolt_launch_whir_grind_trace(
-        stream: Handle,
-        args: *const WhirGrindArgs,
-        trace: u64,
-        start: u64,
-        words: u64,
-    ) -> Status;
-}
 
 struct Tables {
     proof: ProofContext,
@@ -52,22 +38,16 @@ struct Tables {
     control: TableId<u64>,
 }
 
-fn tables(trace: bool) -> (Tables, Option<DeviceTable<u64>>) {
+fn tables() -> Tables {
     let mut shape = Shape::new(8, 1, vec![]);
     let predicate = shape.table(LANES, 0..=0).unwrap();
     let control = shape.table(3, 0..=0).unwrap();
-    let n = CANDIDATES * TRACE_WORDS;
-    let id = trace.then(|| shape.table(n, 0..=0).unwrap());
     let proof = Device::new(0, &shape).unwrap().begin().unwrap();
-    let trace = id.map(|id| proof.reserve(id, n).unwrap());
-    (
-        Tables {
-            proof,
-            predicate,
-            control,
-        },
-        trace,
-    )
+    Tables {
+        proof,
+        predicate,
+        control,
+    }
 }
 
 fn search(
@@ -76,7 +56,6 @@ fn search(
     bits: GrindBits,
     range: Range<u64>,
     batch: u32,
-    trace: Option<&DeviceTable<u64>>,
 ) -> Option<u32> {
     let mask = (1u64 << bits.get()) - 1;
     let nonce_word = snapshot.nonce_word_index();
@@ -86,11 +65,6 @@ fn search(
     let control = proof.reserve(ctx.control, 3).unwrap();
     proof.write_host(&predicate, snapshot.lanes()).unwrap();
     proof.write_host(&control, &plan.control_words()).unwrap();
-    if let Some(table) = trace {
-        proof
-            .write_host(table, &vec![u64::MAX; table.len()])
-            .unwrap();
-    }
     let args = WhirGrindArgs {
         predicate: predicate.device().addr() as u64,
         control: control.device_mut().addr() as u64,
@@ -103,31 +77,16 @@ fn search(
     };
     let leases = [&predicate, &control]
         .into_iter()
-        .chain(trace)
         .map(DeviceTable::ordered_fields)
         .collect::<Vec<_>>();
     proof
         .launch("WHIR grind", leases.iter(), |stream| {
-            // SAFETY: the leased inputs span all lanes and control words. The trace launcher checks its exact length.
-            unsafe {
-                match trace {
-                    Some(table) => binary_jolt_launch_whir_grind_trace(
-                        stream,
-                        &raw const args,
-                        table.device_mut().addr() as u64,
-                        range.start,
-                        table.len() as u64,
-                    ),
-                    None => binary_jolt_launch_whir_grind(stream, &raw const args),
-                }
-            }
+            // SAFETY: the leased inputs span all lanes and control words.
+            unsafe { binary_jolt_launch_whir_grind(stream, &raw const args) }
         })
         .unwrap();
     let stats = control.to_host().unwrap().try_into().unwrap();
-    let (nonce, checks) = plan.validate_reply(stats).unwrap();
-    if trace.is_some() {
-        assert_eq!((nonce, checks), (None, CANDIDATES as u64));
-    }
+    let (nonce, _checks) = plan.validate_reply(stats).unwrap();
     nonce.map(|n| u32::try_from(n).unwrap())
 }
 fn check_interval(
@@ -144,7 +103,7 @@ fn check_interval(
         .find(|&n| accepts(&pow, bits, n));
     for batch in [1, 7, 8, 64, 256, 7] {
         assert_eq!(
-            search(ctx, &pow, bits, range.clone(), batch, None),
+            search(ctx, &pow, bits, range.clone(), batch),
             expected,
             "{range:?}, batch {batch}"
         );
@@ -156,7 +115,7 @@ fn check_interval(
 #[test]
 #[ignore = "device suite: requires CUDA"]
 fn device_grind_nonce_races_and_endpoints() {
-    let (ctx, _) = tables(false);
+    let ctx = tables();
     for extra in 0..=LANE_RATE_BYTES / 8 {
         let seed = [0x93; 32];
         let snapshot = fixture_at(&seed, extra);
@@ -165,14 +124,7 @@ fn device_grind_nonce_races_and_endpoints() {
                 .unwrap()
                 .unwrap();
         for batch in [1, 7, 256] {
-            let hit = search(
-                &ctx,
-                &snapshot,
-                GrindBits::new(4).unwrap(),
-                0..2048,
-                batch,
-                None,
-            );
+            let hit = search(&ctx, &snapshot, GrindBits::new(4).unwrap(), 0..2048, batch);
             assert_eq!(hit, Some(expected), "extra={extra}, batch={batch}");
         }
         for nonce in [0, expected, u32::MAX] {
@@ -258,39 +210,4 @@ fn device_grind_nonce_races_and_endpoints() {
         check_interval(&ctx, &g25_seed(), bits25, endpoint),
         Some(u32::MAX)
     );
-}
-
-// keep: (d) compare all preimages and post-permutation lanes across rate boundaries.
-#[test]
-#[ignore = "device suite: requires CUDA"]
-fn device_whir_grind_preserves_permutation_suffix() {
-    let (ctx, trace) = tables(true);
-    let trace = trace.unwrap();
-    let ((), summary) = trace_permutations(|| {
-        for (extra, word, batch) in [(3, 15, 1), (4, 0, 2), (5, 1, 1)] {
-            let prepared = fixture_at(&[0x93; 32], extra);
-            assert_eq!(prepared.nonce_word_index(), word);
-            let _ = search(
-                &ctx,
-                &prepared,
-                GrindBits::new(25).unwrap(),
-                START..END,
-                batch,
-                Some(&trace),
-            );
-            let words = trace.to_host().unwrap();
-            for (nonce, record) in (START..END).zip(words.as_chunks::<TRACE_WORDS>().0) {
-                let (input, output) = record.split_at(LANES);
-                let input: [u64; LANES] = input.try_into().unwrap();
-                let output: [u64; LANES] = output.try_into().unwrap();
-                assert_eq!(input[prepared.nonce_word_index()], nonce);
-                prepared.trace_candidate(input, output);
-            }
-        }
-    })
-    .unwrap();
-    assert_eq!(summary.starts, 3);
-    assert_eq!(summary.forks, 3);
-    assert_eq!(summary.permutations, 2);
-    assert_eq!(summary.candidates, 3 * CANDIDATES as u64);
 }

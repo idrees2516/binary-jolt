@@ -332,7 +332,7 @@ private lemma affine_pointer_sum (view : BridgeView O) (c : PointerCertificateVi
     (∑ i, ∑ j, (pointerClaims view c p m r v k).weight i j *
       (committedTable view).cells data i j) =
       multilinearAt r (c.readTable data p m k) + c.readConstant p m k := by
-  simp only [multilinearAt, PointerCertificateView.readTable, mul_add,
+  simp only [multilinearAt, PointerCertificateView.readTable_eq, mul_add,
     Finset.sum_add_distrib, ← Finset.sum_mul, sum_cubeWeight, one_mul]
   rw [add_comm (c.readConstant _ _ _), add_assoc, CharTwo.add_self_eq_zero, add_zero]
   simp only [pointerClaims, Finset.sum_mul, mul_assoc]
@@ -551,7 +551,7 @@ theorem positive_bridge_selection : PositiveBridgeSelection := by
   refine ⟨live_count, rfl, ?_, rfl, ?_, rfl, rfl, rfl, rfl, ?_⟩
   · intro unused phase
     rw [FS.runReplay_bind, replayCoverage, FS.runReplay_bind, phase]
-    simp only [List.append_assoc, FS.runReplay_bind, replay_vector, pure, FS.runReplay] <;> rfl
+    simp only [List.append_assoc, FS.runReplay_bind, replay_vector, pure, FS.runReplay]; rfl
   · have hne : view.registration.adviceSource ≠ view.registration.immSource := by
       intro h
       have eq := congrArg view.registration.source h

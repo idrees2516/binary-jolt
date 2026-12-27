@@ -72,7 +72,7 @@ variables, in order:
    followed by a verifier challenge;
 4. the prover sends the address claim (`addressClaimProtocolSpec`).
 `crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs::draw_host_challenges`,
-`crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs::Inputs::reduce_stream` -/
+`crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs::verify` -/
 abbrev configuredProtocolSpec (extra logKBytecode : ℕ) : OracleProtocolSpec :=
   FreeM.append (configuredCoefficientProtocolSpec extra) fun _ =>
     OracleProtocolSpec.challenge F128 <|

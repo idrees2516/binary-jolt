@@ -109,6 +109,7 @@ impl DuplexSpongeInit for LaneKeccak {
 impl DuplexSpongeInterface for LaneKeccak {
     type U = u8;
 
+    #[inline]
     fn absorb(&mut self, mut input: &[u8]) -> &mut Self {
         #[cfg(all(feature = "test-utils", any(not(target_os = "zkvm"), test)))]
         {
@@ -145,6 +146,7 @@ impl DuplexSpongeInterface for LaneKeccak {
         self
     }
 
+    #[inline]
     fn squeeze(&mut self, mut output: &mut [u8]) -> &mut Self {
         #[cfg(all(feature = "test-utils", any(not(target_os = "zkvm"), test)))]
         {

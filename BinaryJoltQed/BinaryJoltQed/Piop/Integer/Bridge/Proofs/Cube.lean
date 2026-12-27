@@ -1,4 +1,6 @@
-import BinaryJoltQed.Piop.Integer.Bridge.Statements
+import ArkLib.Data.MvPolynomial.Multilinear
+import BinaryJoltQed.Piop.Hosted.Defs.Summand
+import BinaryJoltQed.Piop.Integer.Bridge.Defs.Tables
 
 /-!
 # Integer-indexed bridge tables and ArkLib's multilinear extensions

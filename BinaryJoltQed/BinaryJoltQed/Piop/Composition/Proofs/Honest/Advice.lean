@@ -159,8 +159,6 @@ private theorem shared_entry (p : RecordPlacement) (time : ℕ) (layout : Intege
 variable (table : Fin (2 ^ shape.logT) → Fin 256 → Bool)
   (straddles : List StraddleRecord) (integer : List Constraints.Run.MRecord)
 
--- Matching the two block orders specializes both dyadic decompositions to the admitted ranks.
-set_option maxHeartbeats 800000 in
 /-- The packed shared reader returns the named bit, including the unused upper twins. -/
 theorem LivePlan.shared_bit (rank cell : ℕ) (hr : rank < live.front.packing.placement.ranks)
     (hc : cell < 2 ^ live.front.packing.placement.wordLogStride) :

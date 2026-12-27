@@ -151,12 +151,17 @@ impl AuxSource {
     }
 }
 
-/// The shrink-one set of rate `2^-rate_log`: `r1-s1` to `r4-s1`, or the auxiliary `r5-s1` to
-/// `r8-s1`.
+/// The legacy auxiliary candidates: entry `rate_log - 1` is the shrink-one set of rate
+/// `2^-rate_log`, `r1-s1` to `r4-s1` then the auxiliary `r5-s1` to `r8-s1`.
+const AUXILIARY_SETS: [u8; 8] = [1, 2, 3, 4, 7, 8, 9, 10];
+
+/// The shrink-one candidate of rate `2^-rate_log` from [`AUXILIARY_SETS`].
 fn parameter_set(rate_log: u8) -> Result<ParameterSet, AuxError> {
-    (1..=u8::MAX)
-        .map_while(|id| ParameterSet::new(id).ok())
-        .find(|set| set.shrink() == 1 && set.log_inverse_rate() == rate_log)
+    usize::from(rate_log)
+        .checked_sub(1)
+        .and_then(|i| AUXILIARY_SETS.get(i))
+        .and_then(|&id| ParameterSet::new(id).ok())
+        .filter(|set| set.shrink() == 1 && set.log_inverse_rate() == rate_log)
         .ok_or(AuxError::Rate { rate_log })
 }
 
@@ -278,4 +283,22 @@ pub fn open_stream<T: FieldTranscript<F128>>(
         transcript,
         scratch,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parameter_set, AuxError};
+
+    // keep: (a) each auxiliary rate log names its listed shrink-one set, and no other rate is admitted
+    #[test]
+    fn rate_logs_name_the_listed_sets() {
+        for (rate_log, id) in (1..=8).zip([1, 2, 3, 4, 7, 8, 9, 10]) {
+            assert!(matches!(parameter_set(rate_log), Ok(set) if set.id() == id));
+        }
+        for rate_log in [0, 9] {
+            assert!(
+                matches!(parameter_set(rate_log), Err(AuxError::Rate { rate_log: r }) if r == rate_log)
+            );
+        }
+    }
 }

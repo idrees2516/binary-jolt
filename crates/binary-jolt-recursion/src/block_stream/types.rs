@@ -6,7 +6,7 @@ use binary_jolt_prover::{
         AssembledChunk, ChunkBuilder, ChunkSealer, DeclarationRule, OverlappedStream, PlannedChunk,
         RunProfile, StreamChunk,
     },
-    prover::{ProverPreprocessing, ProvingBackend},
+    prover::{ClearSends, ProverPreprocessing, ProvingBackend},
 };
 use binary_jolt_verifier::{
     advice::CheckedAdvisedExecution,
@@ -200,7 +200,7 @@ pub(super) trait CutPlanner: Sync {
         plan: Self::Plan,
         preprocessing: &ProverPreprocessing<WhirBits>,
         stream: &mut OverlappedStream,
-        sealer: &mut ChunkSealer<'_, WhirBits, impl ProvingBackend>,
+        sealer: &mut ChunkSealer<'_, WhirBits, impl ProvingBackend<Sink = ClearSends>>,
         witness: AssembledChunk,
     ) -> StreamResult<Option<StreamChunk>>;
 }
@@ -224,7 +224,7 @@ impl CutPlanner for Fixed {
         (): (),
         _: &ProverPreprocessing<WhirBits>,
         stream: &mut OverlappedStream,
-        sealer: &mut ChunkSealer<'_, WhirBits, impl ProvingBackend>,
+        sealer: &mut ChunkSealer<'_, WhirBits, impl ProvingBackend<Sink = ClearSends>>,
         witness: AssembledChunk,
     ) -> StreamResult<Option<StreamChunk>> {
         Ok(stream.push(sealer, witness)?)

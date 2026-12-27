@@ -229,7 +229,7 @@ theorem virtual_row (bits : Fin (2 ^ admitted.logT) → Fin view.committedColumn
 
 /-- At any challenge the linear tensor value sums only over reserved ranks. The affine
 constant accounts for the dead value of each read on the remaining vertices.
-`crates/binary-jolt-verifier/src/stages/reduce/ports/batch/claims.rs::tensor_claims` -/
+`crates/binary-jolt-verifier/src/stages/reduce/ports/batch/claims.rs::tensor_claims_with` -/
 theorem endpoint_reserved (bits : Fin (2 ^ admitted.logT) → Fin view.committedColumns → Bool)
     (input : PortInput geometry) (parameters : FamilyParameters geometry family)
     (point : Fin (geometry.recordBits family + 1) → F128)

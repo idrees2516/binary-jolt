@@ -2,6 +2,7 @@
 //! Calls verifier-owned and prover-owned formulas and dispatches numerical reductions to
 //! `cuda/device/bigint/`.
 
+use std::convert::identity;
 use std::fmt::{Debug, Formatter, Result as FmtResult};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
@@ -37,13 +38,14 @@ use binary_jolt_verifier::bitz::bridge::weights::prefix_mass;
 use binary_jolt_verifier::bitz::front::verify_bigint_arithmetic;
 use binary_jolt_verifier::bitz::leaves::NormalizedLeaves;
 use binary_jolt_verifier::bitz::piop::BigintCounts;
-use binary_jolt_verifier::claims::router_cycle::ports::{ClassLinkClaims, PortCells, PortRegister};
+use binary_jolt_verifier::claims::router_cycle::ports::PortRegister;
 use binary_jolt_verifier::commitment::BitsCommitmentScheme;
 use binary_jolt_verifier::error::BinaryJoltVerifierError;
 use binary_jolt_verifier::grinding::VectorProver;
 use binary_jolt_verifier::points::{eq_index, equality_table};
 use binary_jolt_verifier::proof::RouterCycleValues;
 use binary_jolt_verifier::stages::link::record::RecordRelation;
+use binary_jolt_verifier::stages::memory::bytecode::verify::{Family, Member};
 use binary_jolt_verifier::stages::memory::read::ports::RamMemoryRead;
 use binary_jolt_verifier::stages::memory::read::RamPortPlan;
 use binary_jolt_verifier::stages::reduce::ports::{
@@ -57,6 +59,7 @@ use binary_jolt_verifier::transcript::BinaryJoltTranscript;
 use jolt_field::{One, Zero, F128};
 use jolt_poly::UnivariatePoly;
 use jolt_sumcheck::{ProveRounds, SumcheckError};
+use jolt_transcript::ClearDomain;
 
 use super::bytecode::BigintBytecodePlans;
 use super::cycles::{
@@ -267,7 +270,8 @@ pub fn eval_class_ram_claims(
         residual: draws.mu_prime.map(|_| c_delta),
         ..FamilyBound::default()
     };
-    let targets = member_targets(family, draws, &bound).map_err(BinaryJoltVerifierError::from)?;
+    let targets = member_targets(family, draws, &bound, &ClearDomain)
+        .map_err(BinaryJoltVerifierError::from)?;
     let write_target = family
         .members()
         .into_iter()
@@ -344,24 +348,6 @@ pub fn assemble_port_exit(
     Ok(exit)
 }
 
-/// Validates class-link wire outputs and the verifier's early product equation through
-/// the verifier's `ClassLinkClaims::outputs` and `ClassLinkClaims::final_claim`.
-pub fn verify_class_link_outputs(
-    link: &ClassLink,
-    draw: &ClassLinkDraw,
-    w_c: F128,
-    cells: PortCells,
-) -> Result<(Vec<F128>, F128), BigintScheduleError> {
-    let claims = ClassLinkClaims { weight: w_c, cells };
-    let outputs = claims
-        .outputs(link)
-        .map_err(BinaryJoltVerifierError::from)?;
-    let final_claim = claims
-        .final_claim(link, draw)
-        .map_err(BinaryJoltVerifierError::from)?;
-    Ok((outputs, final_claim))
-}
-
 /// Checks the verifier's port advice coverage equation with resident Xbigint counts.
 pub fn verify_advice_coverage(
     router_values: &RouterCycleValues,
@@ -369,8 +355,13 @@ pub fn verify_advice_coverage(
     placement: &BigintPlacement,
     cycle: &BigintCycleValues,
 ) -> Result<(), BigintScheduleError> {
-    check_port_advice_coverage(router_values, count_m, Some((placement, cycle)))
-        .map_err(BinaryJoltVerifierError::from)?;
+    let classes = Some((placement, cycle));
+    check_port_advice_coverage(
+        &mut ClearDomain,
+        (router_values, count_m),
+        classes,
+        identity,
+    )?;
     Ok(())
 }
 
@@ -409,7 +400,8 @@ struct ResidentHostedMember {
     spec: ResidentMemberSpec,
     degrees: Vec<usize>,
     input: F128,
-    exits: bool,
+    /// A prefix gather's source; the member exits exactly when it has one.
+    source: Option<SourceId>,
     role: &'static str,
 }
 
@@ -441,6 +433,19 @@ impl HostedProver for ResidentHostedMember {
         false
     }
 
+    fn bytecode_member(&self) -> Option<Member> {
+        let ResidentMemberSpec::Record(spec) = self.spec else {
+            return None;
+        };
+        Some(Member {
+            family: Family::BigintRecord {
+                class: spec.ordinal,
+            },
+            relation: None,
+            degrees: self.degrees().to_vec(),
+        })
+    }
+
     fn device_spec(&self) -> Option<HostedDeviceSpec<'_>> {
         Some(match self.spec {
             ResidentMemberSpec::Prefix(spec) => HostedDeviceSpec::ResidentBigintPrefix(spec),
@@ -464,7 +469,11 @@ impl HostedProver for ResidentHostedMember {
     }
 
     fn exits(&self) -> bool {
-        self.exits
+        self.source.is_some()
+    }
+
+    fn gather_source(&self) -> Option<SourceId> {
+        self.source
     }
 }
 
@@ -1983,12 +1992,14 @@ impl ResidentBridgeRun {
         let placement = families
             .bigint_placement()
             .ok_or(BigintScheduleError::Shape("missing bigint placement"))?;
+        let r_bit = pending.r_bit.as_slice();
         let reductions: Vec<Arc<_>> = self
             .registered
             .prepare(
+                &ClearDomain,
                 placement,
                 &cycle,
-                &pending.r_bit,
+                r_bit,
                 r_3,
                 (transcript, vectors),
             )?
@@ -2025,13 +2036,13 @@ impl ResidentBridgeRun {
                         }),
                         degrees: reduction.degrees().to_vec(),
                         input: reduction.input_claim(),
-                        exits: false,
+                        source: None,
                         role: "resident bigint record member",
                     }) as Box<dyn HostedProver>
                 })
                 .collect()
         };
-        let columns = increment_claim(cycle.inc, families, &pending.r_bit, transcript)
+        let columns = increment_claim(&ClearDomain, cycle.inc, families, r_bit, transcript)
             .map_err(BinaryJoltVerifierError::from)?;
         let port_exit = PortExit::from_fields(
             placement.ported().count() + families.keccak_ports().len(),
@@ -2172,8 +2183,9 @@ impl ResidentBigintBridge for ResidentBridge {
                 session_weak,
             )));
         }
+        let endpoints = &leaves.bigint_native;
         let registered =
-            RegisteredBigint::register(placement, &leaves.bigint_native, (transcript, vectors))?;
+            RegisteredBigint::register(&ClearDomain, placement, endpoints, (transcript, vectors))?;
         if let Some(session) = &session {
             session
                 .record_gathers(registered.gathers())
@@ -2287,7 +2299,7 @@ impl ResidentBigintRun for ResidentBridgeRun {
                     }),
                     degrees: GATHER_DEGREES.to_vec(),
                     input: gather.value,
-                    exits: true,
+                    source: Some(gather.source),
                     role: "resident bigint prefix gather",
                 }) as Box<dyn HostedProver>
             })
@@ -2342,7 +2354,7 @@ impl ResidentBigintRun for ResidentBridgeRun {
             }),
             degrees: vec![CYCLE_DEGREE; families.log_T()],
             input: pending.residual,
-            exits: false,
+            source: None,
             role: "resident bigint cycle join",
         }))
     }

@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 use super::{header, ExportError};
 use crate::cost::{STATIC_ROW_EXPONENTS, TRACE_EXPONENTS};
 use crate::join::{Choice, Opening, SliceJoin};
-use crate::search::trace_parameter_sets;
+use binary_jolt_verifier::whir::params::ParameterSet;
 
 /// One record: the choice (0 two recursions, 1 two recursions with a forced join, 2 slice
 /// join), the joint bridge bits `g_J` of the trace source, and the source's parameter set id
@@ -68,13 +68,13 @@ fn record(opening: &Opening) -> Result<Vec<u8>, ExportError> {
 /// record decoder rejects before any committed opening reads it.
 pub(crate) fn johnson_committed_text(
     openings: &[Opening],
+    sets: &[ParameterSet],
     coverage: &[(u8, u32)],
 ) -> Result<String, ExportError> {
     let by_key: HashMap<_, _> = openings
         .iter()
         .map(|o| ((o.set.id(), o.t, o.b_s), o))
         .collect();
-    let sets = trace_parameter_sets();
     let mut out = header();
     let _ = writeln!(
         out,

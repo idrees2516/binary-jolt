@@ -18,8 +18,6 @@ open Router Integer Integer.Bridge Hosted
 
 variable {shape : Shape} {inst : Instance shape} {bundle : OracleBundle}
 
--- The memory and bytecode reports share dependent projections of the registered cycle host.
-set_option maxHeartbeats 1600000 in
 /-- A registered gather with true endpoints reaches the original and any auxiliary opening. -/
 theorem LivePlan.registered_complete (live : LivePlan inst) {read : bundle.Data → Witness shape}
     (view : BridgeView bundle) (matched : live.Matches read view)

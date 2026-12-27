@@ -6,7 +6,7 @@
 
 use super::*;
 use binary_jolt_integer::{with_modulus, ProofPrime};
-use binary_jolt_transcript::{inspect_prover_lane, LaneKeccak};
+use binary_jolt_transcript::{event::ClearSends, inspect_prover_lane, LaneKeccak};
 use binary_jolt_verifier::{
     bitz::{
         exponent::{batch::BatchLayer, verify},
@@ -14,7 +14,7 @@ use binary_jolt_verifier::{
     },
     transcript::BinaryJoltTranscript,
 };
-use jolt_transcript::{protocol_tag, session_id, ProverState};
+use jolt_transcript::{protocol_tag, session_id, PrivateChannel, ProverState};
 
 fn transcript() -> BinaryJoltTranscript {
     ProverState::<LaneKeccak>::new(&session_id(), &protocol_tag(b"batch-layer-tests"))
@@ -57,7 +57,7 @@ fn changed_children_are_rejected_before_the_child_draw() {
     single_level(8, |input, witness, batch, layer| {
         assert_eq!((batch.slot_log(), layer.parent_vars()), (0, 4));
         let partials = witness.terminal_partials();
-        let mut bytes = prove(input, witness, &mut transcript(), None)
+        let mut bytes = prove(input, witness, &mut transcript(), None, &mut ClearSends)
             .unwrap()
             .bytes;
         let first_child = 8 + (16 * ARITY + 8) * layer.parent_vars();
@@ -111,7 +111,7 @@ fn prover_refuses_a_changed_layer_claim_before_sending_children() {
             input,
             partials,
             &rows,
-            (&mut transcript, None),
+            (&mut transcript, None, &mut ClearSends),
             |requests, padded, columns| cpu_forests(witness, requests, padded, columns),
         )
         .unwrap()
@@ -124,7 +124,7 @@ fn prover_refuses_a_changed_layer_claim_before_sending_children() {
             &rows,
             head,
             Chains::new(Some(input.levels), None),
-            (&mut transcript, None),
+            (&mut transcript, None, &mut ClearSends),
             None,
         );
         assert!(matches!(

@@ -6,7 +6,8 @@ use binary_jolt_arith::integer::placement::RecordPlacement;
 use binary_jolt_arith::integer::{MOpcode, RecordFlag, RecordWord, ViewKind};
 use binary_jolt_arith::SHEET_COLUMNS;
 use binary_jolt_prover::state::ProofScope;
-use binary_jolt_verifier::bitz::bridge::weights::{Omega, OmegaTensor};
+#[cfg(all(test, feature = "test-utils"))]
+use binary_jolt_verifier::bitz::bridge::weights::Omega;
 use binary_jolt_verifier::bitz::leaves::{rectangle_bits, BigintChunk, LeafSource, PieceClass};
 use binary_jolt_verifier::bitz::piop::IntegerLayout;
 use binary_jolt_verifier::bitz::plan::BitzPlan;
@@ -16,12 +17,10 @@ use jolt_field::F128;
 use std::error::Error as TestError;
 use thiserror::Error;
 
-use super::plan::extend_split;
-use crate::bitz::certificate::RecordWindow;
-use crate::bitz::compact::folded::RecordTables;
-use crate::bitz::compact::{CompactError, CompactLayout, CompactSource, FoldedRecordLayout};
+use crate::bitz::compact::{
+    CompactError, CompactLayout, CompactSource, FoldedRecordLayout, RecordTables,
+};
 use crate::bitz::launch::BitzBitViewArgs;
-use crate::device::encoding::limbs;
 use crate::error::CudaError;
 
 pub(crate) fn folded_view<'a>(
@@ -189,7 +188,7 @@ pub(crate) fn split_catalogue(
     reason = "the synchronous host oracle borrows the complete checked catalogue and row tensors"
 )]
 fn mixed_splits_match_compiled_verifier_pieces() -> Result<(), Box<dyn TestError>> {
-    use crate::bitz::compact::folded::RecordMetadata;
+    use crate::bitz::compact::RecordMetadata;
     use binary_jolt_integer::Modulus;
     use binary_jolt_verifier::bitz::exponent::claims::{BitClaim, ClaimKind, TensorTerm};
     use binary_jolt_verifier::bitz::leaves::{compile, PieceWeight};
@@ -274,10 +273,8 @@ fn mixed_splits_match_compiled_verifier_pieces() -> Result<(), Box<dyn TestError
     Ok(())
 }
 
-const FIELD_WORDS: usize = 2;
 const WORD_BYTES: usize = size_of::<u64>();
 pub(crate) const SPLIT_TERM_WORDS: usize = 18;
-const THREADS: usize = 256;
 pub(crate) const MAX_TILES: usize = 64;
 
 #[derive(Debug, Error)]
@@ -290,19 +287,6 @@ pub enum RecordProjectionError {
     Device(#[from] CudaError),
 }
 
-#[derive(Clone, Copy, Debug)]
-#[repr(usize)]
-enum Slot {
-    Slab,
-    Packed = 6,
-    Descriptors,
-    Factors,
-    Scratch,
-    Reply,
-}
-
-const SLOTS: usize = Slot::Reply as usize + 1;
-
 #[derive(Clone, Copy)]
 #[repr(u64)]
 enum Read {
@@ -312,7 +296,6 @@ enum Read {
     Advice,
     Flag,
     Logical,
-    Raw = 7,
 }
 
 impl From<RecordWord> for Read {
@@ -623,62 +606,6 @@ impl PlacedM {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-#[repr(C)]
-pub(crate) struct ProjectionArgs {
-    pub p: [u64; SLOTS],
-    offsets: [u64; 4],
-    shifts: [u64; 4],
-    masks: [u64; 4],
-    advice: u64,
-    count: u64,
-    jobs: u64,
-    tiles: u64,
-    source: u64,
-    placed: PlacedM,
-}
-
-const _: () = assert!(size_of::<ProjectionArgs>() == 336);
-
-impl ProjectionArgs {
-    pub(crate) fn scratch_fields(&self) -> usize {
-        (self.count * self.tiles) as usize
-    }
-
-    pub(crate) fn bind_native(&mut self, addresses: [u64; 6]) {
-        let slots = [
-            Slot::Slab,
-            Slot::Packed,
-            Slot::Descriptors,
-            Slot::Factors,
-            Slot::Scratch,
-            Slot::Reply,
-        ];
-        for (slot, address) in slots.into_iter().zip(addresses) {
-            self.p[slot as usize] = address;
-        }
-    }
-}
-
-#[derive(Clone, Copy, Default)]
-struct Span {
-    pointers: usize,
-    logical: usize,
-    stride: usize,
-    first: usize,
-}
-
-impl Span {
-    fn words(self) -> [u64; 4] {
-        [
-            self.pointers as u64,
-            self.logical as u64,
-            self.stride as u64,
-            self.first as u64,
-        ]
-    }
-}
-
 #[derive(Clone, Copy)]
 struct Selection {
     read: Read,
@@ -687,7 +614,11 @@ struct Selection {
 }
 
 impl Selection {
-    fn leaf(read: LeafSource, opcode: MOpcode, span: Span) -> Result<Self, RecordProjectionError> {
+    fn leaf(
+        read: LeafSource,
+        opcode: MOpcode,
+        stride: usize,
+    ) -> Result<Self, RecordProjectionError> {
         match read {
             LeafSource::Word(word) => Ok(Self {
                 read: word.into(),
@@ -716,7 +647,7 @@ impl Selection {
                     .find(|view| view.kind == kind)
                     .ok_or(RecordProjectionError::Shape)?;
                 let end = view.offset as usize + width.bits() as usize;
-                if end.div_ceil(8) > span.stride {
+                if end.div_ceil(8) > stride {
                     return Err(RecordProjectionError::Shape);
                 }
                 Ok(Self {
@@ -736,168 +667,9 @@ pub(crate) fn split_read(
     read: LeafSource,
     opcode: MOpcode,
 ) -> Result<[u64; 3], RecordProjectionError> {
-    let span = Span {
-        stride: opcode.class().logical_bits().div_ceil(8) as usize,
-        ..Span::default()
-    };
-    let s = Selection::leaf(read, opcode, span)?;
+    let stride = opcode.class().logical_bits().div_ceil(8) as usize;
+    let s = Selection::leaf(read, opcode, stride)?;
     Ok([s.read as u64, s.shift, s.mask])
-}
-
-struct SplitTerm<'a> {
-    span: Span,
-    select: Selection,
-    records: RecordWindow,
-    width: usize,
-    point: &'a [F128],
-    table: &'a [F128],
-    coefficient: F128,
-}
-
-impl<'a> SplitTerm<'a> {
-    fn original(
-        span: Span,
-        select: Selection,
-        live: usize,
-        tensor: &'a OmegaTensor,
-    ) -> Result<Self, RecordProjectionError> {
-        let first = tensor.start();
-        let end = first
-            .checked_add(domain(tensor.local_log())?)
-            .ok_or(RecordProjectionError::Shape)?;
-        Ok(Self {
-            span,
-            select,
-            records: RecordWindow {
-                first,
-                end: end.min(live),
-                low_records: tensor.low_records(),
-                high_shift: tensor.low_log(),
-            },
-            width: tensor.bits().width(),
-            point: tensor.point(),
-            table: tensor.table(),
-            coefficient: tensor.coefficient,
-        })
-    }
-}
-
-#[derive(Default)]
-pub(crate) struct SplitPlan {
-    descriptors: Vec<u64>,
-    factors: Vec<u64>,
-    ends: Vec<u64>,
-    largest: usize,
-}
-
-impl SplitPlan {
-    /// Selects full native words and flags from the five-word record, and
-    /// signed remainder views from the device-packed payload.
-    pub(crate) fn add_native(
-        &mut self,
-        opcode: MOpcode,
-        read: LeafSource,
-        weight: &Omega,
-        [first, live, logical, stride]: [usize; 4],
-    ) -> Result<(), RecordProjectionError> {
-        let span = Span {
-            logical,
-            stride,
-            first,
-            pointers: 0,
-        };
-        let raw = |shift, mask| Selection {
-            read: Read::Raw,
-            shift,
-            mask,
-        };
-        let select = match read {
-            LeafSource::Word(word) => raw(64 * Read::from(word) as u64, u64::MAX),
-            LeafSource::Flag(flag) => raw(
-                4 * 64
-                    + match flag {
-                        RecordFlag::ZeroDivisor => 8,
-                        RecordFlag::Overflow => 9,
-                        RecordFlag::KeysDiffer => 10,
-                    },
-                1,
-            ),
-            LeafSource::Quotient | LeafSource::Gap => Selection::leaf(read, opcode, span)?,
-        };
-        self.add_leaf(span, select, read, live, weight)
-    }
-
-    fn add_leaf(
-        &mut self,
-        span: Span,
-        select: Selection,
-        read: LeafSource,
-        live: usize,
-        weight: &Omega,
-    ) -> Result<(), RecordProjectionError> {
-        for tensor in weight.table_tensors() {
-            if tensor.bits() != read.bits() {
-                return Err(RecordProjectionError::Shape);
-            }
-            self.add(SplitTerm::original(span, select, live, tensor)?)?;
-        }
-        self.end_job();
-        Ok(())
-    }
-
-    pub(crate) fn packet(mut self) -> (ProjectionArgs, Vec<u64>, Vec<u64>) {
-        let args = ProjectionArgs {
-            count: (self.descriptors.len() / SPLIT_TERM_WORDS) as u64,
-            jobs: self.ends.len() as u64,
-            tiles: self.largest.div_ceil(THREADS).clamp(1, MAX_TILES) as u64,
-            ..ProjectionArgs::default()
-        };
-        self.descriptors.append(&mut self.ends);
-        (args, self.descriptors, self.factors)
-    }
-
-    fn add(&mut self, term: SplitTerm<'_>) -> Result<(), RecordProjectionError> {
-        let records = term.records;
-        let count = records.end.saturating_sub(records.first);
-        if count == 0 {
-            return Ok(());
-        }
-        let eq_base = self.factors.len() / FIELD_WORDS;
-        let eq_low = extend_split(&mut self.factors, term.point)?;
-        let table_base = self.factors.len() / FIELD_WORDS;
-        self.factors
-            .extend(term.table.iter().copied().flat_map(limbs));
-        self.descriptors.extend(term.span.words());
-        self.descriptors.extend([
-            term.select.read as u64,
-            term.select.shift,
-            term.select.mask,
-            records.first as u64,
-            count as u64,
-            records.low_records as u64,
-            term.width as u64,
-            eq_base as u64,
-            eq_low as u64,
-            table_base as u64,
-            // The kernel's high-row offset slot; aligned windows start at row 0.
-            0,
-            records.high_shift as u64,
-        ]);
-        self.descriptors.extend(limbs(term.coefficient));
-        self.largest = self.largest.max(count);
-        Ok(())
-    }
-
-    fn end_job(&mut self) {
-        self.ends
-            .push((self.descriptors.len() / SPLIT_TERM_WORDS) as u64);
-    }
-}
-fn domain(bits: usize) -> Result<usize, RecordProjectionError> {
-    u32::try_from(bits)
-        .ok()
-        .and_then(|bits| 1usize.checked_shl(bits))
-        .ok_or(RecordProjectionError::Shape)
 }
 
 #[cfg(all(test, feature = "test-utils"))]
@@ -908,6 +680,7 @@ fn domain(bits: usize) -> Result<usize, RecordProjectionError> {
     reason = "the host sparse reader borrows fixed arrays synchronously"
 )]
 fn placed_sparse_rows_match_native() -> Result<(), RecordProjectionError> {
+    use super::FIELD_WORDS;
     unsafe extern "C" {
         fn binary_jolt_bitz_sparse_placed_row_host(
             placed: *const PlacedM,

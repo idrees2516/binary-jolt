@@ -19,7 +19,6 @@ use binary_jolt_prover::prover::bigint::ports::class_flavour;
 use binary_jolt_prover::prover::bigint::{
     ResidentBigintBridge, ResidentBigintRun, SharedKeccakDriver,
 };
-use binary_jolt_prover::prover::{CpuBackend, ProvingBackend};
 use binary_jolt_prover::stages::reduce::cycles::family::device_bank_recipes;
 use binary_jolt_prover::state::ProofScope;
 use binary_jolt_transcript::schedule::{EndState, Output};
@@ -51,8 +50,7 @@ use super::{device_error, BitzError};
 use crate::backend::{CudaSession, ResidentReplayBigint};
 #[cfg(any(feature = "cuda", all(test, feature = "test-utils")))]
 use crate::bitz::aux_reduce::records_projection::ScatterRows;
-use crate::bitz::compact::folded::PayloadWriter;
-use crate::bitz::compact::CompactSource;
+use crate::bitz::compact::{CompactSource, PayloadWriter};
 use crate::device::replay::m_records::{
     MClassTable, MScatterPlan, RawReaderMask, M_CLASSES, M_STATUS_WORDS,
 };
@@ -1772,19 +1770,9 @@ impl CudaSession<'_> {
                 };
             }
         }
-        if self.is_strict() {
-            telemetry::decline("bitz.missing_placement", true);
-            return Err(device(MissingPlacement));
-        }
-        CpuBackend.prove_bigint_resident(
-            checked,
-            bridge,
-            transcript,
-            vectors,
-            #[cfg(not(target_os = "zkvm"))]
-            keccak,
-            wire,
-        )
+        let _ = bridge;
+        telemetry::decline("bitz.missing_placement", true);
+        Err(device(MissingPlacement))
     }
 
     /// Production hook wired from `BigintSchedule::prepare` on `SharedKeccak`

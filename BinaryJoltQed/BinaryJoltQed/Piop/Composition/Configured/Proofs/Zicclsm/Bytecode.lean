@@ -221,8 +221,6 @@ private theorem hosted_sound_post (s : BytecodeSchedule O) (x : s.batch.Input)
   obtain ⟨native, ms⟩ := valid _ ports ok
   exact ⟨h.1, hosted_valid s x d tr native ms⟩
 
-set_option maxRecDepth 4096 in
-set_option maxHeartbeats 380000 in
 /-- Without a pointer member, the port reports begin at the first member. -/
 theorem bytecode_empty_sound {native : NativeConfiguration admitted}
     (plain : native.configuration = { Bytecode.Configuration.rv64i with
@@ -250,8 +248,6 @@ theorem bytecode_empty_sound {native : NativeConfiguration admitted}
     d binary result reports
   exact empty_ok host upstream (params, late) d result h
 
-set_option maxRecDepth 4096 in
-set_option maxHeartbeats 1000000 in
 /-- The pointer and port reports verify the live schedule on the same sheets. -/
 theorem bytecode_live_sound (bridge : BridgeView O)
     (placement : PortPlacement g (committedTable bridge))
@@ -344,8 +340,6 @@ private theorem bytecode_dims (inst : Spec.Instance s) (geom : FinalGeometry s v
   exact ⟨(header_ram_pos inst).trans_eq layout.1,
     (congrArg Protocol.Tables.logKBytecode geom.widths).trans layout.2⟩
 
-set_option maxRecDepth 4096 in
-set_option maxHeartbeats 800000 in
 /-- A schedule without M records authenticates the bytecode, every port
 parameter identity and any fixed consequence of the last reduction. -/
 theorem empty_bytecode_suffix (scope : s.configuration.InScope = true)
@@ -435,8 +429,6 @@ private theorem bridge_held (view : BridgeView O)
   apply red.columns
   exact List.mem_append_left _ (List.mem_append_right _ (Option.mem_toList.mpr hc))
 
-set_option maxRecDepth 4096 in
-set_option maxHeartbeats 1200000 in
 /-- With a live integer host, the pointer tensors and added column authenticate
 the pending record preparation independently of the advice tensors. -/
 theorem live_bytecode_suffix (inst : Spec.Instance s) (view : BridgeView O)

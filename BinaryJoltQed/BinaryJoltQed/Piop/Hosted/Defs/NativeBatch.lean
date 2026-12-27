@@ -98,7 +98,7 @@ Steps 1 and 2 are the body of ArkLib's `Summand.batchedSumcheck`
 (`Sumcheck.Summand.batchedSumcheck_eq_bind`), over the weighted summand of one shared oracle in
 place of `Summand.sumOf`, whose oracles are one per claim. Every native claim reads the batch's
 one oracle `O`, so the steps are written out rather than calling `Summand.batchedSumcheck`.
-`crates/binary-jolt-verifier/src/stages/hosted.rs::reduce` -/
+`crates/binary-jolt-verifier/src/stages/engine.rs::verify` -/
 def nativeBatchedProtocol (native : NativePart O shape) :
     Choreo.OracleScript (Fin shape.claimCount → F128) O (NativeOutput shape) O
       (nativeBatchedProtocolSpec shape) Unit Unit :=

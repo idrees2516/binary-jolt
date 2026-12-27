@@ -125,10 +125,10 @@ pub use shape::Shape;
 #[cfg(feature = "test-utils")]
 pub use transcript::test_challenger::TestChallenger;
 use transcript::PRODUCT_REDRAWS;
-pub use transcript::{Challenger, GKR_DOMAIN};
+pub use transcript::{Challenger, Values, GKR_DOMAIN, SEND_STAGE};
 /// Maximum number of draws for one filtered product point.
 pub const MAX_PRODUCT_DRAWS: usize = 1 + PRODUCT_REDRAWS;
-pub use verify::{verify, verify_head, verify_head_stream, VerificationClaim};
+pub use verify::{verify, verify_head, verify_head_stream, LayerTerm, VerificationClaim};
 #[cfg(feature = "prover")]
 pub use witness::{BoundaryView, Witness};
 
@@ -210,12 +210,18 @@ impl OutputClaim {
 /// The first claim, valued at the last segment's part only: the caller's lanes, at the claim's
 /// segment and lane weights.
 #[cfg(feature = "prover")]
-fn first(shape: Shape, output: &OutputClaim, segment: &[F128], r_lane: &[F128]) -> Claim {
-    assert_eq!(output.instance.len(), shape.n_log);
-    let point = [&output.instance[4..], segment].concat();
-    let mut claim = first_claim(shape, F128::zero(), &output.instance[..4], point, r_lane);
+fn first(
+    shape: Shape,
+    instance: &[F128],
+    lanes: &[F128; keccak::LANES],
+    segment: &[F128],
+    r_lane: &[F128],
+) -> Claim {
+    assert_eq!(instance.len(), shape.n_log);
+    let point = [&instance[4..], segment].concat();
+    let mut claim = first_claim(shape, F128::zero(), &instance[..4], point, r_lane);
     let last = eq_table(segment)[shape.segments() - 1];
-    claim.value = last * dot(&eq_table(r_lane)[..keccak::LANES], &output.lanes);
+    claim.value = last * dot(&eq_table(r_lane)[..keccak::LANES], lanes);
     claim
 }
 

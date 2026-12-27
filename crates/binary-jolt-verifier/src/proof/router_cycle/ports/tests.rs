@@ -5,22 +5,23 @@
 )]
 
 use crate::error::{BinaryJoltVerifierError, ProofDecodeError};
-use crate::proof::{stream::Stream, CycleInputs, LinkPresence, RouterCycleValues};
-use crate::stages::hosted::{append_outputs, verify_standalone, HostSchedule, HostedMember};
-use crate::stages::router::cycles::ports::tests::{f, router, INC};
+use crate::proof::{stream::Stream, LinkPresence, RouterCycleValues};
+use crate::stages::router::cycles::ports::tests::{f, read_cells, router, INC};
 use crate::stages::router::cycles::ports::{
     check_port_advice_coverage, ClassLink, ClassLinkValues, FlagLink, FlagLinkValues, IncOwner,
     PortLinkValues, PortLinks,
 };
-use crate::stages::router::cycles::verify::{check_advice_coverage, expand};
+use crate::stages::router::cycles::verify_alone;
 use crate::stages::router::cycles::RouterCyclesBatchSumchecks;
 use crate::transcript::recorded_fixture;
 use binary_jolt_arith::{Addon, Configuration, Layout};
 use binary_jolt_isa::{BigintFlavour, KeccakCall, PortCall};
 use jolt_field::F128;
 use jolt_sumcheck::CompressedSumcheckProof;
+use jolt_transcript::ClearDomain;
 use jolt_transcript::{Encoding, TranscriptEvent};
 use jolt_verifier::VerifierError;
+use std::convert::identity;
 
 /// The Keccak family over its four flavours and the first `classes` Xbigint
 /// classes, each with `2^1` records.
@@ -87,10 +88,7 @@ fn read(
     presence: LinkPresence,
 ) -> Result<(RouterCycleValues, usize), BinaryJoltVerifierError> {
     let mut stream = Stream::new(bytes, 0);
-    let inputs = CycleInputs::read(&mut stream, presence, links)?;
-    let mut outputs = inputs.read_native(&mut stream, Configuration::RV64I)?;
-    outputs.read_ports(&mut stream, links)?;
-    let values = outputs.read_straddle(&mut stream)?;
+    let (values, ..) = read_cells(&mut stream, links, presence, Configuration::RV64I.ap())?;
     Ok((values, bytes.len() - stream.position()))
 }
 
@@ -161,17 +159,16 @@ fn port_link_draws_follow_key_and_class_order() {
     assert_eq!(draws(&transcript.events()[before..]), expected);
 }
 
-// keep: (d) Keccak transmits the shared increment once at slot 4 even with Zbc present
+// keep: (d) read_links decodes the shared increment after Keccak's weights even with Zbc present
 #[test]
-fn one_inc_cell_is_absorbed_at_the_first_port() {
+fn read_links_takes_the_shared_increment_from_the_first_port() {
     let Mixed {
-        batch,
         router,
         links,
         owner,
         values,
+        ..
     } = mixed();
-    let inc = encoded(INC);
     let presence = LinkPresence {
         binary: true,
         flags: true,
@@ -188,35 +185,6 @@ fn one_inc_cell_is_absorbed_at_the_first_port() {
     assert_eq!(remaining, 0);
     assert_eq!(std::mem::take(&mut decoded.ports), values);
     assert_eq!(decoded, router);
-    let cells = section.chunks(inc.len());
-    assert_eq!(cells.filter(|&cell| cell == inc.as_slice()).count(), 1);
-
-    let draws = links.draw(&mut recorded_fixture(b"port-links")).unwrap();
-    let members = links
-        .members(&draws, &values, &router, 10, &[F128::default(); 6])
-        .unwrap();
-    let members: Vec<&dyn HostedMember> = members.iter().map(|m| m as &dyn HostedMember).collect();
-    let mut transcript = recorded_fixture(b"port-links");
-    let before = transcript.absorbed().len();
-    let claims = expand(&router);
-    append_outputs(&mut transcript, &batch.opening_values(&claims), &members);
-    let absorbed = transcript.absorbed()[before..].to_vec();
-
-    let native = batch.opening_values(&claims);
-    let wire: Vec<_> = values
-        .flags
-        .iter()
-        .flat_map(|flag| flag.weights.iter().copied().chain([INC, flag.count]))
-        .chain(values.classes.iter().map(|class| class.weight))
-        .map(|value| value.to_raw().to_le_bytes())
-        .collect();
-    assert_eq!(&absorbed[native.len()..], wire);
-    let slots: Vec<_> = absorbed
-        .iter()
-        .enumerate()
-        .filter_map(|(index, &bytes)| (bytes == inc.as_slice()).then_some(index))
-        .collect();
-    assert_eq!(slots, [native.len() + 4]);
 }
 
 // keep: (b) Xgf128 has no native link to own the port increment
@@ -282,34 +250,25 @@ fn single_flag_terminal_rejects_a_changed_inc_cell() {
         let members = links
             .members(&draws, values, &router, 0, &[F128::default(); 6])
             .unwrap();
-        let members: Vec<&dyn HostedMember> =
-            members.iter().map(|m| m as &dyn HostedMember).collect();
-        let degrees: Vec<_> = members.iter().map(|m| m.degrees()).collect();
-        let schedule = HostSchedule::standalone(&degrees).unwrap().into_schedule();
-        let proof = CompressedSumcheckProof {
+        let actions = links.actions(true);
+        let members: Vec<_> = members.iter().zip(actions).collect();
+        let rounds = CompressedSumcheckProof {
             round_polynomials: Vec::new(),
             pow_nonces: Vec::new(),
         };
-        verify_standalone(
-            "router.cycles",
-            &members,
-            &schedule,
-            &proof,
-            &mut recorded_fixture(b"port-links"),
-        )
-        .map(|_| ())
+        verify_alone(&members, &rounds, &mut recorded_fixture(b"port-links")).map(|_| ())
     };
     let mut honest = values(&links, Some(INC));
     let members = links
         .members(&draws, &honest, &router, 0, &[F128::default(); 6])
         .unwrap();
-    honest.flags[0].z_link = members[0].expected_final_claim(&[]).unwrap();
+    honest.flags[0].z_link = members[0].final_claim;
     verify(&honest).unwrap();
     let mut tampered = honest;
     tampered.inc_link = Some(INC + f(1));
     assert!(matches!(
         verify(&tampered),
-        Err(VerifierError::StageClaimSumcheckFailed { reason, .. })
+        Err(BinaryJoltVerifierError::Verifier(VerifierError::StageClaimSumcheckFailed { reason, .. }))
             if reason == "the reduced claim disagrees with the native and hosted outputs"
     ));
 }
@@ -382,21 +341,22 @@ fn advice_coverage_adds_one_count_per_port_family() {
     let count_p = ports.flags[0].count;
     let mut honest = router(None, count_m + count_p);
     honest.ports = ports;
-    check_port_advice_coverage(&honest, count_m, None).unwrap();
+    let check = |values: &RouterCycleValues| {
+        check_port_advice_coverage(&mut ClearDomain, (values, count_m), None, identity)
+    };
+    check(&honest).unwrap();
 
-    let rejected = |result: Result<(), VerifierError>| {
+    let rejected = |values| {
         matches!(
-            result,
-            Err(VerifierError::StageClaimSumcheckFailed { stage, reason })
+            check(values),
+            Err(BinaryJoltVerifierError::Verifier(VerifierError::StageClaimSumcheckFailed { stage, reason }))
                 if stage == "router.cycles" && reason == "advice coverage disagrees with Advice(r_3)"
         )
     };
     let mut missing = honest.clone();
     missing.advice = Some(count_m);
-    assert!(rejected(check_advice_coverage(&missing, count_m)));
+    assert!(rejected(&missing));
     let mut altered = honest;
     altered.ports.flags[0].count += F128::from_raw(1);
-    assert!(rejected(check_port_advice_coverage(
-        &altered, count_m, None
-    )));
+    assert!(rejected(&altered));
 }

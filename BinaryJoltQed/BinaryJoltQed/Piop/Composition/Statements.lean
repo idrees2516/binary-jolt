@@ -25,14 +25,16 @@ A multilevel exponent plan requires an auxiliary commitment before the exponent 
 * `run` requires a valid Sail run within the record capacities.
 * `haltsAtFinalPc` checks the final PC against the header.
 
-## Main results
+## Main statements
+
+These four propositions are stated but unproved in this tree. The proofs of the epoch-5 headline
+theorems were removed. The epoch-1 theorems neither prove nor assume these propositions.
+`Epoch1/Statements.lean` and `Configured/Epoch1/Statements.lean` state the epoch-1 ones.
 
 * `BinaryJoltComplete` requires zero completeness error for every challenge oracle.
 * `BinaryJoltRbrKnowledgeSoundAt` specifies knowledge soundness at one shape.
 * `BinaryJoltRbrKnowledgeSound` covers all shapes with mask 3.
 * `BinaryJoltPathErrorLe` bounds the sum of the errors along each path.
-
-`Proofs/Statements.lean` also gives the knowledge soundness statement for a decoded proof.
 -/
 
 noncomputable section
@@ -105,8 +107,8 @@ def BinaryJoltRbrKnowledgeSoundAt (shape : Shape) (mask : shape.configuration.ma
 
 -- CHECK: crates/binary-jolt-verifier/src/verifier.rs::verify_body
 /-- Round-by-round knowledge soundness must hold for every shape with mask 3.
-Each shape determines the challenge schedule for RV64IM_Zicclsm.
-The theorem explicitly assumes the published lower bound on the number of primes.
+Each shape determines the challenge schedule for RV64IM_Zicclsm. No theorem in this tree
+proves this proposition.
 `crates/binary-jolt-verifier/src/verifier.rs::verify_body` -/
 def BinaryJoltRbrKnowledgeSound : Prop :=
   ∀ (shape : Shape) (mask : shape.configuration.mask = 3), BinaryJoltRbrKnowledgeSoundAt shape mask

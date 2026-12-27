@@ -17,13 +17,12 @@ test-utils = [
 xgf128 = ["binary-jolt-keccak-gkr/xgf128", "jolt-field/xgf128"]
 prover = [
   "binary-jolt-keccak-gkr/prover",
-  "dep:binary-jolt-transcript",
   "binary-jolt-transcript/schedule",
   "jolt-transcript/prover-grinding",
 ]
 
 [dependencies]
-binary-jolt-transcript = { workspace = true, optional = true }
+binary-jolt-transcript.workspace = true
 binary-jolt-keccak-gkr = { path = "../binary-jolt-keccak-gkr" }
 jolt-transcript = { workspace = true, features = ["binary"] }
 jolt-field = { workspace = true, features = ["binary"] }

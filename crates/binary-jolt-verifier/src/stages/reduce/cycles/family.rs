@@ -10,11 +10,10 @@
 //! `open.columns`. Otherwise the in-trace route checks a linear form of the
 //! trace column vector `C`.
 //!
-//! The member is hosted by `reduce.cycles`: [`HostedFamily`] is
-//! its view for the host batch, and [`FamilyMember::closure`] reads its endpoint.
+//! The member is hosted by `reduce.cycles`, and [`FamilyMember::defer`] reads
+//! its endpoint after the batch.
 
 use crate::error::BinaryJoltVerifierError;
-use crate::stages::reduce::ports::DeferredPortFamily;
 use binary_jolt_arith::family::segments::Rect;
 use binary_jolt_arith::SHEET_COLUMNS;
 use jolt_field::{One, Zero, F128};
@@ -29,7 +28,7 @@ pub(crate) use pieces::RecordPieces;
 pub(in crate::stages::reduce) mod terminal;
 pub use claims::FamilyClaims;
 pub(crate) use claims::FamilyTerminalPlan;
-pub use hosted::{Closure, FamilyMember, HostedFamily};
+pub use hosted::{Deferred, FamilyMember};
 
 /// The member's degree in each cycle round: a multilinear weight times the bit extension.
 pub const FAMILY_DEGREE: usize = 2;
@@ -175,8 +174,6 @@ pub(crate) struct RecordWindows {
     max_row_end: Option<u64>,
     /// Common local prefix width per logical segment when prevalidated.
     segment_widths: Vec<u16>,
-    /// Optional deferred port family payload carried through a sentinel `TensorClaim`.
-    deferred: Option<Box<DeferredPortFamily>>,
 }
 
 impl RecordWindows {
@@ -188,85 +185,7 @@ impl RecordWindows {
             span_count: 1,
             max_row_end: None,
             segment_widths: Vec::new(),
-            deferred: None,
         })
-    }
-
-    pub(crate) fn deferred_sentinel(family: DeferredPortFamily) -> TensorClaim {
-        let geometry = Arc::new(Self {
-            points: RecordPoints::Independent(Vec::new()),
-            segments: Vec::new(),
-            scales: Arc::new(Vec::new()),
-            span_count: 0,
-            max_row_end: None,
-            segment_widths: Vec::new(),
-            deferred: Some(Box::new(family)),
-        });
-        TensorClaim {
-            reads: vec![TensorRead {
-                rect: Rect {
-                    column: 0,
-                    row: 0,
-                    log_columns: 0,
-                    log_rows: 0,
-                },
-                windows: vec![Window::PlacedEq(PlacedEq {
-                    geometry,
-                    segment: 0,
-                    point_index: 0,
-                    fused: false,
-                })],
-                omitted: Vec::new(),
-            }],
-            value: F128::zero(),
-        }
-    }
-
-    pub(crate) fn take_deferred(claim: TensorClaim) -> Result<DeferredPortFamily, TensorClaim> {
-        let is_sentinel = claim.reads.len() == 1
-            && claim.reads.first().is_some_and(|read| {
-                matches!(
-                    read.windows.as_slice(),
-                    [Window::PlacedEq(eq)] if eq.geometry.deferred.is_some()
-                )
-            });
-        if !is_sentinel {
-            return Err(claim);
-        }
-        let mut reads = claim.reads;
-        let Some(read) = reads.pop() else {
-            return Err(TensorClaim {
-                reads,
-                value: claim.value,
-            });
-        };
-        let mut windows = read.windows;
-        let Some(Window::PlacedEq(eq)) = windows.pop() else {
-            return Err(TensorClaim {
-                reads: vec![TensorRead {
-                    rect: read.rect,
-                    windows,
-                    omitted: read.omitted,
-                }],
-                value: claim.value,
-            });
-        };
-        match Arc::try_unwrap(eq.geometry) {
-            Ok(mut inner) => match inner.deferred.take() {
-                Some(fam) => Ok(*fam),
-                None => Err(TensorClaim {
-                    reads: Vec::new(),
-                    value: claim.value,
-                }),
-            },
-            Err(arc) => match &arc.deferred {
-                Some(fam) => Ok((**fam).clone()),
-                None => Err(TensorClaim {
-                    reads: Vec::new(),
-                    value: claim.value,
-                }),
-            },
-        }
     }
 
     pub(crate) fn window(self: &Arc<Self>, segment: usize) -> Option<Window> {
@@ -833,12 +752,12 @@ impl TensorRead {
 /// One linear target on one or more owner views. A combined read keeps one
 /// coefficient even when its views occupy different placement rectangles.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TensorClaim {
+pub struct TensorClaim<V = F128> {
     pub reads: Vec<TensorRead>,
-    pub value: F128,
+    pub value: V,
 }
 
-impl TensorClaim {
+impl<V> TensorClaim<V> {
     pub fn check(&self, log_rows: usize) -> Result<(), BinaryJoltVerifierError> {
         if self.reads.is_empty() {
             return Err(failure("a tensor claim has no linear reads"));

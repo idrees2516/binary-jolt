@@ -32,7 +32,7 @@ use crate::PreparedPow;
 
 pub use execute::{
     replay, replay_filtered, replay_stream, run_host, run_host_field, run_host_segment,
-    run_host_stream, run_host_transcript, run_host_transcript_stream, Reduction,
+    run_host_stream, run_host_transcript, run_host_transcript_stream, Reduction, Stage, Target,
 };
 #[cfg(feature = "schedule")]
 pub use extract::{extract, ClaimChannels, ExtractionTranscript, ScheduleRecorder};
@@ -245,6 +245,23 @@ impl Schedule {
     /// Operations in execution order.
     pub fn ops(&self) -> &[Op] {
         &self.ops
+    }
+
+    /// The slot of each computed field, in absorb order.
+    pub fn computed_slots(&self) -> impl Iterator<Item = u32> + '_ {
+        (self.ops.iter())
+            .filter_map(|op| {
+                let Op::Absorb {
+                    values,
+                    source: FieldSource::Computed,
+                    ..
+                } = op
+                else {
+                    return None;
+                };
+                Some(values.start..values.start + values.len)
+            })
+            .flatten()
     }
 
     /// Declared field, digest and nonce slot counts, respectively.

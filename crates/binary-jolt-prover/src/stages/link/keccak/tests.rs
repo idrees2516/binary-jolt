@@ -85,10 +85,12 @@ fn keccak_split_targets_match_dense_bits_with_padded_lanes_and_crossing_words() 
     }
 }
 
-// keep: (d) the two record phases bind one address each without a nonce at a zero-bit site
+// keep: (d) the two record phases bind one address each without a nonce at a zero-bit
+// site, each under its partition's fixed ordinal, so a lone Sponge partition sends occurrence 1
 #[test]
 fn keccak_record_stream_binds_each_partition_address_once() {
     use super::port_link::open_link_stream;
+    use binary_jolt_transcript::event::{Action, Checked, ClearSends, Encoding, EventId, Message};
     use binary_jolt_transcript::schedule::Output;
     use binary_jolt_verifier::grinding::{PhaseTable, VectorProver};
     use binary_jolt_verifier::transcript::recorded_fixture;
@@ -107,8 +109,23 @@ fn keccak_record_stream_binds_each_partition_address_once() {
     let mut phases = VectorProver::for_statement(table.planned_phases());
     let mut wire = Output::default();
     let mut expected = Vec::new();
-    for (shape, address) in shapes.iter().zip([F128::from_raw(19), F128::from_raw(47)]) {
-        let draw = open_link_stream(shape, address, &mut prover, &mut phases, &mut wire).unwrap();
+    let addresses = [F128::from_raw(19), F128::from_raw(47)];
+    for ((shape, address), occurrence) in shapes.iter().zip(addresses).zip(0..) {
+        let (message, encoding) = (Message::Input, Encoding::Claims);
+        let stage = "bytecode.keccak_address";
+        let id = EventId {
+            stage,
+            message,
+            member: 0,
+            occurrence,
+            encoding,
+            width: 1,
+        };
+        let tape = [(Action::Send, id)];
+        let mut sends = Checked::new(ClearSends, &tape);
+        let sink = (&mut wire, &mut sends);
+        let draw = open_link_stream(shape, address, &mut prover, &mut phases, sink).unwrap();
+        let ClearSends = sends.finish().unwrap();
         assert_eq!(
             draw,
             shape

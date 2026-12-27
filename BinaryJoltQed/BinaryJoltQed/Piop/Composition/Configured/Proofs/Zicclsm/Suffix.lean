@@ -26,7 +26,7 @@ theorem final_geometry (inst : Spec.Instance s) (rows : NativeRows inst n)
     FinalGeometry s v := by
   refine ⟨rows.1, rows.2.1.trans (header_widths inst), single, ?_⟩
   intro grows
-  rw [TableView.grows, single, sheets, decide_eq_true_eq] at grows
+  rw [SizedTable.grows, single, sheets, decide_eq_true_eq] at grows
   simp only [ScheduleInputs.ofShape, native_sheets inst, ite_eq_left grows, columnRounds, sheets]
 
 theorem ram_size (inst : Spec.Instance s) (rows : NativeRows inst n) :
@@ -34,8 +34,6 @@ theorem ram_size (inst : Spec.Instance s) (rows : NativeRows inst n) :
   (congrArg Tables.logKRam (rows.2.1.trans (header_widths inst))).trans
     (Spec.shapeLayout inst).2.1.2.2.1
 
-set_option maxRecDepth 4096 in
-set_option maxHeartbeats 800000 in
 theorem LivePlan.prove_tail (live : LivePlan inst) {read : B.Data → Witness s}
     (view : BridgeView B) (matched : live.Matches read view)
     (p : PortPlacement (portGeometry inst view.straddleLoad view.straddleStore)

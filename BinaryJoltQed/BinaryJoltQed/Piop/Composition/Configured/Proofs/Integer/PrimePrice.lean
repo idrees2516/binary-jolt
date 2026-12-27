@@ -8,7 +8,8 @@ import BinaryJoltQed.Piop.Integer.Records.Proofs.Security
 
 The script uses only the endpoints of the prime interval. The proof uses the published
 count to bound the error at the projection node. The ledger also budgets for composite
-acceptance, which the ideal sampler excludes.
+acceptance, which the ideal sampler excludes. The `_sampled` theorems state the same prices
+for Rust's sampler with any work meter, whose composite term the ledger charges exactly.
 -/
 
 noncomputable section
@@ -17,7 +18,6 @@ namespace BinaryJoltQed.Piop.Composition.Configured.PrimePrice
 
 open Interactive Interaction Integer Integer.Records Integer.Bridge Ledger
 open scoped ENNReal
-open private front_sound_of_large from BinaryJoltQed.Piop.Integer.Proofs.PlannedFront
 open private pinned split_shape layout_eq auxiliary_variables from
   BinaryJoltQed.Piop.Composition.Configured.Proofs.Base
 open private acceptedPlan from BinaryJoltQed.Piop.Integer.Records.Proofs.Selected.Packing
@@ -63,6 +63,84 @@ theorem published_multiple (h : PublishedPrimeCountBound) (s : IntegerStage)
         (idealBitzFrontProtocolSpec (idealInterval rank choice) s.plan.system)
         (idealBitzFrontRoundError (publishedInterval h rank choice) s.plan.system)) :=
   idealStage_round_by_round_sound s (publishedInterval h rank choice)
+
+/-- The candidate search reads the interval only through its low end and its number of odd
+offsets. -/
+private theorem search_eq {i j : SamplingInterval} (work : SamplerWork) (draws : RawDraws)
+    (low : i.low = j.low) (high : i.high = j.high) (n : ℕ) :
+    searchCandidates i work draws n = searchCandidates j work draws n := by
+  induction n with
+  | zero => rfl
+  | succ n ih =>
+    simp only [searchCandidates, SamplingInterval.oddCount, low, high, ih]
+
+/-- With Rust's sampler, equal endpoints give the same sampled prime and the same front: the
+sampler reads only the endpoints of the interval, never its prime-count floor. Thus
+`idealInterval` and `publishedInterval` give the same front.
+`crates/binary-jolt-verifier/src/bitz/prime/sampler.rs::sample` -/
+theorem endpoints_sampled (s : IntegerStage) {i j : SamplingInterval} (work : SamplerWork)
+    (low : i.low = j.low) (high : i.high = j.high) :
+    drawPrime i work = drawPrime j work ∧
+    s.modularPrefix (.sampled i work) = s.modularPrefix (.sampled j work) := by
+  have draw : drawPrime i work = drawPrime j work := by
+    funext draws
+    simp only [drawPrime, runSampler, search_eq work draws low high]
+  have sampled : sampledPrime i work = sampledPrime j work := by
+    funext draws
+    simp only [sampledPrime, draw]
+  have choose (bundle : OracleBundle) :
+      choosePrimeOn bundle (.sampled i work) = choosePrimeOn bundle (.sampled j work) := by
+    rw [choosePrimeOn.eq_2, choosePrimeOn.eq_2, draw, sampled]
+  have front (system : IntegerSystem) (bundle : OracleBundle) (bits : bundle.Data → system.Bits) :
+      bitzFrontOn system bundle bits (.sampled i work) =
+        bitzFrontOn system bundle bits (.sampled j work) := by
+    delta bitzFrontOn
+    rw [choose]
+    rfl
+  refine ⟨draw, ?_⟩
+  rw [IntegerStage.modularPrefix, IntegerStage.modularPrefix, front]
+  rfl
+
+/-- `endpoints_sampled` at the two intervals of a rank and choice. -/
+private theorem published_prefix (h : PublishedPrimeCountBound) (s : IntegerStage)
+    (rank : Fin 12) (choice : Fin 5) (work : SamplerWork) :
+    s.modularPrefix (.sampled (idealInterval rank choice) work) =
+      s.modularPrefix (.sampled (publishedInterval h rank choice) work) :=
+  (endpoints_sampled (i := idealInterval rank choice) (j := publishedInterval h rank choice)
+    s work rfl rfl).2
+
+/-- With Rust's sampler and any work meter, the one-level verifier draws from the original
+interval and pays the published floor price plus $2^{-128}$ for composite acceptance at the
+prime draw. The count comes from `BatchesSound` and the level test from
+`LivePlan.arithmetic`. `endpoints_sampled` identifies the two intervals.
+`crates/binary-jolt-verifier/src/bitz/front.rs::verify_arithmetic_stream` -/
+theorem published_single_sampled (h : PublishedPrimeCountBound) (s : IntegerStage)
+    (one : s.levels.nonterminalCount = 0) (rank : Fin 12) (choice : Fin 5) (work : SamplerWork) :
+    (Choreo.oracleVerifier
+      (s.singleFront one (.sampled (idealInterval rank choice) work))).rbrSoundness
+      s.inputLanguage s.singleLanguage
+      (s.singleError (bitzFrontProtocolSpec (.sampled (idealInterval rank choice) work)
+          s.plan.system)
+        (bitzFrontRoundError (.sampled (publishedInterval h rank choice) work) s.plan.system)) := by
+  unfold IntegerStage.singleFront
+  rw [published_prefix h s rank choice work]
+  exact single_front_round_by_round_sound s one (.sampled (publishedInterval h rank choice) work)
+    fun _ _ _ _ eq => nomatch eq
+
+/-- With Rust's sampler and any work meter, the verifier with an auxiliary commitment has
+the same prime-draw price as `published_single_sampled`, for any rank and interval choice.
+`crates/binary-jolt-verifier/src/bitz/front.rs::verify_arithmetic_stream` -/
+theorem published_multiple_sampled (h : PublishedPrimeCountBound) (s : IntegerStage)
+    (rank : Fin 12) (choice : Fin 5) (work : SamplerWork) :
+    (Choreo.oracleVerifier (s.bitzFront (.sampled (idealInterval rank choice) work))).rbrSoundness
+      s.inputLanguage s.outputLanguage
+      (configuredError s.levels s.sources
+        (bitzFrontProtocolSpec (.sampled (idealInterval rank choice) work) s.plan.system)
+        (bitzFrontRoundError (.sampled (publishedInterval h rank choice) work) s.plan.system)) := by
+  unfold IntegerStage.bitzFront
+  rw [published_prefix h s rank choice work]
+  exact bitzFront_sound_of_large_prime s (.sampled (publishedInterval h rank choice) work)
+    fun _ _ _ _ eq => nomatch eq
 
 /-- The selected plan recovers the bound layout. A matching prime schedule exists
 exactly when both cursor positions fit the transcript lane.
@@ -193,7 +271,7 @@ theorem multiple_fixed (h : PublishedPrimeCountBound) (selected : shape.bitzPlan
       front.stage.inputLanguage front.stage.outputLanguage
       (bridgeCharge shape ∘ PhaseMap.multiple front.stage
         (PhaseMap.fixed front.stage.plan.system plan.rank)) :=
-  at_charge (front_sound_of_large front.stage _ (fixed_lifts h agree branch))
+  at_charge (bitzFront_sound_of_large_prime front.stage _ (fixed_lifts h agree branch))
     (Priced.multiple selected recovered (fixed recovered branch))
 
 /-- The one-level ledger covers `published_single` with the count from `BatchesSound`.

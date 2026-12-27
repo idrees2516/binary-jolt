@@ -1,5 +1,3 @@
-#[cfg(all(test, not(feature = "cuda")))]
-mod audit;
 mod events;
 mod fold;
 mod ingress;
@@ -13,22 +11,21 @@ use binary_jolt_prover::commitment::BitsCommitmentProver;
 use binary_jolt_prover::error::BinaryJoltProverError;
 use binary_jolt_prover::plane::{BinaryWitnessView, DigitWord, InitialRam};
 use binary_jolt_prover::prover::backend::MemoryReadInputs;
-use binary_jolt_prover::prover::{CpuBackend, CpuKernels, ProvingBackend};
-use binary_jolt_prover::recorder::{ClaimRecorder, StreamRecorder};
+use binary_jolt_prover::prover::CpuKernels;
+use binary_jolt_prover::recorder::ClaimRecorder;
 use binary_jolt_prover::stages::memory::read::{prepare_memory_read, PreparedMemoryRead};
-use binary_jolt_prover::stages::StageProver;
 use binary_jolt_prover::state::ProofScope;
+use binary_jolt_transcript::event::ClearSends;
 use binary_jolt_transcript::schedule::Output as WireOutput;
 use binary_jolt_transcript::schedule::{EndState, Schedule, Values};
 use binary_jolt_verifier::commitment::BitsCommitmentScheme;
 use binary_jolt_verifier::grinding::VectorProver;
 use binary_jolt_verifier::points::WordLift;
-use binary_jolt_verifier::proof::ReadCheckingValues;
 use binary_jolt_verifier::public::io::word_at;
-use binary_jolt_verifier::stages::append_output_values;
+use binary_jolt_verifier::stages::engine::{self, Checked, Decoded, Instance};
 use binary_jolt_verifier::stages::memory::read::verify::{
-    MemoryReadBatchChallenges, MemoryReadBatchInputClaims, MemoryReadBatchOutputClaims,
-    MemoryReadBatchSumchecks as VerifierBatch, Output,
+    MemoryReadBatchChallenges, MemoryReadBatchInputClaims,
+    MemoryReadBatchSumchecks as VerifierBatch, Output, Prepared, ReadInputs,
 };
 use binary_jolt_verifier::stages::memory::read::RamOutputCheck;
 use binary_jolt_verifier::stages::reduce::ports::PortFamilies;
@@ -36,16 +33,14 @@ use binary_jolt_verifier::statement::{CheckedInputs, FamilyDescriptor};
 use binary_jolt_verifier::sumcheck::degree_schedule;
 use binary_jolt_verifier::transcript::{BinaryJoltTranscript, PreparedTranscript};
 use jolt_field::{Zero, F128};
-use jolt_sumcheck::{BatchPrelude, SequentialRounds};
-use jolt_transcript::ProverState;
+use jolt_sumcheck::BatchPrelude;
+use jolt_transcript::{ClearDomain, ProverState};
 
 pub(in crate::backend) use self::events::ReadPorts;
-#[cfg(all(test, feature = "test-utils", not(feature = "cuda")))]
-pub(super) use self::ingress::emit_compact_for_audit;
 use self::ingress::Ingress;
 use super::composite::{
-    bank_ids, capture, device_error, reserve_banks, run_batch, shape_error, upload, SourceLayout,
-    SourceTables,
+    bank_ids, capture, device_error, reserve_banks, run_sent, shape_error, upload, SourceLayout,
+    SourceTables, Translated,
 };
 use super::registers::{gf_capacity, BankLayout, Banks};
 use super::CudaSession;
@@ -74,7 +69,6 @@ use crate::device::{
     DeviceTable, ExpandedTrace, ProofContext, Shape, StaticInput, StreamInputs, TableId,
     MEMORY_READ,
 };
-use crate::CapabilityMiss;
 
 const BATCH: &str = "memory.read";
 
@@ -568,10 +562,9 @@ impl ReadLayout {
     fn prepare_output(
         &self,
         ctx: &ProofContext,
-        witness: BinaryWitnessView<'_>,
         output: &RamOutputCheck<F128>,
         (trace, initial): (&RamTrace, &RamInitial),
-        expanded: Option<&ExpandedTrace>,
+        expanded: &ExpandedTrace,
         ports: Option<&Built>,
     ) -> Result<ReadOutputTables, BinaryJoltProverError> {
         let io = output.io();
@@ -584,20 +577,14 @@ impl ReadLayout {
         let tables = self
             .output_tables
             .prepare(ctx, output.tau(), self.ram_bits)?;
-        let words = if let Some(expanded) = expanded {
-            let inc = expanded
-                .words()
-                .get(TraceLayout::inc_word())
-                .ok_or_else(|| device_error(shape_error()))?;
-            tracing::info_span!("cuda.memory.read.upload.final_ram").in_scope(|| {
-                reconstruct_words(ctx, self.final_words, trace, initial, inc, ports)
-                    .map_err(device_error)
-            })?
-        } else {
-            let mut dense = pack_words(witness.final_ram());
-            dense.resize(1 << (self.ram_bits - 1), F128::zero());
-            upload(ctx, self.final_words, &dense).map_err(device_error)?
-        };
+        let inc = expanded
+            .words()
+            .get(TraceLayout::inc_word())
+            .ok_or_else(|| device_error(shape_error()))?;
+        let words = tracing::info_span!("cuda.memory.read.upload.final_ram").in_scope(|| {
+            reconstruct_words(ctx, self.final_words, trace, initial, inc, ports)
+                .map_err(device_error)
+        })?;
         Ok(ReadOutputTables {
             tables,
             words,
@@ -616,44 +603,6 @@ struct ReadOutputTables {
 
 fn blank_transcript() -> BinaryJoltTranscript {
     ProverState::new_with_seed(&[0; 32].into(), &0_u64, [0; 32])
-}
-
-fn wire_values(
-    routes: &[ReadMember],
-    kind: RegisterMember,
-    mut cells: &[F128],
-) -> Option<ReadCheckingValues> {
-    let (mut registers, mut ram, mut ram_final) = (None, None, None);
-    for &route in routes {
-        let (member, rest) = cells.split_at_checked(route.outputs(kind))?;
-        match route {
-            ReadMember::Registers => registers = Some(member),
-            ReadMember::Ram => ram = Some(member),
-            ReadMember::Output => ram_final = member.first().copied(),
-        }
-        cells = rest;
-    }
-    let [rs1_ra, rs2_ra, rd_wa, registers_val, pair @ ..] = registers? else {
-        return None;
-    };
-    let [ram_ra, ram_val] = ram? else {
-        return None;
-    };
-    cells.is_empty().then_some(ReadCheckingValues {
-        rs1_ra: *rs1_ra,
-        rs2_ra: *rs2_ra,
-        rd_wa: *rd_wa,
-        registers_val: *registers_val,
-        ram_ra: *ram_ra,
-        ram_val: *ram_val,
-        ram_final,
-        pair: if pair.is_empty() {
-            None
-        } else {
-            Some(pair.try_into().ok()?)
-        },
-        ports: Default::default(),
-    })
 }
 
 fn schedule(
@@ -838,7 +787,8 @@ pub(super) fn prove_read<S, T, D>(
     kernels: &mut CpuKernels<'_, D>,
     (transcript, vectors, out): (&mut T, &mut VectorProver, &mut WireOutput),
     inputs: MemoryReadInputs<'_>,
-) -> Result<(Output, bool), BinaryJoltProverError>
+    _sends: &mut ClearSends,
+) -> Result<Output, BinaryJoltProverError>
 where
     S: BitsCommitmentProver,
     T: PreparedTranscript,
@@ -876,18 +826,7 @@ where
         }
         drop(compact_lease);
         drop(admit_span);
-        if session
-            .shape
-            .memory_layouts_for(checked.families())
-            .covers_hosted_ports(checked)
-        {
-            return Err(device_error(CapabilityMiss::Stage { stage: BATCH }));
-        }
-        session.allow_host(BATCH)?;
-        let _cpu = tracing::info_span!("cuda.memory.read.cpu").entered();
-        return CpuBackend
-            .memory_read_stream(checked, kernels, (transcript, vectors, out), inputs)
-            .map(|proved| (proved, false));
+        return Err(session.fail_device_stage(BATCH));
     };
     let built = ports
         .map(|(_, build)| build.launch())
@@ -917,16 +856,16 @@ where
         let batch = &layout.batches[usize::from(prepared.batch.ram_output_check.is_some())];
         if batch.fits(&candidate.schedule, &candidate.members) {
             return session.with_proof_expansion(kernels.session().proof_scope(), |expanded| {
-                if expanded.is_none() {
+                let Some(expanded) = expanded else {
                     if layout.has_pair_reads() || built.is_some() {
                         return Err(device_error(shape_error()));
                     }
-                    session.allow_host(BATCH)?;
-                }
+                    return Err(session.fail_device_stage(BATCH));
+                };
                 let proved = layout.fold(
                     session,
+                    kernels.session().proof_scope(),
                     checked,
-                    kernels,
                     inputs.witness,
                     prepared,
                     built,
@@ -953,37 +892,14 @@ where
                             .map_err(|_| device_error(shape_error()))? = Some(compact_lease);
                     }
                 }
-                Ok((proved, true))
+                Ok(proved)
             });
         }
     }
     if built.is_some() || layout.has_pair_reads() {
         return Err(device_error(ScheduleError::ForeignSchedule));
     }
-    session.allow_host(BATCH)?;
-    let _cpu = tracing::info_span!("cuda.memory.read.cpu").entered();
-    let proved = prepared.batch.prove(
-        kernels,
-        &mut SequentialRounds,
-        &prepared.claims,
-        &prepared.points,
-        &prepared.challenges,
-        StreamRecorder::new(out, BATCH).derived_inputs(),
-        transcript,
-    )?;
-    let ram = &proved.output_claims.ram_read_checking;
-    out.fields("memory.read.ra", &ram.port_ra);
-    out.fields("memory.read.wa", &ram.port_wa);
-    append_output_values(transcript, &ram.port_ra);
-    append_output_values(transcript, &ram.port_wa);
-    let relation = &prepared.batch.ram_read_checking;
-    let values = proved.output_claims.into_wire();
-    let output = prepared.protection.output(
-        relation,
-        MemoryReadBatchOutputClaims::from_wire(&values),
-        proved.output_points,
-    )?;
-    Ok((output, false))
+    Err(session.fail_device_stage(BATCH))
 }
 
 #[cfg(all(test, feature = "test-utils"))]

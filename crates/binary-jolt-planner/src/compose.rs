@@ -383,6 +383,19 @@ fn kappa_avg(bound: &Bound, v: u64) -> Option<Dyadic> {
     security_level(bound, v, true)
 }
 
+/// The hiding account's unopened-leaf term `sum_i n_i 2^-kappa_i` of a private row, with
+/// `kappa_i = 128 (2^k_i - k_i - 1)` bits for the tree of level `i` (P9), or `None` when a
+/// level is clear.
+pub(crate) fn leaf_hiding(row: &Row) -> Option<Dyadic> {
+    row.levels.iter().try_fold(Dyadic::zero(), |sum, body| {
+        let v = &body.level;
+        let kappa = u64::from(FIELD_BITS) * ((1 << v.k) - u64::from(v.k) - 1);
+        v.lanes
+            .as_ref()
+            .map(|_| &sum + &Dyadic::new(v.n().into(), kappa))
+    })
+}
+
 pub(crate) fn security_level(bound: &Bound, v: u64, average: bool) -> Option<Dyadic> {
     solve(bound, v, 10, average).map(|(q, _, _)| q)
 }

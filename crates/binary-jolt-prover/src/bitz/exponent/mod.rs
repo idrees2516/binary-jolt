@@ -10,8 +10,10 @@ mod batch;
 mod wire;
 #[cfg(not(target_os = "zkvm"))]
 pub(crate) use batch::prove_ticked;
-use binary_jolt_transcript::schedule::Output;
-pub use wire::Messages;
+use binary_jolt_transcript::event::ClearSends;
+#[cfg(not(target_os = "zkvm"))]
+pub use wire::lent;
+pub use wire::{Messages, Stream};
 mod partials;
 mod store;
 
@@ -23,7 +25,7 @@ use binary_jolt_kernels::product_tree::ProductTreeError;
 use binary_jolt_verifier::bitz::plan::PlanError;
 use binary_jolt_verifier::bitz::{
     auxiliary::AuxError,
-    exponent::{claims::BitClaim, BitzError, PublicInput},
+    exponent::{claims::BitClaim, proof::ExponentSend, BitzError, PublicInput},
 };
 use jolt_field::F128;
 use jolt_sumcheck::{ProverRoundChannel, SumcheckError};
@@ -65,20 +67,21 @@ pub fn prove<T: FieldTranscript<F128> + ProverTranscript>(
     witness: &BitzWitness<'_>,
     transcript: &mut T,
 ) -> Result<BitzProof, BitzProveError> {
-    batch::prove(input, witness, transcript, None)
+    batch::prove(input, witness, transcript, None, &mut ClearSends)
 }
 
 pub(super) fn prove_stream<T: FieldTranscript<F128> + ProverTranscript>(
     input: &PublicInput<'_, '_>,
     witness: &BitzWitness<'_>,
     transcript: &mut T,
-    output: Option<&mut Output>,
+    (output, sends): Stream<'_>,
 ) -> Result<BitzProof, BitzProveError> {
-    batch::prove(input, witness, transcript, output)
+    batch::prove(input, witness, transcript, output, sends)
 }
 
 struct ExponentProver<'a, T, G> {
     writer: Messages<'a>,
+    layer: usize,
     transcript: &'a mut T,
     grind: G,
 }
@@ -95,9 +98,14 @@ where
         Ok(())
     }
 
-    fn send_round(&mut self, _round: usize, wire: &[F128]) -> Result<(), BitzProveError> {
-        self.writer.fields("bitz.round", wire);
-        self.transcript.append_private(wire);
+    fn send_round(&mut self, round: usize, wire: &[F128]) -> Result<(), BitzProveError> {
+        let message = ExponentSend::Round {
+            layer: self.layer,
+            round,
+            joint: false,
+        };
+        self.transcript
+            .append_private(&self.writer.send(message, wire));
         Ok(())
     }
 

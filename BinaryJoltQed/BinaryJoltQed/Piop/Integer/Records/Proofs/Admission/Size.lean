@@ -1,4 +1,3 @@
-import Batteries.Tactic.OpenPrivate
 import BinaryJoltQed.Piop.Integer.Records.Proofs.Layout.Geometry
 import Mathlib.Data.Nat.Bitwise
 
@@ -18,13 +17,11 @@ preserves the minimum exponent of the bit vector.
 
 namespace BinaryJoltQed.Piop.Integer.Records.Admission
 
-open private dyadic_ranges from BinaryJoltQed.Piop.Integer.Records.Proofs.Layout.Geometry
-
 /-- The dyadic pieces of a dimension have exactly its total length.
 `crates/binary-jolt-arith/src/family/capacity.rs::ranges` -/
 private theorem lengths (n : ℕ) :
     ((dyadicRanges n).map fun p => (2 : ℕ) ^ p.2).sum = n := by
-  have h := congrArg List.length (dyadic_ranges n)
+  have h := congrArg List.length (LayoutProof.flatMap_dyadicExponents_eq_range n)
   simpa only [List.length_flatMap, List.length_range, List.length_map, dyadicRanges,
     List.map_map, Function.comp_def] using h
 

@@ -2,13 +2,7 @@
 //! - Uncapped mapped M gather directory lowering (matching `bridge.cuh::MappedTerm`)
 //! - Owner-set prefix pricing and `[344, 408) MiB` registration lease checks
 //! - Sparse-to-dense switching policy and compact R0/R1/R2 weighted code packing
-//! - Interface-first seams (`ResidentPrefixProvider`, `ResidentCycleBridge`) and
-//!   hosted member order validation (`RouterBridgeHandoff`).
-
-#[cfg(all(test, not(feature = "cuda")))]
-mod probe;
-#[cfg(all(test, not(feature = "cuda")))]
-pub(crate) use probe::{check_projection, ProjectionProbe};
+//! - The interface-first seam `ResidentPrefixProvider`.
 
 use std::collections::HashMap;
 use std::mem::size_of;
@@ -21,7 +15,7 @@ use binary_jolt_verifier::points::equality_table;
 use jolt_field::F128;
 use thiserror::Error;
 
-use super::{HostedCyclesCapacity, ScheduleError, TableId, FACTORS, ROUTER_CYCLES, SHAPES};
+use super::{ScheduleError, TableId, FACTORS, ROUTER_CYCLES, SHAPES};
 use crate::device::{DeviceCopy, DeviceTable, GpuError, ProofContext, Shape};
 
 /// Registration lease window `[344 MiB, 408 MiB)` in the L2 arena (64 MiB).
@@ -72,8 +66,6 @@ pub enum BridgeError {
     ReservedBitSet,
     #[error("weighted role column permutation is invalid")]
     RolePermutation,
-    #[error("hosted member handoff order violated: {0}")]
-    HandoffOrder(&'static str),
     #[error("prefix residual or advice coverage check failed: {0}")]
     Verification(String),
     #[error("invalid bridge buffer: {0}")]
@@ -686,34 +678,6 @@ impl WeightedPacking {
     }
 }
 
-/// Hosted member class for checking exact canonical handoff order in `router.cycles`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum HostedMemberKind {
-    /// Port links (Keccak flag families then Xbigint classes).
-    PortLink = 0,
-    /// M/X registered gathers.
-    BridgeGather = 1,
-    /// Zicclsm straddle links (load then store).
-    StraddleLink = 2,
-}
-
-/// Verifier-owned handoff validator across `router.slots` and `router.cycles`.
-pub struct RouterBridgeHandoff;
-
-impl RouterBridgeHandoff {
-    /// Enforces canonical hosted member order: `PortLink -> BridgeGather -> StraddleLink`.
-    pub fn check_member_order(kinds: &[HostedMemberKind]) -> Result<(), BridgeError> {
-        for pair in kinds.windows(2) {
-            if pair[0] > pair[1] {
-                return Err(BridgeError::HandoffOrder(
-                    "hosted members must follow Ports -> M/X Gathers -> Straddles",
-                ));
-            }
-        }
-        Ok(())
-    }
-}
-
 /// Interface-first seam for device-resident prefix providers (K2 / X3 / I3).
 pub trait ResidentPrefixProvider {
     /// Number of gather pairs this provider contributes to `router.slots`.
@@ -722,16 +686,6 @@ pub trait ResidentPrefixProvider {
     fn exit_share_ranges(&self) -> &[Range<usize>];
     /// Total simultaneous partial vectors priced for this provider.
     fn priced_partials(&self) -> usize;
-}
-
-/// Interface-first seam for device-resident cycle bridge members (K2 / X3 / I3).
-pub trait ResidentCycleBridge {
-    /// Canonical hosted member kind for handoff order validation.
-    fn member_kind(&self) -> HostedMemberKind;
-    /// Wire fields published into the `router.cycles` transcript receipt.
-    fn wire_fields(&self) -> usize;
-    /// Number of quadratic source/weight columns folded by this bridge.
-    fn columns(&self) -> usize;
 }
 
 /// Validated resident prefix member implementing [`ResidentPrefixProvider`].
@@ -776,38 +730,6 @@ impl ResidentPrefixProvider for ResidentPrefixMember {
 
     fn priced_partials(&self) -> usize {
         self.priced_partials
-    }
-}
-
-/// Concrete resident cycle-bridge descriptor implementing [`ResidentCycleBridge`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ResidentLinkBridge {
-    kind: HostedMemberKind,
-    wire_fields: usize,
-    columns: usize,
-}
-
-impl ResidentLinkBridge {
-    pub fn new(kind: HostedMemberKind, capacity: HostedCyclesCapacity) -> Self {
-        Self {
-            kind,
-            wire_fields: capacity.wire_fields,
-            columns: capacity.columns,
-        }
-    }
-}
-
-impl ResidentCycleBridge for ResidentLinkBridge {
-    fn member_kind(&self) -> HostedMemberKind {
-        self.kind
-    }
-
-    fn wire_fields(&self) -> usize {
-        self.wire_fields
-    }
-
-    fn columns(&self) -> usize {
-        self.columns
     }
 }
 

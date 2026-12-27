@@ -3,16 +3,22 @@
 use super::{EndpointValues, SparseGeometry};
 use crate::bitz::proof::wire::{write_values, Reader, WireBound};
 use crate::error::ProofDecodeError;
-use jolt_field::F128;
 
 impl EndpointValues {
-    pub fn from_values(&self, values: &[F128]) -> Result<Self, ProofDecodeError> {
-        match self {
-            Self::Comparison(_) => values.try_into().map(Self::Comparison),
-            Self::SignedComparison(_) => values.try_into().map(Self::SignedComparison),
-            Self::Decoder(_) => values.try_into().map(Self::Decoder),
+    /// `values` in this endpoint's variant.
+    pub fn from_values<V: Clone>(
+        &self,
+        values: &[V],
+    ) -> Result<EndpointValues<V>, ProofDecodeError> {
+        fn array<V: Clone, const N: usize>(values: &[V]) -> Result<[V; N], ProofDecodeError> {
+            let array = <&[V; N]>::try_from(values).map_err(|_| ProofDecodeError::ProofShape)?;
+            Ok(array.clone())
         }
-        .map_err(|_| ProofDecodeError::ProofShape)
+        Ok(match self {
+            Self::Comparison(_) => EndpointValues::Comparison(array(values)?),
+            Self::SignedComparison(_) => EndpointValues::SignedComparison(array(values)?),
+            Self::Decoder(_) => EndpointValues::Decoder(array(values)?),
+        })
     }
 }
 

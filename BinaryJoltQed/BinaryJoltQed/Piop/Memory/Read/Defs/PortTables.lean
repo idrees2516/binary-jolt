@@ -32,15 +32,18 @@ $z_{0,P} = \sum_x \mathrm{eq}(\rho_{0,P}, x) \sum_\pi \beta_\pi \widetilde V_\pi
 * `portOutputResidual`, `portWriteResidual`: the output residual of that history and the
   address-separated port-write residual.
 * `combinedProtectionResidual`: the coefficient of the shared protection draw at each word.
-* `portRamReadFactors`, `portOutputFactors`, `portMemberFactors`: the native terms of the members
-  over that history.
+* `portRamReadFactors`, `portOutputFactors`, `portStateMemberFactors`, `portMemberFactors`:
+  the native terms of the members over that history.
 * `portTrueValues`, `portEndpoints`: the seven true values over that history and the honest
   port endpoint values.
 
 ## References
 
 * `crates/binary-jolt-verifier/src/claims/val_evaluation.rs::RamValEvaluationSymbolic`
-* `crates/binary-jolt-prover/src/stages/memory/ports.rs::draw_comparisons` at `9780f8d31a`
+* `crates/binary-jolt-verifier/src/grinding.rs::insert_read_phases`: only the `RegisterRead`
+  and `RamProtect` phases, not the comparison phases. Epoch 1 has no comparison, so the
+  comparison target above is never sent. The references of `Defs/Ports.lean` give the Rust line
+  ranges that show this.
 -/
 
 noncomputable section
@@ -86,9 +89,11 @@ def emptyHooks (config : ReadConfig) (oracle : OracleBundle) : PortHooks config 
   virtualRead index := Fin.elim0 index
   writeTable index := Fin.elim0 index
 
-/-- **The comparison value** for the draws `draw` at the bit point $p$:
-$\sum_x \mathrm{eq}(\rho, x) \sum_\pi \beta_\pi \widetilde V_\pi(x, p)$, with the old words
-`words` (`RamReadPorts::draw_comparisons`, `z_{0,P} = Σ β_π eq(ρ, lane ‖ record) lift(old)`). -/
+/-- **The comparison value** for the draws `draw` at the bit point $p$, with the old words
+`words`:
+$z_{0,P} = \sum_x \mathrm{eq}(\rho, x) \sum_\pi \beta_\pi \widetilde V_\pi(x, p)$.
+Here $x = \text{lane} \| \text{record}$ runs over every lane and record index.
+$\widetilde V_\pi(x, p)$ is the multilinear extension of the 64 old-word bits at $p$. -/
 def comparisonValue (shape : ComparisonShape) (draw : ComparisonDraw shape) (p : Fin 6 → F128)
     (words : Fin (2 ^ shape.pointBits) → Fin shape.ports → Fin 64 → F128) : F128 :=
   ∑ index, Protocol.eq draw.1 (Protocol.bits index) *
@@ -167,8 +172,7 @@ def comparedHistoryBit (accessor : Fin (accessorCount plan)) (shape : Comparison
     portRamVal config hooks bits data k bit cycle
 
 /-- The discrepancy between one recorded old bit and the selected bit of the RAM
-history. The comparison point, port coefficients and folds have yet to be drawn.
-`crates/binary-jolt-verifier/src/stages/reduce/ports/members.rs::PortFamily::plan_table` at `9780f8d31a` -/
+history. The comparison point, port coefficients and folds have yet to be drawn. -/
 def comparisonResidual (accessor : Fin (accessorCount plan)) (shape : ComparisonShape)
     (laneRecord : Fin (2 ^ shape.pointBits)) (port : Fin shape.ports) (bit : Fin 64) : F128 :=
   hooks.oldWords (comparisonPosition plan accessor) shape data laneRecord port bit -
@@ -245,13 +249,30 @@ def portOutputFactors (p : Fin 6 → F128) (τ : Fin config.logKRam → F128) :
       portRamFinal config hooks bits data (addressIndex point) bit +
         Tables.valIo config.widths config.pub (addressIndex point) bit]
 
+/-- **The native terms of the three members over a register state** `state`: the registers
+factors over `state` (`registerStateFactors`), `portRamReadFactors` and `portOutputFactors`.
+Only the registers member reads the register state. -/
+def portStateMemberFactors (state : Fin 32 → Fin 64 → Fin (2 ^ config.logT) → F128)
+    (p : Fin 6 → F128) (r₃ : Fin config.logT → F128) (τ : Fin config.logKRam → F128)
+    (γ : Fin 3 → F128) (γp : F128) : Fin 3 → Fin 3 → BooleanPoint config → F128 :=
+  ![registerStateFactors config bits state p r₃ γ,
+    portRamReadFactors config hooks bits data p r₃ γp,
+    portOutputFactors config hooks bits data p τ]
+
 /-- The native terms of the three members over the history with the port writes: the registers
-factors, `portRamReadFactors` and `portOutputFactors`. -/
+factors, `portRamReadFactors` and `portOutputFactors`. It is `portStateMemberFactors` over the
+native register state `Tables.regVal`. -/
 def portMemberFactors (p : Fin 6 → F128) (r₃ : Fin config.logT → F128)
     (τ : Fin config.logKRam → F128) (γ : Fin 3 → F128) (γp : F128) :
     Fin 3 → Fin 3 → BooleanPoint config → F128 :=
-  ![registersFactors config bits p r₃ γ, portRamReadFactors config hooks bits data p r₃ γp,
-    portOutputFactors config hooks bits data p τ]
+  portStateMemberFactors config hooks bits data
+    (Tables.regVal config.widths (readFieldTable bits) config.pub) p r₃ τ γ γp
+
+/-- The native terms over the native register state are `portMemberFactors`. -/
+theorem portStateMemberFactors_regVal :
+    portStateMemberFactors config hooks bits data
+        (Tables.regVal config.widths (readFieldTable bits) config.pub) =
+      portMemberFactors config hooks bits data := rfl
 
 /-- **The seven true values over the history with the port writes**: those of `trueValues`, with
 `ramVal` read from `portProtectedRamVal` and `ramFinal` from `portRamFinal`. These are the honest

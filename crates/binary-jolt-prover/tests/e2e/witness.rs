@@ -6,7 +6,7 @@ use crate::{execute::run_in_pool, support};
 mod base_word;
 use base_word::{base_word_with_lift, BaseWord};
 #[path = "router_batches.rs"]
-mod router_batches;
+pub(crate) mod router_batches;
 #[path = "witness/routes.rs"]
 mod routes;
 

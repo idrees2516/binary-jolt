@@ -1,7 +1,7 @@
 //! P1 packs each class's rank spans once. Bit pieces reference their
 //! span, while sparse checks use one rounded domain per class.
 
-use binary_jolt_arith::family::capacity::{check_capacity, RecordEntries, RecordType, SlotSpans};
+use binary_jolt_arith::family::capacity::{check_capacity, RecordType, Reservations, SlotSpans};
 use binary_jolt_arith::family::dyadic_tiles::DyadicTile;
 use binary_jolt_arith::integer::{bigint::BigintClass, Equation, MOpcode};
 use binary_jolt_arith::TraceExponent;
@@ -473,7 +473,7 @@ impl IntegerLayout {
     }
 
     fn spans_for_layout<'a>(
-        entries: &RecordEntries,
+        entries: &Reservations,
         default: &'a SlotSpans,
         layout: &Layout,
     ) -> Result<Cow<'a, SlotSpans>, LayoutError> {

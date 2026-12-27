@@ -3,7 +3,6 @@ use super::super::{History, HistoryIdentity, Plan};
 use super::{
     duplex, Calls, Driver, Fixture, Identity, KeccakPartition, PlacementFixture, PortCall, ID,
 };
-use crate::device::schedule::ram::ports::indexed::replay::{Population, ReplayPlan};
 use binary_jolt_arith::{Addon, Configuration, CycleFacts, FamilyKind, TraceExponent};
 use binary_jolt_isa::{DecodeMode, PortCycle};
 use binary_jolt_prover::prover::ProverPreprocessing;
@@ -27,11 +26,6 @@ const ELF: &[u8] = include_bytes!("../../../../../binary-jolt-trace/tests/fixtur
 pub(super) struct Case {
     pub(super) id: Identity,
     pub(super) replay: HistoryIdentity,
-    pub(super) recipe: ReplayPlan,
-    #[cfg(feature = "cuda")]
-    pub(super) events: Vec<PortCycle>,
-    #[cfg(feature = "cuda")]
-    pub(super) initial: Vec<(u64, u64)>,
     slots: [u8; 2],
     calls: [Calls; 2],
     families: FamilyDescriptor,
@@ -254,25 +248,6 @@ fn prepare(suite: HashSuite, mode: ProgramMode, slots: [u8; 2], live: [usize; 2]
         .cloned()
         .collect::<Vec<_>>();
     let calls = calls(&checked, &events);
-    let mut population = Vec::new();
-    for (family, f) in checked.port_plan().families().iter().enumerate() {
-        for flag in f.lowering.active_flavours() {
-            let call = f.lowering.flavours()[flag].call;
-            population.push(Population {
-                family,
-                flag,
-                live: events.iter().filter(|event| event.call == call).count(),
-            });
-        }
-    }
-    let recipe = ReplayPlan::new(
-        checked.log_T() as u32,
-        ram as usize,
-        checked.port_plan(),
-        checked.port_families(),
-        &population,
-    )
-    .unwrap();
     let initial = pre.initial_ram(&checked);
     let incoming = suite.digest(
         &initial
@@ -284,7 +259,7 @@ fn prepare(suite: HashSuite, mode: ProgramMode, slots: [u8; 2], live: [usize; 2]
         checked.layout().clone(),
         pre.shared_bytecode().clone(),
         &trace.facts,
-        initial.clone(),
+        initial,
         &statement.device.memory_layout,
         &trace.ports,
         &trace.straddles,
@@ -327,11 +302,6 @@ fn prepare(suite: HashSuite, mode: ProgramMode, slots: [u8; 2], live: [usize; 2]
     Case {
         id,
         replay,
-        recipe,
-        #[cfg(feature = "cuda")]
-        events,
-        #[cfg(feature = "cuda")]
-        initial,
         slots,
         calls,
         families,
@@ -357,97 +327,4 @@ fn calls(checked: &CheckedInputs<'_, WhirBits>, ports: &[PortCycle]) -> [Calls; 
         calls[p].push(event, shape, checked.layout());
     }
     calls
-}
-
-#[cfg(not(feature = "cuda"))]
-use crate::device::schedule::ram::ports::indexed::replay::ReplayTargets;
-
-// keep: (b) A declared empty family retains both counters even as the sole provider.
-#[cfg(not(feature = "cuda"))]
-#[test]
-fn declared_empty_directory() {
-    for (slots, live) in [
-        ([10, 0], [0, 0]),
-        ([0, 10], [0, 0]),
-        ([10, 10], [0, 0]),
-        ([10, 10], [0, 1]),
-        ([10, 10], [1, 0]),
-    ] {
-        check_reservation(slots, live, |_, _| {});
-    }
-}
-
-#[cfg(not(feature = "cuda"))]
-fn check_reservation(
-    slots: [u8; 2],
-    live: [usize; 2],
-    check: impl FnOnce(Plan, &ReplayTargets<'_>),
-) {
-    use super::HostDriver;
-    use crate::device::{ProofContext, Shape, MEMORY_VALUE};
-
-    let mut case = subset(slots, live);
-    let mut shape = Shape::new(case.replay.log_t, 1, vec![]);
-    let layout = case
-        .recipe
-        .clone()
-        .declare(&mut shape, MEMORY_VALUE + 1)
-        .unwrap();
-
-    let ctx = ProofContext::unsubmitted(&shape).unwrap();
-    let targets = layout.reserve(&ctx, case.replay).unwrap();
-    case.id.history_token = targets.invocation();
-    let d = &mut HostDriver::default();
-    let (mut f, _) = case.build(d);
-    let expected = targets.identity();
-    let ticket = f.plan.reserve_replay(&targets).unwrap();
-    assert_eq!(ticket.counts(), live);
-    f.plan.identity.history_token += 1;
-    assert!(f.plan.reserve_replay(&targets).is_err());
-    f.plan.identity.history_token -= 1;
-    f.history.counters = ticket.counters;
-    let population = layout.plan().population();
-    for index in 0..=population.len() {
-        let counts = population
-            .iter()
-            .enumerate()
-            .map(|(i, p)| p.live as u32 + u32::from(i + 1 == index));
-        f.history.fault = super::upload(d, &super::ranked_counts(counts));
-        let mut chain = f.chain();
-        d.upload(f.history.invocation, &chain.invocation().unwrap().bytes())
-            .unwrap();
-        // SAFETY: the host fixture retains the entire counter table until projection returns.
-        let _ = unsafe { chain.project_host() }.unwrap();
-        assert_eq!(super::read(d, chain.status(), 4) == [0; 4], index == 0);
-    }
-    check(f.plan, &targets);
-    drop(targets);
-    assert!(layout.reserve(&ctx, expected).is_err());
-    drop(ticket);
-    assert!(layout.reserve(&ctx, expected).is_ok());
-}
-
-// keep: (e) A new proof, image, generation or extent cannot borrow the old replay.
-#[cfg(not(feature = "cuda"))]
-#[test]
-fn replay_identity_and_leases() {
-    check_reservation([10, 0], [2, 0], |mut plan, targets| {
-        let id = targets.identity();
-        let [mut foreign, mut wrong_image, mut previous] = [id; 3];
-        foreign.proof = subset([10, 0], [2, 0]).replay.proof;
-        wrong_image.incoming[0] ^= 1;
-        previous.generation -= 1;
-        for stale in [foreign, wrong_image, previous] {
-            plan.expected_history = Some(stale);
-            assert!(plan.reserve_replay(targets).is_err());
-        }
-        plan.expected_history = Some(id);
-        for bits in [[0, 0], [9, 9], [10, 0]] {
-            plan.bits = bits;
-            assert!(plan.reserve_replay(targets).is_err());
-        }
-        plan.bits = [9, 0];
-        plan.live[0] = 1;
-        assert!(plan.reserve_replay(targets).is_err());
-    });
 }

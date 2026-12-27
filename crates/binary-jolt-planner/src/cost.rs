@@ -187,11 +187,6 @@ impl Sum for Seconds {
     }
 }
 
-/// Expected wire bytes of a `bits`-bit nonce.
-pub fn nonce_bytes(bits: u32) -> Bytes {
-    model().nonce[bits as usize]
-}
-
 /// `agree^count * 2^(128 - gq) <= 2^(d * count)`.
 fn positions_within(d: u32, agree: u64, gq: u32, count: u64) -> bool {
     let room = i128::from(d) * i128::from(count) - i128::from(FIELD_BITS - gq);
@@ -229,17 +224,70 @@ pub fn query_count(d: u32, agree: u64, gq: u32) -> u64 {
         })
 }
 
+/// How a row's nonces, level counts and paths reach the wire.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Wire {
+    /// The clear tables: expected LEB128 nonce lengths, one count word per level and
+    /// each level's path bytes rounded up.
+    Clear,
+    /// The private rows: one 8-byte nonce per positive grinding site, inferred counts
+    /// and exact path fractions (rounded up to `2^-128`).
+    Fixed,
+}
+
+impl Wire {
+    /// The wire of a private or a clear row.
+    pub fn of(private: bool) -> Self {
+        if private {
+            Wire::Fixed
+        } else {
+            Wire::Clear
+        }
+    }
+
+    /// Expected wire bytes of a `bits`-bit nonce.
+    pub fn nonce(self, bits: u32) -> Bytes {
+        match self {
+            Wire::Clear => model().nonce[bits as usize],
+            Wire::Fixed => Bytes::whole(if bits > 0 { 8 } else { 0 }),
+        }
+    }
+
+    /// Bytes of one level's position count.
+    pub fn count(self) -> u64 {
+        match self {
+            Wire::Clear => 8,
+            Wire::Fixed => 0,
+        }
+    }
+
+    /// Expected path bytes of a level ([`query_bytes`] before its ceiling on
+    /// [`Wire::Fixed`]).
+    pub fn path(self, d: u32, k: u32, count: u64, all: bool) -> Bytes {
+        let exact = query_bytes_exact(d, k, count, all);
+        match self {
+            Wire::Clear => Bytes::whole(exact.ceil()),
+            Wire::Fixed => exact,
+        }
+    }
+}
+
 /// `ceil` of the expected query bytes of a level on `2^d` positions with `2^k` lanes and
 /// `count` queries, or of opening every position when `all` (`expected_query_bytes`
 /// of `scripts/binary_jolt_grinding_ledger.py`).
+pub fn query_bytes(d: u32, k: u32, count: u64, all: bool) -> u64 {
+    query_bytes_exact(d, k, count, all).ceil()
+}
+
+/// The expected query bytes, rounded up to `2^-128`.
 #[expect(
     clippy::expect_used,
     reason = "query bytes of a level with d <= 32 fit u64"
 )]
-pub fn query_bytes(d: u32, k: u32, count: u64, all: bool) -> u64 {
-    static CACHE: OnceLock<Cache<(u32, u32, u64), u64>> = OnceLock::new();
+fn query_bytes_exact(d: u32, k: u32, count: u64, all: bool) -> Bytes {
+    static CACHE: OnceLock<Cache<(u32, u32, u64), Bytes>> = OnceLock::new();
     if all {
-        return (1_u64 << d) * (1_u64 << k) * 16;
+        return Bytes::whole((1_u64 << d) * (1_u64 << k) * 16);
     }
     CACHE
         .get_or_init(Cache::new)
@@ -262,8 +310,14 @@ pub fn query_bytes(d: u32, k: u32, count: u64, all: bool) -> u64 {
                 digests += (&below - &next) << (d - h);
                 below = next;
             }
-            let total = (leaves << (k + 4)) + digests * 32u32;
-            let ceil = (total + ((BigUint::one() << scale) - 1u32)) >> scale;
-            ceil.to_u64().expect("query bytes fit u64")
+            let total = ((leaves << (k + 4)) + digests * 32u32) << FIELD_BITS;
+            let scaled = (total + ((BigUint::one() << scale) - 1u32)) >> scale;
+            let whole = (&scaled >> FIELD_BITS)
+                .to_u64()
+                .expect("query bytes fit u64");
+            let frac = (scaled & ((BigUint::one() << FIELD_BITS) - 1u32))
+                .to_u128()
+                .expect("fraction below 2^128");
+            Bytes::from_parts(whole, frac)
         })
 }

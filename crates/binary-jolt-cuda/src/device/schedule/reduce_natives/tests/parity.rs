@@ -1,4 +1,5 @@
 use super::*;
+use binary_jolt_prover::prover::ClearSends;
 
 pub(super) type Proved = (BatchProof<BitsColumns>, Vec<F128>);
 
@@ -560,6 +561,7 @@ fn bank_budget_refuses_extreme_layouts() {
 struct Tap(Runner, Cell<usize>);
 
 impl ProvingBackend for Tap {
+    type Sink = ClearSends;
     type Oracle<S: BitsCommitmentProver> = S::DispatchState;
     type Resident = ();
 
@@ -585,6 +587,7 @@ impl ProvingBackend for Tap {
             &mut T,
             &mut CpuKernels<'_, D>,
         ) -> Result<(), BinaryJoltProverError>,
+        _sends: &mut Self::Sink,
     ) -> Result<(BitsColumns, ReduceCyclesBatchOutput), BinaryJoltProverError> {
         let upstream = from_upstream(
             checked,
@@ -599,7 +602,8 @@ impl ProvingBackend for Tap {
         let challenges =
             (upstream.batch.draw_challenges(transcript)).map_err(BinaryJoltVerifierError::from)?;
         host(family_claims, transcript, kernels)?;
-        let relations = (&upstream.batch, &upstream.claims, &challenges);
+        let claims = upstream.claims.concrete();
+        let relations = (&upstream.batch, &claims, &challenges);
         let rows = inputs.witness.bits().unwrap();
         let native = transcript.integer_prover_transcript();
         let (proof, point) = (self.0)(
@@ -620,7 +624,7 @@ fn prove(
     preprocessing: &ProverPreprocessing<WhirBits>,
     statement: &Statement,
     witness: &BinaryJoltWitness,
-    proving: &impl ProvingBackend,
+    proving: &impl ProvingBackend<Sink = ClearSends>,
 ) -> Vec<u8> {
     let backend = BinaryJoltBackend::optimized();
     let proof = prove_admitted_in(

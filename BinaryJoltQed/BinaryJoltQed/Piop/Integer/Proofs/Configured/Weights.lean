@@ -376,8 +376,8 @@ theorem configuredCoefficientProof : ConfiguredCoefficientAt := by
           simp only [slotRecord_shared hp, hit, Option.map_none]
         simp [ConfiguredLayout.system, MLayout.toIntegerSystem, MLayout.slotForm, empty]
       | some t =>
-        have present := LayoutProof.tile_block (l := plan.layout) plan.admitted blocks valid.2.2.2
-          (List.mem_of_find?_eq_some hit)
+        have present := LayoutProof.tile_block (l := plan.layout) plan.admitted.placed blocks
+          valid.2.2.2 (List.mem_of_find?_eq_some hit)
         have occurs (f : MOpcode → ℕ) :
             f t.opcode ≤ (plan.layout.blocks.map fun b => f b.opcode).foldr max 0 := by
           refine List.le_max_of_le ?_ le_rfl

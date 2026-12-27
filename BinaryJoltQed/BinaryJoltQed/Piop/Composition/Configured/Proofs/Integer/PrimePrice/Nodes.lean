@@ -1,12 +1,15 @@
 import BinaryJoltQed.Piop.Composition.Defs.Arithmetic
 import BinaryJoltQed.Piop.Integer.Exponent.Proofs.Prices
 import BinaryJoltQed.Piop.Integer.Bridge.Proofs.Arithmetic.Prime
+import BinaryJoltQed.Piop.Ledger.Proofs.Statements
 
 /-!
 # Matching the arithmetic and exponent challenges to ledger entries
 
 Each challenge has a phase with the same identifier and ideal error. This comparison
 uses the selected layout and levels but does not require a concrete batch suffix.
+With Rust's sampler (`PricedAt`, `sampled_at`), each challenge has at most the ledger price
+of its phase, which for the prime draw includes the composite-acceptance term.
 -/
 
 noncomputable section
@@ -30,6 +33,41 @@ theorem Priced.append {a : PhaseMap p} {b : PhaseMap q}
     {e : ChallengeNode oracleRoles p → ℝ≥0∞} {f : ChallengeNode oracleRoles q → ℝ≥0∞}
     (first : Priced ps a e) (last : Priced ps b f) :
     Priced ps (PhaseMap.append p q a b)
+      (combineDraw (m := fun _ => ℝ≥0∞) oracleRoles p (fun _ => q) e fun _ => f) := by
+  intro n
+  induction p with
+  | pure => exact last n
+  | liftBind m k ih =>
+    rcases n with ⟨x | ⟨x, n⟩, h⟩
+    · exact first ⟨.inl x, h⟩
+    · exact ih x (a := fun c => a ⟨.inr ⟨x, c.val⟩,c.property⟩)
+        (e := fun c => e ⟨.inr ⟨x, c.val⟩,c.property⟩)
+        (fun c => first ⟨.inr ⟨x, c.val⟩,c.property⟩) ⟨n, h⟩
+
+/-- Every node has at most the full ledger price `Price.error` of its own labelled phase.
+Unlike `Priced`, this also covers Rust's sampler, whose prime draw may accept a composite
+with probability at most $2^{-128}$; the ledger charges that term at the prime draw. -/
+def PricedAt (phases : List Phase) {spec : OracleProtocolSpec} (labels : PhaseMap spec)
+    (error : ChallengeNode oracleRoles spec → ℝ≥0∞) : Prop :=
+  ∀ n, ∃ phase ∈ phases, labels n = some phase.id ∧ error n ≤ phase.price.error
+
+/-- A node priced at the ideal error is priced at the full ledger error, which is at least
+as large. -/
+theorem Priced.at {a : PhaseMap p} {e : ChallengeNode oracleRoles p → ℝ≥0∞}
+    (prices : Priced ps a e) : PricedAt ps a e := by
+  intro n
+  obtain ⟨phase, mem, label, price⟩ := prices n
+  refine ⟨phase, mem, label, price.trans_le ?_⟩
+  unfold Price.error
+  cases phase.price with
+  | primeSample => exact le_self_add
+  | _ => exact le_rfl
+
+/-- The two subproofs of a bind bound the price of a node in their respective scripts. -/
+theorem PricedAt.append {a : PhaseMap p} {b : PhaseMap q}
+    {e : ChallengeNode oracleRoles p → ℝ≥0∞} {f : ChallengeNode oracleRoles q → ℝ≥0∞}
+    (first : PricedAt ps a e) (last : PricedAt ps b f) :
+    PricedAt ps (PhaseMap.append p q a b)
       (combineDraw (m := fun _ => ℝ≥0∞) oracleRoles p (fun _ => q) e fun _ => f) := by
   intro n
   induction p with
@@ -180,6 +218,46 @@ theorem sampled (h : PublishedPrimeCountBound) {choice : Fin 5}
     apply List.mem_append_left
     exact List.mem_cons_self
   · rw [← plan.bound_logBound counts live, layout]
+    rfl
+
+/-- With Rust's sampler and any work meter, the sampled branch of `LivePlan.arithmetic`
+charges at the prime draw at most the ledger price of the projection: the strict factor cap
+divided by the published floor, plus $2^{-128}$ for composite acceptance
+(`prime_sample_error_eq`). The draw is one challenge of all the raw values the sampler may
+read. `LivePlan.recovered` and `LivePlan.pinned` identify the layout. The count premise comes
+from `BatchesSound`.
+`crates/binary-jolt-verifier/src/bitz/plan/prime.rs::PrimeSource::projection_error_counts`,
+`crates/binary-jolt-verifier/src/bitz/prime/sampler.rs::sample` -/
+theorem sampled_at (h : PublishedPrimeCountBound) {choice : Fin 5} (work : SamplerWork)
+    (recovered : arithmeticPlan counts live plan = some front.sparsePlan)
+    (branch : plan.prime = .sampled choice) :
+    PricedAt (arithmeticPhases counts plan)
+      (PhaseMap.append (primeProtocolSpec (.sampled (idealInterval plan.rank choice) work))
+        (modularFrontProtocolSpec front.stage.plan.system)
+        (fun _ => some ⟨.bitzArithmetic, 0, .draw 0⟩)
+        (PhaseMap.modular front.stage.plan.system true))
+      (bitzFrontRoundError (.sampled (publishedInterval h plan.rank choice) work)
+        front.stage.plan.system) := by
+  obtain ⟨slots, bits, layout⟩ := dimensions recovered
+  have m := modular front.stage.plan.system plan counts slots bits
+    ((plan.bound_equationCount counts live).symm.trans (congrArg MLayout.equationCount layout))
+  have pos : 0 < modulusLowAt plan.rank choice :=
+    lt_of_lt_of_le (by decide : 0 < 2 ^ 64) (idealInterval plan.rank choice).low_ge
+  have lower : ↑(primeLowerBound plan) = modulusLowAt plan.rank choice := by
+    simp [primeLowerBound, branch, Nat.toPNat'_coe, pos]
+  rw [branch, lower] at m
+  unfold bitzFrontRoundError
+  refine PricedAt.append ?_ m.at
+  intro n
+  refine ⟨⟨⟨.bitzArithmetic, 0, .draw 0⟩, "bitz.prime projection",
+    .primeSample plan.rank choice (plan.toMLayout counts).logBound⟩, ?_, rfl, ?_⟩
+  · simp only [arithmeticPhases, branch]
+    apply List.mem_append_left
+    apply List.mem_append_left
+    apply List.mem_append_left
+    exact List.mem_cons_self
+  · refine (prime_sample_error_eq h plan.rank choice _ work n).trans_le ?_
+    rw [← plan.bound_logBound counts live, layout]
     rfl
 
 /-- A parent round has degree four and a local index strictly below the number of

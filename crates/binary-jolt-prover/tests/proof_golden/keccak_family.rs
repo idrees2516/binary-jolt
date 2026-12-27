@@ -9,7 +9,7 @@ use binary_jolt_verifier::verifier::Single;
     reason = "the shared fixtures also support mixed guests and other PCS backends"
 )]
 #[path = "../support/keccak.rs"]
-mod fixture;
+pub(super) mod fixture;
 
 use binary_jolt_arith::{Addon, Configuration, KeccakCall};
 use binary_jolt_verifier::{

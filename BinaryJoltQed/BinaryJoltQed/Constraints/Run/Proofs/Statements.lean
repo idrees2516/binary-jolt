@@ -3,7 +3,7 @@ import BinaryJoltQed.Constraints.Run.Proofs.Registers
 import BinaryJoltQed.Constraints.Run.Proofs.Routes
 
 /-!
-# Configured whole runs: the owed proofs
+# Configured whole runs: the proofs of the statements
 
 The theorems of the statements in `Constraints/Run/Statements.lean`.
 

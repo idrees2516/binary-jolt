@@ -42,7 +42,7 @@ def PayloadProjects : Prop :=
 /-- **Interpolating the 128 partials gives the opening of the whole payload.**
 The seven low coordinates select a partial. The other coordinates include the
 high column bit and all row bits.
-`crates/binary-jolt-verifier/src/bitz/auxiliary/reduce.rs::AuxMember` -/
+`crates/binary-jolt-verifier/src/bitz/auxiliary/reduce.rs::AuxHost` -/
 def OpeningReconstructs : Prop :=
   ∀ {logBits : ℕ} (levels : ExponentSchedule logBits) (payload : levels.Payload)
     (point : Fin levels.payloadVariables → F128),

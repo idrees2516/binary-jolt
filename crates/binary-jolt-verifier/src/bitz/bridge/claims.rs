@@ -7,6 +7,7 @@
 use super::failure;
 use super::reads::Read;
 use super::weights::Omega;
+use crate::domain::StageDomain;
 use crate::points::eq_index;
 use crate::proof::RouterCycleValues;
 use crate::stages::reduce::cycles::family::TensorClaim;
@@ -286,74 +287,66 @@ impl SourceId {
         F128::from_raw(u128::from(value))
     }
 
-    /// The native source claim at `(r_bit, r_3)`, or at `r_3` for a scalar
+    /// The native source value at `(r_bit, r_3)`, or at `r_3` for a scalar
     /// source: a `router.cycles` output, or the source's formula over its
     /// column reads `reads` (in [`SourceId::reads`] order), which
-    /// `reduce.cycles` authenticates. Memory-call lane sources are resolved by
-    /// their family's claims.
-    pub fn native_claim(
+    /// `reduce.cycles` authenticates. Pair-gated openings `high` travel with
+    /// the Xgf128 gather at the same router point. Memory-call lane sources
+    /// are resolved by their family's claims.
+    pub(crate) fn native_value<D: StageDomain>(
         self,
-        values: &RouterCycleValues,
-        reads: &[F128],
+        domain: &D,
+        values: &RouterCycleValues<D::Value>,
+        reads: &[D::Value],
         r_bit: &[F128],
-    ) -> Result<NativeSourceClaim, VerifierError> {
-        self.native_claim_with_high(values, reads, r_bit, None)
-    }
-
-    /// Pair-gated openings travel with the Xgf128 gather at the same router point.
-    pub fn native_claim_with_high(
-        self,
-        values: &RouterCycleValues,
-        reads: &[F128],
-        r_bit: &[F128],
-        high: Option<[F128; 3]>,
-    ) -> Result<NativeSourceClaim, VerifierError> {
+        high: Option<&[D::Value; 3]>,
+    ) -> Result<D::Value, VerifierError> {
         let read = |k: usize| {
             reads
                 .get(k)
-                .copied()
+                .cloned()
                 .ok_or_else(|| failure("a source is missing a column read"))
         };
-        let value = match self {
-            Self::Rs1Value => values.rs1_value,
-            Self::Rs2Value => values.rs2_value,
-            Self::RdPreValue => values.rd_pre_value,
+        Ok(match self {
+            Self::Rs1Value => values.rs1_value.clone(),
+            Self::Rs2Value => values.rs2_value.clone(),
+            Self::RdPreValue => values.rd_pre_value.clone(),
             Self::Rs1Hi | Self::Rs2Hi | Self::RdPreHi => {
                 let high =
                     high.ok_or_else(|| failure("a reflected register read requires Xgf128"))?;
-                self.reflected(high)
+                self.reflected(high.clone())
                     .ok_or_else(|| failure("missing reflected source"))?
             }
-            Self::Branch => values.branch,
+            Self::Branch => values.branch.clone(),
             Self::Advice => values
                 .advice
+                .clone()
                 .ok_or_else(|| failure("the advice source needs Advice(r_3)"))?,
-            Self::Imm => values.imm,
-            Self::RamPre => values.ram_read_value,
-            Self::RdOut if reads.is_empty() => {
-                values.rd_pre_value
-                    + values
-                        .inc
-                        .ok_or_else(|| failure("missing native increment for straddle load"))?
-            }
+            Self::Imm => values.imm.clone(),
+            Self::RamPre => values.ram_read_value.clone(),
+            Self::RdOut if reads.is_empty() => domain.add(
+                &values.rd_pre_value,
+                values
+                    .inc
+                    .as_ref()
+                    .ok_or_else(|| failure("missing native increment for straddle load"))?,
+            ),
             Self::RdOut | Self::RamPost => {
                 let affine = self
                     .affine()
                     .ok_or_else(|| failure("source has no affine decomposition"))?;
-                let native = affine.native().native_claim(values, &[], r_bit)?.value;
-                affine.evaluate(native, read(0)?)
+                let native = affine
+                    .native()
+                    .native_value(domain, values, &[], r_bit, None)?;
+                domain.add(&native, &read(0)?)
             }
-            Self::ShouldBranch => values.should_branch,
+            Self::ShouldBranch => values.should_branch.clone(),
             Self::JalrLowBit | Self::KeysDiffer => read(0)?,
-            Self::Position(_) => indicator_word(reads, r_bit)?,
-            Self::PositionOneHot(_) => indicator_one_hot(reads, r_bit)?,
+            Self::Position(_) => indicator_word(domain, reads, r_bit)?,
+            Self::PositionOneHot(_) => indicator_one_hot(domain, reads, r_bit)?,
             Self::GlobalTag | Self::BigintLane => {
                 return Err(failure("memory-call lane source requires family claims"));
             }
-        };
-        Ok(NativeSourceClaim {
-            source: self,
-            value,
         })
     }
 }
@@ -362,7 +355,11 @@ impl SourceId {
 /// `I_d(r_3)`, `d = 1..2^w`. Bit `b < w` of the digit is `Σ_{d : d_b = 1}
 /// I_d`, so the word is `Σ_d I_d(r_3) Σ_{b<w, d_b = 1} eq(r_bit, b)`. Digit
 /// zero has no set bit, so its omitted indicator adds no affine term.
-pub(super) fn indicator_word(indicators: &[F128], r_bit: &[F128]) -> Result<F128, VerifierError> {
+pub(super) fn indicator_word<D: StageDomain>(
+    domain: &D,
+    indicators: &[D::Value],
+    r_bit: &[F128],
+) -> Result<D::Value, VerifierError> {
     let digits = indicators.len() + 1;
     if !digits.is_power_of_two() || digits == 1 {
         return Err(failure("a digit reads 2^w - 1 indicators"));
@@ -372,25 +369,28 @@ pub(super) fn indicator_word(indicators: &[F128], r_bit: &[F128]) -> Result<F128
         .map(|bit| eq_index(r_bit, bit))
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| failure(error.to_string()))?;
-    Ok(indicators
-        .iter()
-        .enumerate()
-        .map(|(index, &indicator)| {
+    Ok(indicators.iter().enumerate().fold(
+        domain.constant(F128::default()),
+        |word, (index, indicator)| {
             let digit = index + 1;
-            indicator
-                * bits
-                    .iter()
-                    .enumerate()
-                    .filter(|(bit, _)| (digit >> bit) & 1 == 1)
-                    .map(|(_, &weight)| weight)
-                    .sum::<F128>()
-        })
-        .sum())
+            let weight = bits
+                .iter()
+                .enumerate()
+                .filter(|(bit, _)| (digit >> bit) & 1 == 1)
+                .map(|(_, &weight)| weight)
+                .sum::<F128>();
+            domain.add_scaled(&word, indicator, weight)
+        },
+    ))
 }
 
 /// The omitted-zero one-hot expansion of a position digit at the existing native bit point:
 /// `eq(r_bit,0) + sum_(d=1..7) I_d (eq(r_bit,d)+eq(r_bit,0))`.
-fn indicator_one_hot(indicators: &[F128], r_bit: &[F128]) -> Result<F128, VerifierError> {
+fn indicator_one_hot<D: StageDomain>(
+    domain: &D,
+    indicators: &[D::Value],
+    r_bit: &[F128],
+) -> Result<D::Value, VerifierError> {
     if indicators.len() != 7 {
         return Err(failure("a position digit has seven stored indicators"));
     }
@@ -398,9 +398,9 @@ fn indicator_one_hot(indicators: &[F128], r_bit: &[F128]) -> Result<F128, Verifi
     indicators
         .iter()
         .enumerate()
-        .try_fold(zero, |value, (index, &indicator)| {
+        .try_fold(domain.constant(zero), |value, (index, indicator)| {
             let at = eq_index(r_bit, index + 1).map_err(|error| failure(error.to_string()))?;
-            Ok(value + indicator * (at + zero))
+            Ok(domain.add_scaled(&value, indicator, at + zero))
         })
 }
 
@@ -408,19 +408,31 @@ fn indicator_one_hot(indicators: &[F128], r_bit: &[F128]) -> Result<F128, Verifi
 /// `v_live = Σ_{t,b} W(t,b) S(t,b)` on a native source, after the caller has
 /// subtracted its known dummy-record contribution.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct VirtualBitClaim {
+pub struct VirtualBitClaim<V = F128> {
     pub source: SourceId,
     pub omega: Omega,
-    pub value: F128,
+    pub value: V,
+}
+
+impl<V> VirtualBitClaim<V> {
+    pub fn try_map<W, E>(self, f: impl FnOnce(V) -> Result<W, E>) -> Result<VirtualBitClaim<W>, E> {
+        let (source, omega) = (self.source, self.omega);
+        let value = f(self.value)?;
+        Ok(VirtualBitClaim {
+            source,
+            omega,
+            value,
+        })
+    }
 }
 
 /// One endpoint split before slot routing. The trace terms use global record
 /// ranks. Committed terms retain their own targets for the reduction sum-check.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MixedClaim {
+pub struct MixedClaim<V = F128> {
     pub trace: Vec<(SourceId, Omega)>,
-    pub trace_value: F128,
-    pub committed: Vec<TensorClaim>,
+    pub trace_value: V,
+    pub committed: Vec<TensorClaim<V>>,
 }
 
 impl MixedClaim {
@@ -433,28 +445,20 @@ impl MixedClaim {
 /// One source's combined weight. The sum of all `value` shares is the
 /// registered trace target, even when a claim spans several sources.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SourceGather {
+pub struct SourceGather<V = F128> {
     pub source: SourceId,
     pub omega: Omega,
-    pub value: F128,
+    pub value: V,
 }
 
 /// The gather residual kept at the `router.slots` exit:
 /// `residual = α Σ_j G_j(r_bit)`, never sent and never divided by `α`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PendingCycleClaim {
+pub struct PendingCycleClaim<V = F128> {
     pub r_bit: Vec<F128>,
     /// The common slot-batch scale repeated in member order for the cycle kernels.
     pub alphas: Vec<F128>,
-    pub residual: F128,
-}
-
-/// Row "native source word at `(r_bit, r_3)`" (H), consumed by the existing
-/// register, RAM and bytecode reductions.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct NativeSourceClaim {
-    pub source: SourceId,
-    pub value: F128,
+    pub residual: V,
 }
 
 #[cfg(test)]
@@ -469,6 +473,7 @@ mod tests {
     use crate::points::WordLift;
     use binary_jolt_arith::Layout;
     use jolt_field::{One, Zero};
+    use jolt_transcript::ClearDomain;
 
     /// Every source, each bounded family at every index.
     fn all() -> Vec<SourceId> {
@@ -518,12 +523,13 @@ mod tests {
         {
             assert_eq!(source.shape(), SourceShape::Word);
             assert_eq!(source.reads(&layout).unwrap(), []);
-            assert!(source.native_claim(&absent, &[], &[]).is_err());
+            assert!(source
+                .native_value(&ClearDomain, &absent, &[], &[], None)
+                .is_err());
             assert_eq!(
                 source
-                    .native_claim_with_high(&absent, &[], &[], Some(high))
-                    .unwrap()
-                    .value,
+                    .native_value(&ClearDomain, &absent, &[], &[], Some(&high))
+                    .unwrap(),
                 value
             );
         }
@@ -663,7 +669,7 @@ mod tests {
                 })
                 .collect();
             assert_eq!(
-                indicator_word(&indicators, &r_bit).unwrap(),
+                indicator_word(&ClearDomain, &indicators, &r_bit).unwrap(),
                 lift.evaluate(digit),
                 "digit {digit}"
             );
@@ -672,8 +678,11 @@ mod tests {
         let expected = (1..8_u64)
             .map(|digit| indicators[digit as usize - 1] * lift.evaluate(digit))
             .sum::<F128>();
-        assert_eq!(indicator_word(&indicators, &r_bit).unwrap(), expected);
-        assert!(indicator_word(&indicators[..6], &r_bit).is_err());
+        assert_eq!(
+            indicator_word(&ClearDomain, &indicators, &r_bit).unwrap(),
+            expected
+        );
+        assert!(indicator_word(&ClearDomain, &indicators[..6], &r_bit).is_err());
     }
     // keep: (e) Position evaluation rejects a short indicator list
     #[test]
@@ -685,17 +694,20 @@ mod tests {
                 .map(|i| F128::from_raw(u128::from(i == digit)))
                 .collect::<Vec<_>>();
             assert_eq!(
-                indicator_one_hot(&indicators, &point).unwrap(),
+                indicator_one_hot(&ClearDomain, &indicators, &point).unwrap(),
                 lift.evaluate(1 << digit)
             );
         }
         let indicators = (0..7).map(|i| element(120 + i)).collect::<Vec<_>>();
-        let value = indicator_one_hot(&indicators, &point).unwrap();
+        let value = indicator_one_hot(&ClearDomain, &indicators, &point).unwrap();
         for index in 0..7 {
             let mut altered = indicators.clone();
             altered[index] += F128::one();
-            assert_ne!(indicator_one_hot(&altered, &point).unwrap(), value);
+            assert_ne!(
+                indicator_one_hot(&ClearDomain, &altered, &point).unwrap(),
+                value
+            );
         }
-        assert!(indicator_one_hot(&indicators[..6], &point).is_err());
+        assert!(indicator_one_hot(&ClearDomain, &indicators[..6], &point).is_err());
     }
 }

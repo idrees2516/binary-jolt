@@ -92,7 +92,7 @@ inductive SparsePending
 /-- **A pending claim holds** if the indicated committed bits give its reported value.
 For raw advice, the weight must itself mask all indices beyond the live count. For
 auxiliary partials, all high coordinates participate, including the high column bit.
-`crates/binary-jolt-verifier/src/bitz/auxiliary/reduce.rs::AuxMember` -/
+`crates/binary-jolt-verifier/src/bitz/auxiliary/reduce.rs::AuxHost` -/
 def SparsePending.Holds (oracle : SparseOracle) : SparsePending → Prop
   | .linear opcode column records weight value =>
       value = ∑ index ∈ Finset.range records, ∑ bit,

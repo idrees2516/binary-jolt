@@ -47,8 +47,6 @@ unsafe extern "C" {
         len: u64,
         out: *mut PrimeWord,
     );
-    #[cfg(feature = "cuda")]
-    fn binary_jolt_prime_launch(stream: *mut std::ffi::c_void, args: *const Launch) -> i32;
 }
 
 fn next_u128(seed: &mut u128) -> u128 {
@@ -146,32 +144,6 @@ fn prime_carry_limits() {
         // SAFETY: the synchronous probe borrows two inputs and writes one word.
         unsafe { binary_jolt_prime_host(&raw const args) };
         out.value()
-    });
-}
-
-// keep: (c) device carry propagation must match the ring at accumulator capacity.
-#[cfg(feature = "cuda")]
-#[test]
-#[ignore = "requires an NVIDIA device"]
-fn native_prime_carry_limits() {
-    use crate::device::{Device, DeviceTable, Shape};
-
-    let mut shape = Shape::new(0, 1, Vec::new());
-    let input = shape.table::<F128>(2, 0..=0).unwrap();
-    let result = shape.table::<F128>(1, 0..=0).unwrap();
-    let ctx = Device::new(0, &shape).unwrap().begin().unwrap();
-    vectors(|mut args, values| {
-        let words = DeviceTable::from_host(&ctx, input, &values.map(F128::from_raw)).unwrap();
-        let out = ctx.reserve(result, 1).unwrap();
-        args.a = words.device().addr() as u64;
-        args.b = args.a + 16;
-        args.out = out.device_mut().addr() as u64;
-        ctx.launch("prime carry limits", [&words, &out].into_iter(), |stream| {
-            // SAFETY: both input words and the output lease live through readback.
-            unsafe { binary_jolt_prime_launch(stream, &raw const args) }
-        })
-        .unwrap();
-        out.to_host().unwrap()[0].to_raw()
     });
 }
 

@@ -30,7 +30,7 @@ open Interactive Interaction OracleComp Verifier Verifier.Transcript Piop.Hosted
 /-- The gather reads the typed native cells from the canonical expansion. This covers
 an unoccupied straddle table, either occupied family alone and both together. Each
 occupied family contributes a count and only a load contributes an increment.
-`crates/binary-jolt-verifier/src/stages/router/cycles/verify.rs::expand` -/
+`crates/binary-jolt-verifier/src/stages/router/cycles/shape.rs::output_claims` -/
 def CycleOpeningOrder : Prop :=
   ∀ (load store : Bool) (values : CycleValues true load store),
     values.expanded.length = 19 + load.toNat + store.toNat + load.toNat ∧

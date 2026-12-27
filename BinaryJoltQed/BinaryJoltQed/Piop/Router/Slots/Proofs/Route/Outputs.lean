@@ -102,7 +102,7 @@ theorem form_eq {r : LaneRouter} (hr : r ≠ .memory) {f : Form}
       intro h
       have ht := hf.1
       rw [h] at ht
-      cases r <;> first | contradiction | cases ht
+      cases r <;> contradiction
     simp only [List.foldl_cons, Bytecode.Term.eval, hsource _ hn]
     exact ih hf.2 _
 

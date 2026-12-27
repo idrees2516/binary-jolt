@@ -79,7 +79,7 @@ $t$ = `logCycles`, in order:
 
 Rust draws the five coefficients one at a time; here they are one draw of a vector, which has the
 same distribution.
-`crates/binary-jolt-verifier/src/stages/router/cycles/verify.rs::verify_drawn` -/
+`crates/binary-jolt-verifier/src/verifier/lanes.rs::RouterSession::cycle_batch` -/
 abbrev routerCyclesProtocolSpec (logCycles : ℕ) : OracleProtocolSpec :=
   configuredCoreSpec logCycles 5 Values
 

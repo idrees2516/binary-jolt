@@ -1,6 +1,6 @@
 //! Explicit schedules for nonproduction tests, carrying no soundness claim.
 
-use super::{Level, LevelKind, OpeningParameters, Queries, Schedule};
+use super::{Lanes, Level, LevelKind, OpeningParameters, Queries, Schedule};
 use crate::commitment::BitsGeometry;
 use crate::grinding::GrindBits;
 use crate::whir::error::{try_vec, WhirError, WhirPart};
@@ -21,6 +21,10 @@ impl Schedule {
             }
         }
         self.parameters.bridge_grind_bits = cap_grinding(self.parameters.bridge_grind_bits, cap);
+        if let Lanes::Private { entry, base, .. } = &mut self.lanes {
+            *entry = cap_grinding(*entry, cap);
+            *base = cap_grinding(*base, cap);
+        }
         for bits in &mut self.parameters.closing_grind_bits {
             *bits = cap_grinding(*bits, cap);
         }
@@ -74,7 +78,14 @@ impl Schedule {
                 bridge_grind_bits: None,
                 closing_grind_bits: vec![None; remaining],
             },
+            lanes: Lanes::Clear,
         })
+    }
+
+    /// The same synthetic schedule with bridge difficulty `bits`.
+    pub fn with_bridge_grind_bits(mut self, bits: Option<GrindBits>) -> Self {
+        self.parameters.bridge_grind_bits = bits;
+        self
     }
 
     /// Sets protected sites on a synthetic schedule after checking round counts.

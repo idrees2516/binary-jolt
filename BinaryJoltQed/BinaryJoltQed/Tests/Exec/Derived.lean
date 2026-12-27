@@ -9,7 +9,7 @@ Seven `#guard` tests of the runtime derived values. Three are against Rust: the 
 `bytecodeFolds` and `eqFinal` on tables `B`, `C` and `D` of `Tests/Protocol/BytecodeFolds.lean`,
 at the same seeded points and coefficients, give the values Rust gives there:
 `BytecodeWeights::from_columns` after `BytecodeReadAddress::public_weights`
-(`crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs::Inputs::finish_stream`,
+(`crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs::finish`,
 `crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs::finish`) and `eq_final`
 (`crates/binary-jolt-verifier/src/stages/memory/bytecode/bytecode_read.rs::eq_final`). The public
 rows reach the executable as the packed `PublicData` masks that `pubOf` builds from the generated

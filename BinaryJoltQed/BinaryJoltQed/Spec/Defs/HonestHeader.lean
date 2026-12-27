@@ -3,6 +3,8 @@ import BinaryJoltQed.Spec.Defs.Relation
 /-!
 # The header for completeness
 
+This file models epoch 5. `Spec/Defs/HonestHeader/Epoch1.lean` models epoch 1.
+
 The prover computes the honest header from the run.
 The final PC and the live counts of M records must be exact.
 A capacity policy declares each record type's capacity from its count: the default ladder rule

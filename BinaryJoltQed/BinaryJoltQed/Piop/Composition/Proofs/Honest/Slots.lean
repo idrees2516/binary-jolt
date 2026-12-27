@@ -36,8 +36,6 @@ private theorem slot_rounds_data (routing : NativeRouting domain bundle)
   erw [Summand.eval_sumcheckWith, Summand.eval_sumcheck_data]
   exact (fix_slots routing initial _ data).2
 
--- Comparing the supported run with the transcript traverses all seventeen slot rounds.
-set_option maxHeartbeats 600000 in
 /-- Without gathers the five honest folds refer to the original input and commitment. -/
 theorem empty_slots_complete {oracles : MachineOracles domain}
     (tables : MachineTables oracles) (load : Bool) (input : Input domain)
@@ -270,8 +268,6 @@ private theorem link_terminal_without_advice {S : Type} {load store : Bool}
   rw [same]
   exact terminal
 
--- The terminal and output proofs project through the dependent pair of native and link reports.
-set_option maxHeartbeats 600000 in
 /-- The five native openings and the occupied straddle openings use the same cycle point. -/
 theorem withoutGather_complete (native : Memory.Bytecode.NativeConfiguration admitted)
     (trace : bundle.Data → BitTable admitted) (mask : shape.configuration.mask = 3)

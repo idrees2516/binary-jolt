@@ -13,6 +13,7 @@ use binary_jolt_verifier::{
     transcript::RecordedTranscript,
     verifier::{replay_chunk_bytes, verify, Chunk, VerifyRequest},
 };
+use jolt_transcript::ClearDomain;
 
 // keep: (b) mixed MUL, MULH, and Xbigint populations must prove and verify in one panel
 #[test]
@@ -76,12 +77,10 @@ fn mixed_chunk_roles_stay_under_component_bounds() {
         let statement = &chunk.statement;
         let proof = chunk.proof;
         let (recorded, family_claim_counts) = observe_family_claim_counts(|| {
-            replay_chunk_bytes::<RecordedTranscript, _>(VerifyRequest::chunk_bytes(
-                verifier,
-                statement,
-                &proof,
-                Chunk(Some(&common)),
-            ))
+            replay_chunk_bytes::<RecordedTranscript, _, _>(
+                VerifyRequest::chunk_bytes(verifier, statement, &proof, Chunk(Some(&common))),
+                &mut ClearDomain,
+            )
         })
         .unwrap();
         let checked = inspect_checked(&proof, verifier, statement).unwrap();

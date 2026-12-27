@@ -16,7 +16,7 @@ use binary_jolt_verifier::bitz::leaves::BigintNativeEndpoint;
 use binary_jolt_verifier::grinding::VectorChallenges;
 use binary_jolt_verifier::transcript::BinaryJoltTranscript;
 use jolt_field::F128;
-use jolt_transcript::Transcript;
+use jolt_transcript::{ClearDomain, Transcript};
 
 use super::BigintScheduleError;
 use crate::device::DeviceTable;
@@ -416,7 +416,7 @@ impl RegistrationGate {
     }
 
     /// K tail node 6: absorbs the Keccak split values into `transcript`
-    /// (`verifier/src/stages/link/keccak.rs:329-331`), enforces a strictly contiguous
+    /// (`verifier/src/stages/link/keccak.rs:400-402`), enforces a strictly contiguous
     /// proof range, and advances both proof and vector cursors before X registration.
     pub fn accept_keccak_split(
         &mut self,
@@ -519,7 +519,8 @@ impl RegistrationGate {
             .ok_or(BigintScheduleError::Shape("bigint proof offset overflow"))?;
         self.consume_and_check(&token, transcript, "register_bigint")?;
 
-        let registered = RegisteredBigint::register(placement, endpoints, (transcript, vectors))?;
+        let registered =
+            RegisteredBigint::register(&ClearDomain, placement, endpoints, (transcript, vectors))?;
         let proof = token.proof;
         let generation = token.generation;
         token.vector_cursor = cursor;

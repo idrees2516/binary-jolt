@@ -144,7 +144,7 @@ certifies no level for recursive roots.
 
 | Result | Proof |
 | --- | --- |
-| The PIOP for RV64I, RV64IM, RV64I_Zicclsm and RV64IM_Zicclsm over ideal commitments | Lean against Sail, with a Zicclsm model that commits the straddle words ([Formal verification](formal-verification.md)) |
+| The PIOP for RV64I, RV64IM, RV64I_Zicclsm and RV64IM_Zicclsm over ideal commitments | Lean against Sail, with a Zicclsm model whose straddle records commit no RAM words; every proof is complete, and the soundness theorem assumes the published lower bounds on the number of primes in each sampling interval ([Formal verification](formal-verification.md)) |
 | Precompile families: Zbc, Keccak, \\(\mathbb F_{2^{128}}\\) and big-integer arithmetic | Paper and Appendix D |
 | The opening and the protocol with openings | Paper and Appendix D |
 | Fiat–Shamir with grinding; flat continuations | Paper and Appendix D |

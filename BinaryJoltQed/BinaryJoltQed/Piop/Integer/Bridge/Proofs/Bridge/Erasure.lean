@@ -130,7 +130,7 @@ transcript. Lean's `.check` labels abstract Rust's `StageClaimSumcheckFailed` er
 for `bitz.bridge` and `router.cycles`. The router wraps the latter in a batch error.
 `crates/binary-jolt-verifier/src/bitz/bridge/coverage.rs::RegisteredCoverage::register`,
 `crates/binary-jolt-verifier/src/bitz/bridge/mod.rs::failure`,
-`crates/binary-jolt-verifier/src/stages/router/cycles/verify.rs::check_advice_coverage`,
+`crates/binary-jolt-verifier/src/stages/router/cycles/ports/coverage.rs::check_port_advice_coverage`,
 `crates/binary-jolt-verifier/src/verifier/lanes.rs::RouterSession::read_cycles` -/
 theorem unreserved_checks {sources reads : ℕ} (input : RecordPreparationInput sources reads)
     (endpoints : ℕ) :

@@ -221,8 +221,8 @@ def recordTraceLanguage (view : BridgeView O)
 $\bigl(\tilde\Omega_c(X, r_{\mathrm{bit}}) + \beta \, \widetilde{\mathrm{live}}(X)\bigr)
 \prod_u \tilde D_u(X) + \mathrm{eq}(\tau, X) \, \mathrm{res}(X)$, capped at the degree
 $\max(d + 1, 3)$.
-`crates/binary-jolt-verifier/src/bitz/bridge/records.rs::RecordRelation::masked_terminal`,
-`crates/binary-jolt-verifier/src/bitz/bridge/certificate.rs::PointerCertificate::terminal` -/
+`crates/binary-jolt-verifier/src/bitz/bridge/coverage.rs:204-209`,
+`crates/binary-jolt-verifier/src/bitz/bridge/coverage.rs:345-366` -/
 def recordSummand (view : BridgeView O) (certificate : PointerCertificateView view)
     (gatherWeights : Fin view.sourceCount → Fin (2 ^ view.logRecords) → Fin (2 ^ wordBits) → F128)
     (bitPoint : Fin wordBits → F128) (cyclePoint : Fin view.logT → F128)
@@ -255,7 +255,7 @@ its terminal is $\bigl(\tilde\Omega_c(\rho, r_{\mathrm{bit}}) + \beta \,
 \mathrm{prefixMass}(\rho)\bigr) \prod_u D_u + \mathrm{eq}(\tau, \rho) \,
 \mathrm{res}(\mathrm{reads}, \mathrm{prefixMass}(\rho))$. It does not defer. With $m = 0$ it has
 no round.
-`crates/binary-jolt-verifier/src/bitz/bridge/coverage.rs::RecordCheck`,
+`crates/binary-jolt-verifier/src/bitz/bridge/coverage.rs:345-366`,
 `crates/binary-jolt-verifier/src/bitz/bridge/coverage.rs::RecordReduction::planned_degrees`,
 `crates/binary-jolt-verifier/src/hosting.rs::Hosting::before_bigint_records` -/
 def recordMember (view : BridgeView O) (certificate : PointerCertificateView view)

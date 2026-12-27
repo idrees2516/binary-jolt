@@ -32,8 +32,7 @@ private theorem cycle_degree_schedule (view : TableView admitted O) (shape : Bat
     split <;> simp
   rcases hs with h | h <;> rw [h] <;> intro round <;> have hRound := round.isLt <;>
     simp [hostRounds, nativeShape, familyShape] at hRound <;>
-    simp [degreeSchedule, hostRounds, nativeShape, familyShape, paddedDegree, hRound,
-      max_eq_right hDegree]
+    simp [degreeSchedule, hostRounds, nativeShape, familyShape, paddedDegree, hRound]
 
 /-- A constant degree schedule charges the same error at every step of the countdown. -/
 private theorem scheduled_path_error_le {rounds D : ℕ} (bound : ℕ) (schedule : Fin rounds → ℕ)

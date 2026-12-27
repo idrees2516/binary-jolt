@@ -1,19 +1,36 @@
 use crate::{
-    commitment::BitsCommitmentProver,
     error::BinaryJoltProverError,
     prover::advice::{ProofHeader, ProverAdvice},
 };
 use binary_jolt_transcript::schedule::Output;
 use binary_jolt_verifier::{
-    bitz::bigint::BigintHeader, commitment::BitsWire, proof::write_header, statement::CheckedInputs,
+    bitz::bigint::BigintHeader,
+    commitment::{BitsCommitmentScheme, BitsWire},
+    proof::write_header,
+    statement::CheckedInputs,
 };
 
-pub(super) fn start<S: BitsCommitmentProver>(
+/// What a proof writes before its stages.
+pub(in crate::prover) enum Start<C> {
+    /// The clear header and this trace commitment.
+    Clear(C),
+    /// The bytes that the caller wrote.
+    Written(Vec<u8>),
+}
+
+pub(super) fn start<S: BitsCommitmentScheme>(
     checked: &CheckedInputs<'_, S>,
     advice: &impl ProverAdvice,
-    bits: &S::Commitment,
+    start: &Start<S::Commitment>,
     wire: &mut Output,
 ) -> Result<(), BinaryJoltProverError> {
+    let bits = match start {
+        Start::Clear(bits) => bits,
+        Start::Written(bytes) => {
+            wire.append("proof.front", "header", bytes);
+            return Ok(());
+        }
+    };
     match advice.header() {
         ProofHeader::Staged(bytes) => wire.append("proof.header", "header", bytes),
         ProofHeader::Execution(binding) => {

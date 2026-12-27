@@ -100,8 +100,9 @@ theorem nextClaim_iff [CharP F 2] (frame : LayerFrame shape F) (r : Fin shape.yV
     simp only [mul_add, mul_left_comm beta (eqAt r y.val), mul_left_comm beta
       (instanceWeights frame.rmfe frame.productPoint i)]
 
-/-- Binding all coordinates removes the Boolean suffix. -/
-private theorem mix_full {n : ℕ} (r : Fin n → F) (b : ℕ) : mixPoint n r b = r := by
+/-- **Mixing with every coordinate bound.** With all `n` coordinates fixed, the Boolean
+suffix has no effect and the mixed point is `r`. -/
+theorem mix_full {n : ℕ} (r : Fin n → F) (b : ℕ) : mixPoint n r b = r := by
   funext i
   simp [mixPoint, i.isLt]
 

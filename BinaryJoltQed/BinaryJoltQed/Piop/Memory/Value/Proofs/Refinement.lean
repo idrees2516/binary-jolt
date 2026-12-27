@@ -256,7 +256,7 @@ theorem valueEvaluation_decision_agreement : ValueEvaluationDecisionAgreement :=
   simp only [List.all_eq_true, hDecision, hOutput, replayOutput, protocolOutput,
     Fin.getElem_fin, Vector.ofFn_getElem]
   unfold run
-  simp only [FS.runReplay_bind, absorbValues, Values.toList, absorbMsg, pure, FS.runReplay,
+  simp only [FS.runReplay_bind, absorbValues, Values.toList, absorbMsg, pure,
     hγv, hγf, hβR, hβM, hRounds]
   split <;> rfl
 

@@ -128,11 +128,11 @@ impl<S: BitsCommitmentScheme> CheckedInputs<'_, S> {
             .collect()
     }
 
-    pub fn keccak_port_link<'a>(
+    pub fn keccak_port_link<'a, V: Clone>(
         &self,
-        (draws, values): (&'a PortLinkDraws, &'a PortLinkValues),
+        (draws, values): (&'a PortLinkDraws, &'a PortLinkValues<V>),
         (r_bit, r_3): (&'a [F128], &'a [F128]),
-    ) -> Result<Vec<EarlyLink<'a>>, ProofDecodeError> {
+    ) -> Result<Vec<EarlyLink<'a, V>>, ProofDecodeError> {
         self.families()
             .keccak_ports()
             .iter()
@@ -151,9 +151,9 @@ impl<S: BitsCommitmentScheme> CheckedInputs<'_, S> {
                     .ok_or(ProofDecodeError::ProofShape)?;
                 Ok(EarlyLink {
                     draw,
-                    z_link: value.z_link,
+                    z_link: value.z_link.clone(),
                     weights: &value.weights,
-                    count: value.count,
+                    count: value.count.clone(),
                     r_bit,
                     r_3,
                 })

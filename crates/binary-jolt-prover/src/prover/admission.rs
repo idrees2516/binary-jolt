@@ -14,7 +14,7 @@ use crate::integer::{IntegerRecords, IntegerWitnessError};
 use crate::stages::link::ports::straddle::{straddle_counts, StraddleEvents};
 use crate::stages::link::ports::straddle_records;
 use crate::{
-    commitment::BitsCommitmentProver,
+    commitment::driver::BitsCommitmentDriver,
     error::{BinaryJoltProverError, CapacityError as ProverCapacityError, PrecompileReplayError},
     family::FamilyWitness,
     plane::{
@@ -37,6 +37,7 @@ use binary_jolt_verifier::{
         descriptor::{rows, DescriptorDigest},
         DescriptorPolicy,
     },
+    commitment::BitsCommitmentScheme,
     continuation::Continuation,
     error::{BinaryJoltVerifierError, ProofDecodeError},
     hosting::Hosting,
@@ -87,10 +88,10 @@ pub struct ResidentAdmissionSpec<'a> {
 /// Admits a device-resident statement directly through verifier-owned header,
 /// release-policy, frontend-member-cap (`check_frontend`), and
 /// chain checks without running any host witness scan.
-pub fn admit_resident_statement<'a, S: BitsCommitmentProver>(
+pub fn admit_resident_statement<'a, S: BitsCommitmentDriver>(
     preprocessing: &'a ProverPreprocessing<S>,
     spec: ResidentAdmissionSpec<'a>,
-) -> Result<CheckedInputs<'a, S>, BinaryJoltProverError> {
+) -> Result<CheckedInputs<'a, S::Scheme>, BinaryJoltProverError> {
     let _admit = tracing::info_span!("rv64i.admit.resident").entered();
     let verifier = preprocessing.verifier();
     let metadata = verifier.program().metadata();
@@ -190,11 +191,11 @@ struct Basis {
 }
 
 impl Basis {
-    fn of<S: BitsCommitmentProver>(
+    fn of<S: BitsCommitmentDriver>(
         preprocessing: &ProverPreprocessing<S>,
     ) -> Result<Self, BinaryJoltProverError> {
         Ok(Self {
-            scheme: std::any::type_name::<S>(),
+            scheme: std::any::type_name::<S::Scheme>(),
             descriptor: preprocessing.descriptor_digest(),
             program: *preprocessing.program().binding_digest(),
         })
@@ -216,7 +217,7 @@ pub(super) enum AdmissionRows {
 }
 
 impl Selection {
-    fn checked<'a, S: BitsCommitmentProver>(
+    fn checked<'a, S: BitsCommitmentDriver>(
         &self,
         preprocessing: &'a ProverPreprocessing<S>,
         statement: &'a Statement,
@@ -224,7 +225,7 @@ impl Selection {
         log_K_ram: u8,
         final_pc: u64,
         advised: bool,
-    ) -> Result<CheckedInputs<'a, S>, BinaryJoltVerifierError> {
+    ) -> Result<CheckedInputs<'a, S::Scheme>, BinaryJoltVerifierError> {
         CheckedInputs::of_record_header(
             preprocessing,
             statement,
@@ -262,22 +263,23 @@ impl WitnessAdmission {
         }
     }
 
-    pub(crate) fn new<'a, S: BitsCommitmentProver>(
+    /// Admits `witness` under `statement`, with the checked inputs of its proof.
+    pub fn new<'a, S: BitsCommitmentDriver>(
         preprocessing: &'a ProverPreprocessing<S>,
         statement: &'a Statement,
         witness: &BinaryJoltWitness,
-    ) -> Result<(CheckedInputs<'a, S>, Self), BinaryJoltProverError> {
+    ) -> Result<(CheckedInputs<'a, S::Scheme>, Self), BinaryJoltProverError> {
         Self::new_with_advice(preprocessing, statement, witness, None)
     }
 
     /// Admits a narrow witness with a device-resident bigint source, keeping
     /// bigint records resident instead of placing host `BigintRecords`.
-    pub fn new_with_resident_bigint<'a, S: BitsCommitmentProver>(
+    pub fn new_with_resident_bigint<'a, S: BitsCommitmentDriver>(
         preprocessing: &'a ProverPreprocessing<S>,
         statement: &'a Statement,
         witness: &BinaryJoltWitness,
         resident: ResidentBigintSource,
-    ) -> Result<(CheckedInputs<'a, S>, Self), BinaryJoltProverError> {
+    ) -> Result<(CheckedInputs<'a, S::Scheme>, Self), BinaryJoltProverError> {
         Self::with_rows_and_records(
             preprocessing,
             statement,
@@ -288,12 +290,12 @@ impl WitnessAdmission {
         )
     }
 
-    pub(super) fn new_with_advice<'a, S: BitsCommitmentProver>(
+    pub(super) fn new_with_advice<'a, S: BitsCommitmentDriver>(
         preprocessing: &'a ProverPreprocessing<S>,
         statement: &'a Statement,
         witness: &BinaryJoltWitness,
         advice: Option<&AdviceReplay>,
-    ) -> Result<(CheckedInputs<'a, S>, Self), BinaryJoltProverError> {
+    ) -> Result<(CheckedInputs<'a, S::Scheme>, Self), BinaryJoltProverError> {
         Self::with_rows(
             preprocessing,
             statement,
@@ -303,24 +305,24 @@ impl WitnessAdmission {
         )
     }
 
-    fn with_rows<'a, S: BitsCommitmentProver>(
+    fn with_rows<'a, S: BitsCommitmentDriver>(
         preprocessing: &'a ProverPreprocessing<S>,
         statement: &'a Statement,
         witness: &BinaryJoltWitness,
         storage: AdmissionRows,
         purpose: IntegerAdmission<'_>,
-    ) -> Result<(CheckedInputs<'a, S>, Self), BinaryJoltProverError> {
+    ) -> Result<(CheckedInputs<'a, S::Scheme>, Self), BinaryJoltProverError> {
         Self::with_rows_and_records(preprocessing, statement, witness, storage, purpose, None)
     }
 
-    fn with_rows_and_records<'a, S: BitsCommitmentProver>(
+    fn with_rows_and_records<'a, S: BitsCommitmentDriver>(
         preprocessing: &'a ProverPreprocessing<S>,
         statement: &'a Statement,
         witness: &BinaryJoltWitness,
         storage: AdmissionRows,
         purpose: IntegerAdmission<'_>,
         records: Option<RecordInput>,
-    ) -> Result<(CheckedInputs<'a, S>, Self), BinaryJoltProverError> {
+    ) -> Result<(CheckedInputs<'a, S::Scheme>, Self), BinaryJoltProverError> {
         let ((checked, log_K_ram, trace, family), selection) =
             admit_with_purpose(preprocessing, statement, witness, purpose, storage, records)?;
         let configuration = checked.layout().configuration();
@@ -371,14 +373,14 @@ impl WitnessAdmission {
         Ok((checked, admission))
     }
 
-    pub(super) fn new_genesis<'a, S: BitsCommitmentProver>(
+    pub(super) fn new_genesis<'a, S: BitsCommitmentDriver>(
         preprocessing: &'a ProverPreprocessing<S>,
         statement: &'a Statement,
         witness: &'a BinaryJoltWitness,
         source: &AdviceReplay,
         context: &CheckedAdvisedExecution,
         storage: AdmissionRows,
-    ) -> Result<(CheckedInputs<'a, S>, Self), BinaryJoltProverError> {
+    ) -> Result<(CheckedInputs<'a, S::Scheme>, Self), BinaryJoltProverError> {
         let (checked, mut admission) = Self::with_rows(
             preprocessing,
             statement,
@@ -408,13 +410,13 @@ impl WitnessAdmission {
         Ok(())
     }
 
-    pub(super) fn new_resident_genesis<'a, S: BitsCommitmentProver>(
+    pub(super) fn new_resident_genesis<'a, S: BitsCommitmentDriver>(
         preprocessing: &'a ProverPreprocessing<S>,
         statement: &'a Statement,
         witness: &'a BinaryJoltWitness,
         context: &CheckedAdvisedExecution,
         storage: AdmissionRows,
-    ) -> Result<(CheckedInputs<'a, S>, Self), BinaryJoltProverError> {
+    ) -> Result<(CheckedInputs<'a, S::Scheme>, Self), BinaryJoltProverError> {
         if statement
             .continuation
             .as_ref()
@@ -433,7 +435,7 @@ impl WitnessAdmission {
         Ok((checked, admission))
     }
 
-    pub(super) fn admits_advised<S: BitsCommitmentProver>(
+    pub(super) fn admits_advised<S: BitsCommitmentDriver>(
         &self,
         preprocessing: &ProverPreprocessing<S>,
         statement: &Statement,
@@ -446,13 +448,13 @@ impl WitnessAdmission {
             && self.basis == Basis::of(preprocessing)?)
     }
 
-    pub(super) fn new_imported<'a, S: BitsCommitmentProver>(
+    pub(super) fn new_imported<'a, S: BitsCommitmentDriver>(
         preprocessing: &'a ProverPreprocessing<S>,
         statement: &'a Statement,
         witness: &'a BinaryJoltWitness,
         context: &CheckedAdvisedExecution,
         storage: AdmissionRows,
-    ) -> Result<(CheckedInputs<'a, S>, Self), BinaryJoltProverError> {
+    ) -> Result<(CheckedInputs<'a, S::Scheme>, Self), BinaryJoltProverError> {
         if !statement
             .continuation
             .as_ref()
@@ -472,7 +474,7 @@ impl WitnessAdmission {
     }
 
     /// Whether this admission was computed for `witness` under `statement` and `preprocessing`.
-    pub(super) fn admits<S: BitsCommitmentProver>(
+    pub(super) fn admits<S: BitsCommitmentDriver>(
         &self,
         preprocessing: &ProverPreprocessing<S>,
         statement: &Statement,
@@ -486,31 +488,31 @@ impl WitnessAdmission {
 
     /// The checked statement, rebuilt from the selected plan without walking
     /// the trace: the proving thread's part of `rv64i.admit`.
-    pub(super) fn checked<'a, S: BitsCommitmentProver>(
+    pub(super) fn checked<'a, S: BitsCommitmentDriver>(
         &self,
         preprocessing: &'a ProverPreprocessing<S>,
         statement: &'a Statement,
         witness: &BinaryJoltWitness,
-    ) -> Result<CheckedInputs<'a, S>, BinaryJoltProverError> {
+    ) -> Result<CheckedInputs<'a, S::Scheme>, BinaryJoltProverError> {
         self.checked_with_advice(preprocessing, statement, witness, false)
     }
 
-    pub(super) fn checked_advised<'a, S: BitsCommitmentProver>(
+    pub(super) fn checked_advised<'a, S: BitsCommitmentDriver>(
         &self,
         preprocessing: &'a ProverPreprocessing<S>,
         statement: &'a Statement,
         witness: &BinaryJoltWitness,
-    ) -> Result<CheckedInputs<'a, S>, BinaryJoltProverError> {
+    ) -> Result<CheckedInputs<'a, S::Scheme>, BinaryJoltProverError> {
         self.checked_with_advice(preprocessing, statement, witness, true)
     }
 
-    fn checked_with_advice<'a, S: BitsCommitmentProver>(
+    fn checked_with_advice<'a, S: BitsCommitmentDriver>(
         &self,
         preprocessing: &'a ProverPreprocessing<S>,
         statement: &'a Statement,
         witness: &BinaryJoltWitness,
         advice: bool,
-    ) -> Result<CheckedInputs<'a, S>, BinaryJoltProverError> {
+    ) -> Result<CheckedInputs<'a, S::Scheme>, BinaryJoltProverError> {
         let _admit = tracing::info_span!("rv64i.admit").entered();
         let log_T = witness.trace_exponent()?;
         Ok(self.selection.checked(
@@ -579,7 +581,7 @@ pub type CommittedFamily = (FamilyWitness, Arc<[BitsRow]>);
 
 /// The admitted family exponents and any records and committed table.
 #[cfg(any(test, feature = "test-utils"))]
-pub fn family_commitment<S: BitsCommitmentProver>(
+pub fn family_commitment<S: BitsCommitmentDriver>(
     preprocessing: &ProverPreprocessing<S>,
     statement: &Statement,
     witness: &BinaryJoltWitness,
@@ -596,7 +598,7 @@ pub fn family_commitment<S: BitsCommitmentProver>(
 /// The checked statement, the RAM exponent, the admitted trace and, for a
 /// present family, its witness.
 pub(super) type Admitted<'a, 'w, S, D = u64> = (
-    CheckedInputs<'a, S>,
+    CheckedInputs<'a, <S as BitsCommitmentDriver>::Scheme>,
     u8,
     TraceRef<'w, D>,
     Option<FamilyWitness>,
@@ -607,7 +609,7 @@ pub(super) type AdmittedOwned<'a, 'w, S> =
 
 /// Checks the statement and witness geometry and prepares the family records.
 #[cfg(any(test, feature = "test-utils"))]
-pub(super) fn admit<'a, 'w, S: BitsCommitmentProver>(
+pub(super) fn admit<'a, 'w, S: BitsCommitmentDriver>(
     preprocessing: &'a ProverPreprocessing<S>,
     statement: &'a Statement,
     witness: &'w BinaryJoltWitness,
@@ -631,7 +633,7 @@ pub(super) enum IntegerAdmission<'a> {
     Imported,
 }
 
-fn admit_with_purpose<'a, 'w, S: BitsCommitmentProver>(
+fn admit_with_purpose<'a, 'w, S: BitsCommitmentDriver>(
     preprocessing: &'a ProverPreprocessing<S>,
     statement: &'a Statement,
     witness: &'w BinaryJoltWitness,
@@ -650,7 +652,7 @@ fn admit_with_purpose<'a, 'w, S: BitsCommitmentProver>(
     )
 }
 
-pub(super) fn admit_with_purpose_in_pool<'a, 'w, S: BitsCommitmentProver>(
+pub(super) fn admit_with_purpose_in_pool<'a, 'w, S: BitsCommitmentDriver>(
     preprocessing: &'a ProverPreprocessing<S>,
     statement: &'a Statement,
     witness: &'w BinaryJoltWitness,
@@ -701,7 +703,7 @@ pub(super) fn admit_with_purpose_in_pool<'a, 'w, S: BitsCommitmentProver>(
     }
 }
 
-pub(super) fn admit_owned_with_base_in_pool<'a, 'w, S: BitsCommitmentProver>(
+pub(super) fn admit_owned_with_base_in_pool<'a, 'w, S: BitsCommitmentDriver>(
     preprocessing: &'a ProverPreprocessing<S>,
     statement: &'a Statement,
     witness: &'w BinaryJoltWitness,
@@ -864,7 +866,7 @@ pub(super) fn admit_owned_with_base_in_pool<'a, 'w, S: BitsCommitmentProver>(
     Ok(((checked, log_K_ram, trace, family), selection, base_rows))
 }
 
-pub(super) fn admit_typed_with_records<'a, 'w, S: BitsCommitmentProver, D: DigitWord>(
+pub(super) fn admit_typed_with_records<'a, 'w, S: BitsCommitmentDriver, D: DigitWord>(
     preprocessing: &'a ProverPreprocessing<S>,
     statement: &'a Statement,
     witness: &'w BinaryJoltWitness,
@@ -885,7 +887,7 @@ pub(super) fn admit_typed_with_records<'a, 'w, S: BitsCommitmentProver, D: Digit
     .map(|(admitted, _)| admitted)
 }
 
-pub(super) fn admit_counted<'a, 'w, S: BitsCommitmentProver, D: DigitWord>(
+pub(super) fn admit_counted<'a, 'w, S: BitsCommitmentDriver, D: DigitWord>(
     preprocessing: &'a ProverPreprocessing<S>,
     statement: &'a Statement,
     witness: &'w BinaryJoltWitness,
@@ -910,7 +912,7 @@ pub(super) fn admit_counted<'a, 'w, S: BitsCommitmentProver, D: DigitWord>(
     clippy::too_many_arguments,
     reason = "optional pool bounds background chunk admission off the global Rayon pool"
 )]
-fn admit_counted_in_pool<'a, 'w, S: BitsCommitmentProver, D: DigitWord>(
+fn admit_counted_in_pool<'a, 'w, S: BitsCommitmentDriver, D: DigitWord>(
     preprocessing: &'a ProverPreprocessing<S>,
     statement: &'a Statement,
     witness: &'w BinaryJoltWitness,
@@ -1056,7 +1058,7 @@ impl<'w> FamilyInputs<'w> {
         }
     }
 
-    fn build<S: BitsCommitmentProver, D: DigitWord>(
+    fn build<S: BitsCommitmentScheme, D: DigitWord>(
         self,
         checked: &CheckedInputs<'_, S>,
         hosting: Option<&Hosting>,
@@ -1145,7 +1147,7 @@ fn validate_trace_width<D: DigitWord>(layout: &Layout) -> Result<(), BinaryJoltP
     Ok(())
 }
 
-fn validate_witness_geometry<S: BitsCommitmentProver, D: DigitWord>(
+fn validate_witness_geometry<S: BitsCommitmentScheme, D: DigitWord>(
     checked: &CheckedInputs<'_, S>,
     witness: &BinaryJoltWitness,
     packed: &Witness<D>,
@@ -1172,7 +1174,7 @@ fn validate_witness_geometry<S: BitsCommitmentProver, D: DigitWord>(
     Ok(())
 }
 
-fn validate_witness_state<S: BitsCommitmentProver>(
+fn validate_witness_state<S: BitsCommitmentScheme>(
     checked: &CheckedInputs<'_, S>,
     witness: &BinaryJoltWitness,
 ) -> Result<(), BinaryJoltProverError> {
@@ -1253,9 +1255,9 @@ fn validate_witness_initial_ram_resident(
     Ok(())
 }
 
-fn validate_witness_initial_ram<S: BitsCommitmentProver>(
+fn validate_witness_initial_ram<S: BitsCommitmentDriver>(
     preprocessing: &ProverPreprocessing<S>,
-    checked: &CheckedInputs<'_, S>,
+    checked: &CheckedInputs<'_, S::Scheme>,
     witness: &BinaryJoltWitness,
     purpose: IntegerAdmission<'_>,
 ) -> Result<(), BinaryJoltProverError> {
@@ -1292,9 +1294,9 @@ fn validate_witness_initial_ram<S: BitsCommitmentProver>(
     Ok(())
 }
 
-fn validate_witness<S: BitsCommitmentProver, D: DigitWord>(
+fn validate_witness<S: BitsCommitmentDriver, D: DigitWord>(
     preprocessing: &ProverPreprocessing<S>,
-    checked: &CheckedInputs<'_, S>,
+    checked: &CheckedInputs<'_, S::Scheme>,
     witness: &BinaryJoltWitness,
     packed: &Witness<D>,
     purpose: IntegerAdmission<'_>,

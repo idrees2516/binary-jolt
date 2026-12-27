@@ -3,8 +3,6 @@ use binary_jolt_arith::FamilyKind;
 use super::*;
 use crate::stages::router::cycles::{ports::PortLinkValues, straddle::StraddleValues};
 mod ports;
-mod stream;
-pub(crate) use stream::CycleInputs;
 
 /// Router-cycle wire cells in transcript order: `advice` follows
 /// `variant`, `inc` follows `access_kind`, and `exit` follows
@@ -12,37 +10,35 @@ pub(crate) use stream::CycleInputs;
 /// input, written before the batch's rounds. Configuration-only
 /// claims have no wire cell when absent; an empty family has no cell.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RouterCycleValues {
-    pub rs1_value: F128,
-    pub rs2_value: F128,
-    pub rd_pre_value: F128,
-    pub imm: F128,
-    pub fall_through_pc: F128,
-    pub pc_plus_imm: F128,
-    pub pc: F128,
-    pub next_pc: F128,
-    pub variant_bits: F128,
-    pub variant: F128,
+pub struct RouterCycleValues<V = F128> {
+    pub rs1_value: V,
+    pub rs2_value: V,
+    pub rd_pre_value: V,
+    pub imm: V,
+    pub fall_through_pc: V,
+    pub pc_plus_imm: V,
+    pub pc: V,
+    pub next_pc: V,
+    pub variant_bits: V,
+    pub variant: V,
     /// `Advice(r_3)`, sent when an advice family (M, Zbc or Xgf128) has a
     /// record or a bigint class has port tiles, and otherwise the constant 0.
-    pub advice: Option<F128>,
-    pub shift_kind: F128,
-    pub pos_ra_0: F128,
-    pub pos_ra_1: F128,
-    pub ram_read_value: F128,
-    pub access_kind: F128,
+    pub advice: Option<V>,
+    pub shift_kind: V,
+    pub pos_ra_0: V,
+    pub pos_ra_1: V,
+    pub ram_read_value: V,
+    pub access_kind: V,
     /// The Memory member's `Inc(r_bit, r_3)` when StraddleLoad is occupied.
     /// In that case it owns the shared increment cell.
-    pub inc: Option<F128>,
-    pub key_kind: F128,
-    pub branch: F128,
-    pub should_branch: F128,
-    pub exit: Option<F128>,
-    /// The single increment claim shared by all present links.
-    pub common_inc_link: Option<F128>,
+    pub inc: Option<V>,
+    pub key_kind: V,
+    pub branch: V,
+    pub should_branch: V,
+    pub exit: Option<V>,
     /// The port links' inputs and cells, empty for a key without port links.
-    pub ports: PortLinkValues,
-    pub straddle: Option<StraddleValues>,
+    pub ports: PortLinkValues<V>,
+    pub straddle: Option<StraddleValues<V>>,
 }
 
 /// Presence of flag and integer tables and of a bigint class with port tiles,
@@ -128,11 +124,6 @@ impl RouterCycleValues {
     const ELEMENTS: usize = 18;
 }
 impl RouterCycleValues {
-    /// The one `inc_link` cell: the existing owner's, else a port link's.
-    pub fn inc_link(&self) -> Option<F128> {
-        self.inc.or(self.common_inc_link).or(self.ports.inc_link)
-    }
-
     #[cfg(any(test, feature = "test-utils"))]
     pub(crate) fn matches_presence(&self, links: LinkPresence) -> bool {
         self.advice.is_some() == links.advice()

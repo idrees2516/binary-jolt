@@ -227,13 +227,6 @@ BJC_BATCH RawQuartic batch_publish(const FoldedBatchRound& a, F128 (&reduced)[4]
   return {polynomial, *global, prefix};
 }
 
-// Shared-ticks handoff (T2 <-> X2/I4): populates `global[0] = claim` and
-// `global[1..6] = raw quartic c0..c4` read by `bjc_ticks::TickContext::bitz_global`,
-// emitting no standalone compressed wire.
-BJC_BATCH RawQuartic batch_publish_for_ticks(const FoldedBatchRound& a, F128 (&reduced)[4],
-                                             F128 prefix) {
-  return batch_publish(a, reduced, prefix);
-}
 
 enum class BatchStatus { Ok, Geometry = 0x20001, Stale, Order, Root, Leaf, Receipt };
 enum class BatchStage { Fresh, Ready, Rounds, Reduced, Bound, Children, Leaves, Complete };
@@ -409,7 +402,7 @@ BJC_BATCH bool batch_matches(const BatchCursor& b, const bjc_bitz::Arithmetic& f
                front.aux[i].count != (uint64_t(1) << tree.columns)) return false;
   }
   const auto& last = front.aux[shape.levels-1];
-  return last.data == front.terminal && last.count == b.partial_count && last.count <= 64;
+  return last.data == front.terminal && last.count == b.partial_count && last.count <= (1u << 13);
 }
 
 BJC_BATCH F128 batch_base(bjc::PrimeWord exponent) {
@@ -422,7 +415,7 @@ BJC_BATCH F128 batch_base(bjc::PrimeWord exponent) {
   return value;
 }
 
-// The terminal discloses at most 64 partials. Each exponent is the unreduced
+// The terminal discloses at most 2^13 partials. Each exponent is the unreduced
 // unsigned column sum. The binary field generator is x, encoded by 2.
 BJC_BATCH BatchStatus batch_resident_head(BatchCursor& b, const bjc_bitz::Arithmetic& front,
                                           const F128* roots, const BatchReceipt (&head)[4]) {
@@ -742,23 +735,6 @@ BJC_BATCH BatchStatus batch_finish_leaves(BatchCursor& b, BatchStep step) {
 #include "bitz/records_projection/forest/slot_test.cuh"
 #endif
 #undef BJC_BATCH
-#ifndef BJC_TREE_HOST
-__global__ void binary_jolt_bitz_tree_batch(FoldedBatchRound a) {
-  __shared__ F128 reduced[4];
-  batch_reduce(a, reduced);
-  auto* out = reinterpret_cast<F128*>(a.output);
-  if (a.phase == BatchRoundFinish) {
-    if (out && threadIdx.x < 4) out[threadIdx.x] = fields(a.slots)[threadIdx.x];
-  } else if (!threadIdx.x) {
-    const auto raw =
-        out ? batch_publish(a, reduced, BatchOne) : batch_publish_for_ticks(a, reduced, BatchOne);
-    if (out) {
-      for (unsigned k = 0; k < 4; ++k) out[k] = raw.coefficients[k + 1];
-    }
-  }
-}
-
-#endif
 } // namespace bjc_tree
 #ifndef BJC_TREE_HOST
 
@@ -871,24 +847,5 @@ extern "C" int binary_jolt_launch_bitz_resident(cudaStream_t stream, void* packe
   auto* node = static_cast<ResidentNode*>(packet);
   void* args[] = {&node,&fault};
   return launch_cooperative_bitz(stream,kernel,args,op,max_blocks);
-}
-
-extern "C" int binary_jolt_launch_bitz_tree_batch(cudaStream_t stream,
-                                                const bjc_tree::FoldedBatchRound* args) {
-  if (!args || !args->forests || args->active_slots > args->forests ||
-      args->phase > bjc_tree::BatchRoundFinish || args->endpoint_one > 1)
-    return int(cudaErrorInvalidValue);
-  bjc_tree::binary_jolt_bitz_tree_batch<<<1, TREE_THREADS, 0, stream>>>(*args);
-  return int(cudaGetLastError());
-}
-
-extern "C" int binary_jolt_launch_bitz_tree_batch_shared(cudaStream_t stream,
-                                                       const bjc_tree::FoldedBatchRound* args) {
-  if (!args || args->output != 0 || !args->global || !args->forests ||
-      args->active_slots > args->forests || args->phase > bjc_tree::BatchRoundFinish ||
-      args->endpoint_one > 1)
-    return int(cudaErrorInvalidValue);
-  bjc_tree::binary_jolt_bitz_tree_batch<<<1, TREE_THREADS, 0, stream>>>(*args);
-  return int(cudaGetLastError());
 }
 #endif

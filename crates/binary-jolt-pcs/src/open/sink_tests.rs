@@ -203,6 +203,7 @@ fn executor_reports_the_wrong_whir_root_index() {
         core,
         codeword,
         tree,
+        private: _,
     } = state;
     let oracle = Current::Host(Oracle::level_zero(&core, codeword, tree).unwrap());
     let request = BitsOpening {
@@ -232,7 +233,7 @@ fn executor_reports_the_wrong_whir_root_index() {
     let proof = producer.0.single().unwrap();
     let root = match proof.levels[0].message {
         WhirLevelMessage::Intermediate { root, .. } => Some(root),
-        WhirLevelMessage::Final { .. } => None,
+        WhirLevelMessage::Final { .. } | WhirLevelMessage::Base(_) => None,
     }
     .unwrap();
     let expected = schedule

@@ -2,10 +2,6 @@ use binary_jolt_arith::{BitsRow, BytecodeRow, Layout};
 use binary_jolt_prover::plane::{
     BinaryJoltWitness, CycleReader, DigitWord, InitialRam, WitnessReader,
 };
-use binary_jolt_prover::prover::{
-    dispose_panic_payload, latch_warm_teardown, latch_warm_teardown_join,
-    record_warm_teardown_fault,
-};
 use binary_jolt_verifier::{HashSuite, SuiteHasher};
 use rayon::prelude::*;
 use rayon::{ThreadPool, ThreadPoolBuilder};
@@ -14,9 +10,10 @@ use std::cmp::Reverse;
 #[cfg(test)]
 use std::error::Error;
 use std::mem::{self, size_of};
+use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
-use std::thread::{self, Builder, JoinHandle};
+use std::thread::{Builder, JoinHandle};
 
 use jolt_field::F128;
 
@@ -273,45 +270,21 @@ pub(crate) struct StreamInputs {
     expansion: Arc<Mutex<Option<Vec<u64>>>>,
     scratch: Arc<HostScratch>,
     prepared: Mutex<Vec<Prepared>>,
+    single_cut: bool,
 }
 
 const PENDING_PREBUILD_PANIC: &str = "expansion prebuild worker panicked";
 
 #[derive(Debug)]
-enum PendingPrebuildInner {
-    Cold(Option<JoinHandle<Option<Prebuilt>>>),
-    Warm {
-        ready: Arc<Mutex<Option<Prebuilt>>>,
-        worker: Option<JoinHandle<()>>,
-    },
-}
-
-#[derive(Debug)]
 pub(crate) struct PendingPrebuild {
     backing: Weak<[BitsRow]>,
     boost: Arc<AtomicBool>,
-    inner: PendingPrebuildInner,
+    worker: Option<JoinHandle<Option<Prebuilt>>>,
 }
 
 impl PendingPrebuild {
     pub(crate) fn boost(&self) {
         self.boost.store(true, Ordering::Release);
-    }
-
-    /// Returns the prebuilt input if the background worker has already
-    /// published it, without blocking or joining the worker thread.
-    pub(crate) fn try_take_ready(&self) -> Option<Prebuilt> {
-        match &self.inner {
-            PendingPrebuildInner::Cold(_) => None,
-            PendingPrebuildInner::Warm { ready, .. } => ready
-                .try_lock()
-                .ok()
-                .and_then(|mut slot| slot.take())
-                .map(|mut prebuilt| {
-                    prebuilt.backing = self.backing.clone();
-                    prebuilt
-                }),
-        }
     }
 
     pub(super) fn bind_backing(&mut self, backing: Weak<[BitsRow]>) {
@@ -320,83 +293,26 @@ impl PendingPrebuild {
 
     pub(crate) fn finish(mut self) -> Result<Option<Prebuilt>, &'static str> {
         self.boost();
-        match &mut self.inner {
-            PendingPrebuildInner::Cold(worker) => {
-                let Some(worker) = worker.take() else {
-                    return Ok(None);
-                };
-                match worker.join() {
-                    Ok(built) => Ok(built.map(|mut prebuilt| {
-                        prebuilt.backing = self.backing.clone();
-                        prebuilt
-                    })),
-                    Err(_) => Err(PENDING_PREBUILD_PANIC),
-                }
-            }
-            PendingPrebuildInner::Warm { ready, worker } => {
-                let Some(worker) = worker.take() else {
-                    return Ok(None);
-                };
-                let join_latch = latch_warm_teardown_join();
-                match worker.join() {
-                    Ok(()) => {
-                        let built = ready
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .take()
-                            .map(|mut prebuilt| {
-                                prebuilt.backing = self.backing.clone();
-                                prebuilt
-                            });
-                        if let Some(latch) = join_latch {
-                            latch.release();
-                        }
-                        Ok(built)
-                    }
-                    Err(payload) => {
-                        latch_warm_teardown(true);
-                        record_warm_teardown_fault(|| PENDING_PREBUILD_PANIC.to_owned());
-                        dispose_panic_payload(payload);
-                        Err(PENDING_PREBUILD_PANIC)
-                    }
-                }
-            }
-        }
+        let Some(worker) = self.worker.take() else {
+            return Ok(None);
+        };
+        worker
+            .join()
+            .map(|built| {
+                built.map(|mut prebuilt| {
+                    prebuilt.backing = self.backing.clone();
+                    prebuilt
+                })
+            })
+            .map_err(|_| PENDING_PREBUILD_PANIC)
     }
 }
 
 impl Drop for PendingPrebuild {
     fn drop(&mut self) {
-        match &mut self.inner {
-            PendingPrebuildInner::Cold(worker) => {
-                if let Some(worker) = worker.take() {
-                    self.boost.store(true, Ordering::Release);
-                    let _ = worker.join();
-                }
-            }
-            PendingPrebuildInner::Warm { worker, .. } => {
-                if let Some(worker) = worker.take() {
-                    self.boost.store(true, Ordering::Release);
-                    let join_latch = if thread::panicking() {
-                        latch_warm_teardown(true);
-                        None
-                    } else {
-                        latch_warm_teardown_join()
-                    };
-                    match worker.join() {
-                        Ok(()) => {
-                            if let Some(latch) = join_latch {
-                                latch.release();
-                            }
-                        }
-                        Err(payload) => {
-                            latch_warm_teardown(true);
-                            record_warm_teardown_fault(|| PENDING_PREBUILD_PANIC.to_owned());
-                            dispose_panic_payload(payload);
-                        }
-                    }
-                }
-            }
+        if let Some(worker) = self.worker.take() {
+            self.boost.store(true, Ordering::Release);
+            let _ = worker.join();
         }
     }
 }
@@ -442,48 +358,6 @@ fn prebuild_boost_pool() -> Option<&'static ThreadPool> {
         .as_ref()
 }
 
-/// Initializes the process-wide expansion prebuild thread pools deterministically
-/// at warm runner setup using only the configured host thread count.
-pub fn prime_expansion_prebuild_pool(total_threads: usize) -> Result<(), &'static str> {
-    let quiet = PREBUILD_QUIET_POOL
-        .get_or_init(|| {
-            build_prebuild_pool(prebuild_quiet_threads(total_threads), "bj-expand-prebuild")
-        })
-        .as_ref();
-    let boost = PREBUILD_BOOST_POOL
-        .get_or_init(|| {
-            build_prebuild_pool(prebuild_boost_threads(total_threads), "bj-expand-boost")
-        })
-        .as_ref();
-    if quiet.is_some() && boost.is_some() {
-        Ok(())
-    } else {
-        Err("failed to initialize CUDA expansion prebuild thread pool")
-    }
-}
-
-pub(crate) fn broadcast_expansion_prebuild_pool<R: Send>(op: impl Fn() -> R + Sync) -> Vec<R> {
-    let mut results = Vec::new();
-    if let Some(pool) = PREBUILD_QUIET_POOL.get().and_then(Option::as_ref) {
-        results.extend(pool.broadcast(|_| op()));
-    }
-    if let Some(pool) = PREBUILD_BOOST_POOL.get().and_then(Option::as_ref) {
-        results.extend(pool.broadcast(|_| op()));
-    }
-    results
-}
-
-#[cfg(feature = "test-utils")]
-pub fn expansion_prebuild_pool_threads() -> Option<usize> {
-    let quiet = PREBUILD_QUIET_POOL
-        .get()
-        .and_then(|pool| pool.as_ref().map(ThreadPool::current_num_threads))?;
-    let _boost = PREBUILD_BOOST_POOL
-        .get()
-        .and_then(|pool| pool.as_ref().map(ThreadPool::current_num_threads))?;
-    Some(quiet)
-}
-
 struct AdaptivePrebuildRunner<'a> {
     quiet: Option<&'a ThreadPool>,
     boost_pool: Option<&'a ThreadPool>,
@@ -524,7 +398,6 @@ impl StreamInputs {
         layout: &ExpandLayout,
         witness: &BinaryJoltWitness,
         chunk: usize,
-        strict_teardown: bool,
     ) {
         // The worker must not own the session that joins it on cancellation.
         let inputs = Self {
@@ -539,81 +412,37 @@ impl StreamInputs {
         let plan = layout.clone();
         let boost = Arc::new(AtomicBool::new(self.scratch.is_host_quiet()));
         let worker_boost = Arc::clone(&boost);
-        if !strict_teardown {
-            let build = move || {
-                // Initialize on this OS thread (outside any caller expansion pool)
-                // so `rayon::current_num_threads()` sees the global pool size.
-                let runner = AdaptivePrebuildRunner {
-                    quiet: prebuild_quiet_pool(),
-                    boost_pool: prebuild_boost_pool(),
-                    boost: &worker_boost,
-                    scratch: &inputs.scratch,
-                };
-                tracing::dispatcher::with_default(&dispatch, || {
-                    let _span = tracing::info_span!("continuation.cut.prepare", chunk).entered();
-                    inputs.prebuild_with(&plan, plan.upload_bytes(), &owned, &runner);
-                    inputs.take_prepared(owned.bits())
-                })
-            };
-            let Ok(worker) = Builder::new().spawn(build) else {
-                return self.prebuild(layout, layout.upload_bytes(), witness);
-            };
-            let mut slot = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
-            *slot = Some(PendingPrebuild {
-                backing: Arc::downgrade(witness.bits()),
-                boost,
-                inner: PendingPrebuildInner::Cold(Some(worker)),
-            });
-            return;
-        }
-        let ready = Arc::new(Mutex::new(None));
-        let ready_slot = Arc::clone(&ready);
         let build = move || {
-            let built = {
-                // Initialize on this OS thread (outside any caller expansion pool)
-                // so `rayon::current_num_threads()` sees the global pool size.
-                let runner = AdaptivePrebuildRunner {
-                    quiet: prebuild_quiet_pool(),
-                    boost_pool: prebuild_boost_pool(),
-                    boost: &worker_boost,
-                    scratch: &inputs.scratch,
-                };
-                tracing::dispatcher::with_default(&dispatch, || {
-                    let _span = tracing::info_span!("continuation.cut.prepare", chunk).entered();
-                    inputs.prebuild_with(&plan, plan.upload_bytes(), &owned, &runner);
-                    inputs.take_prepared(owned.bits())
-                })
+            // Initialize on this OS thread (outside any caller expansion pool)
+            // so `rayon::current_num_threads()` sees the global pool size.
+            let runner = AdaptivePrebuildRunner {
+                quiet: prebuild_quiet_pool(),
+                boost_pool: prebuild_boost_pool(),
+                boost: &worker_boost,
+                scratch: &inputs.scratch,
             };
-            drop(owned);
-            drop(inputs);
-            drop(dispatch);
-            if let Some(prebuilt) = built {
-                *ready_slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(prebuilt);
-            }
+            tracing::dispatcher::with_default(&dispatch, || {
+                let _span = tracing::info_span!("continuation.cut.prepare", chunk).entered();
+                inputs.prebuild_with(&plan, plan.upload_bytes(), &owned, &runner);
+                inputs.take_prepared(owned.bits())
+            })
         };
         let Ok(worker) = Builder::new().spawn(build) else {
             return self.prebuild(layout, layout.upload_bytes(), witness);
         };
-        let mut slot = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
-        *slot = Some(PendingPrebuild {
-            backing: Arc::downgrade(witness.bits()),
-            boost,
-            inner: PendingPrebuildInner::Warm {
-                ready,
+        let previous = self
+            .pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .replace(PendingPrebuild {
+                backing: Arc::downgrade(witness.bits()),
+                boost,
                 worker: Some(worker),
-            },
-        });
+            });
+        drop(previous);
     }
 
     pub(crate) fn take_pending(&self, rows: &Arc<[BitsRow]>) -> Option<PendingPrebuild> {
-        self.pending
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
-            .filter(|job| job.backing.ptr_eq(&Arc::downgrade(rows)))
-    }
-
-    pub(crate) fn take_pending_warm(&self, rows: &Arc<[BitsRow]>) -> Option<PendingPrebuild> {
         let job = self
             .pending
             .lock()
@@ -646,7 +475,6 @@ impl StreamInputs {
     pub(super) fn start_pending_with<T: PrebuildTask>(
         &self,
         chunk: usize,
-        strict_teardown: bool,
         task: T,
     ) -> Option<PendingPrebuild> {
         // The worker must not own the session that joins it on cancellation.
@@ -660,55 +488,23 @@ impl StreamInputs {
         let dispatch = tracing::dispatcher::get_default(Clone::clone);
         let boost = Arc::new(AtomicBool::new(self.scratch.is_host_quiet()));
         let worker_boost = Arc::clone(&boost);
-        if !strict_teardown {
-            let build = move || {
-                let runner = AdaptivePrebuildRunner {
-                    quiet: prebuild_quiet_pool(),
-                    boost_pool: prebuild_boost_pool(),
-                    boost: &worker_boost,
-                    scratch: &inputs.scratch,
-                };
-                tracing::dispatcher::with_default(&dispatch, || {
-                    let _span = tracing::info_span!("continuation.cut.prepare", chunk).entered();
-                    task.run(&inputs, &runner)
-                })
-            };
-            let worker = Builder::new().spawn(build).ok()?;
-            return Some(PendingPrebuild {
-                backing: unbound_backing(),
-                boost,
-                inner: PendingPrebuildInner::Cold(Some(worker)),
-            });
-        }
-        let ready = Arc::new(Mutex::new(None));
-        let ready_slot = Arc::clone(&ready);
         let build = move || {
-            let built = {
-                let runner = AdaptivePrebuildRunner {
-                    quiet: prebuild_quiet_pool(),
-                    boost_pool: prebuild_boost_pool(),
-                    boost: &worker_boost,
-                    scratch: &inputs.scratch,
-                };
-                tracing::dispatcher::with_default(&dispatch, || {
-                    let _span = tracing::info_span!("continuation.cut.prepare", chunk).entered();
-                    task.run(&inputs, &runner)
-                })
+            let runner = AdaptivePrebuildRunner {
+                quiet: prebuild_quiet_pool(),
+                boost_pool: prebuild_boost_pool(),
+                boost: &worker_boost,
+                scratch: &inputs.scratch,
             };
-            drop(inputs);
-            drop(dispatch);
-            if let Some(prebuilt) = built {
-                *ready_slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(prebuilt);
-            }
+            tracing::dispatcher::with_default(&dispatch, || {
+                let _span = tracing::info_span!("continuation.cut.prepare", chunk).entered();
+                task.run(&inputs, &runner)
+            })
         };
         let worker = Builder::new().spawn(build).ok()?;
         Some(PendingPrebuild {
             backing: unbound_backing(),
             boost,
-            inner: PendingPrebuildInner::Warm {
-                ready,
-                worker: Some(worker),
-            },
+            worker: Some(worker),
         })
     }
 
@@ -908,10 +704,38 @@ struct Prepared {
 }
 
 #[derive(Debug)]
+enum StaticKey {
+    Bytes(Vec<u8>),
+    Source,
+}
+
+impl StaticKey {
+    fn matches_bytes(&self, bytes: &[u8]) -> bool {
+        matches!(self, Self::Bytes(p) if p.as_slice() == bytes)
+    }
+}
+
+#[derive(Debug)]
 struct StaticFields {
     id: TableId<F128>,
-    bytes: Vec<u8>,
+    key: StaticKey,
     table: DeviceTable<F128>,
+}
+
+fn lookup_source(
+    fields: &[StaticFields],
+    ctx: &ProofContext,
+    id: TableId<F128>,
+    len: usize,
+) -> Result<Option<DeviceTable<F128>>, GpuError> {
+    let Some(item) = fields.iter().find(|item| item.id == id) else {
+        return Ok(None);
+    };
+    let same_key = matches!(item.key, StaticKey::Source);
+    if !item.table.ctx.same_context(ctx) || !same_key || item.table.len() != len {
+        return Err(OpError::ForeignTable.into());
+    }
+    Ok(Some(item.table.clone()))
 }
 
 impl StreamInputs {
@@ -923,12 +747,22 @@ impl StreamInputs {
         }
     }
 
+    pub(crate) fn set_single_cut(&mut self) {
+        self.single_cut = true;
+    }
+
+    fn same_source(&self, rows: &[BytecodeRow]) -> bool {
+        let src = self.source.as_ref();
+        let same_ptr = ptr::eq(src.as_ptr(), rows.as_ptr()) && src.len() == rows.len();
+        same_ptr || src == rows
+    }
+
     pub(crate) fn origin(
         &self,
         layout: &Layout,
         rows: &[BytecodeRow],
     ) -> Result<TraceOrigin, GpuError> {
-        if self.source.as_ref() != rows {
+        if !self.same_source(rows) {
             return Err(OpError::ForeignTable.into());
         }
         Ok(TraceOrigin {
@@ -1004,20 +838,47 @@ impl StreamInputs {
         rows: &[BytecodeRow],
         pack: impl Fn(&BytecodeRow) -> F128,
     ) -> Result<DeviceTable<F128>, GpuError> {
-        if self.source.as_ref() != rows {
+        let pack = || rows.iter().map(pack).collect();
+        self.source_fields(ctx, id, rows.len(), rows, pack)
+    }
+
+    pub(crate) fn source_fields(
+        &self,
+        ctx: &ProofContext,
+        id: TableId<F128>,
+        len: usize,
+        rows: &[BytecodeRow],
+        pack: impl FnOnce() -> Vec<F128>,
+    ) -> Result<DeviceTable<F128>, GpuError> {
+        if !self.same_source(rows) {
             return Err(OpError::ForeignTable.into());
         }
         {
             let fields = self.fields.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(item) = fields.iter().find(|item| item.id == id) {
-                if !item.table.ctx.same_context(ctx) || item.table.len() != rows.len() {
-                    return Err(OpError::ForeignTable.into());
-                }
-                return Ok(item.table.clone());
+            if let Some(table) = lookup_source(&fields, ctx, id, len)? {
+                return Ok(table);
             }
         }
-        let packed = rows.iter().map(pack).collect::<Vec<_>>();
-        self.fields(ctx, id, packed.len(), &packed)
+        let packed = pack();
+        if packed.len() != len {
+            return Err(GpuError::Op(OpError::LengthMismatch {
+                left: packed.len(),
+                right: len,
+            }));
+        }
+        let mut fields = self.fields.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(table) = lookup_source(&fields, ctx, id, len)? {
+            return Ok(table);
+        }
+        let table = ctx.reserve(id, len)?;
+        ctx.stage_table(&table, &packed)?;
+        let table = table.into_read_only();
+        fields.push(StaticFields {
+            id,
+            key: StaticKey::Source,
+            table: table.clone(),
+        });
+        Ok(table)
     }
 
     pub(crate) fn fields<T: DeviceCopy>(
@@ -1027,6 +888,11 @@ impl StreamInputs {
         len: usize,
         source: &[T],
     ) -> Result<DeviceTable<F128>, GpuError> {
+        if self.single_cut {
+            let table = ctx.reserve(id, len)?;
+            ctx.stage_table(&table, source)?;
+            return Ok(table.into_read_only());
+        }
         let mut fields = self.fields.lock().unwrap_or_else(PoisonError::into_inner);
         let bytes = bytes_of(source);
         if let Some(index) = fields.iter().position(|item| item.id == id) {
@@ -1034,7 +900,7 @@ impl StreamInputs {
             if !cached.table.ctx.same_context(ctx) {
                 return Err(OpError::ForeignTable.into());
             }
-            if cached.bytes == bytes && cached.table.len() == len {
+            if cached.key.matches_bytes(bytes) && cached.table.len() == len {
                 return Ok(cached.table.clone());
             }
             // A changed RAM layout can change the router's packed lookup tables.
@@ -1045,7 +911,7 @@ impl StreamInputs {
         let table = table.into_read_only();
         fields.push(StaticFields {
             id,
-            bytes: bytes.to_vec(),
+            key: StaticKey::Bytes(bytes.to_vec()),
             table: table.clone(),
         });
         Ok(table)
@@ -1244,6 +1110,35 @@ fn static_tables_reuse_the_session_lease() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+// keep: (b) single-cut StreamInputs drops one-shot fields while reusing source-keyed tables.
+#[cfg(not(feature = "cuda"))]
+#[test]
+fn single_cut_skips_one_shot_fields_and_reuses_source() -> Result<(), Box<dyn Error>> {
+    use crate::device::{Device, Shape};
+
+    let mut shape = Shape::new(8, 1, Vec::new());
+    let once = shape.table(2, 0..=u32::MAX)?;
+    let reused = shape.table(2, 0..=u32::MAX)?;
+    let ctx = Device::emulated(&shape)?.begin()?;
+    let mut cache = StreamInputs::default();
+    cache.set_single_cut();
+    let first = cache.fields(&ctx, once, 2, &[1_u64, 2, 3])?;
+    drop(first);
+    let _released = ctx.reserve(once, 2)?;
+    let mut packs = 0;
+    let a = cache.source_fields(&ctx, reused, 2, &[], || {
+        packs += 1;
+        vec![F128::from_raw(7); 2]
+    })?;
+    let b = cache.source_fields(&ctx, reused, 2, &[], || {
+        packs += 1;
+        vec![F128::from_raw(9); 2]
+    })?;
+    assert_eq!(packs, 1);
+    assert_eq!(a.device(), b.device());
+    Ok(())
+}
+
 // keep: (c) Equal lengths do not bind a speculative digest to a different initial image.
 #[test]
 fn prepared_digest_requires_shared_identity() {
@@ -1351,7 +1246,6 @@ fn adaptive_prebuild_runner_widens_and_latches_boost() -> Result<(), Box<dyn Err
 // keep: (b) prebuild pools size deterministically from explicit thread count
 #[cfg(test)]
 #[test]
-#[expect(clippy::unwrap_used, reason = "test pool setup must succeed")]
 fn prebuild_pool_sizes_from_explicit_thread_count_only() {
     assert_eq!(prebuild_quiet_threads(0), 1);
     assert_eq!(prebuild_quiet_threads(1), 1);
@@ -1365,233 +1259,4 @@ fn prebuild_pool_sizes_from_explicit_thread_count_only() {
     assert_eq!(prebuild_boost_threads(8), 5);
     assert_eq!(prebuild_boost_threads(16), 10);
     assert_eq!(prebuild_boost_threads(32), 10);
-
-    let sub_pool = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
-    sub_pool
-        .install(|| prime_expansion_prebuild_pool(3))
-        .unwrap();
-    let quiet = PREBUILD_QUIET_POOL
-        .get()
-        .and_then(|pool| pool.as_ref().map(ThreadPool::current_num_threads));
-    let boost = PREBUILD_BOOST_POOL
-        .get()
-        .and_then(|pool| pool.as_ref().map(ThreadPool::current_num_threads));
-    assert_eq!(quiet, Some(3));
-    assert_eq!(boost, Some(3));
-}
-
-// keep: (b) cold pending drop disposes panic payload on unwind; warm forgets and faults.
-#[cfg(test)]
-#[test]
-#[expect(
-    clippy::panic,
-    reason = "simulates unwind with a panicked pending prebuild worker"
-)]
-fn pending_prebuild_drop_disposes_payload_ordinarily_when_cold() {
-    use binary_jolt_prover::prover::{WarmFaultScope, WarmRequestFault};
-    use std::panic::{catch_unwind, panic_any, AssertUnwindSafe};
-
-    struct DropFlag(Arc<AtomicBool>);
-    impl Drop for DropFlag {
-        fn drop(&mut self) {
-            self.0.store(true, Ordering::Release);
-        }
-    }
-
-    let backing: Arc<[BitsRow]> = Arc::from([]);
-    let cold_dropped = Arc::new(AtomicBool::new(false));
-    let cold_flag = Arc::clone(&cold_dropped);
-    let cold_fault = Arc::new(WarmRequestFault::default());
-    let _cold_scope = WarmFaultScope::enter(Arc::clone(&cold_fault));
-    let cold = catch_unwind(AssertUnwindSafe(|| {
-        let worker = thread::spawn(move || -> Option<Prebuilt> {
-            let flag = DropFlag(cold_flag);
-            panic_any(flag);
-        });
-        let _pending = PendingPrebuild {
-            backing: Arc::downgrade(&backing),
-            boost: Arc::new(AtomicBool::new(false)),
-            inner: PendingPrebuildInner::Cold(Some(worker)),
-        };
-        panic!("simulated cold unwind");
-    }));
-    assert!(cold.is_err());
-    assert!(cold_dropped.load(Ordering::Acquire));
-    assert!(!cold_fault.is_faulted());
-
-    let fault = Arc::new(WarmRequestFault::default());
-    let _scope = WarmFaultScope::enter(Arc::clone(&fault));
-    let warm_dropped = Arc::new(AtomicBool::new(false));
-    let warm_flag = Arc::clone(&warm_dropped);
-    let warm = catch_unwind(AssertUnwindSafe(|| {
-        let worker = thread::spawn(move || {
-            let flag = DropFlag(warm_flag);
-            panic_any(flag);
-        });
-        let _pending = PendingPrebuild {
-            backing: Arc::downgrade(&backing),
-            boost: Arc::new(AtomicBool::new(false)),
-            inner: PendingPrebuildInner::Warm {
-                ready: Arc::new(Mutex::new(None)),
-                worker: Some(worker),
-            },
-        };
-        panic!("simulated warm unwind");
-    }));
-    assert!(warm.is_err());
-    assert!(!warm_dropped.load(Ordering::Acquire));
-    assert!(fault.is_faulted());
-}
-
-// keep: (b) mismatched warm pending drop keeps its own join deadline across planner release.
-#[cfg(test)]
-#[test]
-fn warm_mismatched_pending_drop_latches_and_releases_join_deadline() {
-    use binary_jolt_prover::prover::{WarmFaultScope, WarmRequestFault, WarmTeardownWatchdog};
-    use std::sync::mpsc::channel;
-    use std::sync::Condvar;
-    use std::time::Duration;
-
-    #[derive(Default)]
-    struct JoinWatchdogState {
-        next_token: u64,
-        request: Option<bool>,
-        joins: Vec<u64>,
-    }
-
-    #[derive(Default)]
-    struct JoinWatchdog {
-        state: Mutex<JoinWatchdogState>,
-        notify: Condvar,
-    }
-
-    impl JoinWatchdog {
-        fn join_count(&self) -> usize {
-            self.state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .joins
-                .len()
-        }
-
-        fn wait_joins(&self, expected: usize) -> bool {
-            let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            let (guard, _) = self
-                .notify
-                .wait_timeout_while(guard, Duration::from_secs(2), |state| {
-                    state.joins.len() < expected
-                })
-                .unwrap_or_else(PoisonError::into_inner);
-            guard.joins.len() >= expected
-        }
-    }
-
-    impl WarmTeardownWatchdog for JoinWatchdog {
-        fn latch_request(&self, fault: bool) {
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            let needs_arm = match state.request {
-                None => true,
-                Some(is_fault) => fault && !is_fault,
-            };
-            if needs_arm {
-                state.request = Some(fault);
-                self.notify.notify_all();
-            }
-        }
-
-        fn latch_request_join(&self) -> Option<u64> {
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            state.next_token = state.next_token.wrapping_add(1);
-            let token = state.next_token;
-            state.joins.push(token);
-            self.notify.notify_all();
-            Some(token)
-        }
-
-        fn release_request_join(&self, token: u64) {
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(index) = state.joins.iter().position(|&id| id == token) {
-                let _ = state.joins.swap_remove(index);
-                self.notify.notify_all();
-            }
-        }
-
-        fn enter_scoped(&self, _fault: bool) -> Box<dyn Any + Send> {
-            Box::new(())
-        }
-    }
-
-    let watchdog = Arc::new(JoinWatchdog::default());
-    let fault = Arc::new(WarmRequestFault::default());
-    let _scope = WarmFaultScope::enter_with_watchdog(
-        Arc::clone(&fault),
-        Arc::clone(&watchdog) as Arc<dyn WarmTeardownWatchdog>,
-    );
-    let saw_latch = Arc::new(AtomicBool::new(false));
-    let worker_wd = Arc::clone(&watchdog);
-    let worker_saw = Arc::clone(&saw_latch);
-    let worker = thread::spawn(move || {
-        worker_saw.store(worker_wd.wait_joins(1), Ordering::Release);
-    });
-    let inputs = StreamInputs::default();
-    let owner: Arc<[BitsRow]> = Arc::from([]);
-    let other: Arc<[BitsRow]> = Arc::from([]);
-    *inputs
-        .pending
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner) = Some(PendingPrebuild {
-        backing: Arc::downgrade(&owner),
-        boost: Arc::new(AtomicBool::new(false)),
-        inner: PendingPrebuildInner::Warm {
-            ready: Arc::new(Mutex::new(None)),
-            worker: Some(worker),
-        },
-    });
-    assert!(inputs.take_pending_warm(&other).is_none());
-    assert!(saw_latch.load(Ordering::Acquire));
-    assert_eq!(watchdog.join_count(), 0);
-    assert!(!fault.is_faulted());
-
-    // Concurrent planner release must not disarm a mismatched warm pending drop's join deadline.
-    let planner_latch = latch_warm_teardown_join();
-    assert_eq!(watchdog.join_count(), 1);
-    let (consumer_armed_tx, consumer_armed_rx) = channel();
-    let (planner_released_tx, planner_released_rx) = channel();
-    let saw_both = Arc::new(AtomicBool::new(false));
-    let still_armed = Arc::new(AtomicBool::new(false));
-    let worker_wd = Arc::clone(&watchdog);
-    let worker_both = Arc::clone(&saw_both);
-    let worker_still = Arc::clone(&still_armed);
-    thread::scope(|scope| {
-        let releaser = scope.spawn(move || {
-            let _ = consumer_armed_rx.recv();
-            if let Some(latch) = planner_latch {
-                latch.release();
-            }
-            let _ = planner_released_tx.send(());
-        });
-        let worker = thread::spawn(move || {
-            worker_both.store(worker_wd.wait_joins(2), Ordering::Release);
-            let _ = consumer_armed_tx.send(());
-            let _ = planner_released_rx.recv();
-            worker_still.store(worker_wd.join_count() == 1, Ordering::Release);
-        });
-        *inputs
-            .pending
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(PendingPrebuild {
-            backing: Arc::downgrade(&owner),
-            boost: Arc::new(AtomicBool::new(false)),
-            inner: PendingPrebuildInner::Warm {
-                ready: Arc::new(Mutex::new(None)),
-                worker: Some(worker),
-            },
-        });
-        assert!(inputs.take_pending_warm(&other).is_none());
-        let _ = releaser.join();
-    });
-    assert!(saw_both.load(Ordering::Acquire));
-    assert!(still_armed.load(Ordering::Acquire));
-    assert_eq!(watchdog.join_count(), 0);
-    assert!(!fault.is_faulted());
 }

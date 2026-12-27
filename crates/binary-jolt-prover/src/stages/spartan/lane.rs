@@ -7,19 +7,20 @@ use crate::backend::delegate_kernels;
 use crate::error::BinaryJoltProverError;
 use crate::optimized::lane::SpartanOuterLanePrepare;
 use crate::plane::{BinaryJoltPlane, BinaryWitnessView, DigitWord};
-use crate::recorder::{ClaimRecorder, StreamRecorder};
-use crate::stages::hosted::gf::TakeForms;
+use crate::recorder::{ClaimRecorder, StepRecorder, Steps, StreamRecorder};
+use crate::stages::hosted::gf::{Forms, TakeForms};
 use crate::stages::hosted::{HostedProver, HostedRecorder};
 use crate::stages::StageProver;
 use crate::state::BinaryProofState;
-use crate::state::{Host, HostMembers, MemberGroup};
+use crate::state::{Host, HostMembers, MemberGroup, QueuedMembers};
 use binary_jolt_arith::column::CONTROL_RESIDUAL;
 use binary_jolt_arith::decode::CrossingControl;
 use binary_jolt_kernels::outer::lane_rows::LaneSplit;
 use binary_jolt_kernels::router::cycle::CycleSupport;
+use binary_jolt_transcript::event::Sends;
 use binary_jolt_transcript::schedule::Output as Wire;
 use binary_jolt_verifier::commitment::BitsCommitmentScheme;
-use binary_jolt_verifier::error::BinaryJoltVerifierError;
+use binary_jolt_verifier::error::{BinaryJoltVerifierError, ProofDecodeError};
 use binary_jolt_verifier::grinding::{VectorChallenges, VectorProver};
 use binary_jolt_verifier::proof::BatchProof;
 use binary_jolt_verifier::stages::spartan::lane::verify::LaneValues;
@@ -28,7 +29,9 @@ use binary_jolt_verifier::stages::spartan::lane::{
     SpartanLaneBatchChallenges, SpartanLaneBatchInputClaims, SpartanLaneBatchInputPoints,
     SpartanLaneBatchOutputClaims, SpartanLaneBatchOutputPoints, SpartanOuter,
 };
+use binary_jolt_verifier::stages::wire::Plan;
 use binary_jolt_verifier::statement::CheckedInputs;
+use binary_jolt_verifier::verifier::{outer_groups, outer_plan, OuterGroups, OuterMember};
 use jolt_field::{JoltField, F128};
 use jolt_kernels::KernelContext;
 use jolt_kernels::{KernelError, KernelSlots, PrepareKernelWithPlane};
@@ -67,8 +70,8 @@ pub fn prove<
 where
     SpartanLaneBatchSumchecks<F128>: StageProver<F128, B, BinaryProofState<D>>,
 {
-    let (batch, challenges) = draw(checked, transcript, vectors)?;
-    prove_drawn(&batch, &challenges, kernels, transcript)
+    let (batch, challenges, plan) = draw_checked(checked, kernels, transcript, vectors, false)?;
+    prove_drawn(&batch, &challenges, &plan, kernels, transcript)
 }
 
 /// Send the F2 nonce at the protected draw and the rounds at their absorbs.
@@ -77,21 +80,25 @@ pub fn prove_stream<
     D: DigitWord,
     S: BitsCommitmentScheme,
     T: FieldTranscript<F128> + ProverTranscript,
+    E: Sends<F128>,
 >(
     checked: &CheckedInputs<'_, S>,
     kernels: &mut KernelContext<'_, F128, B, BinaryJoltPlane, BinaryProofState<D>>,
     transcript: &mut T,
     vectors: &mut VectorProver,
     wire: &mut Wire,
+    sends: &mut E,
 ) -> Result<Output, BinaryJoltProverError>
 where
     SpartanLaneBatchSumchecks<F128>: StageProver<F128, B, BinaryProofState<D>>,
 {
-    let (batch, challenges) = draw_stream(checked, kernels, transcript, vectors, wire)?;
-    prove_drawn_stream(&batch, &challenges, kernels, transcript, wire)
+    let (batch, challenges, plan) = draw_stream(checked, kernels, transcript, vectors, wire, false)?;
+    prove_drawn_stream(&batch, &challenges, &plan, kernels, transcript, wire, sends)
 }
 
-/// Draw the whole F2 phase and queue its products before taking the outer members.
+/// Checks the queues against the statement's groups, draws the whole F2 phase
+/// and queues its products, and returns the plan the recorders walk. When
+/// `held`, the device holds the sparse and auxiliary members.
 pub fn draw_stream<
     B: ?Sized,
     D: DigitWord,
@@ -103,20 +110,31 @@ pub fn draw_stream<
     transcript: &mut T,
     vectors: &mut VectorProver,
     wire: &mut Wire,
-) -> Result<
-    (
-        SpartanLaneBatchSumchecks<F128>,
-        SpartanLaneBatchChallenges<F128>,
-    ),
-    BinaryJoltProverError,
-> {
+    held: bool,
+) -> Result<Drawn, BinaryJoltProverError> {
+    let mut vectors =
+        vectors.writing(|word| wire.append("spartan.f2", "nonce", &word.to_le_bytes()));
+    draw_checked(checked, kernels, transcript, &mut vectors, held)
+}
+
+/// The outer batch, its challenges and the plan its recorders walk.
+pub type Drawn = (
+    SpartanLaneBatchSumchecks<F128>,
+    SpartanLaneBatchChallenges<F128>,
+    Plan,
+);
+
+fn draw_checked<B: ?Sized, D: DigitWord, S: BitsCommitmentScheme, T: FieldTranscript<F128>>(
+    checked: &CheckedInputs<'_, S>,
+    kernels: &mut KernelContext<'_, F128, B, BinaryJoltPlane, BinaryProofState<D>>,
+    transcript: &mut T,
+    vectors: &mut impl VectorChallenges<T>,
+    held: bool,
+) -> Result<Drawn, BinaryJoltProverError> {
     let product = kernels.apply_state(TakeForms);
-    let (batch, tau) = spartan_lane::verify::draw_outer(
-        checked.log_T(),
-        &product.iter().map(|forms| forms.rounds).collect::<Vec<_>>(),
-        transcript,
-        &mut vectors.writing(|word| wire.append("spartan.f2", "nonce", &word.to_le_bytes())),
-    )?;
+    let groups = queued_groups(checked, kernels, &product, held)?;
+    let rounds = product.iter().map(|forms| forms.rounds).collect::<Vec<_>>();
+    let (batch, tau) = spartan_lane::verify::draw_outer(checked.log_T(), &rounds, transcript, vectors)?;
     for (forms, tau) in product.into_iter().zip(tau) {
         kernels.apply_state(HostMembers {
             group: MemberGroup::Products,
@@ -126,25 +144,56 @@ pub fn draw_stream<
     let challenges = batch
         .draw_challenges(transcript)
         .map_err(BinaryJoltVerifierError::from)?;
-    Ok((batch, challenges))
+    let plan = outer_plan(&batch, groups.iter().flatten().map(OuterMember::window))?;
+    Ok((batch, challenges, plan))
+}
+
+/// The statement's outer groups, once the queues hold exactly their members
+/// in order and `forms` are exactly the products; a queued product would
+/// stand in for a form.
+fn queued_groups<B: ?Sized, D: DigitWord, S: BitsCommitmentScheme>(
+    checked: &CheckedInputs<'_, S>,
+    kernels: &mut KernelContext<'_, F128, B, BinaryJoltPlane, BinaryProofState<D>>,
+    forms: &[Forms],
+    held: bool,
+) -> Result<OuterGroups, BinaryJoltProverError> {
+    let records = checked.records().map_err(BinaryJoltVerifierError::from)?;
+    let groups = outer_groups(checked.sparse_geometry(), records);
+    let mut queued = kernels.apply_state(QueuedMembers(Host::Outer, |member| member.outer_member()));
+    let forms = forms.iter().map(|forms| Some(forms.outer_member())).collect();
+    let prequeued = queued.last_mut().map(|products| std::mem::replace(products, forms));
+    let matches = prequeued.is_some_and(|products| products.is_empty())
+        && (queued.iter().enumerate().zip(&groups)).all(|((group, queued), expected)| {
+            (held && group < 2 && queued.is_empty())
+                || queued.iter().map(Option::as_ref).eq(expected.iter().map(Some))
+        });
+    if !matches {
+        return Err(BinaryJoltVerifierError::from(ProofDecodeError::ProofShape).into());
+    }
+    Ok(groups)
 }
 
 /// Continue after the backend has drawn the outer challenges.
-pub fn prove_drawn_stream<B: ?Sized, D: DigitWord, T: FieldTranscript<F128> + ProverTranscript>(
+pub fn prove_drawn_stream<
+    B: ?Sized,
+    D: DigitWord,
+    T: FieldTranscript<F128> + ProverTranscript,
+    E: Sends<F128>,
+>(
     batch: &SpartanLaneBatchSumchecks<F128>,
     challenges: &SpartanLaneBatchChallenges<F128>,
+    plan: &Plan,
     kernels: &mut KernelContext<'_, F128, B, BinaryJoltPlane, BinaryProofState<D>>,
     transcript: &mut T,
     wire: &mut Wire,
+    sends: &mut E,
 ) -> Result<Output, BinaryJoltProverError>
 where
     SpartanLaneBatchSumchecks<F128>: StageProver<F128, B, BinaryProofState<D>>,
 {
+    let mut steps = Steps::new(STAGE, plan.events());
     let (_, output) = run(batch, challenges, kernels, transcript, |members| {
-        HostedRecorder::stream(
-            StreamRecorder::new(wire, "spartan.outer").derived_inputs(),
-            members,
-        )
+        HostedRecorder::new(StreamRecorder::new(wire, &mut steps, sends), members)
     })?;
     Ok(output)
 }
@@ -173,6 +222,7 @@ pub fn draw<S: BitsCommitmentScheme, T: FieldTranscript<F128>>(
 pub fn prove_drawn<B: ?Sized, D: DigitWord, T: FieldTranscript<F128> + ProverTranscript>(
     batch: &SpartanLaneBatchSumchecks<F128>,
     challenges: &SpartanLaneBatchChallenges<F128>,
+    plan: &Plan,
     kernels: &mut KernelContext<'_, F128, B, BinaryJoltPlane, BinaryProofState<D>>,
     transcript: &mut T,
 ) -> Result<(BatchProof<LaneValues>, Output), BinaryJoltProverError>
@@ -180,17 +230,19 @@ where
     SpartanLaneBatchSumchecks<F128>: StageProver<F128, B, BinaryProofState<D>>,
 {
     let (rounds, output) = run(batch, challenges, kernels, transcript, |members| {
-        HostedRecorder::new(ClaimRecorder::derived_inputs(), members)
+        HostedRecorder::new(ClaimRecorder::new(Steps::new(STAGE, plan.events())), members)
     })?;
     let values = output.claims.spartan_outer.clone();
     Ok((BatchProof { rounds, values }, output))
 }
 
+const STAGE: &str = "spartan.outer";
+
 fn run<
     B: ?Sized,
     D: DigitWord,
     T: FieldTranscript<F128> + ProverTranscript,
-    R: SumcheckRecorder<F128>,
+    R: SumcheckRecorder<F128> + StepRecorder,
 >(
     batch: &SpartanLaneBatchSumchecks<F128>,
     challenges: &SpartanLaneBatchChallenges<F128>,
@@ -217,7 +269,7 @@ where
         self_checks,
     )?;
     let output = Output {
-        claims: proved.output_claims,
+        claims: proved.output_claims.into(),
         points: proved.output_points,
     };
     Ok((proved.recorded.proof, output))

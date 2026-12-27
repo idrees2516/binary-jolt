@@ -5,6 +5,15 @@
 
 use super::*;
 
+const CLEAR_KINDS: [ProofKind; 6] = [
+    ProofKind::RegisteredNative,
+    ProofKind::Integer,
+    ProofKind::Bigint,
+    ProofKind::StagedNative,
+    ProofKind::Arithmetic,
+    ProofKind::Advised,
+];
+
 // keep: (d) the shared prefix writer emits the epoch in little-endian order
 #[test]
 fn writes_epoch_in_little_endian_order() {
@@ -23,6 +32,7 @@ fn registered_kinds_keep_their_numbers() {
         (5, ProofKind::StagedNative),
         (6, ProofKind::Arithmetic),
         (7, ProofKind::Advised),
+        (8, ProofKind::ZkExecution),
     ] {
         let mut wire = b"BJPF".to_vec();
         wire.extend(FORMAT_EPOCH.to_le_bytes());
@@ -64,14 +74,7 @@ fn epoch_three_objects_are_refused_at_the_prefix() {
             *byte = epoch;
         }
     };
-    for kind in [
-        ProofKind::RegisteredNative,
-        ProofKind::Integer,
-        ProofKind::Bigint,
-        ProofKind::StagedNative,
-        ProofKind::Arithmetic,
-        ProofKind::Advised,
-    ] {
+    for kind in CLEAR_KINDS.into_iter().chain([ProofKind::ZkExecution]) {
         let mut prefix = Vec::new();
         kind.write(&mut prefix);
         assert_eq!(ProofKind::inspect(&prefix), Ok((kind, [].as_slice())));
@@ -117,7 +120,7 @@ fn epoch_four_objects_are_refused_at_the_prefix() {
 #[test]
 fn unknown_kinds_are_rejected_before_the_body() {
     let [e0, e1, e2, e3] = FORMAT_EPOCH.to_le_bytes();
-    for id in [0, 1, 8, 255] {
+    for id in [0, 1, 9, 255] {
         let wire = [b'B', b'J', b'P', b'F', e0, e1, e2, e3, id];
         assert_eq!(
             ProofKind::RegisteredNative.read(&wire),
@@ -130,6 +133,16 @@ fn unknown_kinds_are_rejected_before_the_body() {
             KeyKind::Registered.read(&wire),
             Err(FormatError::UnknownKind(id))
         );
+    }
+}
+
+// keep: (e) a clear entry recognizes the ZK kind but refuses it before the payload
+#[test]
+fn zk_kind_is_disallowed_on_clear_entries() {
+    let mut wire = Vec::new();
+    ProofKind::ZkExecution.write(&mut wire);
+    for kind in CLEAR_KINDS {
+        assert_eq!(kind.read(&wire), Err(FormatError::DisallowedKind(8)));
     }
 }
 
@@ -278,5 +291,15 @@ fn record_block_rejects_bad_declarations() {
             RecordBlock::All.read(&bytes, &key).is_ok(),
             short.max(sponge) <= 2
         );
+    }
+}
+
+// keep: (e) a reservation count above the enabled types is malformed at its count byte, since no following bytes can make it valid
+#[test]
+fn reservation_count_above_the_enabled_types_is_malformed() {
+    for bytes in [&[1][..], &[1, 6, 1, 0, 0, 0]] {
+        let mut rest = bytes;
+        let error = read_reservations(&mut rest, |_| false).err();
+        assert_eq!((error, rest), (Some(ProofDecodeError::ProofShape), bytes));
     }
 }

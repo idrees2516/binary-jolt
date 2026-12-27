@@ -603,7 +603,7 @@ def RecordSummandBounded : Prop :=
 /-- **The record member's terminal is its summand.** At every record point, Rust's expected
 final claim from the true certificate reads is the record summand at that point, so the member
 satisfies `Hosted.MemberTermsAgree`.
-`crates/binary-jolt-verifier/src/bitz/bridge/coverage.rs::RecordCheck` -/
+`crates/binary-jolt-verifier/src/bitz/bridge/coverage.rs:345-366` -/
 def RecordMemberTermsAgree : Prop :=
   ∀ {O : OracleBundle} (view : BridgeView O) (certificate : PointerCertificateView view)
     (gatherWeights : Fin view.sourceCount → Fin (2 ^ view.logRecords) → Fin (2 ^ wordBits) → F128)

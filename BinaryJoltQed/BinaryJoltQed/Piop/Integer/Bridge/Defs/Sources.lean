@@ -31,7 +31,7 @@ abbrev wordBits : ℕ := 6
 
 /-- The sources that the cycle router can open, either directly or through column reads.
 The memory-call sources need separate family claims and cannot occur on an M endpoint.
-`crates/binary-jolt-verifier/src/bitz/bridge/claims.rs::SourceId::native_claim` -/
+`crates/binary-jolt-verifier/src/bitz/bridge/claims.rs::SourceId::native_value` -/
 inductive SourceId where
   | rs1 | rs2 | rdPre | branch | rdOut | shouldBranch | jalrLowBit | keysDiffer
   | position (chunk : Fin 2)

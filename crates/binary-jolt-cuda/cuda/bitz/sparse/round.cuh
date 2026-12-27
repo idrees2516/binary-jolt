@@ -94,10 +94,6 @@ SPARSE_HD void store_folded(const Args& a, const Member& m, U index, U depth, co
     else store_folded_n<4>(a, m, index, depth, row);
 }
 
-SPARSE_HD void init_item(const Args& a, const Member& m, U item) {
-    if (comparison(m) && item <= m.live) comparison_scatter(a, m, item, fields(a));
-}
-
 SPARSE_HD void prepare_item(const Args& a, const Member& m, U item) {
     if (comparison(m)) {
         if (a.round == m.bit_rounds + PositionRounds && item < ComparisonPreparation)
@@ -190,7 +186,6 @@ SPARSE_HD Cursor& cursor(const Args& a) {
 }
 
 SPARSE_HD bool ready(const Args& a, const Terminal& terminal, U stage) {
-    if (a.source != Source::Placed) return true;
     if (!current(a, terminal)) {
         a.placed.reject(2);
         return false;
@@ -222,7 +217,6 @@ SPARSE_HD void clear_history(const Args& a, const Terminal& t, U lane, U stride)
 }
 
 SPARSE_HD void complete(const Args& a, const Terminal& t, U stage) {
-    if (a.source != Source::Placed) return;
     auto& c = cursor(a);
 #ifdef __CUDA_ARCH__
     __syncthreads();
@@ -246,10 +240,6 @@ SPARSE_HD void complete(const Args& a, const Terminal& t, U stage) {
 // can first encounter a bad cycle in finish_member itself.
 SPARSE_HD void finish_checked(const Args& a, const Terminal& terminal) {
     auto* out = reinterpret_cast<F128*>(a.p[7]);
-    if (a.source != Source::Placed) {
-        finish_member(a, a.member, out);
-        return;
-    }
     F128 pending[Nodes];
     if (ready(a, terminal, Finish)) {
         finish_member(a, a.member, pending);

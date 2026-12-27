@@ -11,7 +11,7 @@ use binary_jolt_verifier::{
     transcript::{recorded_fixture, BinaryJoltTranscript},
     whir::{
         challenge::{draw_positions, project_positions, ClaimCoefficients},
-        code::{encode_by_definition, DomainTable},
+        code::{encode_by_definition, Domain, DomainTable},
         error::{WhirError, WhirPart},
         merkle::Leaves,
         params::{Level, Queries, Schedule},
@@ -81,7 +81,7 @@ fn plan_queries(schedule: &Schedule, tape: &mut Tape) -> Result<QueryPositions, 
                 &mut values,
                 &mut QueriesOnly,
                 (&mut Reduction::default(), &mut records),
-                None,
+                &mut (),
             )
             .map_err(|_| WhirError::Transcript)?;
         }
@@ -141,7 +141,7 @@ fn whir_query_order_preserves_induced_claim() -> Result<(), WhirError> {
             .iter()
             .map(|leaf| leaf[0] as usize)
             .eq(expected.iter().copied()));
-        let domain = DomainTable::new(level.c, level.d)?;
+        let domain = DomainTable::for_domain(Domain::Clear, level.c, level.d)?;
         let encoder = Encoder::new(&domain, level.c, level.d, 1)?;
         let mut weights = vec![F128::zero(); encoder.code_positions()];
         for (position, coefficient) in weighted {

@@ -17,6 +17,8 @@ the native words. The two position chunks select the position on that row.
 ## Main results
 
 * `committed_view` constructs the bridge over the oracles retained by this front.
+* `live_record_of_reading`: a reading of the packed sheets agrees with them on live records.
+* `logical_vector_of_reading`: such a reading has the logical vector of the packed sheets.
 * `committed_vector` identifies the two logical vectors on arbitrary verifier data.
 -/
 
@@ -25,7 +27,7 @@ noncomputable section
 namespace BinaryJoltQed.Piop.Integer.Bridge.MachineProofs
 
 open Interactive Interaction OracleComp Verifier.Transcript Records Protocol Protocol.Tables
-open private rank_none rank_record opcode_mem from BinaryJoltQed.Piop.Integer.Records.Proofs.Bridge
+open private rank_none rank_record from BinaryJoltQed.Piop.Integer.Records.Proofs.Bridge
 open private position_hot from BinaryJoltQed.Piop.Integer.Records.Proofs.Witness.Admission
 open private column_bit from BinaryJoltQed.Piop.Integer.Records.Proofs.NativeTransfer
 open private live_eq words recordBit_eq position_eq advice_iff from
@@ -153,7 +155,7 @@ private theorem packed_record (sheets : packing.placement.Witness) (op : MOpcode
           simp [packedRecord, equal]
         simp [none, Ne.symm equal]
   change ((MOpcode.all.flatMap entries).filter (fun r => decide (r.op = op)))[i]? = _
-  rw [filter _ (by decide), ite_eq_left (opcode_mem op)]
+  rw [filter _ (by decide), ite_eq_left (MOpcode.mem_all op)]
   simp [entries, live]
 
 /-- Reading a narrow advice word clears the high bits before either decoder uses it. -/
@@ -292,22 +294,36 @@ private theorem native_record_eq {logT otherLogT : ℕ} {widths otherWidths : La
   subst logT widths
   rw [eq_of_heq sameTrace, eq_of_heq sameRows, Fin.ext equal]
 
-variable (context : FrontOn view) (split : context.front.stage.Split) (data : O.Data)
+section Reading
+
+variable {packing} {read : O.Data → packing.placement.Witness}
+    (same : packing.placement.SameCommitment read view) (admitted : packing.placement.Admitted)
+    (w : ArithmeticWitness view) (data : O.Data)
+    (hot : view.pointer.OneHot view.live data)
+    (positions : PositionSelected (fieldTable (view.trace data)))
+    (selected : BytecodeSelected view data) (member : MembershipHolds view data)
+    (advice : ∀ op i, i < plan.layout.counts op →
+      w.advice data op i = packing.placement.advice (read data) op i)
+
+include same admitted hot positions selected member advice
 
 -- CHECK: crates/binary-jolt-verifier/src/bitz/bridge/certificate.rs::PointerCertificate::new
 -- uses one placement. `checked_reads` supplies the pointer at each live physical rank.
-/-- The committed decoder and the gather agree on every field of a live record. -/
-private theorem committed_record (hot : view.pointer.OneHot view.live data)
-    (positions : PositionSelected (fieldTable (view.trace data)))
-    (selected : BytecodeSelected view data) (member : MembershipHolds view data)
-    (op : MOpcode) (i : ℕ) (live : i < context.front.plan.layout.counts op) :
-    (context.witness split).live data op i =
-      context.front.stage.plan.recordsOf (context.data data).1 op i := by
-  let p := context.front.packing.placement
-  let sheets := (context.data data).1
-  have reads := p.checked_reads (fun input => (context.data input).1) view context.same data
-    context.front.admitted.2.2.2.2.2.2.1 hot positions selected
-  have localBound : i < p.counts op := live.trans_eq (context.front.packing.live op).symm
+/-- **A reading of the packed sheets agrees with them on live records.** Here `read` maps
+verifier data to packed sheets. The witness `w` is any bridge witness. On each live record, the pointer
+certificate gives a cycle. The words and flags at that cycle are those of the packed decoder.
+
+The premises are needed as follows. By `same`, the bridge trace and pointers are those of
+`read`. The premise `admitted` bounds the pointer digits. The one-hot pointers, the selected
+position and bytecode row, and class membership identify the row of each record. By `advice`,
+the advice words of `w` equal those of the sheets on live records.
+`crates/binary-jolt-verifier/src/bitz/bridge/certificate.rs::PointerCertificate::new` -/
+theorem live_record_of_reading (op : MOpcode) (i : ℕ) (live : i < plan.layout.counts op) :
+    w.live data op i = (packedPlan packing).recordsOf (read data) op i := by
+  let p := packing.placement
+  let sheets := read data
+  have reads := p.checked_reads read view same data admitted.2.2.2.2.2.2.1 hot positions selected
+  have localBound : i < p.counts op := live.trans_eq (packing.live op).symm
   let rank := Fin.ofNat (2 ^ view.logRecords) (p.recordRanks op i).1
   have active : (p.recordRanks op i).1 < view.live := by
     rw [reads.2.1, ← not_le, ← rank_none, rank_record p op i localBound]
@@ -316,10 +332,10 @@ private theorem committed_record (hot : view.pointer.OneHot view.live data)
     Nat.mod_eq_of_lt (active.trans_le view.live_le)
   have lookup : view.registration.placement.recordAt rank = some (op, i) := by
     unfold Bridge.RecordPlacement.recordAt
-    rw [view.registration.placement.admitted.2.2.2, context.same.counts, rankValue]
+    rw [view.registration.placement.admitted.2.2.2, same.counts, rankValue]
     exact rank_record p op i localBound
   let cycle := p.pointer sheets op i
-  let t := Fin.cast (congrArg (2 ^ ·) context.same.traceLength.symm) cycle
+  let t := Fin.cast (congrArg (2 ^ ·) same.traceLength.symm) cycle
   have points : PointsTo view data rank t := by
     intro j
     have indicator := (reads.2.2.2 op i localBound).2 j
@@ -327,41 +343,54 @@ private theorem committed_record (hot : view.pointer.OneHot view.live data)
     change boolField (decide (cycle.val = j.val)) = _
     simp only [boolField, decide_eq_true_eq, Fin.ext_iff, t, Fin.val_cast]
     simp only [eq_comm (a := cycle.val)]
-  have same := native_record_eq context.same.traceLength context.same.widths
-    (context.same.trace data) context.same.publicRows t cycle rfl (p.advice sheets op i)
-  refine (native_record (context.witness split) lookup (rankValue.trans_lt active) points
-    positions selected member).trans (same.trans ?_)
-  exact (packed_native context.front.packing sheets op i live).symm
+  have native := native_record w lookup (rankValue.trans_lt active) points
+    positions selected member
+  rw [advice op i live] at native
+  have moved := native_record_eq same.traceLength same.widths
+    (same.trace data) same.publicRows t cycle rfl (p.advice sheets op i)
+  exact native.trans (moved.trans (packed_native packing sheets op i live).symm)
+
+/-- **A reading of the packed sheets has their logical vector.** By `live_record_of_reading`, the
+witness `w` and the packed decoder have the same live records. The premises are those of that
+lemma. Padding and guard bits are public. Hence the two vectors agree at every index.
+`crates/binary-jolt-verifier/src/verifier/outer.rs::verify_outer_stream` -/
+theorem logical_vector_of_reading :
+    plan.layout.logicalVector (w.live data) = (packedPlan packing).witnessBits (read data) := by
+  let records := (packedPlan packing).recordsOf (read data)
+  have equal : recordAt plan.layout.counts (w.live data) =
+      recordAt plan.layout.counts records := by
+    funext op i
+    unfold recordAt
+    split
+    · exact live_record_of_reading same admitted w data hot positions selected member advice op i
+        ‹_›
+    · rfl
+  have slots (slot bit : ℕ) : plan.layout.slotBit (w.live data) slot bit =
+      plan.layout.slotBit records slot bit := by
+    unfold MLayout.slotBit
+    split
+    · rfl
+    · rw [equal]
+  change plan.layout.logicalVector (w.live data) = plan.layout.logicalVector records
+  unfold MLayout.logicalVector
+  funext position
+  apply Bool.eq_iff_iff.mpr
+  simp only [decide_eq_true_eq, slots]
+
+end Reading
+
+variable (context : FrontOn view) (split : context.front.stage.Split) (data : O.Data)
 
 -- CHECK: crates/binary-jolt-verifier/src/verifier/outer.rs::verify_outer_stream
--- retains the same arithmetic front. `committed_record` supplies every live slot.
-/-- Both vectors read the same live records. Padding and guard bits are public, so
+-- retains the same arithmetic front. `logical_vector_of_reading` supplies every live slot.
+/-- Both vectors read the same live records. Padding and guard bits are public. Hence
 the equality holds at every index, independently of the prover's reported values. -/
 theorem committed_vector (hot : view.pointer.OneHot view.live data)
     (positions : PositionSelected (fieldTable (view.trace data)))
     (selected : BytecodeSelected view data) (member : MembershipHolds view data) :
     context.front.stage.plan.bitsOf ((context.witness split).live data) =
-      context.front.stage.bits (context.data data).1 := by
-  let stage := context.front.stage
-  let bridge := (context.witness split).live data
-  let records := stage.plan.recordsOf (stage.witness (context.data data).1)
-  have equal : recordAt stage.plan.layout.counts bridge =
-      recordAt stage.plan.layout.counts records := by
-    funext op i
-    unfold recordAt
-    split
-    · exact committed_record context split data hot positions selected member op i ‹_›
-    · rfl
-  have slots (slot bit : ℕ) : stage.plan.layout.slotBit bridge slot bit =
-      stage.plan.layout.slotBit records slot bit := by
-    unfold MLayout.slotBit
-    split
-    · rfl
-    · rw [equal]
-  change stage.plan.layout.logicalVector bridge = stage.plan.layout.logicalVector records
-  unfold MLayout.logicalVector
-  funext position
-  apply Bool.eq_iff_iff.mpr
-  simp only [decide_eq_true_eq, slots]
+      context.front.stage.bits (context.data data).1 :=
+  logical_vector_of_reading context.same context.front.admitted (context.witness split) data hot
+    positions selected member fun _ _ _ => rfl
 
 end BinaryJoltQed.Piop.Integer.Bridge.MachineProofs

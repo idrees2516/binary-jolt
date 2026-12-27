@@ -46,9 +46,9 @@ and `memory/read` in Lean before the stage, although both have Lean programs
   alone;
 * XORs 1 into the first byte of `rd_wa`, the first value, 64 bytes before the section's end. Rust
   absorbs the values only after the terminal check
-  (`crates/binary-jolt-verifier/src/stages/memory/value/verify.rs::verify_stream` runs the rounds
-  through `crates/binary-jolt-verifier/src/stages/hosted.rs::reduce_stream`, then `check_outputs`
-  runs `check_terminal` before `append_output_values` absorbs the values), and
+  (`crates/binary-jolt-verifier/src/stages/memory/value/verify.rs::verify_stream` runs the batch
+  through `crates/binary-jolt-verifier/src/stages/engine.rs::verify`, which checks the terminal equation
+  before `append_output_values` absorbs the values), and
   `rd_wa` is a factor of both registers terms, so Rust fails the terminal equation with
   `TerminalMismatch { batch: "memory.value" }`
   (`crates/binary-jolt-verifier/src/error.rs::BinaryJoltVerifierError::TerminalMismatch`). The

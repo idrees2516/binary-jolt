@@ -1,7 +1,11 @@
 # Checking the Rust examples
 
-Run the [commands in the README](../../README.md#check-it-yourself) from the
-repository root. A fixture records inputs and expected values for a test.
+The [CI workflow](../../../.github/workflows/binary-jolt-qed.yml) runs these checks. Its
+`generated` job runs the `binary-jolt-lean-gen` tests, and its `fixtures` job runs
+`fixtures.sh --check`. When the `lean` job runs, its steps
+`Run compiled Lean fixture checks` and
+`Compare the Lean route tensors with Rust entry by entry` run the other three rows.
+A fixture records inputs and expected values for a test.
 Use the failing command to locate the disagreement.
 
 | Check | Inspect |
@@ -22,7 +26,7 @@ records the family, generator and value digest. There is no revision field.
 Check the upstream dependency in [Cargo.lock](../../../Cargo.lock).
 For these files the wrapper also compares the complete rendered bytes.
 
-The five [compiled WHIR checks](../../Tests/Verifier/Whir/) exercise schedules,
-arithmetic, the bridge, trees and wire formats. Compare a failing case with
-its recorded Rust result before regenerating any values. A passing case
-establishes agreement on that input only.
+The six [compiled WHIR checks](../../Tests/Verifier/Whir/) exercise schedules,
+arithmetic, the bridge, trees, wire formats and the commit and opening walk.
+Compare a failing case with its recorded Rust result before regenerating any
+values. A passing case establishes agreement on that input only.

@@ -8,7 +8,7 @@ use binary_jolt_verifier::{
         error::{WhirError, WhirPart, WhirPhase},
         fold::FoldForm,
         join_schedule::Selection,
-        params::{Level, Queries, Schedule},
+        params::{Queries, Schedule},
     },
 };
 use std::ops::Range;
@@ -179,16 +179,19 @@ impl Program {
         Ok(program)
     }
 
+    /// Every opening program walks each schedule it opens, so this refuses a
+    /// private one ([`Schedule::check_clear_opening`]) before the program
+    /// runs.
     fn walk(&mut self, schedule: &Schedule, entrance: Option<usize>) -> Result<(), WhirError> {
-        let mut previous: Option<&Level> = None;
+        schedule.check_clear_opening()?;
         for (index, level) in schedule.levels().iter().enumerate() {
             if level.fold_grind_bits.len() != level.k {
                 return Err(WhirError::InvalidSchedule { level: index });
             }
             let affine = level.kind.fold_form() == FoldForm::Affine;
-            let batch = if let Some(previous) = previous {
+            let batch = if index != 0 {
                 let nonce =
-                    self.grind(WhirPhase::Batch, index, 0, previous.next_batch_grind_bits)?;
+                    self.grind(WhirPhase::Batch, index, 0, schedule.batch_grind_bits(index))?;
                 Some((self.scalar()?, self.optional_scalar(affine)?, nonce))
             } else {
                 None
@@ -241,7 +244,6 @@ impl Program {
             };
             let words = self.indices(count)?;
             self.task(Task::Query(words, nonce))?;
-            previous = Some(level);
         }
         self.closing(schedule)
     }

@@ -10,8 +10,8 @@ use binary_jolt_verifier::bitz::piop::{verify, IntegerLayout, PiopProof};
 use binary_jolt_verifier::proof::stream::Stream;
 use binary_jolt_verifier::transcript::{BinaryJoltTranscript, Integers128, SessionTranscript};
 use jolt_transcript::{
-    protocol_tag, prover_transcript, verifier_transcript, KeepChallenges, ProverTranscript,
-    ScriptedTranscript,
+    protocol_tag, prover_transcript, verifier_transcript, ClearDomain, KeepChallenges,
+    ProverTranscript, ScriptedTranscript,
 };
 
 const Q: u128 = (1 << 118) - 5;
@@ -140,7 +140,7 @@ fn assert_roundtrip(witness: &Witness) {
             let mut bytes = Stream::new(&wire, 56);
             let mut verifier = verifier_transcript::<LaneKeccak>(&tag, &preamble, &[]);
             let query = verifier
-                .integer_query_stream(&fq, &layout, &mut bytes)
+                .integer_query_stream(&fq, &layout, &mut bytes, &mut ClearDomain)
                 .unwrap();
             bytes.finish().unwrap();
             assert_eq!(query, proved.query);

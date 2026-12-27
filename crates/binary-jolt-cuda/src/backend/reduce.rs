@@ -2,8 +2,8 @@ mod layout;
 
 pub(crate) use layout::ReduceLayouts;
 
+use crate::backend::memory::composite::device_error;
 use crate::device::telemetry::Phase;
-use std::error::Error;
 use std::ptr;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, PoisonError};
@@ -12,15 +12,15 @@ use binary_jolt_arith::{BitsRow, SHEET_COLUMNS};
 use binary_jolt_prover::error::BinaryJoltProverError;
 use binary_jolt_prover::plane::DigitWord;
 use binary_jolt_prover::prover::backend::ReduceCyclesInputs;
-use binary_jolt_prover::prover::{CpuBackend, CpuKernels, ProvingBackend};
-use binary_jolt_prover::recorder::StreamRecorder;
+use binary_jolt_prover::prover::CpuKernels;
 use binary_jolt_prover::stages::hosted::device::{
     FamilyBankRecipe, FamilyReductionSpec, HostedDeviceSpec,
 };
 use binary_jolt_prover::stages::hosted::HostedProver;
+use binary_jolt_prover::stages::reduce::cycles as reduce_cycles;
 use binary_jolt_prover::stages::reduce::cycles::family::prove_column_values_stream;
-use binary_jolt_prover::stages::StageProver;
-use binary_jolt_prover::state::{Host, PublishHosted, RestoreHosted, TakeHosted};
+use binary_jolt_prover::state::{Host, PublishHosted, TakeHosted};
+use binary_jolt_transcript::event::{ClearSends, Sends};
 #[cfg(any(not(test), feature = "cuda"))]
 use binary_jolt_transcript::schedule::EndState;
 use binary_jolt_transcript::schedule::Output as WireOutput;
@@ -30,13 +30,15 @@ use binary_jolt_verifier::error::BinaryJoltVerifierError;
 use binary_jolt_verifier::proof::BitsColumns;
 use binary_jolt_verifier::stages::reduce::cycles::columns::ColumnsClaim;
 use binary_jolt_verifier::stages::reduce::cycles::family::{FamilyMember, TensorClaim};
-use binary_jolt_verifier::stages::reduce::cycles::verify::{from_upstream, Inputs, Output};
-use binary_jolt_verifier::stages::reduce::cycles::ReduceCyclesBatchChallenges;
+use binary_jolt_verifier::stages::reduce::cycles::verify::{from_upstream, Output, ReductionShape};
+#[cfg(feature = "cuda")]
+use binary_jolt_verifier::stages::reduce::cycles::{verify::Inputs, ReduceCyclesBatchChallenges};
 use binary_jolt_verifier::statement::CheckedInputs;
 use binary_jolt_verifier::transcript::{BinaryJoltTranscript, PreparedTranscript};
 use jolt_field::F128;
-use jolt_sumcheck::SequentialRounds;
 
+#[cfg(feature = "cuda")]
+use super::memory::composite::Translated;
 use super::{CudaSession, StagedRows};
 use crate::device::schedule::reduce_family::{FamilyDeclaration, FamilyProgram};
 use crate::device::schedule::reduce_natives::NativesInputs;
@@ -59,10 +61,6 @@ type EarlyRound0 = ();
 
 const BATCH: &str = "reduce.cycles";
 
-fn device_error(error: impl Error + Send + Sync + 'static) -> BinaryJoltProverError {
-    BinaryJoltProverError::Device(Box::new(error))
-}
-
 fn relation_error() -> BinaryJoltProverError {
     device_error(ScheduleError::Op {
         op_index: 0,
@@ -72,7 +70,7 @@ fn relation_error() -> BinaryJoltProverError {
 
 impl StagedRows {
     pub(super) fn can_replace(&self) -> bool {
-        self.claim.retired() || (self.cpu_committed && Arc::strong_count(&self.owner) == 1)
+        self.claim.retired()
     }
 }
 
@@ -96,25 +94,15 @@ impl CudaSession<'_> {
                 host: Arc::clone(&rows.host),
                 claim: rows.claim.share(),
                 owner: Arc::clone(&rows.owner),
-                cpu_committed: rows.cpu_committed,
             });
         }
         staged.take_if(|rows| holds(rows))
     }
 
-    pub(super) fn mark_cpu_reduce_rows(&self, owner: Option<&Arc<()>>) {
-        if !self.shape.has_reduce_cycles() {
-            return;
-        }
-        let mut staged = self.staged.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(rows) = staged
-            .as_mut()
-            .filter(|rows| owner.is_some_and(|owner| Arc::ptr_eq(owner, &rows.owner)))
-        {
-            rows.cpu_committed = true;
-        }
-    }
-
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the device reduction binds transcript, wire, and hosted callbacks"
+    )]
     pub(super) fn prove_reduce_cycles<
         S: BitsCommitmentScheme,
         T: PreparedTranscript,
@@ -131,36 +119,17 @@ impl CudaSession<'_> {
             &mut T,
             &mut CpuKernels<'_, D>,
         ) -> Result<(), BinaryJoltProverError>,
+        _sends: &mut ClearSends,
     ) -> Result<Proved, BinaryJoltProverError> {
         let Some((layout, rows)) = self.admit_reduce_cycles(checked, &inputs) else {
-            self.allow_host(BATCH)?;
-            return tracing::info_span!("cuda.reduce_cycles.cpu").in_scope(|| {
-                CpuBackend.reduce_cycles_stream(
-                    checked,
-                    kernels,
-                    (transcript, out),
-                    inputs,
-                    families,
-                    host,
-                )
-            });
+            return Err(self.fail_device_stage(BATCH));
         };
         if transcript
             .device_duplex()
             .map_err(BinaryJoltVerifierError::from)?
             .is_none()
         {
-            self.allow_host(BATCH)?;
-            return tracing::info_span!("cuda.reduce_cycles.cpu").in_scope(|| {
-                CpuBackend.reduce_cycles_stream(
-                    checked,
-                    kernels,
-                    (transcript, out),
-                    inputs,
-                    families,
-                    host,
-                )
-            });
+            return Err(self.fail_device_stage(BATCH));
         }
         let inputs = from_upstream(
             checked,
@@ -171,84 +140,88 @@ impl CudaSession<'_> {
             inputs.memory_bytecode,
         )?
         .with_bridge(inputs.bridge);
+        let shape = ReductionShape::new(checked)?;
 
         let mut hosted = Vec::new();
         #[cfg(feature = "cuda")]
         let mut prelaunched = None;
         #[cfg(not(feature = "cuda"))]
         let prelaunched = ();
-        let (challenges, selection) = stage_prelude(transcript, |trial| {
-            let claims = families(trial)?;
-            let challenges = inputs
-                .batch
-                .draw_challenges(trial)
-                .map_err(BinaryJoltVerifierError::from)?;
-            tracing::info_span!("cuda.reduce_cycles.host_prepare")
-                .in_scope(|| host(claims, trial, kernels))?;
-            hosted = kernels
-                .apply_state(TakeHosted(Host::Reduction))
-                .map_err(device_error)?;
-            let selection = match (&layout.family, hosted.as_slice()) {
-                (_, []) => Some((&layout.native, None, None)),
-                (Some(family), [member]) => {
-                    let log_t = checked.log_T();
-                    let tables = &family.tables;
-                    match family_recipes(&rows.host, member.as_ref(), log_t) {
-                        Ok((drawn, recipes))
-                            if drawn.log_committed_sheets()
-                                == checked.families().placement().log_committed_sheets()
-                                && drawn.trace_columns() == checked.layout().columns() =>
-                        {
-                            #[cfg(feature = "cuda")]
+        let (challenges, (schedule, family, witness_family, translated)) =
+            stage_prelude(transcript, |trial| {
+                let claims = families(trial)?;
+                let challenges = inputs
+                    .batch
+                    .draw_challenges(trial)
+                    .map_err(BinaryJoltVerifierError::from)?;
+                tracing::info_span!("cuda.reduce_cycles.host_prepare")
+                    .in_scope(|| host(claims, trial, kernels))?;
+                let plan = reduce_cycles::queued_plan(kernels, shape.clone(), &inputs.batch)?;
+                hosted = kernels
+                    .apply_state(TakeHosted(Host::Reduction))
+                    .map_err(device_error)?;
+                let selection = match (&layout.family, hosted.as_slice()) {
+                    (_, []) => Some((&layout.native, None, None, layout.native.translate(&plan)?)),
+                    (Some(family), [member]) => {
+                        let log_t = checked.log_T();
+                        let tables = &family.tables;
+                        match family_recipes(&rows.host, member.as_ref(), log_t) {
+                            Ok((drawn, recipes))
+                                if drawn.log_committed_sheets()
+                                    == checked.families().placement().log_committed_sheets()
+                                    && drawn.trace_columns() == checked.layout().columns() =>
                             {
-                                prelaunched = self.try_prelaunch_round0(
-                                    layout,
-                                    &family.schedule,
-                                    &inputs,
-                                    &challenges,
-                                    &rows,
-                                    drawn.input_claim(),
-                                    trial.integer_prover_transcript(),
-                                )?;
-                            }
-                            match build_family_program(tables, &rows.host, drawn, recipes) {
-                                Ok(program) => {
-                                    Some((&family.schedule, Some((tables, program)), Some(drawn)))
+                                let translated = family.schedule.translate(&plan)?;
+                                #[cfg(feature = "cuda")]
+                                {
+                                    prelaunched = self.try_prelaunch_round0(
+                                        layout,
+                                        (&family.schedule, &translated),
+                                        &inputs,
+                                        &challenges,
+                                        &rows,
+                                        drawn.input_claim(),
+                                        trial.integer_prover_transcript(),
+                                    )?;
                                 }
-                                Err(error) if has_resident_family(&hosted) => {
-                                    return Err(device_error(error));
+                                match build_family_program(tables, &rows.host, drawn, recipes) {
+                                    Ok(program) => Some((
+                                        &family.schedule,
+                                        Some((tables, program)),
+                                        Some(drawn),
+                                        translated,
+                                    )),
+                                    Err(error) if has_resident_family(&hosted) => {
+                                        return Err(device_error(error));
+                                    }
+                                    Err(_) => None,
                                 }
-                                Err(_) => None,
                             }
+                            Ok(_) => None,
+                            Err(error) if has_resident_family(&hosted) => {
+                                return Err(device_error(error));
+                            }
+                            Err(_) => None,
                         }
-                        Ok(_) => None,
-                        Err(error) if has_resident_family(&hosted) => {
-                            return Err(device_error(error));
-                        }
-                        Err(_) => None,
                     }
-                }
-                _ => None,
-            };
-            if selection.is_none() {
-                #[cfg(feature = "cuda")]
-                if let Some(pre) = prelaunched.take() {
-                    pre.discard().map_err(device_error)?;
-                }
-                if has_resident_family(&hosted) {
-                    return Err(device_error(ScheduleError::Unsupported {
-                        op_index: 0,
-                        op: "resident family reduction requires device reduce.cycles",
-                    }));
-                }
-                self.allow_host(BATCH)?;
-            }
-            Ok((challenges, selection))
-        })?;
+                    _ => None,
+                };
+                let Some(selection) = selection else {
+                    #[cfg(feature = "cuda")]
+                    if let Some(pre) = prelaunched.take() {
+                        pre.discard().map_err(device_error)?;
+                    }
+                    if has_resident_family(&hosted) {
+                        return Err(device_error(ScheduleError::Unsupported {
+                            op_index: 0,
+                            op: "resident family reduction requires device reduce.cycles",
+                        }));
+                    }
+                    return Err(self.fail_device_stage(BATCH));
+                };
+                Ok((challenges, selection))
+            })?;
         crate::device::telemetry::phase(Phase::Drawn);
-        let Some((schedule, family, witness_family)) = selection else {
-            return prove_drawn(self, inputs, &challenges, hosted, kernels, transcript, out);
-        };
         let Some(native) = layout.admit_inputs(&inputs, &challenges) else {
             if has_resident_family(&hosted) {
                 return Err(device_error(ScheduleError::Unsupported {
@@ -256,13 +229,13 @@ impl CudaSession<'_> {
                     op: "resident family reduction cannot fall back to CPU reduce.cycles",
                 }));
             }
-            self.allow_host(BATCH)?;
-            return prove_drawn(self, inputs, &challenges, hosted, kernels, transcript, out);
+            return Err(self.fail_device_stage(BATCH));
         };
         let rows_handle = ResidentTraceRows::new(&self.context, &rows.claim, rows.host.len())
             .map_err(device_error)?;
         let head = CyclesLayout::head(&inputs, &challenges)?;
-        let values = schedule.values(&head, witness_family.map(FamilyMember::input_claim))?;
+        let family_claim = witness_family.map(FamilyMember::input_claim);
+        let values = schedule.values(&head, family_claim, &translated)?;
         let transcript = transcript.integer_prover_transcript();
         crate::device::telemetry::phase(Phase::Preparation);
         self.mark_host_quiet();
@@ -282,7 +255,7 @@ impl CudaSession<'_> {
             &challenges,
             &head,
             witness_family,
-            values,
+            (values, &translated),
             transcript,
             out,
         )?;
@@ -308,14 +281,14 @@ impl CudaSession<'_> {
 
     /// Proves deferred column reduction directly from the session's resident committed
     /// WHIR arena rows without reading `rows.host` or calling CPU `prove_columns`.
-    pub(super) fn prove_reduce_columns<T: PreparedTranscript>(
+    pub(super) fn prove_reduce_columns<T: PreparedTranscript, E: Sends<F128>>(
         &self,
         member: &FamilyMember,
         point: &[F128],
         columns: &[F128],
-        coefficient: F128,
-        residual: F128,
+        (coefficient, residual): (F128, F128),
         transcript: (&mut T, &mut WireOutput),
+        sends: &mut E,
     ) -> Result<Option<ColumnsClaim>, BinaryJoltProverError> {
         let cycles = 1usize
             .checked_shl(u32::try_from(member.log_t()).map_err(|_| relation_error())?)
@@ -368,6 +341,7 @@ impl CudaSession<'_> {
             coefficient,
             residual,
             transcript,
+            sends,
         )
         .map(Some)
     }
@@ -411,7 +385,7 @@ impl CudaSession<'_> {
     fn try_prelaunch_round0(
         &self,
         layout: &CyclesLayout,
-        schedule: &CyclesSchedule,
+        (schedule, translated): (&CyclesSchedule, &Translated),
         inputs: &Inputs,
         challenges: &ReduceCyclesBatchChallenges<F128>,
         rows: &ReductionRows,
@@ -422,7 +396,7 @@ impl CudaSession<'_> {
             return Ok(None);
         };
         let head = CyclesLayout::head(inputs, challenges)?;
-        let values = schedule.values(&head, Some(family_claim))?;
+        let values = schedule.values(&head, Some(family_claim), translated)?;
         let rows_handle = ResidentTraceRows::new(&self.context, &rows.claim, rows.host.len())
             .map_err(device_error)?;
         // Drop any lingering expanded trace before leasing REDUCE_CYCLES arena tables.
@@ -632,47 +606,7 @@ impl Shape {
     }
 }
 
-fn prove_drawn<T: PreparedTranscript, D: DigitWord>(
-    session: &CudaSession<'_>,
-    inputs: Inputs,
-    challenges: &ReduceCyclesBatchChallenges<F128>,
-    members: Vec<Box<dyn HostedProver>>,
-    kernels: &mut CpuKernels<'_, D>,
-    transcript: &mut T,
-    out: &mut WireOutput,
-) -> Result<Proved, BinaryJoltProverError> {
-    let _span = tracing::info_span!("cuda.reduce_cycles.cpu").entered();
-    // The shared prelude has run, and neither driver has absorbed the batch claims.
-    kernels
-        .apply_state(&mut RestoreHosted {
-            batch: Host::Reduction,
-            members,
-        })
-        .map_err(device_error)?;
-    session.allow_host(BATCH)?;
-    let proved = inputs.batch.prove(
-        kernels,
-        &mut SequentialRounds,
-        &inputs.claims,
-        &inputs.points,
-        challenges,
-        StreamRecorder::new(out, BATCH).derived_inputs(),
-        transcript,
-    )?;
-    let point = proved
-        .output_points
-        .bits_reduction
-        .columns
-        .into_iter()
-        .next()
-        .ok_or_else(relation_error)?;
-    Ok((
-        BitsColumns(proved.output_claims.bits_reduction.columns),
-        Output { point },
-    ))
-}
-
-// keep: (b) refusal leaves the original duplex untouched and CPU fallback commits exactly one prelude
+// keep: (b) refusal leaves the original duplex untouched and selection commits exactly one prelude
 #[cfg(test)]
 #[test]
 fn reduction_prelude_commits_only_after_selection() -> Result<(), BinaryJoltProverError> {

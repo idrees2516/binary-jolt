@@ -11,20 +11,16 @@ use binary_jolt_prover::stages::hosted::HostedProver;
 use binary_jolt_prover::stages::link::keccak::port_link::link_member_columns;
 use binary_jolt_transcript::schedule::Failure;
 use binary_jolt_verifier::bitz::bridge::weights::Omega;
-use binary_jolt_verifier::error::BinaryJoltVerifierError;
-use binary_jolt_verifier::stages::hosted::HostedMember;
 use binary_jolt_verifier::stages::link::binary::gf::RecordReduction;
 use binary_jolt_verifier::stages::link::binary::shapes as binary_shapes;
-use binary_jolt_verifier::stages::link::keccak_port::link::{
-    KeccakPortLinkDraw, LinkCheck, LinkMember, LinkOutput,
-};
+use binary_jolt_verifier::stages::link::keccak_port::link::KeccakPortLinkDraw;
 use binary_jolt_verifier::stages::link::pointer::{MirrorCoefficients, PointerLayout};
 use binary_jolt_verifier::stages::link::record::RecordRelation;
 use binary_jolt_verifier::statement::FamilyDescriptor;
 use jolt_field::F128;
 
 use super::super::bytecode::projection::{
-    CheckVisitor, Family, Group, Operation, ProjectionPlan, ResidentProjection, Sources, Step,
+    Family, Group, Operation, Piece, ProjectionPlan, ResidentProjection, Sources, Step,
 };
 use super::lower::{binary_equality_chunks, LeafShape, MemberShape, OutputShape};
 use super::{Cuda, RecordCaps, RecordCore, RecordImage, RecordRegions, RecordStep};
@@ -254,28 +250,16 @@ impl HostedRecordProjectionPlan {
     }
 }
 
-enum MemberCheck<'a> {
-    Keccak {
-        member: &'a LinkMember,
-        wire: &'a [LinkOutput],
-        input: F128,
-    },
-    Binary {
-        reduction: &'a RecordReduction,
-    },
-}
-
-struct PreparedMember<'a> {
+struct PreparedMember {
     image: RecordImage,
     inputs: DeviceTable<F128>,
     meta: DeviceTable<F128>,
     levels: DeviceTable<F128>,
-    check: MemberCheck<'a>,
 }
 
 struct ResidentHostedRecordProjection<'a> {
-    family: Family,
-    members: Vec<PreparedMember<'a>>,
+    check: Piece<'a>,
+    members: Vec<PreparedMember>,
     scratch: DeviceTable<F128>,
 }
 
@@ -295,20 +279,26 @@ impl ProjectionPlan for HostedRecordProjectionPlan {
         let ctx = sources.context;
         let to_err = |e: GpuError| BinaryJoltProverError::Device(Box::new(e));
         let mut prepared = Vec::with_capacity(members.len());
+        let mut check = None;
         for (index, (member, slot)) in members.iter().zip(&self.members).enumerate() {
             let spec = member
                 .device_spec()
                 .ok_or_else(|| device_err("hosted record member missing device spec"))?;
-            let check = match (self.group.family, &spec) {
+            let degrees = &self.group.degrees[index];
+            match (self.group.family, &spec) {
                 (Family::Keccak(_), HostedDeviceSpec::KeccakLink(link)) => {
                     let (link_member, link_wire) = link
                         .check
                         .ok_or_else(|| device_err("keccak link spec missing verifier check"))?;
-                    MemberCheck::Keccak {
-                        member: link_member,
-                        wire: link_wire,
-                        input: member.input_claim(),
+                    let Piece::Keccak((wire, early)) =
+                        check.get_or_insert(Piece::Keccak((link_wire, Vec::new())))
+                    else {
+                        return Err(device_err("mismatched keccak check variant"));
+                    };
+                    if *wire != link_wire {
+                        return Err(device_err("keccak members disagree on the link wire"));
                     }
+                    early.push((link_member, &degrees[..], member.input_claim()));
                 }
                 (Family::Binary { kind }, HostedDeviceSpec::BinaryRecord(bin)) => {
                     if bin.reduction.shape().kind() != kind
@@ -320,13 +310,13 @@ impl ProjectionPlan for HostedRecordProjectionPlan {
                             "binary member disagrees with the verifier reduction",
                         ));
                     }
-                    MemberCheck::Binary {
-                        reduction: bin.reduction,
+                    if check.replace(Piece::Binary(bin.reduction)).is_some() {
+                        return Err(device_err("binary record group expects one member"));
                     }
                 }
                 _ => return Err(device_err("hosted record spec family mismatch")),
-            };
-            let image = RecordImage::lower_strict(&spec, &self.group.degrees[index])
+            }
+            let image = RecordImage::lower_strict(&spec, degrees)
                 .map_err(|e| BinaryJoltProverError::Device(Box::new(e)))?;
             let actual = image.caps();
             if !slot.caps.fits(actual) || actual.scratch > self.scratch_cap {
@@ -356,14 +346,13 @@ impl ProjectionPlan for HostedRecordProjectionPlan {
                 inputs,
                 meta,
                 levels,
-                check,
             });
         }
         let scratch = ctx
             .reserve(self.scratch, self.scratch_cap)
             .map_err(to_err)?;
         Ok(Box::new(ResidentHostedRecordProjection {
-            family: self.group.family,
+            check: check.ok_or_else(|| device_err("hosted record group has no member"))?,
             members: prepared,
             scratch,
         }))
@@ -405,48 +394,13 @@ impl ResidentProjection for ResidentHostedRecordProjection<'_> {
             .map(|(status, _)| status)
     }
 
-    fn with_checks(
-        &self,
-        wires: &[&[F128]],
-        visit: &mut CheckVisitor<'_>,
-    ) -> Result<(), BinaryJoltProverError> {
-        let [wire] = wires else {
-            return Err(device_err("hosted record check expects one group wire"));
-        };
-        match self.family {
-            Family::Keccak(_) => {
-                let mut checks = Vec::with_capacity(self.members.len());
-                for entry in &self.members {
-                    let MemberCheck::Keccak {
-                        member,
-                        wire: link_wire,
-                        input,
-                    } = entry.check
-                    else {
-                        return Err(device_err("mismatched keccak check variant"));
-                    };
-                    checks.push(
-                        LinkCheck::new(member.clone(), input, wire, link_wire)
-                            .map_err(BinaryJoltVerifierError::from)?,
-                    );
-                }
-                let refs: Vec<&dyn HostedMember> =
-                    checks.iter().map(|c| c as &dyn HostedMember).collect();
-                visit(&refs)
+    fn piece(&self) -> Result<Piece<'_>, BinaryJoltProverError> {
+        Ok(match &self.check {
+            Piece::Keccak((wire, early)) => Piece::Keccak((*wire, early.clone())),
+            &Piece::Binary(reduction) => Piece::Binary(reduction),
+            Piece::Bigint(_) | Piece::Ports(_) => {
+                return Err(device_err("unsupported family in hosted record projection"))
             }
-            Family::Binary { .. } => {
-                let [entry] = self.members.as_slice() else {
-                    return Err(device_err("binary record group expects one member"));
-                };
-                let MemberCheck::Binary { reduction } = entry.check else {
-                    return Err(device_err("mismatched binary check variant"));
-                };
-                let check = reduction
-                    .member(wire.to_vec())
-                    .map_err(BinaryJoltVerifierError::from)?;
-                visit(&[&check])
-            }
-            _ => Err(device_err("unsupported family in hosted record projection")),
-        }
+        })
     }
 }

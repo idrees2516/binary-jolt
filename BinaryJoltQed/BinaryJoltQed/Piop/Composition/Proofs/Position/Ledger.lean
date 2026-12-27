@@ -46,7 +46,7 @@ private theorem occupied_eq (shape : Spec.Shape) :
   | cons f fs ih =>
     rw [List.map_cons, List.filterMap_cons, List.filter_cons]
     by_cases zero : shape.records.capacityOf f.headerFamily.recordType = 0 <;>
-      simp [headerPorts, PortGeometry.recordBits, PortGeometry.shape,
+      simp [headerPorts, PortGeometry.recordBits,
         PortGeometry.recordExponent, zero, ih]
 
 /-- Without an arithmetic plan the selected candidate has no integer suffix. -/

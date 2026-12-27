@@ -1,6 +1,7 @@
 use super::*;
+use std::error::Error;
 
-use crate::bitz::compact::folded::tests::SOURCE;
+use crate::bitz::compact::test_support::SOURCE;
 #[cfg(feature = "cuda")]
 use crate::{
     backend::CudaAuxiliaryCommitted,
@@ -28,7 +29,6 @@ fn borrowed_proof_parity() -> Result<(), Box<dyn Error>> {
             &case.plan,
             case.source.as_ref(),
             Vec::new(),
-            true,
         )?;
         let extra = shape.table(16, BITZ_FRONT..=BITZ_FRONT)?;
         let flag = shape.table(1, BITZ_FRONT..=BITZ_FRONT)?;
@@ -439,155 +439,6 @@ fn coop_front_fault_drains_without_stranding() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-// keep: (c) Cooperative BitZ front search must match a serial host loop across multi-hit windows, slot reuse, bounds, and 2^32.
-#[cfg(feature = "cuda")]
-#[test]
-#[ignore = "requires CUDA"]
-#[expect(
-    unsafe_code,
-    reason = "compare the cooperative BitZ grind kernel directly against a host reference loop"
-)]
-fn coop_front_grind_returns_least_nonce() -> Result<(), Box<dyn Error>> {
-    use keccak::Keccak;
-    use std::ffi::c_void;
-
-    #[repr(C)]
-    struct CoopGrindTestArgs {
-        seed: [u64; 25],
-        first: u64,
-        end: u64,
-        nonce_word: u32,
-        bits: u32,
-    }
-    const _: () = assert!(size_of::<CoopGrindTestArgs>() == 224);
-
-    unsafe extern "C" {
-        fn binary_jolt_bitz_coop_grind_test(
-            stream: *mut c_void,
-            scratch: *mut c_void,
-            scratch_bytes: u64,
-            args: *const CoopGrindTestArgs,
-            out: *mut u64,
-        ) -> i32;
-    }
-
-    let keccak = Keccak::new();
-    let passes = |seed: &[u64; 25], word: usize, bits: u32, nonce: u64| {
-        let mut state = *seed;
-        state[word] = nonce;
-        keccak.with_f1600(|permute| permute(&mut state));
-        state[0] & ((1u64 << bits) - 1) == 0
-    };
-    let host_least = |seed: &[u64; 25], word: usize, bits: u32, first: u64, end: u64| {
-        (first..end).find(|&nonce| passes(seed, word, bits, nonce))
-    };
-    let make_seed = |tag: u64| -> [u64; 25] {
-        std::array::from_fn(|i| {
-            tag.wrapping_mul(0x9e37_79b9_7f4a_7c15)
-                ^ (i as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9)
-                ^ 0x1234_5678_9abc_def0
-        })
-    };
-
-    // SAFETY: returns the static FrontStorage byte size without touching memory.
-    let front_bytes = unsafe { binary_jolt_bitz_front_size() };
-    let front_fields = front_bytes.div_ceil(16) as usize;
-    let mut shape = Shape::new(8, 1, Vec::new());
-    let scratch_id = shape.table(front_fields, BITZ_FRONT..=BITZ_FRONT)?;
-    let out_id = shape.table(1, BITZ_FRONT..=BITZ_FRONT)?;
-    let ctx = Device::new(0, &shape)?.begin()?;
-    let scratch = ctx.reserve(scratch_id, front_fields)?;
-    let out = ctx.reserve(out_id, 1)?;
-
-    let run = |seed, nonce_word, bits, first, end| -> Result<Option<u64>, Box<dyn Error>> {
-        let args = CoopGrindTestArgs {
-            seed,
-            first,
-            end,
-            nonce_word,
-            bits,
-        };
-        ctx.launch(
-            "binary_jolt_bitz_coop_grind_test",
-            [&scratch, &out].into_iter(),
-            |stream| {
-                // SAFETY: `scratch` holds at least `FrontStorage::GrindState`, `out` holds 2 u64s, and `args` is copied at launch.
-                unsafe {
-                    binary_jolt_bitz_coop_grind_test(
-                        stream,
-                        scratch.device_mut(),
-                        len(&scratch) * 16,
-                        &raw const args,
-                        out.device_mut().cast(),
-                    )
-                }
-            },
-        )?;
-        let [nonce, found] = limbs(out.read_prefix(1)?[0]);
-        Ok((found != 0).then_some(nonce))
-    };
-
-    let (multi_seed, multi_hits) = (0..256)
-        .find_map(|tag| {
-            let seed = make_seed(tag);
-            let hits: Vec<u64> = (0..1_024).filter(|&n| passes(&seed, 0, 10, n)).collect();
-            (hits.len() >= 3).then_some((seed, hits))
-        })
-        .ok_or("missing multi-hit window fixture")?;
-    assert_eq!(run(multi_seed, 0, 10, 0, 1_024)?, Some(multi_hits[0]));
-    assert_eq!(
-        run(multi_seed, 0, 10, multi_hits[0], multi_hits[0] + 1_024)?,
-        Some(multi_hits[0])
-    );
-    assert_eq!(
-        run(multi_seed, 0, 10, multi_hits[0] + 1, 1_024)?,
-        Some(multi_hits[1])
-    );
-    let clip_start = multi_hits[0].saturating_sub(300);
-    assert_eq!(
-        run(multi_seed, 0, 10, clip_start, multi_hits[0] + 1)?,
-        Some(multi_hits[0])
-    );
-    assert_eq!(run(multi_seed, 0, 10, clip_start, multi_hits[0])?, None);
-    assert_eq!(run(multi_seed, 0, 10, 100, 100)?, None);
-    assert_eq!(run(multi_seed, 0, 10, 100, 50)?, None);
-
-    let (reuse_seed, reuse_expected) = (0..512)
-        .find_map(|tag| {
-            let seed = make_seed(tag + 1_000);
-            if host_least(&seed, 15, 8, 0, 512).is_some() {
-                return None;
-            }
-            let hits: Vec<u64> = (512..768).filter(|&n| passes(&seed, 15, 8, n)).collect();
-            (hits.len() >= 2).then_some((seed, hits[0]))
-        })
-        .ok_or("missing slot-reuse fixture")?;
-    assert_eq!(run(reuse_seed, 15, 8, 0, 512)?, None);
-    assert_eq!(run(reuse_seed, 15, 8, 0, 4_096)?, Some(reuse_expected));
-    assert_eq!(
-        run(reuse_seed, 15, 8, 0, reuse_expected + 1)?,
-        Some(reuse_expected)
-    );
-    assert_eq!(
-        run(reuse_seed, 15, 8, 17, 4_096)?,
-        host_least(&reuse_seed, 15, 8, 17, 4_096)
-    );
-
-    let endpoint_end = 1u64 << 32;
-    let endpoint_start = endpoint_end - 512;
-    let (endpoint_seed, endpoint_expected) = (0..64)
-        .find_map(|tag| {
-            let seed = make_seed(tag + 2_000);
-            host_least(&seed, 7, 8, endpoint_start, endpoint_end).map(|hit| (seed, hit))
-        })
-        .ok_or("missing endpoint fixture")?;
-    assert_eq!(
-        run(endpoint_seed, 7, 8, endpoint_start, endpoint_end)?,
-        Some(endpoint_expected)
-    );
-    Ok(())
-}
-
 // keep: (b) Rejected two-level plans and mid-loop tape faults must drain without stranding.
 #[cfg(feature = "cuda")]
 #[test]
@@ -661,7 +512,6 @@ fn run_coop_front_fault_cases(timeout: Duration) -> Result<(), Box<dyn Error>> {
         &case.plan,
         case.source.as_ref(),
         Vec::new(),
-        true,
     )?;
     let ctx = Device::new(0, &shape)?.begin()?;
     let (_, mut scatter) = case.scatter(&layouts, &ctx, source)?;

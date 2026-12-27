@@ -115,7 +115,7 @@ def pendingOfCoverage (admitted : Admitted) (sourceCount : ℕ)
 /-- The honest prefix output includes the weighted sum of the eleven remaining native
 coordinates. The cycle batch checks only the pending claim, so its input language omits
 this exit equation.
-`crates/binary-jolt-verifier/src/sumcheck/stream.rs::Channel::reduce_prefix` -/
+`crates/binary-jolt-verifier/src/sumcheck/stream.rs::Channel::reduce_prefix_in` -/
 def honestGatheredOutputLanguage {domain : TraceDomain} (routing : NativeRouting domain bundle)
     {shapes : List Hosted.MemberShape} (gathers : Gathers bundle shapes) :
     Set (GatheredOutput domain shapes.length × bundle.Data) :=

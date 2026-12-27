@@ -3,6 +3,8 @@ import BinaryJoltQed.Constraints.Run.Defs.Premises
 /-!
 # Configured whole runs: the honest witness and its record counts
 
+This file models epoch 5. `Constraints/Run/Defs/Honest/Epoch1.lean` models epoch 1.
+
 The honest witness of a configured run is a Boolean table with two record lists: the straddle
 records and the M records. This file characterizes it cycle by cycle (`CycleEncoding`,
 `HonestEncoding`) and defines the record counts that the run determines (`mCount`,

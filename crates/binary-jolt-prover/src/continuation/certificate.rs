@@ -18,7 +18,7 @@ use std::{
         mpsc::{sync_channel, Receiver, SyncSender},
         Arc, Mutex, PoisonError,
     },
-    thread::{self, Builder, JoinHandle},
+    thread::{Builder, JoinHandle},
 };
 
 const WORKER_AUTH_DOMAIN: &[u8] = b"binary-jolt.c2.worker-auth.v1";
@@ -210,7 +210,6 @@ pub struct CertificateWorker {
     thread: Option<WorkerThread>,
     cancelled: Arc<AtomicBool>,
     active_cancel: Arc<Mutex<Option<CancelHook>>>,
-    warm: bool,
     caller: PhantomData<Rc<()>>,
 }
 
@@ -220,18 +219,6 @@ fn cancelled_error() -> ChunkingError {
 
 impl CertificateWorker {
     pub fn new() -> IoResult<Self> {
-        Self::new_with_policy(false)
-    }
-
-    pub fn new_warm() -> IoResult<Self> {
-        Self::new_with_policy(true)
-    }
-
-    pub(crate) const fn is_warm(&self) -> bool {
-        self.warm
-    }
-
-    fn new_with_policy(warm: bool) -> IoResult<Self> {
         if rayon::current_thread_index().is_some() {
             return Err(IoError::other(
                 "certificate worker must start outside Rayon",
@@ -294,7 +281,6 @@ impl CertificateWorker {
             thread: Some((submit, worker)),
             cancelled,
             active_cancel,
-            warm,
             caller: PhantomData,
         })
     }
@@ -303,9 +289,6 @@ impl CertificateWorker {
     /// copy destinations via the active snapshot hook), drains the worker, and
     /// ensures no cancelled or buffered certificate can be released by `PendingChunk::finish`.
     pub fn cancel_and_drain(&mut self) {
-        if self.warm {
-            crate::prover::latch_warm_teardown(true);
-        }
         self.cancelled.store(true, Ordering::Release);
         let hook = self
             .active_cancel
@@ -317,14 +300,7 @@ impl CertificateWorker {
         }
         if let Some((submit, worker)) = self.thread.take() {
             drop(submit);
-            if !self.warm {
-                let _ = worker.join();
-            } else if let Err(payload) = worker.join() {
-                crate::prover::record_warm_teardown_fault(|| {
-                    "snapshot certificate worker panicked".to_owned()
-                });
-                crate::prover::dispose_panic_payload(payload);
-            }
+            let _ = worker.join();
         }
     }
 
@@ -363,21 +339,8 @@ impl CertificateWorker {
 impl Drop for CertificateWorker {
     fn drop(&mut self) {
         if let Some((submit, worker)) = self.thread.take() {
-            if !self.warm {
-                drop(submit);
-                let _ = worker.join();
-                return;
-            }
-            let _lease = crate::prover::enter_warm_teardown_lease(
-                thread::panicking() || self.cancelled.load(Ordering::Acquire),
-            );
             drop(submit);
-            if let Err(payload) = worker.join() {
-                crate::prover::record_warm_teardown_fault(|| {
-                    "snapshot certificate worker panicked".to_owned()
-                });
-                crate::prover::dispose_panic_payload(payload);
-            }
+            let _ = worker.join();
         }
     }
 }

@@ -4,31 +4,32 @@
     reason = "fixed-size test trace and checked fixture construction"
 )]
 
-use super::{
-    record_phase, registration_phase, BigintBridgeProof, BigintCycleValues, PortExit,
-    RegisteredBigint,
-};
+use super::{record_phase, registration_phase, BigintCycleValues, RegisteredBigint};
 use crate::bitz::bigint::pointer::BigintPointer;
 use crate::bitz::bigint::{BigintClassPlacement, BigintPlacement, BigintPortTiles};
+use crate::bitz::bridge::bigint_record::BigintRecordReduction;
 use crate::bitz::bridge::claims::{PendingCycleClaim, SourceId};
 use crate::bitz::bridge::gather::CYCLE_DEGREE;
 use crate::bitz::bridge::weights::{Omega, OmegaTensor, WORD_BITS};
 use crate::bitz::leaves::BigintNativeEndpoint;
+use crate::error::BinaryJoltVerifierError;
 use crate::grinding::{PhaseTable, VectorProver};
 use crate::points::eq_index;
 use crate::proof::RouterCycleValues;
-use crate::stages::hosted::{verify_standalone, HostSchedule, HostedMember};
+use crate::stages::hosted::HostSchedule;
+use crate::stages::router::cycles::{ports::PortLinkMember, verify_alone};
 use crate::statement::FamilyDescriptor;
 use crate::transcript::{recorded_fixture, RecordedTranscript};
 use binary_jolt_arith::family::capacity::ranges;
 use binary_jolt_arith::{family::segments::Placement, Layout};
+use binary_jolt_transcript::event::Action;
 use jolt_field::{One, Zero, F128};
 use jolt_poly::UnivariatePoly;
 use jolt_sumcheck::{
     prove_batch, BatchMember, BatchPrelude, ClearSumcheckRecorder, CompressedSumcheckProof,
     ProveRounds, SequentialRounds, SumcheckError, SumcheckRecorder,
 };
-use jolt_transcript::{Encoding, FieldTranscript, Transcript, TranscriptEvent};
+use jolt_transcript::{ClearDomain, Encoding, FieldTranscript, Transcript, TranscriptEvent};
 use jolt_verifier::VerifierError;
 
 const LOG_T: usize = 4;
@@ -84,8 +85,13 @@ fn register(
     }
     let phases = PhaseTable::for_phases([registration_phase(placement)]).unwrap();
     let mut vectors = VectorProver::for_statement(phases.planned_phases());
-    let bridge =
-        RegisteredBigint::register(placement, endpoints, (transcript, &mut vectors)).unwrap();
+    let bridge = RegisteredBigint::register(
+        &ClearDomain,
+        placement,
+        endpoints,
+        (transcript, &mut vectors),
+    )
+    .unwrap();
     // At bit zero the call code (768) vanishes. Both RAM inputs have bit zero set.
     let residual = bridge
         .gathers()
@@ -192,7 +198,6 @@ impl Trace {
             branch: zero,
             should_branch: zero,
             exit: None,
-            common_inc_link: None,
             ports: Default::default(),
         };
         (rounds, cycle, native)
@@ -279,6 +284,31 @@ impl ProveRounds<F128> for DenseCycleProducts {
     }
 }
 
+fn cycle_member(
+    bridge: &RegisteredBigint,
+    families: &FamilyDescriptor,
+    pending: &PendingCycleClaim,
+    cycle: &BigintCycleValues,
+    native: &RouterCycleValues,
+) -> PortLinkMember {
+    let pairs = bridge
+        .cycle_pairs(
+            &ClearDomain,
+            pending,
+            (&cycle.pushed, cycle.inc.as_ref()),
+            native,
+        )
+        .unwrap();
+    PortLinkMember {
+        degrees: vec![CYCLE_DEGREE; families.log_T()],
+        z_link: pending.residual,
+        outputs: (cycle.pushed.iter().chain(&cycle.inc).chain(&cycle.coverage))
+            .copied()
+            .collect(),
+        final_claim: pairs.iter().map(|(weight, source)| *weight * *source).sum(),
+    }
+}
+
 fn ram_pre(offsets: &[usize], value: F128) -> BigintNativeEndpoint {
     let word = OmegaTensor::word_window(0, Vec::new(), &[F128::zero(); WORD_BITS]).unwrap();
     let omega = Omega::tensors(vec![word]).unwrap();
@@ -308,20 +338,8 @@ fn cycle_terminal_binds_nonconstant_call_coverage() {
 
     let mut verifier = recorded_fixture(LABEL);
     let (bridge, pending) = register(&placement, &leaf_endpoints, &mut verifier);
-    let member = bridge
-        .cycle_member(&families, &pending, &cycle, &native)
-        .unwrap();
-    let schedule = HostSchedule::standalone(&[member.degrees()])
-        .unwrap()
-        .into_schedule();
-    let endpoints = verify_standalone(
-        "router.cycles",
-        &[&member],
-        &schedule,
-        &rounds,
-        &mut verifier,
-    )
-    .unwrap();
+    let member = cycle_member(&bridge, &families, &pending, &cycle, &native);
+    let endpoints = verify_alone(&[(&member, all_sent(&member))], &rounds, &mut verifier).unwrap();
     assert_eq!(
         verifier.events().last(),
         Some(&TranscriptEvent::Absorb(
@@ -335,6 +353,7 @@ fn cycle_terminal_binds_nonconstant_call_coverage() {
     let mut vectors = VectorProver::for_statement(phases.planned_phases());
     let reduction = bridge
         .prepare(
+            &ClearDomain,
             &placement,
             &cycle,
             &pending.r_bit,
@@ -351,29 +370,22 @@ fn cycle_terminal_binds_nonconstant_call_coverage() {
         .into_iter()
         .map(|bit| F128::from_raw(u128::from(bit)))
         .collect::<Vec<_>>();
-    let indicators = reduction[0]
-        .outputs_from_indicators(&[], &indicators)
-        .unwrap();
-    let proof = BigintBridgeProof {
-        exit: F128::zero(),
-        port_exit: PortExit::default(),
-        cycle: cycle.clone(),
-        indicators: vec![indicators],
+    let [scalar] = <&[_; 1]>::try_from(reduction.as_slice()).unwrap();
+    let indicators = scalar.outputs_from_indicators(&[], &indicators).unwrap();
+    let terminal = |reduction: &BigintRecordReduction| {
+        let terminal = reduction.terminal(&indicators, &mut ClearDomain, &[]);
+        terminal.unwrap().affine
     };
-    let members = proof.record_members(&reduction).unwrap();
-    let scalar = &members[0];
     let empty_degrees: &[usize] = &[];
     assert_eq!(scalar.degrees(), empty_degrees);
-    assert_eq!(
-        scalar.expected_final_claim(&[]).unwrap(),
-        scalar.input_claim()
-    );
+    assert_eq!(terminal(scalar), scalar.input_claim());
 
     let mut malformed = cycle.clone();
     malformed.coverage[0] += F128::one();
     let mut vectors = VectorProver::for_statement(phases.planned_phases());
     let changed = bridge
         .prepare(
+            &ClearDomain,
             &placement,
             &malformed,
             &pending.r_bit,
@@ -381,21 +393,18 @@ fn cycle_terminal_binds_nonconstant_call_coverage() {
             (&mut verifier, &mut vectors),
         )
         .unwrap();
-    let changed_member = proof.record_members(&changed).unwrap();
-    assert_ne!(
-        changed_member[0].expected_final_claim(&[]).unwrap(),
-        changed_member[0].input_claim()
-    );
+    let [changed] = <&[_; 1]>::try_from(changed.as_slice()).unwrap();
+    assert_ne!(terminal(changed), changed.input_claim());
 
     let mut early = recorded_fixture(LABEL);
     early.append(&cycle.coverage[0]);
     let (bridge, pending) = register(&placement, &leaf_endpoints, &mut early);
-    let member = bridge
-        .cycle_member(&families, &pending, &cycle, &native)
-        .unwrap();
-    assert!(
-        verify_standalone("router.cycles", &[&member], &schedule, &rounds, &mut early).is_err()
-    );
+    let member = cycle_member(&bridge, &families, &pending, &cycle, &native);
+    assert!(matches!(
+        verify_alone(&[(&member, all_sent(&member))], &rounds, &mut early),
+        Err(BinaryJoltVerifierError::Verifier(VerifierError::StageClaimSumcheckFailed { reason, .. }))
+            if reason == "round 0: proof of work rejected"
+    ));
 }
 
 // keep: (e) Cycle verification rejects altered parent endpoints
@@ -421,23 +430,12 @@ fn cycle_rejects_parent_values_with_one_or_two_endpoints_per_triple() {
 
             let mut verifier = recorded_fixture(LABEL);
             let (bridge, pending) = register(&placement, &endpoints, &mut verifier);
-            let member = bridge
-                .cycle_member(&families, &pending, &cycle, &native)
-                .unwrap();
-            let schedule = HostSchedule::standalone(&[member.degrees()])
-                .unwrap()
-                .into_schedule();
-            let result = verify_standalone(
-                "router.cycles",
-                &[&member],
-                &schedule,
-                &rounds,
-                &mut verifier,
-            );
+            let member = cycle_member(&bridge, &families, &pending, &cycle, &native);
+            let result = verify_alone(&[(&member, all_sent(&member))], &rounds, &mut verifier);
             if tampered {
                 assert!(matches!(
                     result,
-                    Err(VerifierError::StageClaimSumcheckFailed { stage, reason })
+                    Err(BinaryJoltVerifierError::Verifier(VerifierError::StageClaimSumcheckFailed { stage, reason }))
                         if stage == "router.cycles"
                             && reason == "the reduced claim disagrees with the native and hosted outputs"
                 ));
@@ -456,8 +454,12 @@ fn ram_registration_checks_the_declared_offsets_before_merging() {
     let run = |endpoints: &[BigintNativeEndpoint]| {
         let mut transcript = recorded_fixture(LABEL);
         let mut vectors = VectorProver::for_statement(phases.planned_phases());
-        let bridge =
-            RegisteredBigint::register(&placement, endpoints, (&mut transcript, &mut vectors));
+        let bridge = RegisteredBigint::register(
+            &ClearDomain,
+            &placement,
+            endpoints,
+            (&mut transcript, &mut vectors),
+        );
         (bridge, transcript)
     };
     let mut pre = ram_pre(&[0, 1, 2, 3, 4, 5, 6, 7], F128::one());
@@ -490,4 +492,9 @@ fn ram_registration_checks_the_declared_offsets_before_merging() {
         tail.add_scaled(F128::one(), &list);
     }
     assert!(run(&[pre]).0.is_err());
+}
+
+/// Every output of a member that sends all of them.
+fn all_sent(member: &PortLinkMember) -> Vec<Action> {
+    vec![Action::Send; member.outputs.len()]
 }

@@ -7,7 +7,9 @@ mod table;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod vectors;
 
-pub use entries::{RecordEntries, RecordEntry, RecordType, StatementWords};
+pub use entries::{
+    Declared, RecordEntries, RecordEntry, RecordType, Reservation, Reservations, StatementWords,
+};
 pub use maps::{Live, Reserved};
 pub use slots::{BitPiece, SlotSpan, SlotSpans};
 pub(crate) use table::{piece_exponents, pieces};
@@ -69,11 +71,14 @@ pub fn tile_charge(capacity: u32) -> u32 {
 
 /// Every record costs one cycle, including each Keccak call.
 /// The 68 u32 capacities sum in u64. Joint admission still checks the layout.
-pub fn capacity_charge(
-    entries: &RecordEntries,
+pub fn capacity_charge<E: Declared>(
+    entries: &RecordEntries<E>,
     trace: TraceExponent,
 ) -> Result<u64, CapacityError> {
-    let charge = entries.iter().map(|e| u64::from(e.capacity())).sum();
+    let charge = entries
+        .iter()
+        .map(|e| u64::from(e.reservation().capacity()))
+        .sum();
     let cycles = 1u64 << trace.get();
     if charge > cycles {
         return Err(CapacityError::Cycles { charge, cycles });

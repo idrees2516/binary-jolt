@@ -87,8 +87,8 @@ pub fn standalone_schedule(degrees: &[usize], outputs: usize) -> Result<Schedule
     };
     let placeholder = vec![F128::from_raw(1); outputs];
     let claim = F128::from_raw(1);
-    // `standalone_prelude` appends the claim; for one field that is the
-    // recorder's private absorb.
+    // The engine's hosted-only batch appends the claim; for one field that
+    // is the recorder's private absorb.
     extract(recorder, channels, &rounds, &placeholder, |rec, tape| {
         rec.absorb_input_claims(&[claim], tape);
         let coefficient = rec.draw_batching_coefficient(tape).map_err(drop)?;

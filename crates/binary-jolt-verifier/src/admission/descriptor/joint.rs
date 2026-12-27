@@ -257,7 +257,7 @@ impl RegistrationDescriptor {
         let flags = native.flags()?;
         if flags.is_partial() {
             // The height alone overstates the reservation of a partial native table.
-            let records = flags.entries(header, header)?;
+            let records = flags.reservations(header)?;
             self.check_capacities(dimensions.trace_bits, &records)
                 .map_err(BinaryJoltVerifierError::InvalidHeader)?;
         } else {
@@ -280,8 +280,11 @@ impl RegistrationDescriptor {
             native
                 .clone()
                 .with_bigint_placement(preprocessing, self, header, geometry)?
-        } else {
+        } else if self.fields().configuration.m() {
             native.clone().with_integer_counts(&header.integer_counts)?
+        } else {
+            // With no arithmetic extension, the checked native placement is complete.
+            native.clone()
         };
         families
             .bind_registration(self)

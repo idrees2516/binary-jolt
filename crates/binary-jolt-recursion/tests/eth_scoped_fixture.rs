@@ -537,9 +537,7 @@ fn prove_partition(ram_exponent: Option<u8>) -> (TempDir, ProvedBase) {
         "single_advice_sha256": write("single.bin", &[0; 8]),
         "single_expected_output": 14_u64.to_le_bytes(),
         "single_halt_pc": RAM_START_ADDRESS + 0x210,
-        "node_target": "",
-        "node_build_runner": "",
-        "llvm_objdump": "",
+        "node_guest": "",
     });
     let _ = write("inputs.json", &serde_json::to_vec(&inputs).unwrap());
     let proved = prove_base(SUITE, &root.join("inputs.json"), &root.join("bundle")).unwrap();
@@ -615,28 +613,7 @@ fn scoped_xbigint_two_chunk_root_verifies() {
     let root = directory.path();
     let write = |name, bytes: &[u8]| write_hashed(root, name, bytes);
     let (elf, halt_pc) = xbigint_elf();
-    let llvm_objdump = env::var_os("LLVM_OBJDUMP").map_or_else(
-        || {
-            let output = Command::new("rustc")
-                .args(["+1.99.1", "--print", "target-libdir"])
-                .output()
-                .unwrap();
-            assert!(output.status.success());
-            let libdir = String::from_utf8(output.stdout).unwrap();
-            let tool = PathBuf::from(libdir.trim())
-                .with_file_name("bin")
-                .join("llvm-objdump");
-            if tool.is_file() {
-                tool
-            } else {
-                PathBuf::from("llvm-objdump")
-            }
-        },
-        PathBuf::from,
-    );
-    let target = env::var_os("CARGO_TARGET_DIR")
-        .map_or_else(|| PathBuf::from(env!("CARGO_TARGET_TMPDIR")), PathBuf::from)
-        .join("scratch/scoped-xbigint-node");
+    let node_guest = PathBuf::from(env::var_os("BINARY_JOLT_NODE_GUEST_DIR").unwrap());
     let memory = XBIGINT_MEMORY;
     let inputs = json!({
         "plan": {
@@ -660,9 +637,7 @@ fn scoped_xbigint_two_chunk_root_verifies() {
         "elf_sha256": write("guest.elf", &elf),
         "advice": "advice.bin",
         "advice_sha256": write("advice.bin", &XBIGINT_ADVICE),
-        "node_target": target,
-        "node_build_runner": "/usr/bin/env",
-        "llvm_objdump": llvm_objdump,
+        "node_guest": node_guest,
     });
     let _ = write("inputs.json", &serde_json::to_vec(&inputs).unwrap());
     let output = root.join("output");

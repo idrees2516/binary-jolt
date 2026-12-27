@@ -1398,9 +1398,7 @@ fn mixed_outer_matches_cpu_lane_with_long_and_short_comparison() {
                 );
             }
         }
-        let (recorded, outcomes) = recorder
-            .finish_hosted(&outputs, None, &mut transcript)
-            .unwrap();
+        let (recorded, outcomes) = recorder.finish_hosted(&outputs, &mut transcript).unwrap();
         assert_eq!(recorded.proof.round_polynomials.len(), rounds.max(14));
         assert_eq!(outcomes[0].point.len(), 14);
         assert_eq!(outcomes[0].output_claims.len(), 7);

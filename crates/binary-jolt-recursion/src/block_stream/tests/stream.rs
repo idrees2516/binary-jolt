@@ -2,25 +2,19 @@ use super::*;
 
 // keep: (a) recursive continuation preserves the program's public input under each child policy
 #[test]
-#[ignore = "builds two Node images and proves three counted Nodes"]
+#[ignore = "loads a prebuilt Node guest directory (BINARY_JOLT_NODE_GUEST_DIR) and proves three counted Nodes"]
 #[expect(clippy::print_stdout, reason = "the runner records Node geometry")]
 fn program_with_public_input_verifies_recursive_root() {
     use crate::{
-        guest::CensusGuestBuilder, provenance::sha256, recursion_union::Child as NodeChild,
-        verify_root, RecursionPolicy, RootError, RootVerification,
+        provenance::sha256, recursion_union::Child as NodeChild, verify_root, PrebuiltGuest,
+        RecursionPolicy, RootError, RootVerification,
     };
     use binary_jolt_verifier::admission::{AdmissionError, ContinuationPolicy};
     use std::{env, path::PathBuf};
 
-    let temp = tempfile::tempdir().unwrap();
-    let mut builder = CensusGuestBuilder {
-        target: env::var_os("CARGO_TARGET_DIR").map_or_else(
-            || temp.path().join("node"),
-            |target| PathBuf::from(target).join("generic-driver"),
-        ),
-        build_runner: "/usr/bin/env".into(),
-        llvm_objdump: env::var_os("LLVM_OBJDUMP").unwrap().into(),
-    };
+    let guest_dir = PathBuf::from(env::var_os("BINARY_JOLT_NODE_GUEST_DIR").unwrap());
+    let prebuilt = PrebuiltGuest::load_dir(&guest_dir, CHUNK_CAP).unwrap();
+    let image_sha256 = sha256(&prebuilt.image.elf);
     let node_row = rows::node().unwrap();
     let node_admission = Admission::admit(DescriptorPolicy::release(), &node_row.encode()).unwrap();
     let policy = DescriptorPolicy::with_continuations(CHUNK_CAP);
@@ -33,9 +27,6 @@ fn program_with_public_input_verifies_recursive_root() {
         }
         .unwrap()
         .encode();
-        let guest = builder.build_for(RecursionPolicy::Experimental).unwrap();
-        let image_sha256 = sha256(&guest.elf);
-        let mut guest_image = Some(guest);
         let admission = Admission::admit(policy, &descriptor).unwrap();
         let mut guest = BlockGuest::with_public_input(8);
         let layout = MemoryLayout::try_new(&guest.memory).unwrap();
@@ -44,17 +35,7 @@ fn program_with_public_input_verifies_recursive_root() {
         guest.observe_word(19, 0, 19);
         let mut request = guest.request(configuration, LOG_T, b"advised");
         request.public_input = 19_u64.to_le_bytes().to_vec();
-        let proved = prove_program(
-            request,
-            &admission,
-            &node_row,
-            NodeGuest::Build(&mut || {
-                guest_image
-                    .take()
-                    .ok_or_else(|| "image already loaded".into())
-            }),
-        )
-        .unwrap();
+        let proved = prove_program(request, &admission, &node_row, prebuilt.clone()).unwrap();
         let first = &proved.chunks[0];
         let verification = RootVerification {
             chunk_context: first.context(),
@@ -458,7 +439,7 @@ fn block_stream_uses_injected_proving_backend() {
     use binary_jolt_prover::{
         commitment::BitsCommitmentProver,
         error::BinaryJoltProverError,
-        prover::{ProvingBackend, TraceRows},
+        prover::{ClearSends, ProvingBackend, TraceRows},
     };
     use binary_jolt_verifier::{commitment::BitsCommitmentScheme, statement::CheckedInputs};
     use std::cell::Cell;
@@ -466,6 +447,7 @@ fn block_stream_uses_injected_proving_backend() {
     struct Backend(Cell<usize>);
 
     impl ProvingBackend for Backend {
+        type Sink = ClearSends;
         type Oracle<S: BitsCommitmentProver> = S::DispatchState;
         type Resident = ();
 
@@ -556,7 +538,13 @@ fn cuda_chunks_refuse_horizon_mismatch_and_missing_recursive_opt_in() {
             ChunkBackend::cuda(0),
             admission,
             &node_row,
-            NodeGuest::Build(&mut || panic!("must refuse before guest build")),
+            PrebuiltGuest {
+                image: GuestImage {
+                    elf: Vec::new(),
+                    traps: String::new(),
+                },
+                key: Vec::new(),
+            },
             GpuNodeProver::default(),
             |_| panic!("must not publish a chunk before refusal"),
         )
@@ -597,7 +585,7 @@ fn cuda_chunks_refuse_uncertified_and_missing_device_without_cpu_fallback() {
         ChunkSource, CudaChunkError, GpuNodeProver,
     };
     use binary_jolt_cuda::GpuError;
-    use binary_jolt_verifier::admission::AdmissionError;
+    use binary_jolt_verifier::admission::{descriptor::RegistrationDescriptor, AdmissionError};
 
     const LOG_CUDA_T: u8 = 8;
     let advice = 7_u64.to_le_bytes();
@@ -608,7 +596,13 @@ fn cuda_chunks_refuse_uncertified_and_missing_device_without_cpu_fallback() {
             ChunkBackend::cuda(0),
             admission,
             &node_row,
-            NodeGuest::Build(&mut || panic!("must refuse before guest build")),
+            PrebuiltGuest {
+                image: GuestImage {
+                    elf: Vec::new(),
+                    traps: String::new(),
+                },
+                key: Vec::new(),
+            },
             GpuNodeProver::default(),
             |_| panic!("must not publish a chunk"),
         )
@@ -616,12 +610,17 @@ fn cuda_chunks_refuse_uncertified_and_missing_device_without_cpu_fallback() {
         .unwrap()
     };
 
-    let benchmark_row = rows::continuation_advice_benchmark(MIXED).unwrap();
-    let benchmark_admission =
-        Admission::admit(DescriptorPolicy::experimental(), &benchmark_row.encode()).unwrap();
+    let mut uncertified_fields = rows::continuation_advice_benchmark(MIXED)
+        .unwrap()
+        .fields()
+        .clone();
+    uncertified_fields.parameter_set = 1;
+    let uncertified_row = RegistrationDescriptor::new(uncertified_fields).unwrap();
+    let uncertified_admission =
+        Admission::admit(DescriptorPolicy::experimental(), &uncertified_row.encode()).unwrap();
     assert!(refuse(
         ChunkSource::Stream(BlockGuest::new().request(MIXED, LOG_CUDA_T, &advice)),
-        &benchmark_admission,
+        &uncertified_admission,
     )
     .downcast_ref::<AdmissionError>()
     .is_some());
@@ -721,31 +720,17 @@ fn cuda_chunks_refuse_uncertified_and_missing_device_without_cpu_fallback() {
 // keep: (a) strict CUDA chunks and nodes run in order and match the CPU root
 #[cfg(all(feature = "cuda", feature = "test-utils"))]
 #[test]
-#[ignore = "builds the node guest and proves chunks and nodes on CUDA"]
+#[ignore = "loads a prebuilt node guest directory (BINARY_JOLT_NODE_GUEST_DIR) and proves chunks and nodes on CUDA"]
 fn cuda_chunks_and_nodes_match_cpu_root() {
     use crate::{
-        block_stream::cuda::CHECK_EXECUTIONS,
-        guest::{CensusGuestBuilder, GuestImage},
-        prove_program_with_backends, verify_root, ChunkBackend, ChunkSource, CpuNodeProver,
-        GpuNodeProver, ProofEvent, RecursionPolicy, RootVerification,
+        block_stream::cuda::CHECK_EXECUTIONS, prove_program_with_backends, verify_root,
+        ChunkBackend, ChunkSource, CpuNodeProver, GpuNodeProver, PrebuiltGuest, ProofEvent,
+        RecursionPolicy, RootVerification,
     };
     use std::{env, path::PathBuf};
 
-    let temp = tempfile::tempdir().unwrap();
-    let builder = CensusGuestBuilder {
-        target: env::var_os("CARGO_TARGET_DIR").map_or_else(
-            || temp.path().join("node"),
-            |target| PathBuf::from(target).join("cuda-tree-chunks"),
-        ),
-        build_runner: "/usr/bin/env".into(),
-        llvm_objdump: env::var_os("LLVM_OBJDUMP").unwrap().into(),
-    };
-    let guest = builder.build_capped(CHUNK_CAP).unwrap();
-    let mut gpu_image = Some(GuestImage {
-        elf: guest.elf.clone(),
-        traps: guest.traps.clone(),
-    });
-    let mut cpu_image = Some(guest);
+    let guest_dir = PathBuf::from(env::var_os("BINARY_JOLT_NODE_GUEST_DIR").unwrap());
+    let guest = PrebuiltGuest::load_dir(&guest_dir, CHUNK_CAP).unwrap();
 
     let advice = 7_u64.to_le_bytes();
     let row = rows::scoped_eth_block(RV64IM_ALL_XBIGINT).unwrap();
@@ -772,11 +757,7 @@ fn cuda_chunks_and_nodes_match_cpu_root() {
         ChunkBackend::cuda(0),
         &admission,
         &node_row,
-        NodeGuest::Build(&mut || {
-            gpu_image
-                .take()
-                .ok_or_else(|| "image already loaded".into())
-        }),
+        guest.clone(),
         GpuNodeProver::default(),
         |event| {
             match event {
@@ -861,11 +842,7 @@ fn cuda_chunks_and_nodes_match_cpu_root() {
         ChunkBackend::Cpu,
         &admission,
         &node_row,
-        NodeGuest::Build(&mut || {
-            cpu_image
-                .take()
-                .ok_or_else(|| "image already loaded".into())
-        }),
+        guest,
         CpuNodeProver,
         |event| {
             match event {

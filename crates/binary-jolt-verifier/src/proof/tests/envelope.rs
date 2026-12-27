@@ -553,6 +553,14 @@ fn native_envelope_rejects_invalid_kinds_and_overflowed_scheme_lengths() {
             FormatError::UnknownKind(kind).into(),
         );
     }
+    let mut zk = Vec::new();
+    ProofKind::ZkExecution.write(&mut zk);
+    assert!(matches!(
+        inspect(&zk, &preprocessing, &statement),
+        Err(BinaryJoltVerifierError::ProofDecode(
+            ProofDecodeError::Format(FormatError::DisallowedKind(8))
+        ))
+    ));
     for length in [usize::MAX, usize::MAX - 1, usize::MAX / 2 + 1] {
         assert!(matches!(
             Stream::new(&[], 0).vector(length),

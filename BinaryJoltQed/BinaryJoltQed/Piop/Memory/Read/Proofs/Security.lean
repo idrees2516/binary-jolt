@@ -20,12 +20,17 @@ namespace BinaryJoltQed.Piop.Memory.Read
 
 open Interactive BinaryJoltQed.Verifier BinaryJoltQed.Verifier.Transcript
 
-/-- With no mirror claims, the extra predicate holds at every prefix. -/
-private theorem noMirrors : CarriesThroughRounds (fun _ => True) :=
+/-- **Without mirror claims the side condition is always true.** The constant predicate `True`
+holds at the empty list and stays true at every round challenge, so it meets
+`CarriesThroughRounds` with no exceptional challenge. -/
+theorem noMirrors : CarriesThroughRounds (fun _ => True) :=
   ⟨fun _ _ _ => trivial, fun _ h => (h trivial).elim⟩
 
-/-- A tree for each false input gives soundness when the script preserves the data. -/
-private theorem sound_of_certificates {I : OracleBundle} {X Y : Type} {p : OracleProtocolSpec}
+/-- **Certificates for every input give round-by-round soundness.** Suppose that for each input
+`x` and oracle data `d` the script has a certificate from the input language `A` to the output
+language `B`, with errors `err`. The script must keep the data `d`. Then the verifier of the
+script is round-by-round sound from `A` to `B` with the errors `err`, for uniform challenges. -/
+theorem sound_of_certificates {I : OracleBundle} {X Y : Type} {p : OracleProtocolSpec}
     [Choreo.HasUniformChallenges p] {s : Choreo.OracleScript X I Y I p Unit Unit}
     {A : Set (X × I.Data)} {B : Set (Y × I.Data)} {err}
     (cert : ∀ x d, Certificate (s x) d d ((x, d) ∈ A) (fun y => (y, d) ∈ B) err) :

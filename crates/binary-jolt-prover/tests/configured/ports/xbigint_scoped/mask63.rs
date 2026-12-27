@@ -22,6 +22,7 @@ use binary_jolt_verifier::{
     verifier::replay_chunk_bytes,
 };
 use jolt_program::execution::JoltProgram;
+use jolt_transcript::ClearDomain;
 use std::{num::NonZeroUsize, ops::Range};
 
 #[path = "../../../rest/p1_count_header/matrix/committed_xbigint/inventory.rs"]
@@ -280,7 +281,7 @@ fn check(
         "{omit:?}"
     );
     if omit.is_none() {
-        let record = || replay_chunk_bytes::<RecordedTranscript, _>(request());
+        let record = || replay_chunk_bytes::<RecordedTranscript, _, _>(request(), &mut ClearDomain);
         let recorded = inventory::check(&checked, proof, record);
         check_occupied_descriptor(&checked, &recorded, classes);
     }

@@ -1,10 +1,11 @@
 //! Per-proof checks shared by header admission and continuation preflight.
 
+use super::versions::IntegerRecordBudget;
 use super::{
     contains, DescriptorFields, DomainError, RecordKey, RegistrationDescriptor, GF128_SLOT,
     INTEGER_SLOT, KECCAK_SLOT, ZBC_SLOT, ZICCLSM_SLOT,
 };
-use binary_jolt_arith::family::capacity::{capacity_charge, RecordEntries, RecordType};
+use binary_jolt_arith::family::capacity::{capacity_charge, Declared, RecordEntries, RecordType};
 use binary_jolt_arith::integer::MOpcode;
 use binary_jolt_arith::keccak::KeccakPartition;
 use binary_jolt_arith::{Mode, TraceExponent};
@@ -61,7 +62,11 @@ impl DescriptorFields {
 impl RegistrationDescriptor {
     /// Checks the per-type intervals and aggregate charge before joint placement.
     /// RecordEntry construction already checked each class count against its capacity.
-    pub fn check_capacities(&self, log_T: u8, records: &RecordEntries) -> Result<(), DomainError> {
+    pub fn check_capacities<E: Declared>(
+        &self,
+        log_T: u8,
+        records: &RecordEntries<E>,
+    ) -> Result<(), DomainError> {
         Self::check_trace_exponent(log_T)?;
         if !contains(self.fields.sizes.trace_bits, usize::from(log_T)) {
             return Err(DomainError::Dimension("trace"));
@@ -72,7 +77,7 @@ impl RegistrationDescriptor {
         for domain in &self.fields.record_domains {
             for key in domain.key.partitions() {
                 let ty = key.record_type().ok_or(DomainError::RecordDomains)?;
-                match records.get(ty) {
+                match records.get(ty).map(|entry| entry.reservation()) {
                     Some(entry) if u64::from(entry.capacity()) > domain.max_real_records => {
                         return Err(DomainError::Resource(super::domain::capacity_name(
                             domain.key,
@@ -89,7 +94,11 @@ impl RegistrationDescriptor {
         }
         let _ =
             capacity_charge(records, trace).map_err(|_| DomainError::Resource("live cycles"))?;
-        Ok(())
+        let mut integer_budget = IntegerRecordBudget::default();
+        for entry in records.iter().map(|entry| entry.reservation()) {
+            integer_budget.add_record(entry.ty(), u64::from(entry.capacity()))?;
+        }
+        integer_budget.check_complete(self.fields.configuration)
     }
 }
 
@@ -172,6 +181,24 @@ mod tests {
         }
     }
 
+    // keep: (e) mixed M classes share one BitZ budget even when their live counts are small
+    #[test]
+    fn m_budget_charges_reserved_slots_across_opcodes() {
+        let row = rows::fixture(Configuration::RV64I.with(Addon::M), 1).unwrap();
+        let records = |div| {
+            RecordEntries::new([
+                RecordEntry::new(RecordType::M(MOpcode::MUL), 1 << 26, Some(1)).unwrap(),
+                RecordEntry::new(RecordType::M(MOpcode::DIVU), div, Some(1)).unwrap(),
+            ])
+            .unwrap()
+        };
+        assert_eq!(row.check_capacities(28, &records(1 << 26)), Ok(()));
+        assert_eq!(
+            row.check_capacities(28, &records((1 << 26) + 1)),
+            Err(DomainError::Resource("M capacities"))
+        );
+    }
+
     // keep: (e) partition caps apply separately and all declared capacities spend cycles
     #[test]
     fn partition_caps_and_joint_charge() {
@@ -207,5 +234,38 @@ mod tests {
             row.check_capacities(5, &entries),
             Err(DomainError::Declarations)
         );
+    }
+
+    // keep: (e) M-only declaration projections on Xbigint masks do not apply the bigint absence test
+    #[test]
+    fn xbigint_m_projection_keeps_m_capacity_without_absence_test() {
+        use super::super::{tests::absent, PresentRecords};
+        use crate::admission::Dimensions;
+
+        let row =
+            rows::fixture(Configuration::RV64I.with(Addon::M).with(Addon::Xbigint), 2).unwrap();
+        let dimensions = Dimensions {
+            trace_bits: 27,
+            ram_bits: 8,
+            bytecode_bits: 8,
+        };
+        let mut declarations = absent(&row);
+        let rem = declarations
+            .iter_mut()
+            .find(|d| d.key.record_type() == Some(RecordType::M(MOpcode::REM)))
+            .unwrap();
+        rem.present = Some(PresentRecords {
+            log_rows: 27,
+            real_records: 1 << 27,
+        });
+        assert_eq!(
+            row.validate_declarations(&declarations, dimensions),
+            Err(DomainError::Resource("M capacities"))
+        );
+        assert!(row
+            .validate_declaration_subset(&declarations, dimensions, |key| {
+                key.bigint_ordinal().is_none()
+            })
+            .is_ok());
     }
 }

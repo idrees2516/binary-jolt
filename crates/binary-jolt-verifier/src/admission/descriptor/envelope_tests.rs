@@ -11,6 +11,7 @@ fn registration_prefix_rejects_contradictory_kind_and_digest() {
         (ProofKind::RegisteredNative, None),
         (ProofKind::Integer, None),
         (ProofKind::Bigint, None),
+        (ProofKind::ZkExecution, None),
         (ProofKind::Advised, Some(digest)),
     ] {
         let mut bytes = Vec::new();

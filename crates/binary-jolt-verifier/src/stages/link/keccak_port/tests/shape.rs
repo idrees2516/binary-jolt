@@ -201,9 +201,10 @@ fn keccak_port_shape_rejects_call_counts_past_the_cap() {
 fn keccak_capacity_spans_exclude_the_virtual_suffix() {
     use crate::points::equality_table;
     use crate::stages::reduce::ports::{
-        tensor_claims, EndpointField, PortEndpoint, SegmentRead, SegmentWeights,
+        tensor_claims_with, EndpointField, PortEndpoint, SegmentRead, SegmentWeights,
     };
     use jolt_field::{One, Zero, F128};
+    use jolt_transcript::ClearDomain;
     use std::collections::BTreeSet;
     use std::num::NonZeroU32;
     for capacity in [1, 13, 28, 511] {
@@ -243,7 +244,7 @@ fn keccak_capacity_spans_exclude_the_virtual_suffix() {
             }],
             values: vec![value],
         };
-        let claims = tensor_claims(&geometry, endpoint).unwrap();
+        let claims = tensor_claims_with(&geometry, endpoint, false, &ClearDomain).unwrap();
         assert_eq!(claims.len(), 1);
         assert_eq!(claims[0].reads.len(), capacity.count_ones() as usize);
         for g in 0..1u64 << shape.record_bits() {

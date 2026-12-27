@@ -105,6 +105,7 @@ name = "binary-jolt-keccak"
 version = "0.1.0"
 dependencies = [
  "binary-jolt-keccak-gkr",
+ "binary-jolt-transcript",
  "jolt-field",
  "jolt-transcript",
 ]
@@ -113,7 +114,9 @@ dependencies = [
 name = "binary-jolt-keccak-gkr"
 version = "0.2.0"
 dependencies = [
+ "binary-jolt-transcript",
  "jolt-field",
+ "jolt-transcript",
 ]
 
 [[package]]

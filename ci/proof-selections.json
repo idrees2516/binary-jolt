@@ -60,7 +60,7 @@
     "package": "binary-jolt-prover",
     "targets": ["--test", "proof_golden"],
     "features": "test-utils",
-    "filter": "test(=input_loop_whir_public) | test(/^keccak_family::/)"
+    "filter": "test(=input_loop_whir_public) | test(/^keccak_family::/) | test(=compatibility::registered_bytes)"
   },
   {
     "suite": "tamper",
@@ -79,8 +79,8 @@
   {
     "suite": "mock-cuda",
     "package": "binary-jolt-cuda",
-    "targets": ["--lib", "--test", "capability"],
+    "targets": ["--lib"],
     "features": "test-utils",
-    "filter": "binary(=capability) | test(=backend::proof_tests::cuda_backend_proof_bytes_match_the_cpu_backend) | test(=backend::router::tests::scoped_eth_block_router_budget)"
+    "filter": "test(=capability::tests::virtual_operand_gate_follows_occupied_families) | test(=backend::router::tests::scoped_eth_block_router_budget)"
   }
 ]

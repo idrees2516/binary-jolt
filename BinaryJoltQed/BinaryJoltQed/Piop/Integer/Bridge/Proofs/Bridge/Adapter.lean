@@ -1,5 +1,6 @@
 import BinaryJoltQed.Piop.Integer.Bridge.ConfiguredStatements
 import BinaryJoltQed.Piop.Integer.Bridge.Proofs.Cube
+import BinaryJoltQed.Piop.Integer.Bridge.Statements
 import Mathlib.Data.List.GetD
 
 /-!

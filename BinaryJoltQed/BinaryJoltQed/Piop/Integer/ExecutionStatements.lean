@@ -85,7 +85,7 @@ def ExecutableFieldRefines : Prop :=
 /-- **Every accepted hosted batch recovers its messages and output.**
 The decoder selects the outer, router cycle or bytecode segment of the same proof.
 The terminal outputs include the 128 auxiliary partials whenever that member is present.
-`crates/binary-jolt-verifier/src/stages/hosted.rs::HostedRounds::check_terminal` -/
+`crates/binary-jolt-verifier/src/stages/engine.rs::verify` -/
 def ExecutableHostRefines : Prop :=
   ∀ (stage : IntegerStage) (input : IntegerProof stage)
     {bundle : OracleBundle} {shape : NativeShape} {shapes : List MemberShape}

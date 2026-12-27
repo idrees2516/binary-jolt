@@ -1,5 +1,6 @@
 //! Prover calls on the bit-table commitment seam share packed rows by `Arc`.
 use crate::prover::ProverPreprocessing;
+use binary_jolt_arith::linear::{EquationError, LinearEquations, Unsupported};
 use binary_jolt_arith::BitsRow;
 use binary_jolt_pcs::commit::StaticProverState;
 use binary_jolt_transcript::schedule::Output;
@@ -16,6 +17,7 @@ use binary_jolt_verifier::whir::WhirBits;
 use std::error::Error as StdError;
 use std::sync::Arc;
 use thiserror::Error;
+pub mod driver;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod transparent;
 pub mod whir;
@@ -153,6 +155,22 @@ pub trait BitsCommitmentProver: BitsCommitmentScheme {
         wire: &mut Output,
     ) -> Result<(), PcsDispatchError>;
 
+    /// [`Self::open_dispatched_stream`] proving `equations` as well. A scheme
+    /// that proves no equation accepts only the empty list.
+    fn open_linear_dispatched_stream<T: PreparedTranscript>(
+        setup: &Self::ProverSetup,
+        state: Self::DispatchState,
+        opening: &BitsOpening<'_>,
+        equations: LinearEquations<'_>,
+        transcript: &mut T,
+        wire: &mut Output,
+    ) -> Result<(), PcsDispatchError> {
+        if !equations.is_empty() {
+            return Err(unsupported(Unsupported::Scheme));
+        }
+        Self::open_dispatched_stream(setup, state, opening, transcript, wire)
+    }
+
     /// This scheme's types as the WHIR trace scheme's, for a device backend
     /// that runs its own WHIR commit and opening. Only WHIR returns them.
     fn whir() -> Option<WhirTypes<Self>> {
@@ -190,6 +208,11 @@ pub struct WhirTypes<S: BitsCommitmentProver + ?Sized> {
     pub opening: fn(WhirOpeningProof) -> S::OpeningProof,
     pub committed: fn(CommittedOpeningProof) -> S::CommittedOpeningProof,
     pub static_state: fn(&S::StaticProverState) -> &StaticProverState,
+}
+
+/// A linear request the scheme or backend cannot prove.
+pub(crate) fn unsupported(reason: Unsupported) -> PcsDispatchError {
+    PcsDispatchError::Scheme(Box::new(EquationError::Unsupported(reason)))
 }
 
 /// Where one proof's trace commit runs, selected for that proof alone.

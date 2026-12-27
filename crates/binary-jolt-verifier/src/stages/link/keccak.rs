@@ -14,12 +14,13 @@ pub use stream::verify_reduction_stream;
 use self::ram::RamGatherPoint;
 use crate::bitz::bridge::claims::SourceId;
 use crate::bitz::bridge::ports::{register_port_gathers, OffsetGather, PortGatherEndpoint};
+use crate::domain::StageDomain;
 use crate::error::{BinaryJoltVerifierError, ProofDecodeError};
 use crate::grinding::{GroupKind, PhaseGroups, PhaseSite, VectorChallenges};
 use crate::points::{eq_index, equality_table, WordLift};
 use crate::stages::link::binary::descriptor::KeccakRecordShape;
 use crate::stages::reduce::cycles::family::{RecordPieces, TensorClaim, Window};
-use crate::stages::reduce::ports::{DeferredPortFamily, PortGeometry, WordSegment};
+use crate::stages::reduce::ports::{PortGeometry, WordSegment};
 use binary_jolt_arith::family::capacity::spans;
 use binary_jolt_arith::family::segments::Rect;
 use binary_jolt_arith::family::segments::MAX_LOG_ROWS;
@@ -28,8 +29,9 @@ use binary_jolt_arith::records::KeccakRecord;
 use binary_jolt_keccak::{
     Claims, OutputClaim, PermutationStatement, Proof as ReductionProof, Shape,
 };
+use binary_jolt_transcript::event::{Encoding, EventId, Message, Numbered};
 use jolt_field::{One, Zero, F128};
-use jolt_transcript::FieldTranscript;
+use jolt_transcript::{ClaimDomain, ClearDomain, FieldTranscript};
 use jolt_verifier::VerifierError;
 use std::sync::Arc;
 
@@ -41,24 +43,27 @@ fn failure(reason: impl ToString) -> BinaryJoltVerifierError {
     .into()
 }
 
+/// The reduction's claims with each partition's output lanes and flags.
+pub type NativeClaims<'a, V> = (&'a Claims<V>, &'a [[V; 25]], &'a [[V; 2]]);
+
 /// One split of a native opening into a virtual input and local checkpoints.
 #[derive(Clone, Debug)]
-pub struct BoundaryTargets {
-    pub input: F128,
-    pub checkpoints: Vec<F128>,
+pub struct BoundaryTargets<V = F128> {
+    pub input: V,
+    pub checkpoints: Vec<V>,
 }
 
-impl BoundaryTargets {
-    pub fn values(&self) -> impl Iterator<Item = &F128> {
+impl<V> BoundaryTargets<V> {
+    pub fn values(&self) -> impl Iterator<Item = &V> {
         std::iter::once(&self.input).chain(&self.checkpoints)
     }
 }
 
 #[derive(Clone, Debug)]
-pub struct SplitTargets {
-    pub middle: BoundaryTargets,
-    pub inputs: BoundaryTargets,
-    pub input_short_flags: Option<[F128; 2]>,
+pub struct SplitTargets<V = F128> {
+    pub middle: BoundaryTargets<V>,
+    pub inputs: BoundaryTargets<V>,
+    pub input_short_flags: Option<[V; 2]>,
 }
 
 impl SplitTargets {
@@ -71,11 +76,32 @@ impl SplitTargets {
         }
     }
 
-    pub fn values(&self) -> impl Iterator<Item = &F128> {
+    /// The one event that sends every split field, in the order of `values`.
+    pub fn event(
+        partitions: usize,
+        short: bool,
+    ) -> Result<EventId<'static>, BinaryJoltVerifierError> {
+        let width = Self::field_count(partitions, short)
+            .ok_or_else(|| failure("Keccak split partition inventory"))?;
+        Ok(Numbered::new("keccak.split").next(Message::Output, Encoding::Claims, width))
+    }
+}
+
+impl<V> SplitTargets<V> {
+    pub fn values(&self) -> impl Iterator<Item = &V> {
         self.middle
             .values()
             .chain(self.inputs.values())
             .chain(self.input_short_flags.iter().flatten())
+    }
+
+    pub fn values_mut(&mut self) -> impl Iterator<Item = &mut V> {
+        let (middle, inputs) = (&mut self.middle, &mut self.inputs);
+        std::iter::once(&mut middle.input)
+            .chain(&mut middle.checkpoints)
+            .chain(std::iter::once(&mut inputs.input))
+            .chain(&mut inputs.checkpoints)
+            .chain(self.input_short_flags.iter_mut().flatten())
     }
 }
 
@@ -90,31 +116,31 @@ pub struct Proof<'a> {
 /// Only a completed router can construct this bundle. Register it with
 /// `FamilyClaims::extend_keccak` before drawing the cycle-member coefficients.
 #[must_use = "register all Keccak obligations before reduce.cycles"]
-pub struct RoutedClaims {
-    pub(crate) claims: Vec<TensorClaim>,
-    pub(crate) ram: Vec<PortGatherEndpoint>,
-    pub(crate) deferred_ports: Vec<DeferredPortFamily>,
+pub struct RoutedClaims<V = F128> {
+    pub(crate) claims: Vec<TensorClaim<V>>,
+    pub(crate) ram: Vec<PortGatherEndpoint<V>>,
 }
 
-impl RoutedClaims {
+impl<V> RoutedClaims<V> {
     #[cfg(feature = "test-utils")]
-    pub fn ram_endpoints(&self) -> &[PortGatherEndpoint] {
+    pub fn ram_endpoints(&self) -> &[PortGatherEndpoint<V>] {
         &self.ram
     }
 
-    pub fn prepend_record_claims(&mut self, mut records: Vec<TensorClaim>) {
+    pub fn prepend_record_claims(&mut self, mut records: Vec<TensorClaim<V>>) {
         records.append(&mut self.claims);
         self.claims = records;
     }
 
-    pub fn register_ram(
+    pub fn register_ram<D: StageDomain<Value = V>>(
         &mut self,
+        domain: &D,
         transcript: &mut impl FieldTranscript<F128>,
-    ) -> Result<[OffsetGather; 2], BinaryJoltVerifierError> {
+    ) -> Result<[OffsetGather<V>; 2], BinaryJoltVerifierError> {
         if self.ram.is_empty() {
             return Err(failure("Keccak RAM endpoints already registered"));
         }
-        register_port_gathers(&std::mem::take(&mut self.ram), transcript)
+        register_port_gathers(domain, &std::mem::take(&mut self.ram), transcript)
     }
 }
 
@@ -194,21 +220,34 @@ impl Routing {
                     draws.vector(GroupKind::DoublePoint { len: 1 })
                 })?);
         }
-        let mut lanes = [F128::zero(); 25];
-        for (corner, (partition, values)) in self.partitions.iter().zip(outputs).enumerate() {
-            let (top, _) = self.factors(&self.instance, partition, corner)?;
-            for (out, value) in lanes.iter_mut().zip(values) {
-                *out += top * value;
-            }
-        }
         PermutationStatement::new(
             self.shape,
             OutputClaim {
                 instance: self.instance.clone(),
-                lanes,
+                lanes: self.joint_lanes(&ClearDomain, outputs)?,
             },
         )
         .map_err(failure)
+    }
+
+    /// The output lanes of the joint instance: each partition's lanes at its
+    /// corner of the top instance coordinates.
+    pub fn joint_lanes<D: ClaimDomain<F128>>(
+        &self,
+        domain: &D,
+        outputs: &[[D::Value; 25]],
+    ) -> Result<[D::Value; 25], BinaryJoltVerifierError> {
+        if outputs.len() != self.partitions.len() {
+            return Err(failure("Keccak output partition inventory"));
+        }
+        let mut lanes = std::array::from_fn(|_| domain.constant(F128::zero()));
+        for (corner, (partition, values)) in self.partitions.iter().zip(outputs).enumerate() {
+            let (top, _) = self.factors(&self.instance, partition, corner)?;
+            for (out, value) in lanes.iter_mut().zip(values) {
+                *out = domain.add(out, &domain.scale(value, top));
+            }
+        }
+        Ok(lanes)
     }
 
     // Two checkpoints and two output flags per partition. Only the short
@@ -220,11 +259,11 @@ impl Routing {
         }
     }
 
-    fn flag_claims(
+    fn flag_claims<V>(
         partition: &Partition,
         point: &[F128],
-        flags: [F128; 2],
-    ) -> Result<[TensorClaim; 2], BinaryJoltVerifierError> {
+        flags: [V; 2],
+    ) -> Result<[TensorClaim<V>; 2], BinaryJoltVerifierError> {
         let geometry = &partition.geometry;
         let invalid = || failure("Keccak flag pieces");
         let pieces = RecordPieces::new(geometry.capacity, point.to_vec(), &geometry.flags)
@@ -296,14 +335,13 @@ impl Routing {
         Ok([low, rest].concat())
     }
 
-    fn checkpoint_claim(
+    fn checkpoint_claim<D: ClaimDomain<F128>>(
+        domain: &D,
         partition: &Partition,
-        bit: &[F128],
-        lane_weights: &[F128],
-        record: &[F128],
-        value: F128,
+        (bit, lane_weights, record): (&[F128], &[F128], &[F128]),
+        value: &D::Value,
         padding: F128,
-    ) -> Result<TensorClaim, BinaryJoltVerifierError> {
+    ) -> Result<TensorClaim<D::Value>, BinaryJoltVerifierError> {
         let geometry = &partition.geometry;
         let invalid = || failure("Keccak checkpoint pieces");
         let pieces = RecordPieces::new(geometry.capacity, record.to_vec(), &geometry.checkpoint)
@@ -327,18 +365,19 @@ impl Routing {
         // The GKR includes the dead state at every unallocated local rank.
         Ok(TensorClaim {
             reads,
-            value: value + pieces.suffix_mass() * padding,
+            value: domain.add(value, &domain.constant(pieces.suffix_mass() * padding)),
         })
     }
 
-    pub fn finish<T: FieldTranscript<F128>>(
+    /// Routes the reduction's claims through the split targets `split`, whose
+    /// sent fields `wire` the transcript absorbs.
+    pub fn finish<D: StageDomain, T: FieldTranscript<F128>>(
         self,
-        claims: &Claims,
-        outputs: &[[F128; 25]],
-        flags: &[[F128; 2]],
-        split: &SplitTargets,
+        domain: &mut D,
+        (claims, outputs, flags): NativeClaims<'_, D::Value>,
+        (wire, split): (&SplitTargets, &SplitTargets<D::Value>),
         transcript: &mut T,
-    ) -> Result<RoutedClaims, BinaryJoltVerifierError> {
+    ) -> Result<RoutedClaims<D::Value>, BinaryJoltVerifierError> {
         let middle = claims
             .middle
             .as_ref()
@@ -352,14 +391,17 @@ impl Routing {
             flags.len(),
             split.middle.checkpoints.len(),
             split.inputs.checkpoints.len(),
+            wire.middle.checkpoints.len(),
+            wire.inputs.checkpoints.len(),
         ]
         .iter()
         .any(|&len| len != self.partitions.len())
             || split.input_short_flags.is_some() != short
+            || wire.input_short_flags.is_some() != short
         {
             return Err(failure("Keccak split partition inventory"));
         }
-        for value in split.values() {
+        for value in wire.values() {
             transcript.append(value);
         }
         let mut routed = Vec::with_capacity(self.partitions.len() * 4 + 2 * usize::from(short));
@@ -391,13 +433,13 @@ impl Routing {
                 .zip(KeccakRecord::DEAD.s12)
                 .map(|(&weight, word)| weight * lift.evaluate(word))
                 .sum();
-            let mut checkpoint = F128::zero();
+            let mut checkpoint = domain.constant(F128::zero());
             let mut pre = PortGatherEndpoint {
                 source: SourceId::RamPre,
-                value: targets.input,
+                value: targets.input.clone(),
                 weights: Vec::new(),
             };
-            for (corner, ((partition, &value), &output_flags)) in self
+            for (corner, ((partition, value), output_flags)) in self
                 .partitions
                 .iter()
                 .zip(&targets.checkpoints)
@@ -409,29 +451,32 @@ impl Routing {
                     .get(..partition.records.records())
                     .ok_or_else(|| failure("Keccak record point"))?;
                 let gather = RamGatherPoint::new(partition.geometry.kind, record, lane, bit)?;
-                let input_flags = if is_middle {
-                    output_flags
-                } else if partition.geometry.kind == KeccakPartition::Short {
-                    let flags = split
-                        .input_short_flags
+                let input_flags = if !is_middle && partition.geometry.kind == KeccakPartition::Short
+                {
+                    let flags = (split.input_short_flags.as_ref())
                         .ok_or_else(|| failure("Keccak input flags"))?;
-                    routed.extend(Self::flag_claims(partition, record, flags)?);
+                    routed.extend(Self::flag_claims(partition, record, flags.clone())?);
                     flags
                 } else {
-                    [F128::zero(); 2]
+                    output_flags
                 };
-                gather.add_input(&mut pre, top, extend, input_flags)?;
-                checkpoint += top * (extend * value + (F128::one() + extend) * padding);
+                gather.add_input(&*domain, &mut pre, (top, extend), input_flags)?;
+                let padded = domain.constant((F128::one() + extend) * padding);
+                let local = domain.add(&domain.scale(value, extend), &padded);
+                checkpoint = domain.add(&checkpoint, &domain.scale(&local, top));
+                let points = (&bit[..], &lanes[..], record);
                 routed.push(Self::checkpoint_claim(
-                    partition, bit, &lanes, record, value, padding,
+                    &*domain, partition, points, value, padding,
                 )?);
             }
-            if opening.value != (F128::one() + *selector) * targets.input + *selector * checkpoint {
-                return Err(failure("Keccak boundary split"));
-            }
+            let input = domain.scale(&targets.input, F128::one() + *selector);
+            let joint = domain.add(&input, &domain.scale(&checkpoint, *selector));
+            let residual = domain.add(&opening.value, &joint);
+            (domain.check_zero(residual))
+                .map_err(|error| D::error(error, || failure("Keccak boundary split")))?;
             ram.push(pre);
         }
-        for (corner, ((partition, lanes), &flags)) in
+        for (corner, ((partition, lanes), flags)) in
             self.partitions.iter().zip(outputs).zip(flags).enumerate()
         {
             let local = self.partition_point(&partition.records, &claims.output.point)?;
@@ -445,13 +490,12 @@ impl Routing {
             let (_, extension) = self.factors(&self.instance, partition, corner)?;
             let gather =
                 RamGatherPoint::new(partition.geometry.kind, record, claims.lane_point(), bit)?;
-            ram.push(gather.output(extension, flags, lanes)?);
-            routed.extend(Self::flag_claims(partition, record, flags)?);
+            ram.push(gather.output(&*domain, extension, flags, lanes)?);
+            routed.extend(Self::flag_claims(partition, record, flags.clone())?);
         }
         Ok(RoutedClaims {
             claims: routed,
             ram,
-            deferred_ports: Vec::new(),
         })
     }
 
@@ -585,12 +629,8 @@ impl Routing {
         )?;
         let claims = binary_jolt_keccak::verify(transcript, &statement, &proof.reduction)
             .map_err(failure)?;
-        self.finish(
-            &claims,
-            &proof.output_lanes,
-            &proof.output_flags,
-            &proof.split,
-            transcript,
-        )
+        let native = (&claims, &proof.output_lanes[..], &proof.output_flags[..]);
+        let split = (&proof.split, &proof.split);
+        self.finish(&mut ClearDomain, native, split, transcript)
     }
 }

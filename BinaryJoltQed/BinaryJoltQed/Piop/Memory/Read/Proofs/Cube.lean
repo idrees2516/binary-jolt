@@ -45,8 +45,10 @@ private theorem sum_high {m n a : ℕ} (split : m + n = a) (f : Fin (2 ^ n) → 
     ← finFunctionFinEquiv.sum_comp]
   simp [Fin.appendEquiv_apply, low, Fin.append_right, ite_mul]
 
-/-- Placement at low address zero leaves a sum over registers and cycles. -/
-private theorem sum_register_cells (config : ReadConfig)
+/-- **Placement at low address zero leaves a sum over registers and cycles.** Summing
+`lowAddressZero` times a function of the register and cycle over the Boolean cube counts each
+register and cycle once. -/
+theorem sum_register_cells (config : ReadConfig)
     (f : Fin 32 → Fin (2 ^ config.logT) → F128) :
     ∑ point : BooleanPoint config,
         lowAddressZero point * f (registerIndex point) (cycleIndex point) =
@@ -68,8 +70,10 @@ private theorem sum_output_cells (config : ReadConfig) (f : Fin (2 ^ config.logK
   simp [cycleZero, addressIndex, Fin.appendEquiv_apply, Fin.append_left, Fin.append_right,
     zero, ite_mul]
 
-/-- Summing selected states commutes with extending the bit and cycle variables. -/
-private theorem read_sum {m n : ℕ} (p : Fin 6 → F128) (r : Fin n → F128)
+/-- **Summing selected states commutes with extending the bit and cycle variables.** The sum
+over registers and cycles of $\mathrm{eq}(r, j)$ times a selector times the state at the bit
+point $p$ is the extension at $(p, r)$ of the selected state. -/
+theorem read_sum {m n : ℕ} (p : Fin 6 → F128) (r : Fin n → F128)
     (selector : Fin m → Fin (2 ^ n) → F128)
     (state : Fin m → Fin 64 → Fin (2 ^ n) → F128) :
     ∑ k, ∑ j, Protocol.eq r (Protocol.bits j) * selector k j *
@@ -83,9 +87,9 @@ private theorem read_sum {m n : ℕ} (p : Fin 6 → F128) (r : Fin n → F128)
   rw [Finset.sum_comm]
   exact Finset.sum_congr rfl fun i _ => Finset.sum_congr rfl fun k _ => by ring
 
-/-- Three selectors of the same state can be combined before the bit and cycle sums.
+/-- **Three selectors of the same state can be combined before the bit and cycle sums.**
 The weights do not depend on the selected register, bit or cycle. -/
-private theorem combined_reads {n : ℕ} (p : Fin 6 → F128) (r : Fin n → F128)
+theorem combined_reads {n : ℕ} (p : Fin 6 → F128) (r : Fin n → F128)
     (weights : Fin 3 → F128) (first second destination : Fin 32 → Fin (2 ^ n) → F128)
     (state : Fin 32 → Fin 64 → Fin (2 ^ n) → F128) :
     twoPartValue p r (fun i j => ∑ k,
@@ -120,7 +124,8 @@ theorem registers_cube_sum :
   refine Eq.trans ?_ (placed.trans ((read_sum p r₃ selectors state).trans ?_))
   · refine Finset.sum_congr rfl fun point _ => ?_
     rw [memberValue, Fin.sum_univ_succ]
-    simp [readFactors, portMemberFactors, registersFactors, selectors, table, state, mul_assoc]
+    simp [readFactors, portMemberFactors, portStateMemberFactors, registerStateFactors,
+      selectors, table, state, mul_assoc]
   · exact combined_reads p r₃ γ (Tables.rs1Ra config.widths table config.pub)
       (Tables.rs2Ra config.widths table config.pub) (Tables.rdWa config.widths table config.pub)
       state
@@ -134,7 +139,8 @@ theorem outputs_cube_sum :
     Protocol.eq τ (Protocol.bits k) * portOutputResidual config hooks bits data p k))
   refine Finset.sum_congr rfl fun point _ => ?_
   rw [memberValue, Fin.sum_univ_succ]
-  simp [readFactors, portMemberFactors, portOutputFactors, portOutputResidual,
+  simp [readFactors, portMemberFactors, portStateMemberFactors, portOutputFactors,
+    portOutputResidual,
     mul_assoc, mul_left_comm]
 
 /-- Selecting the protected state gives the native read plus the native protection term. -/
@@ -223,7 +229,7 @@ theorem ram_cube_sum (active : PortReadsDisjoint config hooks bits data) :
     rw [memberValue, Fin.sum_univ_succ]
     simp only [readFactors, Fin.cons_succ]
     erw [Fin.sum_univ_add (a := accessorCount plan) (b := writerCount plan)]
-    simp [portMemberFactors, portRamReadFactors, portRamTerms,
+    simp [portMemberFactors, portStateMemberFactors, portRamReadFactors, portRamTerms,
       native, reads, writes, protectedState, γp, q]
   · simp only [Finset.sum_add_distrib, native, reads, writes, protectedState,
       accessor_sum config hooks bits data p draws active, native_ram_sum, writer_sum,

@@ -38,7 +38,7 @@ def segmentSizes (geometry : PortGeometry) (family : StraddleFamily) : List ℕ 
 reads. Admission checks the multiset of segment sizes. The port verifier also checks the
 size of each rectangle in segment order, with loads before stores.
 `crates/binary-jolt-verifier/src/statement/straddle.rs::FamilyDescriptor::straddle_rectangles`,
-`crates/binary-jolt-verifier/src/stages/reduce/ports/batch/claims.rs::tensor_claims` -/
+`crates/binary-jolt-verifier/src/stages/reduce/ports/batch/claims.rs::tensor_claims_with` -/
 structure PortPlacement (geometry : PortGeometry) {admitted : Admitted} {O : OracleBundle}
     (view : Cycles.TableView admitted O) where
   /-- The registration under which the verifier checked the header. -/

@@ -559,7 +559,7 @@ fn last_valid_pc(table: &Table) -> u64 {
 }
 
 /// Rust's five folds of `table` at seeded points, as
-/// `crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs::Inputs::reduce_stream`
+/// `crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs::verify`
 /// and `crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs::finish` compute
 /// them: the packed columns at $a_{\rm bc}$ (`packed_bytecode_columns`), then
 /// `BytecodeReadAddress::public_weights` and the folds. Both this generator and the verifier
@@ -603,7 +603,7 @@ pub(crate) fn folds(table: &Table, rng: &mut ChaCha8Rng) -> Result<Folds, Box<dy
         table.log_k,
         read_points(&x, a_reg, &cycles)?,
         table.pc_base,
-        last_valid_pc(table),
+        Some(last_valid_pc(table)),
         RV64I,
         table.extent(),
     )?;
@@ -719,7 +719,7 @@ fn rust_final_index(
         table.log_k,
         read_points(&x, &a_reg, &cycles)?,
         table.pc_base,
-        final_pc,
+        Some(final_pc),
         RV64I,
         table.extent(),
     );

@@ -5,11 +5,73 @@ use super::{batch::Batch, BitzError};
 #[cfg(any(test, feature = "test-utils"))]
 use crate::bitz::proof::wire::Reader;
 use crate::bitz::proof::wire::{write_nonce, write_values, WireBound};
+use crate::domain::StageDomain;
 use crate::{bitz::plan::Levels, chains::Chains, error::ProofDecodeError, grinding::GrindBits};
+use binary_jolt_transcript::event::{Encoding, EventId, Message};
 use jolt_field::F128;
 use jolt_transcript::FieldTranscript;
 
 const VALUE_BYTES: usize = 16;
+
+/// A field message of the BitZ exponent proof in an execution. Each GKR layer
+/// is a batch, so a layer's rounds and children take the layer as member.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExponentSend {
+    Roots,
+    /// A round of `layer`, `joint` when a Keccak layer shares its draws.
+    Round {
+        layer: usize,
+        round: usize,
+        joint: bool,
+    },
+    Children {
+        layer: usize,
+    },
+    Leaves,
+    Splits,
+}
+
+impl ExponentSend {
+    /// Names a nonempty read of `width` fields to `domain`, as the prover sends it.
+    pub(crate) fn receive(self, domain: &mut impl StageDomain, width: usize) {
+        if width > 0 {
+            domain.receive(&self.event(width));
+        }
+    }
+
+    /// The identity of this message with `width` fields; its stage is the wire label.
+    pub fn event(self, width: usize) -> EventId<'static> {
+        let (stage, message, member, occurrence) = match self {
+            Self::Roots => ("bitz.roots", Message::Input, 0, 0),
+            Self::Round {
+                layer,
+                round,
+                joint: false,
+            } => ("bitz.round", Message::Round, layer, round),
+            Self::Round {
+                layer,
+                round,
+                joint: true,
+            } => ("bitz.keccak.round", Message::Round, layer, round),
+            Self::Children { layer } => ("bitz.children", Message::Output, layer, 0),
+            Self::Leaves => ("bitz.leaves", Message::Output, 0, 0),
+            Self::Splits => ("bitz.splits", Message::Output, 0, 0),
+        };
+        let encoding = if message == Message::Round {
+            Encoding::ScheduledRound
+        } else {
+            Encoding::Vector
+        };
+        EventId {
+            stage,
+            message,
+            member,
+            occurrence,
+            encoding,
+            width,
+        }
+    }
+}
 
 /// Checks the independent exponent fixture, leaving the following message alone.
 #[cfg(any(test, feature = "test-utils"))]

@@ -18,8 +18,8 @@ use jolt_field::{One, Zero, F128};
 use jolt_poly::UnivariatePoly;
 use jolt_protocol_traits::claims::SumcheckChallenges;
 use jolt_sumcheck::{ClearSumcheckRecorder, SumcheckProof, SumcheckRecorder};
-use jolt_transcript::NoCommitment;
 use jolt_transcript::{protocol_tag, prover_transcript, FieldTranscript, Keccak};
+use jolt_transcript::{ClearDomain, NoCommitment};
 use rand::{rngs::StdRng, SeedableRng};
 
 fn relation(layout: &Layout, log_t: usize, seed: u64) -> ChunkMirror<F128> {
@@ -221,9 +221,15 @@ fn isolated_batch_accepts(witness: &BinaryJoltWitness, rows: &[BitsRow], mirror:
         })
         .collect();
     let outputs = ReduceCyclesBatchOutputClaims {
-        bytecode_read_cycle: batch.bytecode_read_cycle.project(&columns).unwrap(),
-        ram_ra_product: batch.ram_ra_product.project(&columns).unwrap(),
-        chunk_mirror: batch.chunk_mirror.project(&columns).unwrap(),
+        bytecode_read_cycle: batch
+            .bytecode_read_cycle
+            .project(&ClearDomain, &columns)
+            .unwrap(),
+        ram_ra_product: batch
+            .ram_ra_product
+            .project(&ClearDomain, &columns)
+            .unwrap(),
+        chunk_mirror: batch.chunk_mirror.project(&ClearDomain, &columns).unwrap(),
         bits_reduction: BitsReductionOutputClaims { columns },
     };
     let recorded = recorder.finish(&[], &mut prover).unwrap();

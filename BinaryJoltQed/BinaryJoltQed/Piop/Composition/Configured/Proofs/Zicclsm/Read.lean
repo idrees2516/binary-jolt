@@ -15,7 +15,6 @@ namespace BinaryJoltQed.Piop.Composition.Configured
 open Interactive Interaction Memory Read Reduce.Ports Verifier.Transcript
 open Memory.Bytecode.HostComposition
 open private projected_read_point from BinaryJoltQed.Piop.Composition.Proofs.Honest.Memory
-open private sound_of_certificates from BinaryJoltQed.Piop.Memory.Read.Proofs.Security
 open private Witness from BinaryJoltQed.Piop.Memory.Read.Proofs.Correction
 open private overlap from BinaryJoltQed.Piop.Memory.Read.Proofs.Projection
 variable {bundle : OracleBundle} {s : Spec.Shape}
@@ -23,7 +22,6 @@ variable {bundle : OracleBundle} {s : Spec.Shape}
 section
 variable (config : ReadConfig) (bits : bundle.Data → ReadBits config) (data : bundle.Data)
 
-set_option maxHeartbeats 600000 in
 /-- The protection coefficient is copied from the draw. -/
 private theorem port_protection (plan : PortPlan) (hooks : PortHooks config bundle plan)
     (input : ReadInput config × (Fin (memoryReads plan) → F128))
@@ -46,12 +44,12 @@ private theorem port_protection (plan : PortPlan) (hooks : PortHooks config bund
         (fun _ => OracleProtocolSpec.done) endpoints rest :=
     ⟨_, _, (Generic.Transcript.append_split _ _ afterValues).symm⟩
   unfold portProtocol
-  erw [Choreo.eval, Choreo.eval_bind]
-  dsimp only
-  erw [Choreo.eval, Choreo.eval, Choreo.eval_bind]
-  dsimp only
-  erw [Choreo.eval, Choreo.eval, Choreo.eval, Choreo.eval, Choreo.eval, Choreo.eval,
-    Choreo.eval, Choreo.eval_bind]
+  erw [Choreo.eval.eq_6, Choreo.eval_bind]
+  dsimp -zeta only
+  erw [Choreo.eval.eq_6, Choreo.eval.eq_6, Choreo.eval_bind]
+  dsimp -zeta only
+  erw [Choreo.eval.eq_3, Choreo.eval.eq_3, Choreo.eval.eq_3, Choreo.eval.eq_3, Choreo.eval.eq_3,
+    Choreo.eval.eq_3, Choreo.eval.eq_3, Choreo.eval_bind]
   rfl
 
 end
@@ -73,7 +71,6 @@ def Corrected (c : ReadConfig) (b : bundle.Data → ReadBits c) {plan : PortPlan
   r.ramReadValue = twoPartValue r.p r.r₃ (portRamRead c h (b d) d) -
     correction c h (b d) d r.p * twoPartValue r.p r.r₃ (protectedResidual c (b d))
 
-set_option maxHeartbeats 800000 in
 theorem read_step (B : OracleBundle) (c : ReadConfig) (b : B.Data → ReadBits c)
     (plan : PortPlan) (h : PortHooks c B plan) (d : B.Data) (r : ReadSources c)
     (ha : c.logKRam = s.logKRam.toNat) (ht : c.logT = s.logT)

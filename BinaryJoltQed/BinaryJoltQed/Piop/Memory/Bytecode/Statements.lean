@@ -10,7 +10,7 @@ import BinaryJoltQed.Protocol.Correspondence.SpartanOuter
 /-!
 # Statements about the bytecode read-address batch
 
-This file states, without proof, what is owed about `protocol`, batch `memory.bytecode`: its
+This file states, without proof, what must be proved about `protocol`, batch `memory.bytecode`: its
 soundness error, its agreement with the executable stage `Verifier.Stages.Memory.Bytecode.run`,
 its completeness and round-by-round (knowledge) soundness in ArkLib's sense, and what its input
 and output languages mean for the machine tables. The proofs are in `Proofs/`.
@@ -485,7 +485,7 @@ def BytecodeNativeInputIff : Prop :=
 /-- At every native point, the true address claim plus the membership term is the unscaled
 bytecode summand. This is the host's terminal obligation on the native part, before it applies
 the batching weight and the idle scale.
-`crates/binary-jolt-verifier/src/stages/hosted.rs::HostedRounds::check_terminal` -/
+`crates/binary-jolt-verifier/src/stages/engine.rs::verify` -/
 def BytecodeNativeTermsAgree : Prop :=
   ∀ (admitted : Admitted) (bundle : OracleBundle) (trace : bundle.Data → BitTable admitted)
       (native : NativeConfiguration admitted) (occupancy : Occupancy) (points : Points admitted)
@@ -517,7 +517,7 @@ def HostedProtocolSpecWithoutPorts : Prop :=
 M and port claims give true endpoints and vanishing mirrors at the native address. Each member
 checked at the terminal must give its summand on honest outputs. The verifier rejects a second
 deferral, so completeness requires at most one.
-`crates/binary-jolt-verifier/src/stages/hosted.rs::HostedRounds::check_terminal` -/
+`crates/binary-jolt-verifier/src/stages/engine.rs::verify` -/
 def HostedComplete : Prop :=
   ∀ (admitted : Admitted) (native : NativeConfiguration admitted) (occupancy : Occupancy)
       (members : BytecodeMembers admitted),
@@ -534,8 +534,8 @@ bytecode draw, the port parameters when present, joint batching and the schedule
 In the native window each round also restricts the mirror residuals at the same challenge.
 Terminal agreement connects the member checks to their summands. The verifier checks the
 deferral count itself.
-`crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs::Inputs::reduce_stream`,
-`crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs::Inputs::finish_stream` -/
+`crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs::verify`,
+`crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs::finish` -/
 def HostedRoundByRoundSound : Prop :=
   ∀ (admitted : Admitted) (native : NativeConfiguration admitted) (occupancy : Occupancy)
       (members : BytecodeMembers admitted),

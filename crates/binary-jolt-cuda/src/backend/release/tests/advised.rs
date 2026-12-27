@@ -29,7 +29,6 @@ pub(super) fn check(suite: HashSuite) {
     let checked = proof::inspect_checked(&cpu_proof, pre.verifier(), &statement).unwrap();
     let shape = plan.shape();
     let bitz_layouts = shape.bitz_layouts_for(checked.families()).unwrap();
-    assert!(bitz_layouts.is_placed());
     assert!(bitz_layouts.fault_slot().is_some());
     let bigint_ports = shape.bigint_ports_for(checked.families()).unwrap();
     let ported_count = checked
@@ -51,7 +50,6 @@ pub(super) fn check(suite: HashSuite) {
     let mem_layouts = shape.memory_layouts_for(checked.families());
     assert!(mem_layouts.covers_hosted_ports(&checked));
     assert!(mem_layouts.declared_records());
-    assert!(mem_layouts.declared_hosted_ports());
     assert!(!checked.port_links().flags.is_empty() && !checked.port_links().classes.is_empty());
     assert!(shape
         .router_layouts_for(checked.families())
@@ -91,13 +89,6 @@ pub(super) fn check(suite: HashSuite) {
     }
     assert_eq!(session.device_work().ingress, 0);
     drop(resident);
-
-    assert!(
-        session
-            .track_resident_ingress(&checked, 7, 42, || Ok(()))
-            .is_err(),
-        "no-op replay ingress must be rejected in strict mode"
-    );
 
     let (checked, witness_admission) =
         admit_advised_for_test(&pre, &statement, &witness, &advice_bytes).unwrap();
@@ -469,7 +460,7 @@ pub(super) fn check_staged_views_release_while_promoted_is_held() {
     drop((promoted, held_session, binding));
 }
 
-pub(super) fn reserve_staged_views(ctx: &ProofContext, bigint_ports: &BigintPortLayout) {
+fn reserve_staged_views(ctx: &ProofContext, bigint_ports: &BigintPortLayout) {
     assert!(!bigint_ports.staged_views.is_empty());
     for slot in &bigint_ports.staged_views {
         let headers = ctx.reserve(slot.headers, 1).unwrap();

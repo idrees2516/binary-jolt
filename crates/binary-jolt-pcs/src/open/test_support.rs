@@ -4,6 +4,7 @@
     reason = "test helpers assert transcript grammar"
 )]
 
+pub(crate) use super::private::packed_rows;
 use binary_jolt_transcript::ScriptedLaneInspection;
 use binary_jolt_transcript::StockKeccakInspection;
 use binary_jolt_verifier::commitment::{BitsGeometry, BitsOpening, FaceClaim};
@@ -233,13 +234,6 @@ impl Claim {
             columns: &self.values,
         }
     }
-}
-
-/// The packed message: two field elements per row, low words first.
-pub(crate) fn packed_rows(rows: &[[u64; 4]]) -> Vec<F128> {
-    rows.iter()
-        .flat_map(|row| [packed([row[0], row[1]]), packed([row[2], row[3]])])
-        .collect()
 }
 
 pub(crate) fn packed(words: [u64; 2]) -> F128 {

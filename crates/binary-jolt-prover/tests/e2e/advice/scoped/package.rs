@@ -37,6 +37,7 @@ use binary_jolt_verifier::{
     transcript::RecordedTranscript,
     whir::WhirBits,
 };
+use jolt_transcript::ClearDomain;
 use jolt_transcript::TranscriptEvent;
 
 impl Wires {
@@ -462,12 +463,15 @@ fn release_admits_delayed_read_in_both_suites() {
             let statement = &chunk.statement;
             let record = |proof: &[u8]| {
                 let checked = inspect_checked(proof, &verifier, statement).unwrap();
-                let tape: RecordedTranscript = replay_chunk_bytes(VerifyRequest::chunk_bytes(
-                    &verifier,
-                    statement,
-                    proof,
-                    Chunk(Some(&run.common)),
-                ))
+                let tape: RecordedTranscript = replay_chunk_bytes(
+                    VerifyRequest::chunk_bytes(
+                        &verifier,
+                        statement,
+                        proof,
+                        Chunk(Some(&run.common)),
+                    ),
+                    &mut ClearDomain,
+                )
                 .unwrap();
                 let phases = MixedPhaseInventory::from_recorded(&tape, &checked, proof).unwrap();
                 if matches!(statement.continuation, Some(Continuation::First { .. })) {

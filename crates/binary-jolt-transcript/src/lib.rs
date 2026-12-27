@@ -21,6 +21,7 @@
     clippy::unnecessary_wraps
 )]
 
+pub mod event;
 #[cfg(feature = "sumcheck")]
 pub mod sumcheck;
 

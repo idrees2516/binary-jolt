@@ -22,7 +22,7 @@ each source. It reads the original sheets through the same projection as the bri
 
 namespace BinaryJoltQed.Piop.Integer.Bridge
 
-open Records Interactive MachineProofs
+open BinaryJoltQed.Piop.Integer.Records Interactive MachineProofs
 
 -- CHECK: crates/binary-jolt-verifier/src/bitz/prepared.rs::PinnedArithmetic::from_layout
 -- takes the levels and the leaves from the same layout. `admitted_front` supplies the

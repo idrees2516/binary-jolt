@@ -132,10 +132,6 @@ impl<F: JoltField> ConcreteSumcheck<F> for ImageInitEval<F> {
             _ => Err(VerifierError::MissingStageClaimDerived { id: (*id).into() }),
         }
     }
-    #[expect(
-        clippy::wildcard_enum_match_arm,
-        reason = "foreign derived ids fail closed as missing claims"
-    )]
     fn expected_output(
         &self,
         _inputs: &ImageInitEvalInputClaims<Vec<F>>,
@@ -143,6 +139,20 @@ impl<F: JoltField> ConcreteSumcheck<F> for ImageInitEval<F> {
         points: &ImageInitEvalOutputClaims<Vec<F>>,
         challenges: &NoChallenges<F>,
     ) -> Result<F, VerifierError> {
+        evaluate_with(&self.output, values, challenges, self.leaves(points)?)
+    }
+}
+
+impl<F: JoltField> ImageInitEval<F> {
+    /// `ShiftEq` and the word weights at the terminal point, each computed once.
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "foreign derived ids fail closed as missing claims"
+    )]
+    fn leaves(
+        &self,
+        points: &ImageInitEvalOutputClaims<Vec<F>>,
+    ) -> Result<impl Fn(&DerivedId) -> Result<F, VerifierError>, VerifierError> {
         // The first two sumcheck coordinates select words within a static row;
         // they are retained in each concrete relation's terminal point below.
         let point = self.terminal_point(points)?;
@@ -155,18 +165,16 @@ impl<F: JoltField> ConcreteSumcheck<F> for ImageInitEval<F> {
             })
         })?;
         let weights = image_init::word_weights(low, &self.r_bit).map_err(verify::term_error)?;
-        evaluate_with(&self.output, values, challenges, |id| match id {
-                DerivedId::ImageInitEval(ImageInitDerived::ShiftEq) => Ok(shift),
-                DerivedId::ImageInitEval(ImageInitDerived::WordWeight(lane)) => weights
-                    .get(*lane)
-                    .copied()
-                    .ok_or(VerifierError::MissingStageClaimDerived { id: (*id).into() }),
-                _ => Err(VerifierError::MissingStageClaimDerived { id: (*id).into() }),
+        Ok(move |id: &DerivedId| match id {
+            DerivedId::ImageInitEval(ImageInitDerived::ShiftEq) => Ok(shift),
+            DerivedId::ImageInitEval(ImageInitDerived::WordWeight(lane)) => weights
+                .get(*lane)
+                .copied()
+                .ok_or(VerifierError::MissingStageClaimDerived { id: (*id).into() }),
+            _ => Err(VerifierError::MissingStageClaimDerived { id: (*id).into() }),
         })
     }
-}
 
-impl<F: JoltField> ImageInitEval<F> {
     fn terminal_point<'a>(
         &self,
         points: &'a ImageInitEvalOutputClaims<Vec<F>>,

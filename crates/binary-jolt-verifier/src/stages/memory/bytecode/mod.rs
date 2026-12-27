@@ -1,7 +1,8 @@
 //! Address-phase batch of public bytecode read checking.
 pub mod bytecode_read;
+pub mod lookup;
 pub mod verify;
-pub use verify::Output;
+pub use verify::{BytecodeFolds, Output};
 
 use crate::points::PointsError;
 use crate::public::routes::SHORT_VARIABLES;
@@ -51,5 +52,5 @@ impl<F: JoltField> MemoryBytecodeBatchSumchecks<F> {
     }
 }
 
-use crate::proof::batch_geometry;
-memory_bytecode_batch_sumchecks_members!(batch_geometry);
+use crate::proof::batch_prelude;
+memory_bytecode_batch_sumchecks_members!(batch_prelude);

@@ -2,10 +2,10 @@
 
 use binary_jolt_arith::{LOG_ROW_WORDS, ROW_WORDS};
 use binary_jolt_kernels::pair_sum::PairSumCore;
-use binary_jolt_transcript::{schedule::Output, sumcheck::append_scheduled_round};
+use binary_jolt_transcript::{event::Sends, schedule::Output, sumcheck::append_scheduled_round};
 use binary_jolt_verifier::advice::reduction::{
-    aligned_variables, finish, instance, validate_points, AdviceReductionError,
-    AdviceReductionProof,
+    advice_columns_event, advice_evaluation_event, advice_round_event, aligned_variables, finish,
+    instance, validate_points, AdviceReductionError, AdviceReductionProof,
 };
 use binary_jolt_verifier::advice::AdviceRegion;
 use binary_jolt_verifier::points::{eq_index, equality_table, WordLift};
@@ -15,7 +15,7 @@ use jolt_field::{Zero, F128};
 use jolt_sumcheck::{
     grind_round, prove_single, prove_single_with, ProverRoundChannel, SumcheckError,
 };
-use jolt_transcript::{FieldTranscript, ProverTranscript};
+use jolt_transcript::{ClearDomain, FieldTranscript, ProverTranscript};
 
 pub fn prove<T: FieldTranscript<F128> + ProverTranscript>(
     region: &AdviceRegion,
@@ -38,7 +38,9 @@ pub fn prove<T: FieldTranscript<F128> + ProverTranscript>(
         &reduction.challenges,
         reduction.output_claim,
         &columns,
+        &columns,
         transcript,
+        &mut ClearDomain,
     )?;
     Ok((
         AdviceReductionProof {
@@ -116,13 +118,12 @@ fn prepare(
     Ok((kernel, evaluation))
 }
 
-pub fn prove_stream<T: FieldTranscript<F128> + ProverTranscript>(
+pub fn prove_stream<T: FieldTranscript<F128> + ProverTranscript, E: Sends<F128>>(
     region: &AdviceRegion,
     rows: &[[u64; ROW_WORDS]],
     address: &[F128],
     bit: &[F128],
-    transcript: &mut T,
-    wire: &mut Output,
+    (transcript, wire, sends): (&mut T, &mut Output, &mut E),
 ) -> Result<(F128, ColumnsClaim), AdviceReductionError> {
     let (mut kernel, evaluation) = prepare(region, rows, address, bit)?;
     let reduction = prove_single_with(
@@ -131,6 +132,7 @@ pub fn prove_stream<T: FieldTranscript<F128> + ProverTranscript>(
         &mut AdviceChannel {
             transcript,
             wire,
+            sends,
             nonces: Vec::new(),
         },
     )?;
@@ -139,7 +141,8 @@ pub fn prove_stream<T: FieldTranscript<F128> + ProverTranscript>(
         .get(LOG_ROW_WORDS..)
         .ok_or(AdviceReductionError::Claim)?;
     let columns = packed_columns(rows, row_point)?;
-    wire.fields("advice.columns", &columns);
+    let sent = sends.send(&advice_columns_event().1, &columns);
+    wire.fields("advice.columns", &sent);
     let claim = finish(
         region,
         address,
@@ -147,31 +150,37 @@ pub fn prove_stream<T: FieldTranscript<F128> + ProverTranscript>(
         &reduction.challenges,
         reduction.output_claim,
         &columns,
+        &sent,
         transcript,
+        &mut ClearDomain,
     )?;
     Ok((evaluation, claim))
 }
 
-struct AdviceChannel<'a, T> {
+struct AdviceChannel<'a, T, E> {
     transcript: &'a mut T,
     wire: &'a mut Output,
+    sends: &'a mut E,
     nonces: Vec<u64>,
 }
 
-impl<T: FieldTranscript<F128> + ProverTranscript> ProverRoundChannel<F128>
-    for AdviceChannel<'_, T>
+impl<T: FieldTranscript<F128> + ProverTranscript, E: Sends<F128>> ProverRoundChannel<F128>
+    for AdviceChannel<'_, T, E>
 {
     type Error = SumcheckError<F128>;
 
     fn bind_input_claim(&mut self, claim: &F128) -> Result<(), Self::Error> {
-        self.wire.fields("advice.evaluation", &[*claim]);
-        self.transcript.append(claim);
+        let claim = [*claim];
+        let sent = self.sends.send(&advice_evaluation_event().1, &claim);
+        self.wire.fields("advice.evaluation", &sent);
+        sent.iter().for_each(|field| self.transcript.append(field));
         Ok(())
     }
 
-    fn send_round(&mut self, _: usize, wire: &[F128]) -> Result<(), Self::Error> {
-        self.wire.fields("advice.round", wire);
-        append_scheduled_round(self.transcript, wire);
+    fn send_round(&mut self, round: usize, wire: &[F128]) -> Result<(), Self::Error> {
+        let sent = (self.sends).send(&advice_round_event(round, wire.len()).1, wire);
+        self.wire.fields("advice.round", &sent);
+        append_scheduled_round(self.transcript, &sent);
         Ok(())
     }
 
@@ -194,6 +203,7 @@ mod tests {
         proof::stream::{ProofChannel, Stream},
         transcript::recorded_fixture,
     };
+    use binary_jolt_transcript::event::ClearSends;
 
     // keep: (d) A nonzero Genesis reduction binds its input, grinds, and columns in verifier order.
     #[test]
@@ -205,15 +215,15 @@ mod tests {
         let bit = [F128::from_raw(5); 6];
         let mut prover = recorded_fixture(b"genesis-replay");
         let mut wire = Output::default();
-        let expected =
-            prove_stream(&region, &rows, &address, &bit, &mut prover, &mut wire).unwrap();
+        let sink = (&mut prover, &mut wire, &mut ClearSends);
+        let expected = prove_stream(&region, &rows, &address, &bit, sink).unwrap();
         let bytes = wire.into_bytes();
         let mut channel = ProofChannel {
             stream: Stream::new(&bytes, 72),
             transcript: recorded_fixture(b"genesis-replay"),
         };
         assert_eq!(
-            verify_stream(&region, &address, &bit, &mut channel).unwrap(),
+            verify_stream(&region, &address, &bit, &mut channel, &mut ClearDomain).unwrap(),
             expected
         );
         channel.stream.finish().unwrap();

@@ -51,7 +51,7 @@ def selectors (slotPoint : Fin 17 → F128) (witness : BitTable admitted) :
       Tables.sbTable (fieldTable witness), fun _ => 1]
 
 /-- The common eighteen openings. The RAM read includes all earlier port writes.
-`crates/binary-jolt-verifier/src/stages/router/cycles/mod.rs::RouterCyclesBatchSumchecks::opening_values` -/
+`crates/binary-jolt-verifier/src/stages/router/cycles/shape.rs::CyclesShape::sent` -/
 def nativeValues (records : List Rv64i.StraddleRecord) (slotPoint : Fin 17 → F128)
     (cyclePoint : Fin admitted.logT → F128) (witness : BitTable admitted) : Values :=
   let table := fieldTable witness
@@ -115,7 +115,7 @@ def cycleMember (index : Fin 5) : CycleMember admitted bundle where
 
 /-- The shared native cells at the cycle point. The count of a family is its parity
 on each cycle, extended to the cycle point.
-`crates/binary-jolt-verifier/src/stages/router/cycles/verify.rs::expand` -/
+`crates/binary-jolt-verifier/src/stages/router/cycles/shape.rs::output_claims` -/
 def routerValues (advice store : Bool) (point : Fin admitted.logT → F128) (data : bundle.Data) :
     CycleValues advice load store where
   base := nativeValues native (records data) input.slotPoint point (trace data)

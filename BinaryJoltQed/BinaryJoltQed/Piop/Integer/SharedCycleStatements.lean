@@ -50,7 +50,7 @@ def CycleResidualRootsLe : Prop :=
 
 /-- **The gather covers the residuals' degree in every cycle round.** Equal window
 lengths ensure the gather is active from the first draw.
-`crates/binary-jolt-verifier/src/bitz/bridge/gather.rs::CycleGather::new` -/
+`crates/binary-jolt-verifier/src/verifier/lanes.rs::Gather::reads` -/
 def SharedCycleDegrees : Prop :=
   ∀ {bundle : OracleBundle} {view : BridgeView bundle} (plan : CyclePlan view)
     (shape : NativeShape), shape.rounds = view.logT →
@@ -58,7 +58,8 @@ def SharedCycleDegrees : Prop :=
 
 /-- **The digit product opens the pointer table even on malformed indicators.**
 The chunks use disjoint coordinates, so their product is the multilinear extension.
-`crates/binary-jolt-verifier/src/bitz/bridge/certificate.rs::PointerCertificate::terminal` -/
+`crates/binary-jolt-verifier/src/bitz/bridge/coverage.rs:204-209`,
+`crates/binary-jolt-verifier/src/bitz/bridge/coverage.rs:345-366` -/
 def SharedDigitsMatchPointer : Prop :=
   ∀ {bundle : OracleBundle} {view : BridgeView bundle} (batch : SharedCycle view)
     (data : bundle.Data) (point : Fin view.logT → F128),

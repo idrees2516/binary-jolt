@@ -304,8 +304,6 @@ private theorem group_read (blocks : List RecordSpan) (start rank index : ℕ)
     rw [← size] at limit
     exact rectangle_read live matched data r inside _ limit
 
--- The dependent cell type compares the physical and logical presentations of the same plan.
-set_option maxHeartbeats 800000 in
 include matched in
 /-- The shared advice tensor reads the packed word, including any interleaved upper half. -/
 theorem LivePlan.shared_cell (rank index : ℕ) (hr : rank < live.front.packing.placement.ranks)
@@ -324,8 +322,6 @@ theorem LivePlan.shared_cell (rank index : ℕ) (hr : rank < live.front.packing.
   exact group_read live matched data p.sharedSpans 0 rank index
     (shared_sizes p live.placement_admitted) (shared_covered p hr hi) addr same
 
--- Identifying the upper spans unfolds both the placement and the arithmetic plan.
-set_option maxHeartbeats 800000 in
 include matched in
 /-- The upper tensor reads the upper span that contains the compact slot. -/
 theorem LivePlan.upper_cell (rank index : ℕ) (mixed : live.front.packing.placement.mixed)
@@ -490,8 +486,6 @@ private theorem prime_rows : live.front.stage.levels.maxRowLog = live.plan.rank.
   rw [(acceptedFields inst).1, Integer.Records.acceptedPlan inst, live.selected] at valid
   exact Admission.selected_rank valid live.recovered
 
--- The four prime and level branches specialize the dependent split and prologue shapes.
-set_option maxHeartbeats 800000 in
 /-- Every active plan reaches the sparse members with true split claims on the supplied sheets. -/
 theorem arithmetic_complete
     (single : live.front.levels.nonterminalCount = 0 → (split : live.front.stage.Split) →
@@ -550,8 +544,6 @@ open private sparse_claims outer_endpoints from
 variable {shape : Spec.Shape} {inst : Spec.Instance shape}
   {domain : TraceDomain} {oracles : MachineOracles domain}
 
--- The outer host projects the members to either the original or the extended commitment.
-set_option maxHeartbeats 650000 in
 /-- The continuation receives true slot, record and optional auxiliary claims on the same data. -/
 theorem LivePlan.outer_complete (live : LivePlan inst)
     (tables : MachineTables oracles) (load : Bool) (data : oracles.bundle.Data)

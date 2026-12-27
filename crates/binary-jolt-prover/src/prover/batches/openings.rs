@@ -9,21 +9,6 @@ thread_local! {
     static OPENINGS: RefCell<Vec<(ProofScope, Option<FinishOpening>)>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Verifies the thread-local opening stack is empty and drops any retained
-/// buffer capacity so no peak stack capacity carries across requests.
-pub(crate) fn shrink_openings_stack() -> Result<(), &'static str> {
-    OPENINGS.with(|cell| {
-        let mut stack = cell
-            .try_borrow_mut()
-            .map_err(|_| "opening stack still borrowed during request cleanup")?;
-        if !stack.is_empty() {
-            return Err("opening stack non-empty during request cleanup");
-        }
-        *stack = Vec::new();
-        Ok(())
-    })
-}
-
 impl ProofScope {
     /// The scope supplied by the caller of the synchronous opening group.
     pub fn opening_scope() -> Option<Self> {

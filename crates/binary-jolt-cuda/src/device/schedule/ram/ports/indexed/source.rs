@@ -205,20 +205,6 @@ impl<'a> ReplayTrace<'a> {
             expanded: None,
         })
     }
-
-    #[cfg(all(test, feature = "test-utils"))]
-    pub(crate) fn fixture(
-        ram: &'a RamTrace,
-        index: &'a DeviceTable<u32>,
-        words: &'a [DeviceTable<u64>],
-    ) -> Self {
-        Self {
-            ram,
-            index,
-            words,
-            expanded: None,
-        }
-    }
 }
 
 pub struct PatchTables<'a> {

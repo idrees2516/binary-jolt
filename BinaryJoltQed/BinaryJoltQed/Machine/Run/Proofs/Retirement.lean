@@ -14,14 +14,16 @@ open Sail Sail.ConcurrencyInterfaceV1 LeanRV64D LeanRV64D.Functions
 namespace BinaryJoltQed.Machine.Run
 
 open BinaryJoltQed.Rv64i
-open private fetch_decode Represents.finish execute_simulates aligned_even
+open private fetch_decode execute_simulates aligned_even
   from BinaryJoltQed.Refinement.Simulation
 
 variable {K : ℕ} {prog : Program} {image : ℕ → Option (BitVec 8)} {w : Window K}
   {σ τ : State K} {s t : SailState} {i : Instr}
 
-/-- The active hart returns the retirement event before the counter and PC updates. -/
-private theorem active_retired (inv : Step.StepInvariant s) (pc : Word)
+/-- The active hart returns the retirement event before the counter and PC updates. Read it as:
+if Sail fetches `bits`, decodes them to `ast`, and the execute clause retires from the state with
+nextPC set to `pc + 4`, then `run_hart_active` reports that retirement and ends in that state. -/
+theorem active_retired (inv : Step.StepInvariant s) (pc : Word)
     (hpc : s.regs.get? Register.PC = some pc) (bits : BitVec 32) (ast : instruction)
     (hf : fetch () s = .ok (.F_Base bits) s) (hd : ext_decode bits s = .ok ast s)
     (he : execute ast (Step.setReg s Register.nextPC (BitVec.addInt pc 4)) =
@@ -37,13 +39,14 @@ private theorem active_retired (inv : Step.StepInvariant s) (pc : Word)
     Bool.false_eq_true, ↓reduceIte, Bool.false_and, he, RETIRE_SUCCESS]
   rfl
 
-/-- Sail's compressed-instruction support only requires an even jump target. -/
-private theorem control_simulation (hpc : σ.pc.toNat % 4 = 0)
+/-- Sail's execute clause of a jump or branch does what `exec` does at any even PC. Sail enables
+compressed instructions, so it requires only an even jump target. An even PC and an even decoded
+offset give one. -/
+theorem control_simulation (even : σ.pc.getLsbD 0 = false)
     (offset : BinaryJoltQed.Run.evenOffset i = true)
     (control : match i with | .jal .. | .jalr .. | .branch .. => True | _ => False)
     (he : exec w i σ = some τ) : ExecuteSimulates prog image w σ τ i := by
   intro ast s h ha hn
-  have even := aligned_even _ hpc
   cases i with
   | jal rd imm =>
     simp only [exec, Option.some.injEq] at he
@@ -108,7 +111,7 @@ private theorem simulate_exec (pc : σ.pc.toNat % 4 = 0)
     rcases i.inS1_or_inS2_or_isAccess hm with hi | hi | hi
     · by_cases align : τ.pc.toNat % 4 = 0
       · exact fun ast _ h ha hn => execute_simulates i ast h ha hi sys hn he align
-      apply control_simulation pc offset _ he
+      apply control_simulation (aligned_even _ pc) offset _ he
       have next : (σ.pc + 4).toNat % 4 = 0 := by
         rw [BitVec.toNat_add, show (4 : Word).toNat = 4 from rfl]
         omega

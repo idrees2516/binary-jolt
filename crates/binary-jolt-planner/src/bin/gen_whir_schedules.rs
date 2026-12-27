@@ -8,9 +8,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use binary_jolt_planner::{
-    check, compose_report, families_report, generate, jobs, johnson_committed_table,
-    johnson_tables_from, join_report, manifest_text, openings, parameter_sets, parse_manifest,
-    table, trace_parameter_sets, Table, JOHNSON_COMMAND,
+    check, check_zk, compose_report, families_report, generate, jobs, johnson_committed_table,
+    johnson_tables_from, join_report, manifest_text, openings, parse_manifest, private_report,
+    table, Candidates, Table, JOHNSON_COMMAND,
 };
 use clap::Parser;
 use rayon::ThreadPoolBuilder;
@@ -19,6 +19,13 @@ const MANIFEST: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../scripts/binary_jolt_johnson_schedules.json"
 );
+
+const ZK_MANIFEST: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/data/zk-johnson-schedules.json"
+);
+
+const ZK_TABLE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/data/zk-johnson-schedules.md");
 
 const WHIR: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -56,6 +63,12 @@ struct Args {
     /// Certify and print the family opening envelope and backend resources.
     #[arg(long)]
     families: bool,
+    /// Use the zero-knowledge list (set 128, one native private source) and its own
+    /// manifest and table: `--generate` writes both, `--check` requires the search to
+    /// reproduce the manifest and the certified manifest to reproduce the table, and
+    /// neither prints the table. The clear manifest supplies the compared clear rows.
+    #[arg(long, conflicts_with_all = ["write_johnson", "table", "join", "compose", "families"])]
+    zk: bool,
     /// Worker threads (default: all cores).
     #[arg(long)]
     workers: Option<usize>,
@@ -81,32 +94,77 @@ fn main() -> Result<(), Box<dyn Error>> {
             .build_global()?;
     }
     let mut out = io::stdout().lock();
+    let candidates = if args.zk {
+        Candidates::zk()
+    } else {
+        Candidates::legacy()
+    };
+    let path = if args.zk {
+        Path::new(ZK_MANIFEST)
+    } else {
+        args.manifest.as_path()
+    };
     if args.generate {
         let start = Instant::now();
-        let total = jobs().len();
+        let total = jobs(&candidates).len();
         let done = AtomicUsize::new(0);
-        let rows = generate(|id| {
+        let rows = generate(&candidates, |id| {
             let n = done.fetch_add(1, Ordering::Relaxed) + 1;
             let _ = writeln!(io::stderr(), "{n}/{total} {id}");
         })?;
-        fs::write(&args.manifest, manifest_text(&rows))?;
+        fs::write(path, manifest_text(&rows, &candidates))?;
         writeln!(
             out,
             "{} in {:.1} s",
-            args.manifest.display(),
+            path.display(),
             start.elapsed().as_secs_f64()
         )?;
     }
-    let text = fs::read_to_string(&args.manifest)?;
-    if args.check && !args.generate && manifest_text(&generate(|_| {})?) != text {
+    let text = fs::read_to_string(path)?;
+    if args.check
+        && !args.generate
+        && manifest_text(&generate(&candidates, |_| {})?, &candidates) != text
+    {
+        let generate = if args.zk {
+            "--zk --generate"
+        } else {
+            "--generate"
+        };
         return Err(format!(
-            "{} differs from the planner's search; run `--generate`",
-            args.manifest.display()
+            "{} differs from the planner's search; run `{generate}`",
+            path.display()
         )
         .into());
     }
-    let manifest = parse_manifest(&text, &parameter_sets())?;
-    let sets = trace_parameter_sets();
+    let manifest = parse_manifest(&text, &candidates)?;
+    if args.zk {
+        let certified = check_zk(&manifest)?;
+        let clear = check(&parse_manifest(
+            &fs::read_to_string(&args.manifest)?,
+            &Candidates::legacy(),
+        )?)?;
+        let report = private_report(&certified, &clear)?;
+        if args.generate {
+            fs::write(ZK_TABLE, report)?;
+        } else if args.check {
+            if fs::read_to_string(ZK_TABLE)? != report {
+                return Err(format!("{ZK_TABLE} is stale; run `--zk --generate`").into());
+            }
+            let milli = certified.public_kappa_milli();
+            writeln!(
+                out,
+                "The search reproduces the zero-knowledge manifest and its table. Certified {} \
+                 private trace rows; every row composes to kappa_avg >= {}.{:03} (v = 2^21).",
+                certified.rows().len(),
+                milli / 1000,
+                milli % 1000
+            )?;
+        } else {
+            write!(out, "{report}")?;
+        }
+        return Ok(());
+    }
+    let sets = candidates.trace();
     let certified = check(&manifest)?;
     if args.check {
         writeln!(
@@ -156,7 +214,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
     }
     if args.table {
-        write!(out, "{}", table(&certified, &sets))?;
+        write!(out, "{}", table(&certified, &sets)?)?;
     }
     if let Some(openings) = &selected_openings {
         if args.join {

@@ -576,7 +576,9 @@ rounded up to a power of two. That is 32 words for the sponge partition and 4 fo
 def keccakLaneBits (sponge : Bool) : ℕ :=
   if sponge then 5 else 2
 
-/-- The digit widths of the Keccak cycle pointer: `⌈logT/5⌉` balanced digits.
+/-- The digit widths of the Keccak cycle pointer: `⌈logT/5⌉` balanced digits, or `none` where
+Rust's `Pointer::balanced` rejects `logT`. The ported link's `keccakCycleWidths` is the plain
+list, which this one returns otherwise (`full_keccakCycleWidths_eq`).
 `crates/binary-jolt-verifier/src/stages/link/keccak_port/shape.rs::KeccakPortShape::for_height` -/
 def keccakCycleWidths (logT : ℕ) : Option (List ℕ) :=
   balancedPointer logT ((logT + 4) / 5)
@@ -776,39 +778,48 @@ structure JointPlan where
 
 /-! ### The class catalogue -/
 
-/-- The pinned catalogue values of one arithmetic class.
+/-- The pinned catalogue values of one arithmetic class, field for field as in Rust.
 `crates/binary-jolt-verifier/src/bitz/plan/catalog.rs::ClassDescriptor` -/
 structure ClassDescriptor where
+  /-- The word width `w` of the class's equations. -/
+  wordBits : ℕ
   /-- The logical bits of one record. -/
   logicalBits : ℕ
   /-- The committed advice bits of one record, the class's hint bits. -/
   adviceBits : ℕ
   /-- The defect bound `D_c`. -/
   defectBits : ℕ
+  /-- The class has sparse comparison checks. -/
+  comparison : Bool
+  /-- The class has packed-REM decoder checks. -/
+  decoder : Bool
   /-- The rows over `F_q` per class. -/
   fqRows : ℕ
   deriving DecidableEq, Repr
 
 /-- The catalogue row of an M class in `MOpcode` order: MUL, MULH, MULHSU, MULHU, DIV, DIVU, REM,
-REMU, MULW, DIVW, DIVUW, REMW and REMUW.
+REMU, MULW, DIVW, DIVUW, REMW and REMUW. The word classes have width 32. The quotient classes
+and the unsigned remainders compare. REM and REMW decode.
 `crates/binary-jolt-verifier/src/bitz/plan/catalog.rs::IntegerClass::descriptor` -/
 def mDescriptor (opcode : Fin 13) : ClassDescriptor :=
   match opcode.val with
-  | 0 | 1 | 2 | 3 => ⟨256, 64, 128, 1⟩
-  | 4 => ⟨258, 64, 128, 4⟩
-  | 5 | 7 => ⟨257, 64, 128, 2⟩
-  | 6 => ⟨320, 64, 128, 4⟩
-  | 8 => ⟨128, 32, 64, 1⟩
-  | 9 => ⟨130, 32, 64, 4⟩
-  | 10 | 12 => ⟨129, 32, 64, 2⟩
-  | _ => ⟨160, 32, 64, 4⟩
+  | 0 | 1 | 2 | 3 => ⟨64, 256, 64, 128, false, false, 1⟩
+  | 4 => ⟨64, 258, 64, 128, true, false, 4⟩
+  | 5 | 7 => ⟨64, 257, 64, 128, true, false, 2⟩
+  | 6 => ⟨64, 320, 64, 128, false, true, 4⟩
+  | 8 => ⟨32, 128, 32, 64, false, false, 1⟩
+  | 9 => ⟨32, 130, 32, 64, true, false, 4⟩
+  | 10 | 12 => ⟨32, 129, 32, 64, true, false, 2⟩
+  | _ => ⟨32, 160, 32, 64, false, true, 4⟩
 
 /-- The catalogue row of an Xbigint class in flavour order. The even flavours multiply modulo a
-256-bit modulus and the odd flavours invert. The descriptor's advice bits equal the class's hint
-bits. `crates/binary-jolt-verifier/src/bitz/plan/catalog.rs::IntegerClass::descriptor`,
+256-bit modulus and the odd flavours invert. Every flavour has width 256 and no sparse check.
+The descriptor's advice bits equal the class's hint bits.
+`crates/binary-jolt-verifier/src/bitz/plan/catalog.rs::IntegerClass::descriptor`,
 `crates/binary-jolt-verifier/src/bitz/plan/catalog.rs::IntegerClass::BIGINT_WIRE` -/
 def bigintDescriptor (flavour : Fin 10) : ClassDescriptor :=
-  if flavour.val % 2 = 0 then ⟨3 * 256 + 513, 513, 513, 2⟩ else ⟨4 * 256, 512, 512, 2⟩
+  if flavour.val % 2 = 0 then ⟨256, 3 * 256 + 513, 513, 513, false, false, 2⟩
+  else ⟨256, 4 * 256, 512, 512, false, false, 2⟩
 
 /-- The descriptor of an arithmetic class, the 13 M classes first. -/
 def classDescriptor (c : Fin 23) : ClassDescriptor :=

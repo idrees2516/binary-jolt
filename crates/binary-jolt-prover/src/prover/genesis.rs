@@ -15,7 +15,7 @@ pub(crate) fn prove_admitted_with_advice<S: BitsCommitmentProver>(
     witness: &BinaryJoltWitness,
     admission: Option<&WitnessAdmission>,
     backend: &BinaryJoltBackend<F128>,
-    proving: &impl ProvingBackend,
+    proving: &impl ProvingBackend<Sink = ClearSends>,
     parameters: &S::TraceParameters,
     preparation: SourcePreparation,
     advice: GenesisAdvice,
@@ -85,7 +85,7 @@ pub(crate) fn prove_admitted_with_advice_owned<S: BitsCommitmentProver>(
     witness: BinaryJoltWitness,
     admission: Option<WitnessAdmission>,
     backend: &BinaryJoltBackend<F128>,
-    proving: &impl ProvingBackend,
+    proving: &impl ProvingBackend<Sink = ClearSends>,
     parameters: &S::TraceParameters,
     preparation: SourcePreparation,
     advice: GenesisAdvice,
@@ -166,7 +166,7 @@ pub(crate) fn prove_admitted_imported_owned<S: BitsCommitmentProver>(
     witness: BinaryJoltWitness,
     admission: Option<WitnessAdmission>,
     backend: &BinaryJoltBackend<F128>,
-    proving: &impl ProvingBackend,
+    proving: &impl ProvingBackend<Sink = ClearSends>,
     parameters: &S::TraceParameters,
     preparation: SourcePreparation,
     context: Arc<CheckedAdvisedExecution>,
@@ -232,7 +232,7 @@ pub fn prove_admitted_imported<S: BitsCommitmentProver>(
     witness: &BinaryJoltWitness,
     admission: Option<&WitnessAdmission>,
     backend: &BinaryJoltBackend<F128>,
-    proving: &impl ProvingBackend,
+    proving: &impl ProvingBackend<Sink = ClearSends>,
     parameters: &S::TraceParameters,
     context: Arc<CheckedAdvisedExecution>,
     observe: impl FnMut(&'static str),
@@ -261,7 +261,7 @@ pub(crate) fn prove_admitted_imported_with_snapshots<S: BitsCommitmentProver>(
     witness: &BinaryJoltWitness,
     admission: Option<&WitnessAdmission>,
     backend: &BinaryJoltBackend<F128>,
-    proving: &impl ProvingBackend,
+    proving: &impl ProvingBackend<Sink = ClearSends>,
     parameters: &S::TraceParameters,
     preparation: SourcePreparation,
     context: Arc<CheckedAdvisedExecution>,
@@ -320,7 +320,7 @@ pub(super) fn prove_checked_execution<S: BitsCommitmentProver>(
     witness: &BinaryJoltWitness,
     admission: &WitnessAdmission,
     backend: &BinaryJoltBackend<F128>,
-    proving: &impl ProvingBackend,
+    proving: &impl ProvingBackend<Sink = ClearSends>,
     parameters: &S::TraceParameters,
     preparation: SourcePreparation,
     advice: impl ProverAdvice,
@@ -328,11 +328,11 @@ pub(super) fn prove_checked_execution<S: BitsCommitmentProver>(
 ) -> Result<Vec<u8>, BinaryJoltProverError> {
     let trace = admission.trace(witness)?;
     if checked.layout().configuration().xbigint() {
-        return bigint::prove_checked::<S, BinaryJoltTranscript, u64>(
+        return bigint::prove_checked::<S, BinaryJoltTranscript, u64, _>(
             preprocessing,
             (checked, admission.log_K_ram(), trace, admission.family()),
             backend,
-            proving,
+            (proving, &mut ClearSends),
             parameters,
             advice,
             observe,
@@ -341,14 +341,14 @@ pub(super) fn prove_checked_execution<S: BitsCommitmentProver>(
     }
     let execution = ProofExecution::new(preparation);
     if checked.layout().configuration().m() {
-        return execution::bridged::prove_integer_checked_in::<S, BinaryJoltTranscript, u64>(
+        return execution::bridged::prove_integer_checked_in::<S, BinaryJoltTranscript, u64, _>(
             preprocessing,
             checked,
             witness,
             trace,
             admission.family(),
             backend,
-            proving,
+            (proving, &mut ClearSends),
             parameters,
             execution,
             advice,
@@ -358,17 +358,17 @@ pub(super) fn prove_checked_execution<S: BitsCommitmentProver>(
     }
     execution
         .run(|execution| {
-            prove_in_execution_with::<S, BinaryJoltTranscript, u64>(
+            prove_in_execution_with::<S, BinaryJoltTranscript, u64, _, _>(
                 preprocessing,
                 checked,
                 admission.log_K_ram(),
                 trace,
                 admission.family(),
                 backend,
-                proving,
+                (proving, &mut ClearSends),
                 parameters,
                 execution,
-                None,
+                (None, None),
                 advice,
                 observe,
             )

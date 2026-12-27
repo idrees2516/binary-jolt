@@ -22,7 +22,6 @@ open private pointerLayout prefix_sum pointerRects locate packedSpan from
   BinaryJoltQed.Piop.Integer.Records.Proofs.Committed
 open private contains covered_span unpack_cell cell_bounds offset from
   BinaryJoltQed.Piop.Integer.Records.Proofs.Witness.Packing
-open private dyadic_ranges from BinaryJoltQed.Piop.Integer.Records.Proofs.Bridge
 
 variable (placement : RecordPlacement) (admitted : placement.Admitted)
 
@@ -36,7 +35,7 @@ private theorem span_rank {span : RecordSpan} (member : span ∈ placement.point
   change dyadicStart placement.ranks height ≤ rank at low
   change rank < dyadicStart placement.ranks height + 2 ^ height at high
   apply List.mem_range.mp
-  rw [← dyadic_ranges]
+  rw [← LayoutProof.flatMap_dyadicExponents_eq_range]
   exact List.mem_flatMap.mpr ⟨height, present, List.mem_map.mpr
     ⟨rank - dyadicStart placement.ranks height, List.mem_range.mpr (by omega),
       Nat.add_sub_of_le low⟩⟩

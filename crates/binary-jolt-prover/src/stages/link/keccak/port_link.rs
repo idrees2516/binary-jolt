@@ -14,19 +14,21 @@ pub(crate) use shards::{prove_link_shards_with, CpuClaim, CpuShards, DeviceShard
 use crate::error::BinaryJoltProverError;
 use crate::stages::hosted::{HostedOutcome, HostedProver};
 use binary_jolt_arith::{BitLinearMap, WORD_BYTES};
+use binary_jolt_transcript::event::Sends;
 use binary_jolt_transcript::schedule::Output;
-use binary_jolt_verifier::error::BinaryJoltVerifierError;
+use binary_jolt_verifier::error::{BinaryJoltVerifierError, ProofDecodeError};
 use binary_jolt_verifier::grinding::{VectorChallenges, VectorProver};
 use binary_jolt_verifier::points::equality_table;
-use binary_jolt_verifier::stages::hosted::HostedEndpoint;
+use binary_jolt_verifier::stages::engine::Endpoint;
 use binary_jolt_verifier::stages::link::keccak_port::link::{
-    EarlyLink, KeccakPortLinkDraw, LinkGeometry, STAGE,
+    keccak_address_event, EarlyLink, KeccakPortLinkDraw, LinkGeometry, STAGE,
 };
 use binary_jolt_verifier::stages::link::keccak_port::{KeccakPortRecord, KeccakPortShape};
+use binary_jolt_verifier::stages::memory::bytecode::verify::{Family, Member};
 use binary_jolt_verifier::stages::reduce::cycles::family::TensorClaim;
 use binary_jolt_verifier::stages::reduce::ports::{LinkSelector, PortFamily, PortLink};
 use jolt_field::{Accumulator, F128Accumulator, Zero, F128};
-use jolt_transcript::{FieldTranscript, ProverTranscript};
+use jolt_transcript::{ClearDomain, FieldTranscript, ProverTranscript};
 use jolt_verifier::VerifierError;
 use kernel::{LinkTables, ResidentLink};
 use rayon::prelude::*;
@@ -124,14 +126,21 @@ pub(super) fn open_link_stream<T: FieldTranscript<F128> + ProverTranscript>(
     address: F128,
     transcript: &mut T,
     vectors: &mut VectorProver,
-    wire: &mut Output,
+    (wire, sends): (&mut Output, &mut impl Sends<F128>),
 ) -> Result<KeccakPortLinkDraw, BinaryJoltVerifierError> {
+    let address = [address];
+    let &[sent] = sends
+        .send(&keccak_address_event(shape.partition()), &address)
+        .as_ref()
+    else {
+        return Err(ProofDecodeError::ProofShape.into());
+    };
     let draw = shape.open_link(
-        address,
+        sent,
         transcript,
         &mut vectors.writing(|word| wire.append("keccak.records", "nonce", &word.to_le_bytes())),
     )?;
-    wire.append("keccak.records", "address", &address.to_raw().to_le_bytes());
+    wire.append("keccak.records", "address", &sent.to_raw().to_le_bytes());
     Ok(draw)
 }
 
@@ -173,7 +182,11 @@ pub(super) fn resident_link_provers(
         .zip(terms)
         .map(|(member, terms)| {
             Box::new(ResidentLink {
-                degrees: member.check().degrees(),
+                member: Member {
+                    family: Family::Keccak(shape.partition()),
+                    relation: Some(member.check().relation()),
+                    degrees: member.check().degrees(),
+                },
                 input: terms.into_iter().flatten().map(|(c, v)| c * v).sum(),
             }) as Box<dyn HostedProver>
         })
@@ -194,15 +207,13 @@ pub fn finish_link(
         .map(|outcome| outcome.output_claims.clone())
         .ok_or_else(|| failure("Keccak early GroupFlags outcome missing"))?;
     let endpoints: Vec<_> = (outcomes.iter())
-        .map(|outcome| HostedEndpoint {
+        .map(|outcome| Endpoint {
             point: outcome.point.clone(),
-            coefficient: outcome.coefficient,
-            scale: outcome.scale,
-            residual: None,
+            weight: outcome.coefficient * outcome.scale,
+            residual: None::<F128>,
         })
         .collect();
-    let endpoint = shape
-        .finish_link(geometry, r_3, draw, &endpoints, &outputs)
-        .map_err(verifier)?;
+    let endpoint =
+        shape.finish_link(geometry, r_3, draw, &endpoints, &outputs, &mut ClearDomain)?;
     Ok((outputs, endpoint))
 }

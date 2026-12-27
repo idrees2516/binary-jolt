@@ -1,33 +1,16 @@
-//! Lane I4 strict release front activation, single proof writer enforcement,
-//! positive device completion tracking, `reduce_family` close verification,
-//! and resident WHIR (`S0.2b`) close orchestration.
+//! Strict release generation tracking, positive device completion checks,
+//! and resident WHIR close enforcement.
 
 use std::collections::BTreeSet;
 use std::sync::PoisonError;
 
-use binary_jolt_prover::bitz::front::IntegerRun;
 use binary_jolt_prover::error::BinaryJoltProverError;
-use binary_jolt_prover::prover::{FrontTicket, FrontTicketKey, ResidentRowHandle};
-use binary_jolt_verifier::bitz::auxiliary::AuxSource;
-use binary_jolt_verifier::bitz::plan::BitzPlan;
-use binary_jolt_verifier::commitment::BitsCommitmentScheme;
-use binary_jolt_verifier::error::BinaryJoltVerifierError;
-use binary_jolt_verifier::statement::{CheckedInputs, FamilyDescriptor};
-use binary_jolt_verifier::whir::wire::WhirCommitment;
+use binary_jolt_verifier::statement::FamilyDescriptor;
 
 #[cfg(any(feature = "cuda", all(test, feature = "test-utils")))]
 use super::bitz::shared::Completed;
-use super::bitz::{
-    AbsenceReceipt, AdmittedArithmetic, BridgeExit, Front, JointPlan, RegistrationReceipt,
-};
-use super::front::commit::ResidentTraceLease;
-use super::front::setup::{
-    ArithmeticRanges, ArithmeticRoute, ByteRange, ComposeHandoff, EventId, FrontError,
-    IssuedFrontSpec, MainOpenReceipt, OutcomeViews, ProofRanges, RawArithmeticSpec, RawAuxSpec,
-    RawLease, ResidentFront, ResidentFrontAdapter,
-};
+use super::bitz::{AbsenceReceipt, BridgeExit, RegistrationReceipt};
 use super::{device, CudaSession};
-use crate::device::telemetry;
 use crate::device::whir::FoldedWhirError;
 use crate::CapabilityMiss;
 
@@ -50,7 +33,6 @@ pub struct StrictReleaseCompletions {
 pub(super) struct StrictReleaseTracker {
     current: StrictReleaseCompletions,
     active_cut: Option<FamilyDescriptor>,
-    joint_plan: Option<JointPlan>,
     bridge_exit: Option<BridgeExit>,
     poisoned: BTreeSet<u64>,
 }
@@ -65,7 +47,6 @@ impl StrictReleaseTracker {
             ..StrictReleaseCompletions::default()
         };
         self.active_cut = None;
-        self.joint_plan = None;
         self.bridge_exit = None;
         Ok(())
     }
@@ -74,7 +55,6 @@ impl StrictReleaseTracker {
         let _ = self.poisoned.insert(generation);
         if self.current.generation == generation {
             self.current.published = false;
-            self.joint_plan = None;
             self.bridge_exit = None;
         }
     }
@@ -83,17 +63,9 @@ impl StrictReleaseTracker {
         self.poisoned.contains(&generation)
     }
 
-    pub(super) fn record_cut_started(
-        &mut self,
-        generation: u64,
-        families: FamilyDescriptor,
-        joint_plan: Option<JointPlan>,
-    ) {
+    pub(super) fn record_cut_started(&mut self, generation: u64, families: FamilyDescriptor) {
         if self.current.generation == generation {
             self.active_cut = Some(families);
-            if joint_plan.is_some() {
-                self.joint_plan = joint_plan;
-            }
         }
     }
 
@@ -119,11 +91,6 @@ impl StrictReleaseTracker {
 
     pub(super) fn active_cut(&self) -> Option<&FamilyDescriptor> {
         self.active_cut.as_ref()
-    }
-
-    #[cfg(all(test, not(feature = "cuda")))]
-    pub(super) fn joint_plan(&self) -> Option<&JointPlan> {
-        self.joint_plan.as_ref()
     }
 
     pub(super) fn bridge_exit(&self) -> Option<BridgeExit> {
@@ -165,24 +132,6 @@ impl StrictReleaseTracker {
     }
 }
 
-/// Checked inputs for closing a strict release proof from its one-use [`FrontTicket`]
-/// through `Front -> Validated -> ReadyForOuter -> Reduced -> Open -> Publish`.
-#[cfg_attr(
-    any(not(test), feature = "cuda"),
-    expect(
-        dead_code,
-        reason = "strict release compose/close handoff is wired for resident drivers and I4 tests"
-    )
-)]
-pub(crate) struct StrictReleaseClose<'a, 'p> {
-    pub ticket: FrontTicket,
-    pub plan: Option<&'a BitzPlan>,
-    pub aux_source: Option<&'a AuxSource>,
-    pub handoff: ComposeHandoff<'p>,
-    pub outcomes: OutcomeViews,
-    pub main_open: MainOpenReceipt,
-}
-
 impl CudaSession<'_> {
     /// Positive device completion counters for the session's active strict release proof.
     pub fn strict_release_completions(&self) -> StrictReleaseCompletions {
@@ -199,17 +148,6 @@ impl CudaSession<'_> {
             .unwrap_or_else(PoisonError::into_inner)
             .active_cut()
             .cloned()
-    }
-
-    /// Whether a lowered shared-tick [`JointPlan`] is retained for the active
-    /// strict release generation.
-    #[cfg(all(test, not(feature = "cuda")))]
-    pub(crate) fn has_active_strict_release_joint_plan(&self) -> bool {
-        self.release_completions
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .joint_plan()
-            .is_some()
     }
 
     /// Starts a fresh strict release generation on host-staged ingress so every
@@ -232,7 +170,7 @@ impl CudaSession<'_> {
         self.release_completions
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .record_cut_started(generation, families, None);
+            .record_cut_started(generation, families);
         Ok(generation)
     }
 
@@ -452,259 +390,6 @@ impl CudaSession<'_> {
                 .unwrap_or_else(PoisonError::into_inner)
                 .record_whir_commit(generation);
         }
-    }
-
-    pub(crate) fn record_auxiliary_commitment(
-        &self,
-        source: &AuxSource,
-        root_bytes: Vec<u8>,
-    ) -> Result<(), BinaryJoltProverError> {
-        let valid = WhirCommitment::read_for(&root_bytes, source.geometry(), AuxSource::OPENING)
-            .is_some_and(|root| root.parameters == source.parameters());
-        if !valid {
-            return Err(device(FrontError::AuxRootInvalid));
-        }
-        *self
-            .release_aux_root
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some((source.clone(), root_bytes));
-        Ok(())
-    }
-
-    /// Strict release resident front execution activated by Lane I4.
-    /// Validates the session's Stage A release binding, `ResidentTraceLease`,
-    /// generation non-poisoning, and `CheckedInputs::chains()`, then issues a
-    /// single-writer one-use [`FrontTicket`] without touching any host witness.
-    pub(super) fn prove_strict_release_front<S: BitsCommitmentScheme>(
-        &self,
-        checked: &CheckedInputs<'_, S>,
-        handle: &ResidentRowHandle,
-    ) -> Result<IntegerRun, BinaryJoltProverError> {
-        let log_rows = checked.families().placement().log_rows();
-        let expected_rows = 1_usize
-            .checked_shl(log_rows as u32)
-            .ok_or_else(|| device(FoldedWhirError::Geometry))?;
-        let session = self.resident_session_binding();
-        let lease =
-            ResidentTraceLease::validate_handle_ref(&self.context, &session, handle, expected_rows)
-                .map_err(device)?;
-        if !self.shape.is_strict_release() {
-            telemetry::decline("bitz.resident_front", true);
-            return Err(device(CapabilityMiss::Stage {
-                stage: "bitz.resident_front",
-            }));
-        }
-        self.shape
-            .check_strict_release_binding(checked)
-            .map_err(device)?;
-        let generation = lease.generation;
-        if self.release_arena.is_poisoned(generation)
-            || self
-                .release_completions
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .is_poisoned(generation)
-        {
-            return Err(device(FrontError::WriterPoisoned));
-        }
-
-        let chains = checked
-            .chains()
-            .map_err(BinaryJoltVerifierError::ProofShape)?;
-        let shared_ticks = chains.has_shared_ticks();
-        let families = checked.families();
-        let admitted = AdmittedArithmetic::from_checked(checked).map_err(device)?;
-        let aux_source = admitted.auxiliary();
-        let has_arithmetic = admitted.plan().is_some();
-        let joint_plan = admitted
-            .plan()
-            .map(|plan| {
-                let front = Front {
-                    mixed: families.keccak_ports().len() > 1,
-                    registration: families.has_bigint_records(),
-                };
-                JointPlan::lower(chains, &plan.schedule.levels, front, 0, false).map_err(device)
-            })
-            .transpose()?;
-
-        let preprocessing = checked.preprocessing();
-        let descriptor = preprocessing
-            .registration()
-            .map_err(BinaryJoltVerifierError::from)?
-            .map_or([0_u8; 32], |row| row.digest().0);
-        let program = *preprocessing.program().binding_digest();
-        let suite = preprocessing.hash_suite() as u8;
-        let mut statement_tag = [0_u8; 32];
-        statement_tag[..8].copy_from_slice(&checked.final_pc().to_le_bytes());
-        statement_tag[8..16].copy_from_slice(&(checked.log_T() as u64).to_le_bytes());
-        let mut placement_tag = [0_u8; 32];
-        placement_tag[..8].copy_from_slice(&families.placement().committed_sheets().to_le_bytes());
-        placement_tag[8..16]
-            .copy_from_slice(&(families.placement().rects().len() as u64).to_le_bytes());
-
-        let key = FrontTicketKey {
-            descriptor,
-            statement: statement_tag,
-            program,
-            suite,
-            placement: placement_tag,
-            plan: self.context.device().plan.bytes().max(1),
-            proof: lease.owner_id.max(1),
-            cut: u64::from(lease.cut.unwrap_or(0)),
-            arena: self.release_arena.id(),
-            generation,
-        };
-
-        let route = if checked.layout().configuration().xbigint() {
-            ArithmeticRoute::Bigint
-        } else {
-            ArithmeticRoute::Integer
-        };
-        let arena_bytes = self.release_arena.capacity();
-        let stride = 256_u64;
-        if arena_bytes < stride * 12 {
-            return Err(device(FrontError::LeaseBounds));
-        }
-        let ready = EventId(lease.ready_event);
-        let mk_lease = |region: &'static str, slot: u64| RawLease {
-            region,
-            offset: slot * stride,
-            len: stride,
-            ready,
-            last_reader: ready,
-        };
-        let wire_ranges = ProofRanges {
-            arithmetic: ByteRange {
-                offset: 0,
-                len: 128,
-            },
-            ticks: shared_ticks.then_some(ByteRange {
-                offset: 128,
-                len: 64,
-            }),
-        };
-        let arithmetic = has_arithmetic.then(|| RawArithmeticSpec {
-            plan_id: key.plan,
-            route,
-            wire: wire_ranges,
-            records: mk_lease("front.records", 1),
-            decoder: mk_lease("front.decoder", 2),
-            native: mk_lease("front.native", 3),
-            bigint_native: checked
-                .layout()
-                .configuration()
-                .xbigint()
-                .then(|| mk_lease("front.bigint_native", 4)),
-            auxiliary: aux_source.map(|_| mk_lease("front.aux", 5)),
-            sparse: mk_lease("front.sparse", 6),
-            advice: mk_lease("front.advice", 7),
-            normalized_identities: vec![1],
-            decoder_separated: true,
-        });
-        let aux = match aux_source {
-            Some(source) => {
-                let root_bytes = self
-                    .release_aux_root
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .as_ref()
-                    .filter(|(recorded, _)| recorded == source)
-                    .map(|(_, bytes)| bytes.clone())
-                    .ok_or_else(|| device(FrontError::AuxRootInvalid))?;
-                RawAuxSpec::Committed {
-                    source: source.clone(),
-                    root_bytes,
-                    state: mk_lease("front.aux_state", 8),
-                }
-            }
-            None => RawAuxSpec::Absent,
-        };
-        let spec = IssuedFrontSpec {
-            key,
-            ready,
-            duplex: mk_lease("front.duplex", 0),
-            writer_ranges: wire_ranges,
-            arithmetic,
-            aux,
-        };
-        let ticket = self
-            .release_registry
-            .issue_with_ticks(spec, shared_ticks)
-            .map_err(device)?;
-        // Bind the active cut and lowered joint plan only; real producer
-        // completions (`front`, `shared_ticks`, `bridge_exit`) are recorded
-        // strictly when the device stages actually finish.
-        self.release_completions
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .record_cut_started(generation, families.clone(), joint_plan);
-        Ok(IntegerRun::from_resident_ticket(ticket))
-    }
-
-    /// Executes the consuming strict release lifecycle (`resolve -> validate_front
-    /// -> compose -> finish_outer -> open`) on the session's single-writer
-    /// [`ProofArena`], checks positive device completions including `reduce_family`
-    /// and resident WHIR close (`S0.2b`), and poisons the generation on any error.
-    #[cfg_attr(
-        any(not(test), feature = "cuda"),
-        expect(
-            dead_code,
-            reason = "strict release compose/close handoff is wired for resident drivers and I4 tests"
-        )
-    )]
-    pub(crate) fn close_strict_release(
-        &self,
-        close: StrictReleaseClose<'_, '_>,
-    ) -> Result<Option<ArithmeticRanges>, BinaryJoltProverError> {
-        if !self.shape.is_strict_release() {
-            return Err(device(CapabilityMiss::Stage {
-                stage: "release.close",
-            }));
-        }
-        let generation = close.ticket.key().generation;
-        let expected_bridge = self
-            .release_completions
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .bridge_exit();
-        let result = (|| {
-            match expected_bridge {
-                Some(BridgeExit::Registered(receipt))
-                    if receipt.generation() == generation
-                        && close.handoff.registration_scheduled => {}
-                Some(BridgeExit::Absent(receipt))
-                    if receipt.generation() == generation
-                        && !close.handoff.registration_scheduled => {}
-                _ => {
-                    return Err(device(FrontError::RegistrationOrder));
-                }
-            }
-            let setup = ResidentFrontAdapter::resolve(
-                &self.release_registry,
-                close.ticket,
-                &self.release_arena,
-            )
-            .map_err(device)?;
-            let validated =
-                ResidentFrontAdapter::validate_front(setup, close.plan, close.aux_source)
-                    .map_err(device)?;
-            let ready = ResidentFrontAdapter::compose(validated, close.handoff).map_err(device)?;
-            let reduced =
-                ResidentFrontAdapter::finish_outer(ready, close.outcomes).map_err(device)?;
-            let (_writer, ranges) =
-                ResidentFrontAdapter::open(reduced, close.main_open).map_err(device)?;
-            let snap = self.verify_strict_release_completions().map_err(device)?;
-            if snap.generation != generation || !snap.published {
-                return Err(device(CapabilityMiss::Stage {
-                    stage: "release.completions",
-                }));
-            }
-            Ok(ranges)
-        })();
-        if result.is_err() {
-            self.poison_resident_generation(generation);
-        }
-        result
     }
 }
 

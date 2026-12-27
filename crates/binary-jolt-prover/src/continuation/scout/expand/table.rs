@@ -1,7 +1,5 @@
 use rayon::prelude::{IndexedParallelIterator, IntoParallelRefMutIterator, ParallelIterator};
 use std::mem::size_of;
-#[cfg(feature = "test-utils")]
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use binary_jolt_arith::{
@@ -411,38 +409,12 @@ impl ExpandCacheKey {
 
 pub(super) type CacheSlot<D> = Mutex<Option<(ExpandCacheKey, Arc<CachedTableData<D>>)>>;
 
-#[cfg(feature = "test-utils")]
-static LIVE_EXPAND_TABLE_CACHES: AtomicUsize = AtomicUsize::new(0);
-
-#[cfg(feature = "test-utils")]
-pub(crate) fn expand_table_caches_empty() -> bool {
-    LIVE_EXPAND_TABLE_CACHES.load(Ordering::Acquire) == 0
-}
-
 /// Request-scoped expansion-table cache shared across chunks and streaming
 /// batches of one execution, dropped when the execution ends.
-#[cfg_attr(not(feature = "test-utils"), derive(Default))]
+#[derive(Default)]
 pub(in crate::continuation::scout) struct ExpandTableCache {
     narrow: CacheSlot<u64>,
     wide: CacheSlot<u128>,
-}
-
-#[cfg(feature = "test-utils")]
-impl Default for ExpandTableCache {
-    fn default() -> Self {
-        let _ = LIVE_EXPAND_TABLE_CACHES.fetch_add(1, Ordering::AcqRel);
-        Self {
-            narrow: Mutex::new(None),
-            wide: Mutex::new(None),
-        }
-    }
-}
-
-#[cfg(feature = "test-utils")]
-impl Drop for ExpandTableCache {
-    fn drop(&mut self) {
-        let _ = LIVE_EXPAND_TABLE_CACHES.fetch_sub(1, Ordering::AcqRel);
-    }
 }
 
 pub(super) trait ExpandCacheSlot: DigitWord {

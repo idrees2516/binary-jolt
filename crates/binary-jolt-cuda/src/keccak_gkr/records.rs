@@ -12,8 +12,6 @@ use progress::OFFSET as PROGRESS_OFFSET;
 #[path = "records/tests/host.rs"]
 mod host;
 pub mod links;
-#[cfg(all(test, feature = "cuda", feature = "test-utils"))]
-pub(crate) use tests::large;
 pub mod placement;
 #[cfg(all(test, feature = "test-utils"))]
 pub(in crate::keccak_gkr) mod tests;

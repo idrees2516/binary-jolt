@@ -49,7 +49,7 @@ def schedule (placement : PortPlacement geometry view) : PortSchedule bundle :=
 
 /-- The first eight coordinates select a column within a sheet. The remaining
 coordinates select the sheet and follow the cycle coordinates in the Rust row point.
-`crates/binary-jolt-verifier/src/stages/reduce/cycles/columns.rs::finish` -/
+`crates/binary-jolt-verifier/src/stages/reduce/cycles/columns.rs::verify_stream` -/
 def columnQuery (shape : Spec.Shape) {columns cycles : ℕ}
     (point : Fin columns → F128) (cycle : Fin cycles → F128) : (original shape).Query :=
   (EvalContext.slice point 0 8, EvalContext.slice cycle 0 shape.logT,

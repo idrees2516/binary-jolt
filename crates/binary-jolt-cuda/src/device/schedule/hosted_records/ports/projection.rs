@@ -11,25 +11,29 @@ use std::sync::{Arc, Mutex, PoisonError};
 use binary_jolt_arith::keccak::KeccakPartition;
 use binary_jolt_arith::straddle::Family as StraddleFamily;
 use binary_jolt_prover::error::BinaryJoltProverError;
-use binary_jolt_prover::prover::backend::{MemoryBytecodeInputs, PortReplaySpec};
+use binary_jolt_prover::prover::backend::PortReplaySpec;
 use binary_jolt_prover::stages::hosted::HostedProver;
 use binary_jolt_prover::state::ProofScope;
 use binary_jolt_transcript::schedule::Failure;
 use binary_jolt_transcript::LaneKeccak;
+use binary_jolt_verifier::bitz::bridge::ports::OwnedPortPrefix;
+use binary_jolt_verifier::commitment::BitsCommitmentScheme;
+use binary_jolt_verifier::error::BinaryJoltVerifierError;
+use binary_jolt_verifier::grinding::{PhaseSite, PhaseTable, VectorProver, VectorVerifier};
+use binary_jolt_verifier::proof::PortBatchProof;
 use binary_jolt_verifier::stages::link::pointer::PointerLayout;
-use binary_jolt_verifier::stages::link::record::RecordRelation;
 use binary_jolt_verifier::stages::memory::read::ports::RamPortPlan;
 use binary_jolt_verifier::stages::reduce::ports::{
-    FamilyLowering, Functional, LateInputs, LinkDraws, OldWord, PortFamily, PortGeometry,
-    PortPoints, PortReads, Selector, StraddlePoints,
+    prepare_ports, FamilyLowering, Functional, Held, LateInputs, LinkDraws, OldWord, PortFamily,
+    PortGeometry, PortPoints, PortReads, Selector, StraddlePoints,
 };
+use binary_jolt_verifier::statement::CheckedInputs;
 use jolt_field::{Zero, F128};
 use jolt_transcript::{protocol_tag, ProverState};
 
 use super::super::super::bigint::view::ResidentBigintPortView;
 use super::super::super::bytecode::projection::{
-    CheckVisitor, Family, Group, Operation, PortChecks, ProjectionPlan, ResidentProjection,
-    Sources, Step,
+    Family, Group, Operation, Piece, ProjectionPlan, ResidentProjection, Sources, Step,
 };
 use super::super::super::ram::ports::history::HistoryIdentity;
 use super::super::super::ram::ports::{
@@ -109,27 +113,6 @@ pub fn pushed_view_count(lowering: &FamilyLowering) -> usize {
         count += usize::from(has_in) + usize::from(has_out);
     }
     count
-}
-
-/// Derives the canonical ordered `RecordRelation` list for `geometry` and `member_count`.
-pub fn expected_port_relations(
-    geometry: &PortGeometry,
-    member_count: usize,
-) -> Result<Vec<RecordRelation>, ScheduleError> {
-    let mut relations = geometry.family.members();
-    let extra = member_count
-        .checked_sub(relations.len())
-        .ok_or_else(invalid)?;
-    match extra {
-        0 => {}
-        1 => relations.push(RecordRelation::LinkAddr),
-        2 => {
-            relations.push(RecordRelation::LinkAddr);
-            relations.push(RecordRelation::LinkWeights);
-        }
-        _ => return Err(invalid()),
-    }
-    Ok(relations)
 }
 
 fn derive_port_words(lowering: &FamilyLowering) -> Result<[u16; COMPACT_MAX_PORTS], ScheduleError> {
@@ -659,14 +642,9 @@ impl HostMirrorSession {
     ) -> Result<Self, BinaryJoltProverError> {
         use super::interpolation_table;
 
-        let image = CompactPortFamilyImage::lower(
-            members,
-            &plan.group,
-            &plan.expected_relations,
-            &plan.geometry.family,
-            source.live,
-        )
-        .map_err(|e| BinaryJoltProverError::Device(Box::new(e)))?;
+        let image =
+            CompactPortFamilyImage::lower(members, &plan.group, &plan.geometry.family, source.live)
+                .map_err(|e| BinaryJoltProverError::Device(Box::new(e)))?;
         let headers = match source.header_kind {
             PortHeaderKind::Call4 => source.headers_u32.as_ref().map_or(0, |h| h.len() / 4),
             PortHeaderKind::Key64 => source.keys_u64.as_ref().map_or(0, Vec::len),
@@ -910,7 +888,6 @@ pub struct PortProjectionPlan {
     group: Group,
     prefix_slot: usize,
     log_t: usize,
-    expected_relations: Vec<RecordRelation>,
     port_words: [u16; COMPACT_MAX_PORTS],
     caps: PortProjectionCapacities,
     bank_a: TableId<F128>,
@@ -948,7 +925,6 @@ impl PortProjectionPlan {
         }
         check_family_degrees(&geometry.family, &group.degrees).map_err(|_| invalid())?;
         let log_t = shape.log_t() as usize;
-        let expected_relations = expected_port_relations(geometry, group.degrees.len())?;
         let port_words = derive_port_words(&geometry.family.lowering)?;
         let caps = Self::capacities(geometry, group, log_t)?;
         let live = RangeInclusive::new(stage, stage);
@@ -963,7 +939,6 @@ impl PortProjectionPlan {
                 group: group.clone(),
                 prefix_slot,
                 log_t,
-                expected_relations,
                 port_words,
                 caps,
                 bound_source: Mutex::new(None),
@@ -985,10 +960,6 @@ impl PortProjectionPlan {
 
     pub fn prefix_slot(&self) -> usize {
         self.prefix_slot
-    }
-
-    pub fn expected_relations(&self) -> &[RecordRelation] {
-        &self.expected_relations
     }
 
     pub fn declared_capacities(&self) -> PortProjectionCapacities {
@@ -1308,7 +1279,6 @@ impl ProjectionPlan for PortProjectionPlan {
         let image = CompactPortFamilyImage::lower(
             members,
             &self.group,
-            &self.expected_relations,
             &self.geometry.family,
             resolved.live,
         )
@@ -1342,7 +1312,6 @@ impl ProjectionPlan for PortProjectionPlan {
         let bank_b = ctx.reserve(self.bank_b, self.caps.bank_b).map_err(to_err)?;
 
         Ok(Box::new(ResidentPortProjection {
-            sources,
             driver: CompactPortDriver::new(
                 image,
                 self.caps,
@@ -2163,12 +2132,12 @@ impl CompactPortExecutor for HostMirrorExecutor<'_> {
     }
 }
 
-struct DeviceExecutor<'a, 'p, 'b> {
-    proj: &'a ResidentPortProjection<'p>,
+struct DeviceExecutor<'a, 'b> {
+    proj: &'a ResidentPortProjection,
     step: &'a Step<'b>,
 }
 
-impl CompactPortExecutor for DeviceExecutor<'_, '_, '_> {
+impl CompactPortExecutor for DeviceExecutor<'_, '_> {
     fn challenge(&self, round: usize) -> Result<*const c_void, Failure> {
         self.step.challenge(round)
     }
@@ -2222,8 +2191,7 @@ impl CompactPortExecutor for DeviceExecutor<'_, '_, '_> {
 }
 
 /// Live device-resident `Family::Port` projection driven directly by `RecordBytecodeLayout`.
-pub struct ResidentPortProjection<'a> {
-    sources: Sources<'a>,
+pub struct ResidentPortProjection {
     driver: CompactPortDriver,
     source_template: PortSourceDesc,
     interpolation: DeviceTable<F128>,
@@ -2238,7 +2206,7 @@ pub struct ResidentPortProjection<'a> {
     bank_b: DeviceTable<F128>,
 }
 
-impl ResidentPortProjection<'_> {
+impl ResidentPortProjection {
     fn resolve_source_desc(&self, step: &Step<'_>) -> Result<PortSourceDesc, Failure> {
         let mut desc = self.source_template;
         desc.headers_or_keys = match &self.headers_ordered {
@@ -2257,7 +2225,7 @@ impl ResidentPortProjection<'_> {
     }
 }
 
-impl ResidentProjection for ResidentPortProjection<'_> {
+impl ResidentProjection for ResidentPortProjection {
     fn inputs(&self) -> Vec<&DeviceTable<F128>> {
         let mut out = vec![
             &self.interpolation,
@@ -2304,52 +2272,88 @@ impl ResidentProjection for ResidentPortProjection<'_> {
         )
     }
 
-    fn with_checks(
-        &self,
-        wires: &[&[F128]],
-        visit: &mut CheckVisitor<'_>,
-    ) -> Result<(), BinaryJoltProverError> {
-        if self.sources.port_replay.is_some() {
-            return self.sources.verify_port_suffix(wires, visit);
-        }
-        let replay = self
-            .driver
-            .image
-            .replay
-            .as_ref()
-            .ok_or_else(|| device_err("port projection missing replay metadata"))?;
-        verify_port_wires(
-            self.sources.ports,
-            self.sources.upstream,
-            replay,
-            wires,
-            visit,
-        )
+    fn piece(&self) -> Result<Piece<'_>, BinaryJoltProverError> {
+        Ok(Piece::Ports(self.driver.image.replay.as_ref()))
     }
 }
 
-/// Replays verifier-owned `prepare_ports` on `wires` from `replay`, passing the
-/// resulting `HostedMember` checks into `visit`.
-pub(crate) fn verify_port_wires(
-    ports: &dyn PortChecks,
-    upstream: &MemoryBytecodeInputs<'_>,
-    replay: &PortReplaySpec,
-    wires: &[&[F128]],
-    visit: &mut CheckVisitor<'_>,
-) -> Result<(), BinaryJoltProverError> {
-    if replay.has_prefix {
-        return Err(device_err(
-            "virtual-view port prefix replay is not yet wired in hosted Bytecode",
-        ));
+impl Sources<'_> {
+    /// Replays verifier-owned `prepare_ports` on the port `wires`, from the
+    /// proof's port replay state or else from `spec`, and runs `run` on the
+    /// port checks. The replay keeps its own transcript.
+    pub(crate) fn port_checks<S: BitsCommitmentScheme, R>(
+        &self,
+        checked: &CheckedInputs<'_, S>,
+        spec: Option<&PortReplaySpec>,
+        wires: &[&[F128]],
+        run: impl FnOnce(&[Held<'_>]) -> Result<R, BinaryJoltProverError>,
+    ) -> Result<R, BinaryJoltProverError> {
+        let upstream = self.upstream;
+        let router = upstream.router_cycles;
+        let r_bit = (upstream.router_slots.x.get(..6))
+            .ok_or_else(|| device_err("missing router_slots r_bit"))?;
+        let proof = PortBatchProof {
+            program_shape: Some(checked.program_shape()),
+            fields: wires.iter().map(|wire| wire.to_vec()).collect(),
+        };
+        let reads = (upstream.memory_read, upstream.memory_value);
+        if let Some(state) = self.port_replay {
+            let prefix = state.prefix.as_ref().map(OwnedPortPrefix::as_prefix);
+            let mut transcript = state.clone_transcript();
+            let mut vectors = VectorVerifier::planned(state.nonces.clone(), state.plan.clone());
+            let late = LateInputs {
+                draws: &router.ports,
+                values: &state.values,
+                r_3: router.r_3(),
+                keccak_addresses: &state.keccak_addresses,
+            };
+            let (result, _) = prepare_ports(
+                checked,
+                reads,
+                prefix.as_ref(),
+                (r_bit, late, Some(router)),
+                Some(&proof),
+                &mut transcript,
+                &mut vectors,
+                |_, checks| Ok(run(checks)),
+            )?;
+            vectors.finish().map_err(BinaryJoltVerifierError::from)?;
+            return result;
+        }
+        let spec = spec.ok_or_else(|| device_err("port projection missing replay metadata"))?;
+        if spec.has_prefix {
+            return Err(device_err(
+                "virtual-view port prefix replay is not yet wired in hosted Bytecode",
+            ));
+        }
+        let tag = const { protocol_tag(b"ports replay") };
+        let mut transcript = ProverState::<LaneKeccak>::new_with_seed(&tag.into(), &0_u64, [0; 32]);
+        transcript.duplex_sponge_state = spec.before_ports.clone();
+        let late = LateInputs {
+            draws: &router.ports,
+            values: &spec.late_values,
+            r_3: router.r_3(),
+            keccak_addresses: &spec.keccak_addresses,
+        };
+        let hosting = checked.hosting().map_err(BinaryJoltVerifierError::from)?;
+        let log_image = checked.program_shape().log_image_words();
+        let table = PhaseTable::hosted(checked.log_T(), checked.layout(), log_image, &hosting)
+            .map_err(BinaryJoltVerifierError::from)?;
+        let plan = (table.planned_phases().into_iter())
+            .filter(|phase| phase.site() == PhaseSite::Ports)
+            .collect();
+        let mut vectors = VectorProver::for_statement(plan);
+        let (result, _) = prepare_ports(
+            checked,
+            reads,
+            None,
+            (r_bit, late, Some(router)),
+            Some(&proof),
+            &mut transcript,
+            &mut vectors,
+            |_, checks| Ok(run(checks)),
+        )?;
+        let _ = vectors.finish().map_err(BinaryJoltVerifierError::from)?;
+        result
     }
-    let tag = const { protocol_tag(b"ports replay") };
-    let mut transcript = ProverState::<LaneKeccak>::new_with_seed(&tag.into(), &0_u64, [0; 32]);
-    transcript.duplex_sponge_state = replay.before_ports.clone();
-    let late = LateInputs {
-        draws: &upstream.router_cycles.ports,
-        values: &replay.late_values,
-        r_3: upstream.router_cycles.r_3(),
-        keccak_addresses: &replay.keccak_addresses,
-    };
-    ports.verify_ports_prover(upstream, None, late, &mut transcript, wires, visit)
 }

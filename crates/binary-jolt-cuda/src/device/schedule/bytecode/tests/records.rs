@@ -3,6 +3,7 @@ use crate::device::schedule::bytecode::hosted::{RecordSchedule, Source};
 use crate::device::schedule::ram::batch::Batch;
 use crate::device::MEMORY_BYTECODE;
 use binary_jolt_arith::Addon;
+use binary_jolt_prover::recorder::Steps;
 use binary_jolt_prover::stages::hosted::{HostedProver, HostedRecording};
 use binary_jolt_transcript::schedule::EndState;
 use binary_jolt_verifier::commitment::Face;
@@ -226,7 +227,8 @@ struct CpuBatch {
 
 fn cpu_batch(fixture: &Fixture, log_k: usize, members: Vec<Box<dyn HostedProver>>) -> CpuBatch {
     let mut cpu = tape();
-    let mut recorder = HostedRecorder::new(ClaimRecorder::derived_inputs(), members);
+    let recorder = ClaimRecorder::new(Steps::skip_inputs("memory.bytecode", 1));
+    let mut recorder = HostedRecorder::new(recorder, members);
     recorder.absorb_input_claims(&[fixture.claim], &mut cpu);
     assert_eq!(
         EndState::capture(&cpu).unwrap(),
@@ -262,9 +264,7 @@ fn cpu_batch(fixture: &Fixture, log_k: usize, members: Vec<Box<dyn HostedProver>
         .sum();
     let columns = packed_columns(&fixture.words, &proved.challenges).unwrap();
     let native_outputs = std::iter::once(address).chain(columns).collect::<Vec<_>>();
-    let recording = recorder
-        .finish_hosted(&native_outputs, None, &mut cpu)
-        .unwrap();
+    let recording = recorder.finish_hosted(&native_outputs, &mut cpu).unwrap();
 
     CpuBatch {
         cpu,
@@ -437,6 +437,7 @@ fn hosted_record_layout_routes_multiple_claims() {
     assert!(schedule.values(native, &records[..2]).is_err());
     assert!(schedule.values(native, &[field(9); 4]).is_err());
     let values = schedule.values(native, &records).unwrap();
+    assert_eq!(values.derived_ranges(), [claims.inputs]);
     assert_eq!(claims.inputs.len, 4);
     assert_eq!(claims.coefficients.len, claims.inputs.len);
     let routes = schedule
@@ -498,7 +499,7 @@ fn hosted_record_layout_routes_multiple_claims() {
 mod device {
     use super::*;
     use crate::device::schedule::bytecode::projection::{
-        bind, CheckVisitor, Family, Group, Operation, ResidentProjection, Step,
+        bind, Family, Group, Operation, Piece, ResidentProjection, Step,
     };
     use crate::device::schedule::hosted_records::{
         tests::Bigint, Cuda as RecordCuda, RecordBuffers, RecordCore, RecordIds, RecordImage,
@@ -536,11 +537,7 @@ mod device {
                 .map(|(status, _)| status)
         }
 
-        fn with_checks(
-            &self,
-            _: &[&[F128]],
-            _: &mut CheckVisitor<'_>,
-        ) -> Result<(), BinaryJoltProverError> {
+        fn piece(&self) -> Result<Piece<'_>, BinaryJoltProverError> {
             Err(BinaryJoltProverError::Device(
                 "synthetic indicator fixture".into(),
             ))
@@ -636,11 +633,12 @@ mod device {
             let groups = profiles
                 .into_iter()
                 .enumerate()
-                .map(|(class, (rounds, fields))| Group {
-                    family: Family::BigintRecord { class },
-                    degrees: vec![vec![14; rounds]],
-                    sender: 0,
-                    fields,
+                .map(|(class, (rounds, fields))| {
+                    Group::sending(
+                        Family::BigintRecord { class },
+                        vec![vec![14; rounds]],
+                        fields,
+                    )
                 })
                 .collect::<Vec<_>>();
             let mut members = vec![native.member().unwrap()];

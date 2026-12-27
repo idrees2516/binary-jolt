@@ -4,12 +4,13 @@
     reason = "tests fold fixed-length vectors"
 )]
 
-use super::{AffineResponse, BLOCK_LEN};
+use super::{level_block_len, AffineResponse, BLOCK_LEN};
 use crate::induce::inner_product;
 use crate::open::test_support::on_threads;
 use crate::rounds::RoundState;
-use binary_jolt_verifier::whir::code::DomainTable;
-use binary_jolt_verifier::whir::fold::{fold_leaf, position_point, FoldChallenges, RoundRecord};
+use binary_jolt_verifier::whir::code::{Domain, DomainTable};
+use binary_jolt_verifier::whir::fold::{fold_leaf, FoldChallenges, RoundRecord};
+use binary_jolt_verifier::whir::lanes::LaneRows;
 use binary_jolt_verifier::whir::projection::{overflow_correction, Projection};
 use jolt_field::{One, Zero, F128};
 use rayon::ThreadPoolBuilder;
@@ -18,28 +19,31 @@ fn element(seed: u128) -> F128 {
     F128::from_raw(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15_f39c_c060_5ced_c835) ^ (seed << 64))
 }
 
-/// `X_t(x) = Π_{l ∈ bits(t)} Ŵ_l(x)`, by the definition of the novel basis.
+/// `X_t(z) = Π_{l ∈ bits(t)} Ŵ_l(z)` at the point `z` of position `x` on the
+/// table's domain, by the definition of the novel basis.
 fn basis(table: &DomainTable<F128>, t: usize, x: u32) -> F128 {
     (0..usize::BITS as usize)
         .filter(|l| t >> l & 1 == 1)
-        .map(|l| table.w_hat(l, x))
+        .map(|l| table.coordinate(l, x))
         .fold(F128::one(), |p, w| p * w)
 }
 
-fn evaluate(table: &DomainTable<F128>, coefficients: &[F128], offset: usize, x: u32) -> F128 {
+fn evaluate(table: &DomainTable<F128>, coefficients: &[F128], x: u32) -> F128 {
     coefficients
         .iter()
         .enumerate()
-        .map(|(t, g)| *g * basis(table, offset + t, x))
+        .map(|(t, g)| *g * basis(table, t, x))
         .sum()
 }
 
-/// Folds `2^k` random lane polynomials of `K = 2^c` coefficients through `k`
+/// Folds `2^k` random lane polynomials of `D = rows` coefficients through `k`
 /// affine rounds and checks the prover's message, overflow and records
-/// against direct evaluation at `points` positions.
-fn check_level(c: usize, k: usize, threads: usize, points: &[u32]) {
-    let (rows, lanes) = (1usize << c, 1usize << k);
-    let table = DomainTable::<F128>::new(c + 2, c + 3).unwrap();
+/// against direct evaluation at `points` positions of `domain`: the lane
+/// values fold as `(1+a)·v_e + (a + b·z)·v_o`, and the folded message plus
+/// `H = X_D·Σ h_j·X_j`, with `X_D` over the set bits of `D`, equals them.
+fn check_level(domain: Domain, rows: usize, k: usize, threads: usize, points: &[u32]) {
+    let (c, lanes) = (rows.ilog2() as usize, 1usize << k);
+    let table = DomainTable::<F128>::for_domain(domain, c + 2, c + 3).unwrap();
     let message: Vec<F128> = (0..rows * lanes).map(|i| element(i as u128 + 1)).collect();
     let weight: Vec<F128> = (0..rows * lanes)
         .map(|i| element(3 * i as u128 + 7))
@@ -56,7 +60,8 @@ fn check_level(c: usize, k: usize, threads: usize, points: &[u32]) {
         element(*seed)
     };
     let (overflow, _) = on_threads(threads, || {
-        state.run_affine_level(c, k, false, &mut |record| {
+        let block_len = level_block_len(rows * lanes);
+        state.run_affine_blocks(rows, k, false, block_len, &mut |record| {
             let (a, b) = (next(&mut seed), next(&mut seed));
             let round = FoldChallenges::Affine { a, b };
             sigma = round.next_claim(sigma, &RoundRecord::Affine(record))?;
@@ -78,11 +83,10 @@ fn check_level(c: usize, k: usize, threads: usize, points: &[u32]) {
         sigma
     );
     for &x in points {
-        let z = position_point::<F128>(x as usize);
-        // The full unprojected fold, evaluated pointwise: Y(β(x)) = β(x).
-        let mut values: Vec<F128> = (0..lanes)
-            .map(|u| evaluate(&table, &lane(u), 0, x))
-            .collect();
+        let z = domain.point(x as usize).unwrap();
+        // The full unprojected fold, evaluated pointwise: Y(z) = z.
+        let mut leaves: Vec<F128> = (0..lanes).map(|u| evaluate(&table, &lane(u), x)).collect();
+        let mut values = leaves.clone();
         for round in &challenges {
             let FoldChallenges::Affine { a, b } = *round else {
                 unreachable!()
@@ -93,35 +97,55 @@ fn check_level(c: usize, k: usize, threads: usize, points: &[u32]) {
                 .collect();
         }
         let full = values[0];
-        let projected = evaluate(&table, &state.message, 0, x);
+        let projected = evaluate(&table, &state.message, x);
         assert_eq!(
-            projected + evaluate(&table, &overflow, rows, x),
+            projected + basis(&table, rows, x) * evaluate(&table, &overflow, x),
             full,
             "message and overflow at {x}"
         );
-        let leaves: Vec<F128> = (0..lanes)
-            .map(|u| evaluate(&table, &lane(u), 0, x))
-            .collect();
-        let v_x = fold_leaf(&mut leaves.clone(), &challenges, z).unwrap();
+        let v_x = fold_leaf(&mut leaves, &challenges, z).unwrap();
         assert_eq!(v_x, full, "leaf fold at {x}");
         assert_eq!(
-            v_x + overflow_correction(c, &overflow, x as usize).unwrap(),
+            v_x + overflow_correction(rows, &overflow, domain, x as usize).unwrap(),
             projected,
             "overflow correction at {x}"
         );
     }
 }
 
-// keep: (c) affine projection against direct polynomial folding
+// keep: (c) affine projection, leaf fold and overflow against direct polynomial folding on both domains
 #[test]
 fn affine_level_matches_the_unprojected_fold_and_the_claim() {
-    for (c, k) in [(0, 1), (1, 2), (2, 4), (3, 3), (4, 2)] {
-        let points: Vec<u32> = (0..4u32 << c).collect();
-        check_level(c, k, 1, &points);
+    for domain in [Domain::Clear, Domain::Shifted] {
+        for (c, k) in [(0, 1), (1, 2), (2, 4), (3, 3), (4, 2), (6, 3)] {
+            let points: Vec<u32> = (0..4u32 << c).collect();
+            check_level(domain, 1 << c, k, 1, &points);
+        }
     }
     // 2^16 elements on eight threads fold in sixteen blocks of 128 rows, so
     // a block's first row reads the last row of a later block.
-    check_level(11, 5, 8, &[0, 1, 2047, 2048, 6000, 8191]);
+    check_level(
+        Domain::Clear,
+        1 << 11,
+        5,
+        8,
+        &[0, 1, 2047, 2048, 6000, 8191],
+    );
+}
+
+// keep: (c) a private level's truncated partners, carry and overflow against direct folding
+#[test]
+fn private_level_matches_the_unprojected_fold() {
+    // `D = 28` and `D = 56` from the layout law: blocks of four and eight
+    // rows whose first rows at 16 and 24, or 32 and 48, have partners past
+    // `D`, and a carry `κ̄_tz(D)` other than `κ̄_log2(D)`.
+    for k in [3, 4] {
+        let rows = LaneRows::new(k, 2, 0, 1, false).unwrap().coefficients;
+        let points: Vec<u32> = (0..2 * rows as u32).collect();
+        for threads in [1, 3] {
+            check_level(Domain::Shifted, rows, k, threads, &points);
+        }
+    }
 }
 
 /// One affine level from the definitions, on rows of lanes: each round's
@@ -136,8 +160,8 @@ fn naive_level(
     c: usize,
     rounds: &[AffineResponse<F128>],
 ) -> [Vec<F128>; 4] {
-    let projection = Projection::<F128>::new(c).unwrap();
     let rows = 1 << c;
+    let projection = Projection::<F128>::new(rows).unwrap();
     let lanes = message.len() / rows;
     let mut m: Vec<Vec<F128>> = message.chunks(lanes).map(<[F128]>::to_vec).collect();
     let mut w: Vec<Vec<F128>> = weight.chunks(lanes).map(<[F128]>::to_vec).collect();
@@ -253,7 +277,7 @@ fn affine_level_matches_the_fold_definitions_in_every_block_layout() {
                             records.extend(record);
                             Ok(responses.next().unwrap())
                         };
-                        state.run_affine_blocks(c, k, release, block_len, respond)
+                        state.run_affine_blocks(1 << c, k, release, block_len, respond)
                     })
                     .unwrap();
                 let shape =

@@ -48,7 +48,7 @@ theorem port_windows_eq (placement : PortPlacement geometry view) :
   intro family _
   cases family <;> rfl
 
--- CHECK: crates/binary-jolt-verifier/src/stages/reduce/ports/batch/claims.rs::tensor_claims
+-- CHECK: crates/binary-jolt-verifier/src/stages/reduce/ports/batch/claims.rs::tensor_claims_with
 /-- The report position and values do not change the number of port claims. -/
 theorem port_count (placement : PortPlacement geometry view) (input : PortInput geometry)
     (draws : ParameterDraws geometry) (preceding : ℕ) {shape : NativeShape}

@@ -20,7 +20,7 @@ None. The security statements are in `Statements.lean`.
 
 ## References
 
-* `docs/executable-layer/mask3-events.md`.
+* `docs/arklib-model/epoch1-events.md`, section "Trace opening".
 -/
 
 noncomputable section
@@ -50,7 +50,7 @@ abbrev deltaProtocolSpec (view : TableView admitted O) : OracleProtocolSpec :=
 
 /-- The verifier draws the column coefficients $\delta$, then the scalar $\alpha$. Each
 column and sheet bit contributes one compressed quadratic round and one challenge.
-`crates/binary-jolt-verifier/src/stages/reduce/cycles/columns.rs::verify` -/
+`crates/binary-jolt-verifier/src/stages/reduce/cycles/columns.rs::verify_stream` -/
 abbrev openColumnsProtocolSpec (view : TableView admitted O) : OracleProtocolSpec :=
   OracleProtocolSpec.challenge (Fin view.traceColumns → F128) <|
     OracleProtocolSpec.challenge F128 <|

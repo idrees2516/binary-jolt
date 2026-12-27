@@ -161,7 +161,7 @@ fn native_hosting_matches_independent_vectors() {
             let keccak_members = descriptor
                 .keccak_ports()
                 .iter()
-                .map(|family| family.shape.link_degrees().unwrap().len())
+                .map(|family| family.shape.link_checks().unwrap().len())
                 .sum();
             let integer = hosting
                 .members(RoundBatch::Bytecode)

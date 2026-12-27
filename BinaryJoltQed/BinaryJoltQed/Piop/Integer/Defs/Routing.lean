@@ -131,7 +131,7 @@ def prologue :
 
 /-- Read the auxiliary partials after the comparison and decoder endpoints.
 A one-level schedule has no such member.
-`crates/binary-jolt-verifier/src/bitz/auxiliary/reduce.rs::AuxMember` -/
+`crates/binary-jolt-verifier/src/bitz/auxiliary/reduce.rs::AuxHost` -/
 def pendingOpening {nativeShape : NativeShape} (batch : SparseBatch stage.extended)
     (output : HostOutput nativeShape batch.shapes) : Option (PendingAuxiliary stage.levels) :=
   let index := (sparseBlocks (stage.sparseShape split)).length

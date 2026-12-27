@@ -82,8 +82,7 @@ target/release/examples/floor_scorecard \
 ```
 
 The driver fails if the guest panics or its output differs from
-`expected.bin`. Proving these guests under release admission with
-`--admission release` requires the driver change in a16z/binary-jolt#1468.
-The soundness certificate covers the driver's benchmark row only for
-configurations without Xbigint, so with that change the driver registers the
-configuration's certified fixture row, which admits traces through log T 22.
+`expected.bin`. The driver registers the configuration's fixture row, which
+admits traces through log T 28, under experimental admission by default. Add
+`--admission release` to prove under release admission: the soundness
+certificate covers every fixture row, including those with Xbigint.

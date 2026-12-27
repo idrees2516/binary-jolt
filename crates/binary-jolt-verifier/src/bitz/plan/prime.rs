@@ -9,6 +9,13 @@ use super::PlanError;
 use crate::grinding::policy::BITZ_PRIME_MAX_BITS;
 use num_bigint::BigUint;
 
+#[cfg(any(test, feature = "fixture-generation"))]
+mod zk;
+#[cfg(any(test, feature = "fixture-generation"))]
+pub use zk::Charge;
+#[cfg(any(test, feature = "fixture-generation"))]
+pub(super) use zk::ZkSites;
+
 /// A version-published fixed prime `q0 = k*2^64 + 1` with its Proth witness.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct ProthPrime {
@@ -68,6 +75,45 @@ pub struct FqGrind {
     pub inner: u8,
 }
 
+/// One post-q challenge site: its loss `c`, its multiplicity, and whether its challenge
+/// excludes zero and one, which leaves support `q - 2` instead of `q`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Site {
+    pub loss: u64,
+    pub count: u64,
+    pub reduced: bool,
+}
+
+impl Site {
+    const fn new(loss: u64, count: u64) -> Self {
+        Self {
+            loss,
+            count,
+            reduced: false,
+        }
+    }
+
+    /// P4 at modulus `q`: the least `g >= 0` with `2^g S >= 2^128 c` for support `S`.
+    fn grind(self, q: u128) -> Result<u8, PlanError> {
+        let support = if self.reduced {
+            q.checked_sub(2).ok_or(PlanError::Overflow)?
+        } else {
+            q
+        };
+        exact_q_grind(self.loss, support)
+    }
+}
+
+/// `sum count * 2^g(q)` over `sites` at modulus `q`, so a site with `g = 0` counts 1.
+fn fixed_charge(sites: impl IntoIterator<Item = Site>, q: u128) -> Result<u128, PlanError> {
+    sites.into_iter().try_fold(0u128, |acc, site| {
+        let g = site.grind(q)?;
+        shl_exact(u128::from(site.count), u32::from(g))
+            .and_then(|work| acc.checked_add(work))
+            .ok_or(PlanError::Overflow)
+    })
+}
+
 impl FqSites {
     pub(crate) fn new(log_records: u8, log_N: u8, guards: bool) -> Self {
         let m = u64::from(log_records);
@@ -86,6 +132,10 @@ impl FqSites {
             (1, 1),
             (2, self.inner_rounds),
         ]
+    }
+
+    fn list(self) -> [Site; 4] {
+        self.sites().map(|(loss, count)| Site::new(loss, count))
     }
 
     /// Loss, multiplicity and live bits of every P4 site, in transcript order.
@@ -119,12 +169,7 @@ impl FqSites {
     /// with `g = 0` (the joint draw when `m = 0` without guards) counts 1, as in
     /// [`Self::expected_work`].
     fn fixed_work(self, q0: u128) -> Result<u128, PlanError> {
-        self.sites().iter().try_fold(0u128, |acc, &(c, count)| {
-            let g = exact_q_grind(c, q0)?;
-            shl_exact(u128::from(count), u32::from(g))
-                .and_then(|work| acc.checked_add(work))
-                .ok_or(PlanError::Overflow)
-        })
+        fixed_charge(self.list(), q0)
     }
 
     /// `sum count * E[2^g(q)]` for q uniform on `[L,U)`, `U = 2^(128-r)`, `L = (eighths/8) U`.
@@ -134,54 +179,28 @@ impl FqSites {
     /// `128 - g >= 127 - r - bitlen(c)`, and `L`, `U` are multiples of `2^(125-r)`. The sum is
     /// therefore exact over the integers in units of `2^e`.
     pub(super) fn expected_work(self, r: u8, eighths: u8) -> Result<Ratio, PlanError> {
-        let width = self
-            .sites()
-            .iter()
-            .map(|&(c, _)| c.bit_width())
-            .max()
-            .unwrap_or(0);
-        let unit = 127 - u32::from(r) - width.max(2);
-        let high = 1u128 << (128 - u32::from(r) - unit);
+        let width = self.joint.bit_width().max(2);
+        let high = 1u128 << (1 + width);
         let low = high / 8 * u128::from(eighths);
-        // Below `2^unit` the threshold is at most L (see above), so it reads as zero; past
-        // 128 bits it exceeds U, so it saturates.
-        let threshold = |c: u64, g: u32| -> u128 {
-            (128 - unit).checked_sub(g).map_or(0, |shift| {
-                shl_exact(u128::from(c), shift).unwrap_or(u128::MAX)
-            })
+        // At g = r + bitlen(c), the threshold t lies in [U/2,U).
+        // Each extra bit doubles work below its threshold. Only t and
+        // t/2 can contribute because t/4 < U/4 <= L.
+        let site = |c: u64| {
+            if c == 0 {
+                return Ok(high - low);
+            }
+            let t = u128::from(c) << (1 + width - c.bit_width());
+            let units = high - low + t.saturating_sub(low) + 2 * (t / 2).saturating_sub(low);
+            shl_exact(units, u32::from(r) + c.bit_width()).ok_or(PlanError::Overflow)
         };
-        let mut total = 0u128;
-        let two_rounds = u128::from(self.outer_rounds) + u128::from(self.inner_rounds);
-        for (c, count) in [(self.joint, 1u128), (1, 1u128), (2, two_rounds)] {
-            if count == 0 {
-                continue;
-            }
-            let mut site = 0u128;
-            let mut top = high;
-            // For c > 0 and g < r + bitlen(c), threshold(c, g) >= high, so (a, b) is empty.
-            let g_start = if c == 0 {
-                0
-            } else {
-                u32::from(r) + c.bit_width()
-            };
-            for g in g_start..=128u32 {
-                let bound = threshold(c, g);
-                let (a, b) = (low.max(bound), high.min(top));
-                if b > a {
-                    site = shl_exact(b - a, g)
-                        .and_then(|x| site.checked_add(x))
-                        .ok_or(PlanError::Overflow)?;
-                }
-                if bound <= low {
-                    break;
-                }
-                top = bound;
-            }
-            total = site
-                .checked_mul(count)
-                .and_then(|x| total.checked_add(x))
-                .ok_or(PlanError::Overflow)?;
-        }
+        let rounds = u128::from(self.outer_rounds) + u128::from(self.inner_rounds);
+        let joint = site(self.joint)?;
+        let lambda = site(1)?;
+        let total = site(2)?
+            .checked_mul(rounds)
+            .and_then(|work| work.checked_add(joint))
+            .and_then(|work| work.checked_add(lambda))
+            .ok_or(PlanError::Overflow)?;
         Ratio::new(total, high - low)
     }
 }
@@ -241,6 +260,27 @@ impl PrimeSource {
         r_max: u8,
         sites: FqSites,
     ) -> Result<(Self, Ratio), PlanError> {
+        Self::choose_by(
+            defect_bits,
+            r_max,
+            |q0| Ok(Ratio::integer(sites.fixed_work(q0)?)),
+            |eighths, _, _, projection| {
+                sites
+                    .expected_work(r_max, eighths)?
+                    .checked_add_integer(projection)
+            },
+        )
+    }
+
+    /// P3's fixed-prime test, interval order and projection price, with the first least
+    /// charge winning. `sampled` receives the interval and the projection price `2^g`
+    /// (zero without a projection grind).
+    fn choose_by<W: PartialOrd>(
+        defect_bits: u32,
+        r_max: u8,
+        fixed: impl FnOnce(u128) -> Result<W, PlanError>,
+        mut sampled: impl FnMut(u8, u128, u128, u128) -> Result<W, PlanError>,
+    ) -> Result<(Self, W), PlanError> {
         let index = usize::from(r_max)
             .checked_sub(1)
             .ok_or(PlanError::Overflow)?;
@@ -252,23 +292,22 @@ impl PrimeSource {
                 q0,
                 witness: proth.witness,
             };
-            return Ok((source, Ratio::integer(sites.fixed_work(q0)?)));
+            return Ok((source, fixed(q0)?));
         }
         let row = INTERVALS.get(index).ok_or(PlanError::Overflow)?;
         let high = 1u128 << (128 - u32::from(r_max));
-        let mut best: Option<(Ratio, Self)> = None;
+        let mut best: Option<(W, Self)> = None;
         for (&eighths, constants) in INTERVAL_EIGHTHS.iter().zip(row) {
             let low = high / 8 * u128::from(eighths);
             let projection_grind =
                 projection_grind(defect_bits, r_max, eighths, constants.prime_count_floor)?;
-            let expected = sites.expected_work(r_max, eighths)?;
             let projection = if projection_grind == 0 {
                 0
             } else {
                 shl_exact(1, u32::from(projection_grind)).ok_or(PlanError::Overflow)?
             };
-            let work = expected.checked_add_integer(projection)?;
-            if best.is_none_or(|(least, _)| work < least) {
+            let work = sampled(eighths, low, high, projection)?;
+            if best.as_ref().is_none_or(|(least, _)| work < *least) {
                 let source = Self::Sampled {
                     r_max,
                     eighths,
@@ -365,6 +404,10 @@ impl PrimeSource {
     /// The smallest admitted q needs the most Fq bits. The projection and every present
     /// Fq site must meet the BitZ prime policy before P5 considers this source's schedules.
     pub fn admissible(self, sites: FqSites) -> Result<bool, PlanError> {
+        self.admits(sites.list())
+    }
+
+    fn admits(self, sites: impl IntoIterator<Item = Site>) -> Result<bool, PlanError> {
         let (q, projection_bits) = match self {
             Self::Fixed { q0, .. } => (q0, 0),
             Self::Sampled {
@@ -376,8 +419,8 @@ impl PrimeSource {
         if projection_bits > BITZ_PRIME_MAX_BITS {
             return Ok(false);
         }
-        for (coefficient, count) in sites.sites() {
-            if count != 0 && u32::from(exact_q_grind(coefficient, q)?) > BITZ_PRIME_MAX_BITS {
+        for site in sites {
+            if site.count != 0 && u32::from(site.grind(q)?) > BITZ_PRIME_MAX_BITS {
                 return Ok(false);
             }
         }
@@ -411,9 +454,14 @@ fn below_defect(defect_bits: u32, low_shift: u8, eighths: u8, k: u32) -> bool {
 /// Largest count of primes at least L whose product can be below the defect bound.
 fn bad_prime_count(defect_bits: u32, r: u8, eighths: u8) -> Result<u32, PlanError> {
     let low_shift = 125u8.checked_sub(r).ok_or(PlanError::Overflow)?;
-    let bound_bits = low_shift.checked_ilog2().ok_or(PlanError::Overflow)?;
-    let mut high = defect_bits >> bound_bits;
-    let mut low = 0;
+    // 2^floor <= L < 2^(floor+1). The lower endpoint is strict,
+    // so a product equal to the defect bound never counts.
+    let floor = u32::from(low_shift) + eighths.checked_ilog2().ok_or(PlanError::Overflow)?;
+    let mut high = defect_bits
+        .saturating_sub(1)
+        .checked_div(floor)
+        .ok_or(PlanError::Overflow)?;
+    let mut low = defect_bits / (floor + 1);
     while low < high {
         let mid = low + (high - low).div_ceil(2);
         if below_defect(defect_bits, low_shift, eighths, mid) {
@@ -440,7 +488,11 @@ pub(super) fn projection_grind(
         return Ok(0);
     }
     let bad = u128::from(bad);
-    (0..=128u8)
+    // For any smaller g, the shifted count has more bits than the entire
+    // prime count, even before subtracting the composite allowance.
+    let first = 128 + bad.bit_width() - prime_count_floor.bit_width();
+    let first = u8::try_from(first).map_err(|_| PlanError::Overflow)?;
+    (first..=128u8)
         .find(|&g| {
             let composite = ceil_shift(prime_count_floor, u32::from(g));
             let available = prime_count_floor - composite;

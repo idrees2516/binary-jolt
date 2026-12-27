@@ -17,21 +17,26 @@ pub use decoder::{
 
 use super::auxiliary::{reduce::DEGREE, AuxSource};
 use super::bridge::claims::SourceId;
+use crate::{
+    domain::{StageDomain, Sum},
+    error::BinaryJoltVerifierError,
+};
 use binary_jolt_arith::family::capacity::check_capacity;
 use binary_jolt_arith::integer::{Comparison, LessThan, MOpcode};
 use jolt_field::{One, Zero, F128};
-use jolt_transcript::FieldTranscript;
+use jolt_transcript::{ClearDomain, FieldTranscript};
 use jolt_verifier::VerifierError;
 use std::ops::Range;
 use thiserror::Error;
 
 use super::bridge::weights::Omega;
 use super::bridge::weights::MAX_TERMS;
-use super::leaves::{BoundPiece, PieceClass, PieceWeight, SparseEndpoints};
+use super::leaves::{BoundPiece, PieceClass, PieceWeight, PrimitiveEndpoint, SparseEndpoints};
 use super::piop::{Block, ClassKind, IntegerLayout, RecordCounts};
 use super::plan::IntegerClass as CatalogClass;
 use crate::points::{eq, eq_index};
-use crate::{error::ProofDecodeError, grinding::phase_bits, stages::hosted::HostedMember};
+use crate::stages::{engine::Hosted, hosted::Fields};
+use crate::{error::ProofDecodeError, grinding::phase_bits};
 
 pub const PROLOGUE_TAG: &[u8] = b"bitz.sparse.hosted.v1";
 
@@ -47,15 +52,15 @@ pub enum SparseError {
 
 /// Endpoint order is L(b), R(b), R(k), D0, D1, K, z, then s_B for signed DIV.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum EndpointValues {
-    Comparison([F128; 7]),
-    SignedComparison([F128; 8]),
+pub enum EndpointValues<V = F128> {
+    Comparison([V; 7]),
+    SignedComparison([V; 8]),
     /// Wbar(t), D0, D1.
-    Decoder([F128; 3]),
+    Decoder([V; 3]),
 }
 
-impl EndpointValues {
-    pub fn values(&self) -> &[F128] {
+impl<V> EndpointValues<V> {
+    pub fn values(&self) -> &[V] {
         match self {
             Self::Comparison(v) => v,
             Self::SignedComparison(v) => v,
@@ -63,6 +68,25 @@ impl EndpointValues {
         }
     }
 
+    /// The seven comparison values `l, r, rk, d0, d1, k, z`, and the sign of
+    /// `rs2` for a signed target.
+    pub fn comparison_values(
+        &self,
+        target: LessThan,
+    ) -> Result<(&[V; 7], Option<&V>), SparseError> {
+        match (self, target) {
+            (Self::Comparison(v), LessThan::Divisor) => Ok((v, None)),
+            (Self::SignedComparison([v @ .., sign]), LessThan::SignedDivisor) => {
+                Ok((v, Some(sign)))
+            }
+            (Self::Comparison(_) | Self::SignedComparison(_) | Self::Decoder(_), _) => {
+                Err(SparseError::Shape)
+            }
+        }
+    }
+}
+
+impl EndpointValues {
     pub fn degrees(&self, opcode: MOpcode, log_capacity: usize) -> Vec<usize> {
         let (bits, bit_degree, record_degree) = match self {
             Self::Comparison(_) | Self::SignedComparison(_) => (6, 3, 5),
@@ -81,18 +105,6 @@ impl EndpointValues {
         match target {
             LessThan::Divisor => Self::Comparison([l, r, rk, d0, d1, k, z]),
             LessThan::SignedDivisor => Self::SignedComparison(values),
-        }
-    }
-
-    pub fn comparison_values(&self, target: LessThan) -> Result<[F128; 8], SparseError> {
-        match (self, target) {
-            (Self::Comparison([l, r, rk, d0, d1, k, z]), LessThan::Divisor) => {
-                Ok([*l, *r, *rk, *d0, *d1, *k, *z, F128::zero()])
-            }
-            (Self::SignedComparison(v), LessThan::SignedDivisor) => Ok(*v),
-            (Self::Comparison(_) | Self::SignedComparison(_) | Self::Decoder(_), _) => {
-                Err(SparseError::Shape)
-            }
         }
     }
 }
@@ -471,9 +483,9 @@ impl SparseGeometry {
 }
 
 #[derive(Clone, Debug)]
-pub struct SparseMember {
+pub struct SparseMember<V = F128> {
     shape: MemberShape,
-    input_claim: F128,
+    input_claim: V,
     kind: MemberKind,
 }
 
@@ -483,7 +495,7 @@ struct MemberPoint<'a> {
     record: &'a [F128],
 }
 
-impl SparseMember {
+impl<V: Clone> SparseMember<V> {
     pub fn shape(&self) -> &MemberShape {
         &self.shape
     }
@@ -508,8 +520,8 @@ impl SparseMember {
         self.shape.endpoint()
     }
 
-    pub fn input_claim(&self) -> F128 {
-        self.input_claim
+    pub fn input_claim(&self) -> V {
+        self.input_claim.clone()
     }
 
     fn points<'a>(&self, point: &'a [F128]) -> Result<MemberPoint<'a>, SparseError> {
@@ -528,67 +540,116 @@ impl SparseMember {
     }
 }
 
-pub struct SparseCheck<'a> {
-    member: &'a SparseMember,
-    endpoint: &'a EndpointValues,
+/// A sparse member hosted at `index` among its batch's hosted members.
+pub struct SparseHost<'a, V> {
+    pub member: &'a SparseMember<V>,
+    pub index: usize,
 }
 
-impl HostedMember for SparseCheck<'_> {
-    fn absorbs_input(&self) -> bool {
-        false
-    }
-
+impl<V: Clone, D: StageDomain<Value = V>, I, O: Fields<V>> Hosted<D, I, O> for SparseHost<'_, V> {
     fn degrees(&self) -> &[usize] {
         self.member.degrees()
     }
 
-    fn input_claim(&self) -> F128 {
-        self.member.input_claim()
+    fn input(&self, _: &I, _: &mut D) -> Result<V, BinaryJoltVerifierError> {
+        Ok(self.member.input_claim())
     }
 
-    fn output_claims(&self) -> &[F128] {
-        self.endpoint.values()
-    }
-
-    fn expected_final_claim(&self, point: &[F128]) -> Result<F128, VerifierError> {
-        self.terminal(point)
-            .map_err(|error| VerifierError::StageClaimSumcheckFailed {
-                stage: "spartan.outer".to_owned(),
-                reason: error.to_string(),
-            })
+    fn terminal(
+        &self,
+        outputs: &O,
+        point: &[F128],
+        domain: &mut D,
+    ) -> Result<Option<Sum<V>>, BinaryJoltVerifierError> {
+        let fields = outputs
+            .fields(self.index)
+            .ok_or(ProofDecodeError::ProofShape)?;
+        self.member.terminal_in(domain, point, fields).map(Some)
     }
 }
 
-impl SparseCheck<'_> {
-    fn terminal(&self, point: &[F128]) -> Result<F128, SparseError> {
+fn sparse_failure(error: impl ToString) -> VerifierError {
+    VerifierError::StageClaimSumcheckFailed {
+        stage: "spartan.outer".to_owned(),
+        reason: error.to_string(),
+    }
+}
+
+impl<V: Clone> SparseMember<V> {
+    pub fn terminal_in<D: StageDomain<Value = V>>(
+        &self,
+        domain: &mut D,
+        point: &[F128],
+        endpoint: &[V],
+    ) -> Result<Sum<V>, BinaryJoltVerifierError> {
         let MemberPoint {
             bit,
             position,
             record,
-        } = self.member.points(point)?;
-        match &self.member.kind {
-            MemberKind::Comparison(relation) => relation.evaluate(
-                bit,
-                position,
-                eq(&relation.tau, record).map_err(|_| SparseError::Shape)?,
-                &self
-                    .endpoint
-                    .comparison_values(relation.comparison.target)?,
-            ),
-            MemberKind::Decoder(weights) => {
-                let EndpointValues::Decoder([word, d0, d1]) = self.endpoint else {
-                    return Err(SparseError::Shape);
+        } = self.points(point).map_err(sparse_failure)?;
+        let product = |domain: &mut D, x, y| {
+            domain
+                .product(x, y)
+                .map_err(|e| D::error(e, || sparse_failure(SparseError::Shape).into()))
+        };
+        let mut sum = Sum::new(domain.constant(F128::zero()));
+        match &self.kind {
+            MemberKind::Comparison(relation) => {
+                let [left, right, right_k, d0, d1, k, z, rest @ ..] = endpoint else {
+                    return Err(sparse_failure(SparseError::Shape).into());
                 };
-                Ok(weights.evaluate(record, bit, position)? * word * d0 * d1)
+                let eq_record =
+                    eq(&relation.tau, record).map_err(|_| sparse_failure(SparseError::Shape))?;
+                let factors = relation
+                    .bind_bits(bit, position)
+                    .map_err(sparse_failure)?
+                    .factors();
+                let [less, equal] = factors.indicators;
+                let mass = product(domain, d0.clone(), d1.clone())?;
+                let difference = domain.add(left, right);
+                let selected =
+                    domain.add(&domain.scale(&difference, less), &domain.constant(equal));
+                let gated = product(domain, k.clone(), selected)?;
+                let body = domain.scale(&domain.add(&gated, &difference), eq_record * factors.body);
+                sum.add_product(domain, mass.clone(), body)?;
+                let selected_k = product(domain, mass, k.clone())?;
+                let output = eq_record * factors.output;
+                let right = domain.scale(right_k, output);
+                sum.add_product(domain, selected_k, right)?;
+                let one = domain.constant(F128::one());
+                let nonzero = domain.add(&one, z);
+                let scale = output * factors.position_zero;
+                match (relation.comparison.target, rest) {
+                    (LessThan::Divisor, []) => sum.add_scaled(domain, &nonzero, scale),
+                    (LessThan::SignedDivisor, [sign]) => {
+                        let complement = domain.add(&one, k);
+                        let signed = product(domain, sign.clone(), complement)?;
+                        let target = domain.scale(&domain.add(&one, &signed), scale);
+                        sum.add_product(domain, nonzero, target)?;
+                    }
+                    _ => return Err(sparse_failure(SparseError::Shape).into()),
+                }
+            }
+            MemberKind::Decoder(weights) => {
+                let [word, d0, d1] = endpoint else {
+                    return Err(sparse_failure(SparseError::Shape).into());
+                };
+                let scale = weights
+                    .evaluate(record, bit, position)
+                    .map_err(sparse_failure)?;
+                let prefix = product(domain, word.clone(), d0.clone())?;
+                let digit = domain.scale(d1, scale);
+                sum.add_product(domain, prefix, digit)?;
             }
         }
+        Ok(sum)
     }
 }
 
 #[derive(Clone, Debug)]
-pub struct SparsePrologue {
-    members: Vec<SparseMember>,
-    sign_extensions: SparseEndpoints,
+pub struct SparsePrologue<V = F128> {
+    members: Vec<SparseMember<V>>,
+    sign_extensions: Vec<PrimitiveEndpoint<V>>,
 }
 
 impl SparsePrologue {
@@ -599,6 +660,31 @@ impl SparsePrologue {
         nonce: Option<u64>,
         transcript: &mut T,
     ) -> Result<Self, SparseError> {
+        Self::verify_in(layout, geometry, decoder, nonce, transcript, &ClearDomain)
+    }
+
+    pub fn draw<'a, T: FieldTranscript<F128>>(
+        layout: &IntegerLayout,
+        geometry: &SparseGeometry,
+        decoder: impl Iterator<Item = &'a BoundPiece> + Clone,
+        transcript: &mut T,
+    ) -> Result<Self, SparseError> {
+        Self::draw_in(layout, geometry, decoder, transcript, &ClearDomain)
+    }
+}
+
+impl<V: Clone> SparsePrologue<V> {
+    pub fn verify_in<'a, T: FieldTranscript<F128>>(
+        layout: &IntegerLayout,
+        geometry: &SparseGeometry,
+        decoder: impl Iterator<Item = &'a BoundPiece<V>> + Clone,
+        nonce: Option<u64>,
+        transcript: &mut T,
+        domain: &impl StageDomain<Value = V>,
+    ) -> Result<Self, SparseError>
+    where
+        V: 'a,
+    {
         let bits = geometry
             .prologue_bits()
             .map_err(|_| SparseError::Transcript)?;
@@ -611,15 +697,19 @@ impl SparsePrologue {
                 .check_public_grind(bits, nonce)
                 .map_err(|_| SparseError::Transcript)?;
         }
-        Self::draw(layout, geometry, decoder, transcript)
+        Self::draw_in(layout, geometry, decoder, transcript, domain)
     }
 
-    pub fn draw<'a, T: FieldTranscript<F128>>(
+    fn draw_in<'a, T: FieldTranscript<F128>>(
         layout: &IntegerLayout,
         geometry: &SparseGeometry,
-        decoder: impl Iterator<Item = &'a BoundPiece> + Clone,
+        decoder: impl Iterator<Item = &'a BoundPiece<V>> + Clone,
         transcript: &mut T,
-    ) -> Result<Self, SparseError> {
+        domain: &impl StageDomain<Value = V>,
+    ) -> Result<Self, SparseError>
+    where
+        V: 'a,
+    {
         for input in decoder.clone() {
             let opcode = match input.piece.class {
                 PieceClass::Quotient(op) | PieceClass::Gap(op) => op,
@@ -643,7 +733,7 @@ impl SparsePrologue {
         }
         let mut members = Vec::new();
         let mut shapes = geometry.members.iter();
-        let mut sign_extensions = SparseEndpoints::default();
+        let mut sign_extensions = Vec::new();
         for (_, &block) in layout.m_blocks() {
             let block = MemberBlock::from_block(layout, block)?;
             let opcode = block.opcode;
@@ -674,18 +764,18 @@ impl SparsePrologue {
                         .filter(|shape| shape.block == block)
                         .ok_or(SparseError::Shape)?
                         .clone(),
-                    input_claim: F128::zero(),
+                    input_claim: domain.constant(F128::zero()),
                     kind: MemberKind::Comparison(relation),
                 });
             }
             if CatalogClass::of_opcode(opcode).descriptor().decoder {
                 let mut q = Omega::default();
                 let mut g = Omega::default();
-                let mut value = F128::zero();
+                let mut value = domain.constant(F128::zero());
                 for input in decoder.clone().filter(|input| matches!(input.piece.class, PieceClass::Quotient(op) | PieceClass::Gap(op) if op == opcode)) {
                     let PieceWeight::Original(weight) = &input.piece.weight else { return Err(SparseError::Weight); };
                     let coefficient = transcript.challenge().map_err(|_| SparseError::Transcript)?;
-                    value = decoder_claim(value, coefficient, input.value, |a, b| a + b, |a, b| a * b);
+                    value = domain.add(&value, &domain.scale(&input.value, coefficient));
                     match input.piece.class {
                         PieceClass::Quotient(_) => q.add_scaled(coefficient, weight),
                         PieceClass::Gap(_) => g.add_scaled(coefficient, weight),
@@ -718,12 +808,9 @@ impl SparsePrologue {
                 let xi = transcript
                     .challenge_vector(6)
                     .map_err(|_| SparseError::Transcript)?;
-                sign_extensions.native.push(endpoints::sign_extension(
-                    opcode,
-                    extension.sign_bit,
-                    &tau,
-                    &xi,
-                )?);
+                let zero = domain.constant(F128::zero());
+                let extension = (opcode, extension.sign_bit);
+                sign_extensions.push(endpoints::sign_extension(extension, &tau, &xi, zero)?);
             }
         }
         if shapes.next().is_some() {
@@ -735,58 +822,36 @@ impl SparsePrologue {
         })
     }
 
-    pub fn members(&self) -> &[SparseMember] {
+    pub fn members(&self) -> &[SparseMember<V>] {
         &self.members
     }
 
-    pub fn checks<'a>(
-        &'a self,
-        endpoints: &'a [EndpointValues],
-    ) -> Result<Vec<SparseCheck<'a>>, SparseError> {
-        if endpoints.len() != self.members.len() {
-            return Err(SparseError::Shape);
-        }
-        if self
-            .members
-            .iter()
-            .zip(endpoints)
-            .any(|(member, endpoint)| {
-                std::mem::discriminant(&member.shape.endpoint) != std::mem::discriminant(endpoint)
-            })
-        {
-            return Err(SparseError::Shape);
-        }
-        Ok(self
-            .members
-            .iter()
-            .zip(endpoints)
-            .map(|(member, endpoint)| SparseCheck { member, endpoint })
-            .collect())
-    }
-
-    pub fn register<'a>(
+    /// The members' endpoints over `domain`, after the sign-extension claims.
+    pub fn register<'a, D: StageDomain<Value = V>>(
         &self,
         points: impl ExactSizeIterator<Item = &'a [F128]>,
-        endpoints: &[EndpointValues],
-    ) -> Result<SparseEndpoints, SparseError> {
-        if points.len() != self.members.len() {
+        endpoints: &[EndpointValues<V>],
+        domain: &D,
+    ) -> Result<SparseEndpoints<V>, SparseError> {
+        if points.len() != self.members.len() || endpoints.len() != self.members.len() {
             return Err(SparseError::Shape);
         }
-        let mut out = self.sign_extensions.clone();
-        for (check, point) in self.checks(endpoints)?.into_iter().zip(points) {
+        let mut out = SparseEndpoints {
+            native: self.sign_extensions.clone(),
+            advice: Vec::new(),
+            positions: Vec::new(),
+        };
+        for ((member, endpoint), point) in self.members.iter().zip(endpoints).zip(points) {
+            // The three variants have distinct widths.
+            if member.shape.endpoint.values().len() != endpoint.values().len() {
+                return Err(SparseError::Shape);
+            }
             let MemberPoint {
                 bit,
                 position,
                 record,
-            } = check.member.points(point)?;
-            endpoints::register(
-                check.member,
-                bit,
-                position,
-                record,
-                check.endpoint,
-                &mut out,
-            )?;
+            } = member.points(point)?;
+            endpoints::register((domain, member), bit, position, record, endpoint, &mut out)?;
         }
         Ok(out)
     }
@@ -818,7 +883,7 @@ pub(crate) fn planned_native_sources(
                 kind: MemberKind::Comparison(relation),
             };
             endpoints::register(
-                &member,
+                (&ClearDomain, &member),
                 &[F128::zero(); 6],
                 &[F128::zero(); 6],
                 &record,
@@ -839,7 +904,7 @@ pub(crate) fn planned_native_sources(
                 kind: MemberKind::Decoder(weights),
             };
             endpoints::register(
-                &member,
+                (&ClearDomain, &member),
                 &vec![F128::zero(); member.shape.bit_rounds()],
                 &[F128::zero(); 6],
                 &record,
@@ -848,12 +913,10 @@ pub(crate) fn planned_native_sources(
             )?;
         }
         if let Some(extension) = class.sign_extension() {
-            out.native.push(endpoints::sign_extension(
-                opcode,
-                extension.sign_bit,
-                &record,
-                &[F128::zero(); 6],
-            )?);
+            let extension = (opcode, extension.sign_bit);
+            let endpoint =
+                endpoints::sign_extension(extension, &record, &[F128::zero(); 6], F128::zero());
+            out.native.push(endpoint?);
         }
     }
     for position in out.positions {
@@ -870,9 +933,16 @@ pub(crate) fn planned_native_sources(
 #[cfg(test)]
 #[expect(clippy::unwrap_used, reason = "hand-computed prologue draw fixtures")]
 mod tests {
-    use super::{IntegerLayout, SparseGeometry};
+    use super::{
+        ComparisonRelation, EndpointValues, IntegerLayout, MemberBlock, MemberKind, MemberShape,
+        SparseGeometry, SparseMember,
+    };
     use crate::bitz::piop::RecordCounts;
+    use crate::points::eq;
+    use crate::stages::reduce::ports::tests::random_fields;
     use binary_jolt_arith::integer::MOpcode;
+    use jolt_field::F128;
+    use jolt_transcript::ClearDomain;
 
     fn layout(entries: &[(MOpcode, u64)]) -> IntegerLayout {
         let mut counts = RecordCounts::default();
@@ -886,6 +956,52 @@ mod tests {
         let geometry = SparseGeometry::new(layout, decoder_count, None).unwrap();
         assert_eq!(geometry.prologue_loss(), loss);
         assert_eq!(geometry.prologue_bits().unwrap(), bits);
+    }
+
+    // keep: (c) signed and unsigned stream terminals must match the catalogue expression
+    #[test]
+    fn stream_comparisons_match_catalogue() {
+        let layout = layout(&MOpcode::ALL.map(|opcode| (opcode, 8)));
+        let mut fields = random_fields(0xb059_5136_1174_8cfd_4e55_36c1_94b2_e7d3);
+        let mut draw = || fields.next().unwrap();
+        for (opcode, &block) in layout.m_blocks() {
+            let Some(&comparison) = opcode.class().comparison() else {
+                continue;
+            };
+            let block = MemberBlock::from_block(&layout, block).unwrap();
+            for _ in 0..16 {
+                let relation = ComparisonRelation {
+                    comparison,
+                    tau: (0..block.log_capacity).map(|_| draw()).collect(),
+                    xi: std::array::from_fn(|_| draw()),
+                    alpha: draw(),
+                    beta: draw(),
+                };
+                let bit: [F128; 6] = std::array::from_fn(|_| draw());
+                let position: [F128; 6] = std::array::from_fn(|_| draw());
+                let record: Vec<_> = (0..block.log_capacity).map(|_| draw()).collect();
+                let values = std::array::from_fn(|_| draw());
+                let expected = relation
+                    .evaluate(
+                        &bit,
+                        &position,
+                        eq(&relation.tau, &record).unwrap(),
+                        &values,
+                    )
+                    .unwrap();
+                let endpoint = EndpointValues::comparison(values, comparison.target);
+                let member = SparseMember {
+                    shape: MemberShape::new(block, endpoint.clone()),
+                    input_claim: F128::default(),
+                    kind: MemberKind::Comparison(relation),
+                };
+                let point = [bit.as_slice(), &position, &record].concat();
+                let actual = member
+                    .terminal_in(&mut ClearDomain, &point, endpoint.values())
+                    .unwrap();
+                assert_eq!(actual.affine, expected, "{opcode:?}");
+            }
+        }
     }
 
     // keep: (d) Reference prologue draws depend on the comparison block's log-capacity.

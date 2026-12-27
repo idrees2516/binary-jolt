@@ -249,7 +249,7 @@ theorem polynomial (data : O.Data) :
   exact p.terminal entries γ r id (committedValuesAt view r data)
 
 /-- With growth, the same host weight and residual satisfy exactly the same equation.
-`crates/binary-jolt-verifier/src/stages/reduce/cycles/family/hosted.rs::Closure` -/
+`crates/binary-jolt-verifier/src/stages/reduce/cycles/family/hosted.rs::Deferred` -/
 theorem growth_residual (data : O.Data) (scale residual : F128) :
     residual = scale * familyGrowthValue view (p.materialize ∘ entries) γ r data ↔
     residual = scale * ∑ z, p.weight entries γ r z * committedValuesAt view r data z := by

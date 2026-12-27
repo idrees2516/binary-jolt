@@ -56,7 +56,7 @@ $r_4$ and the draw $\gamma_p$, and the configured oracle data is attached.
 The output claims are that the values are the true openings at $(a_{\rm ram}, p, r_5)$, with the
 oracle data still attached. The RV64I value evaluation is `Value.protocol (ValueConfig.native
 admitted)`, where the port write message is the empty vector.
-`crates/binary-jolt-verifier/src/stages/memory/value/verify.rs::verify_with_advice` -/
+`crates/binary-jolt-verifier/src/stages/memory/value/verify.rs::verify_stream` -/
 def «protocol» (config : ValueConfig) :
     Choreo.OracleScript (ValueInput config) config.Oracle (ValueOutput config) config.Oracle
       (valueEvaluationProtocolSpec config.logT config.portCount) Unit Unit :=

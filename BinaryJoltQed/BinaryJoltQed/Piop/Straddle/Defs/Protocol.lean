@@ -4,11 +4,12 @@ import BinaryJoltQed.Piop.Straddle.Defs.Records
 /-!
 # The Zicclsm port protocols
 
-This file writes the port protocols in ArkLib's `protocol` notation. Each is a standalone member:
-the mask-3 composition later attaches the link draw and the link to the cycle router, the
-comparisons, the address draw, the read folds and the read check to `memory.read`, and the value
-check to `memory.value` (`docs/executable-layer/mask3-events.md`). Each challenge phase binds its targets
-before the next phase draws.
+This file writes the port protocols in ArkLib's `protocol` notation. Each is a standalone member.
+The epoch-1 composition later attaches the link draw and the link to the cycle router. It
+attaches the address draw, the read folds and the read check to `memory.read`, and the value
+check to `memory.value`. In the epoch-1 read plan no family compares
+(`docs/arklib-model/epoch1-events.md`, sections "Router cycles" and "RAM"). Each challenge phase
+binds its targets before the next phase draws.
 
 ## Main definitions
 
@@ -33,8 +34,8 @@ open Interactive Interaction Sumcheck Verifier.Transcript
 /-- The verifier draws one link vector. The honest prover reports each family's weighted
 record sum. The verifier retains the reported targets for both the cycle router and the
 record reduction. The host absorbs the targets with the other member inputs before batching.
-`crates/binary-jolt-verifier/src/stages/router/cycles/straddle.rs::StraddleValues::members`,
-`crates/binary-jolt-verifier/src/stages/hosted.rs::reduce` -/
+`crates/binary-jolt-verifier/src/stages/router/cycles/straddle.rs::StraddleValues::pairs`,
+`crates/binary-jolt-verifier/src/stages/engine.rs::verify` -/
 def straddleLinkDraw (config : PortConfig) :
     Choreo.OracleScript (Fin 6 → F128) config.Oracle (LinkInput config) config.Oracle
       (linkDrawProtocolSpec config) Unit Unit :=
@@ -59,7 +60,7 @@ $\sum_g E(g)U_P(g)$) with no coordinate fixed, and the link columns are attached
 The output claims are that the values are the columns' values at $r$. Rust reports the shared
 cells once for both families and takes $\mathrm{RdPre}$ and $\mathrm{Inc}$ from other members;
 `straddleMembers` projects its wire onto each family's member.
-`crates/binary-jolt-verifier/src/stages/router/cycles/straddle.rs::StraddleValues::members` -/
+`crates/binary-jolt-verifier/src/stages/router/cycles/straddle.rs::StraddleValues::pairs` -/
 def straddleLink (logT : ℕ) (family : Family) (α : LinkCoefficients) :
     Choreo.OracleScript (F128 × (linkSummand logT family α).Stmt logT)
       (columnOracle LinkColumn logT) (FixedPoint logT 0 × LinkWire family)
@@ -73,8 +74,7 @@ def straddleLink (logT : ℕ) (family : Family) (α : LinkCoefficients) :
     output (r, wire), oracles tables
 
 /-- The verifier draws one family's comparison vector. The honest prover computes the target
-from the committed old words. The verifier retains the reported target for the record check.
-`crates/binary-jolt-verifier/src/stages/memory/read/ports.rs::RamReadPorts::draw_comparisons` at `9780f8d31a` -/
+from the committed old words. The verifier retains the reported target for the record check. -/
 def comparison (config : PortConfig) (port : config.Port) :
     Choreo.OracleScript (ComparisonPrefix config port.val) config.Oracle
       (ComparisonPrefix config (port.val + 1)) config.Oracle

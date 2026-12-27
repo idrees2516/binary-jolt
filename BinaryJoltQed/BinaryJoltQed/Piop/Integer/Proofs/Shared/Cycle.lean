@@ -141,7 +141,7 @@ private theorem isolate {n m : ℕ} (pos : Fin n → ℕ) (inj : Injective pos)
     (inside : ∀ i, pos i < m) (a : Fin n → F128)
     (k : Fin n) (zero : ∀ c : Fin m → F128, (∀ i, i.val ≠ pos k → c i = 0) →
       (∑ i, (List.ofFn c).getD (pos i) 0 * a i) = 0) : a k = 0 := by
-  have h := zero (fun j => if j.val = pos k then 1 else 0) (fun _ ne => if_neg ne)
+  have h := zero (fun j => if j.val = pos k then 1 else 0) (fun _ ne => ite_eq_right ne)
   have atPos (i : Fin n) (c : Fin m → F128) :
       (List.ofFn c).getD (pos i) 0 = c ⟨_, inside i⟩ := by
     rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem (by simpa using inside i),
@@ -233,7 +233,7 @@ private theorem certificates (batch : SharedCycle view) (data : bundle.Data)
         · rw [mirror rank k ‹_›, mul_zero]
         · rfl
       have residual := eq coeff rank
-      rw [mirrors, add_zero, if_neg (Nat.not_lt.mpr dead)] at residual
+      rw [mirrors, add_zero, ite_eq_right (Nat.not_lt.mpr dead)] at residual
       exact residual
   · rintro ⟨mirror, padding⟩ coeff rank
     refine (batch.reads.residual point data rank coeff coeff).trans ?_

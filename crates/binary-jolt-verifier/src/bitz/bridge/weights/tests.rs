@@ -30,7 +30,7 @@ fn repeated_endpoints_keep_their_own_translation_limits() {
     use crate::bitz::bridge::verify::combine_gathers;
     use crate::transcript::recorded_fixture;
     use binary_jolt_arith::{Addon, Configuration, Layout};
-    use jolt_transcript::ScriptedTranscript;
+    use jolt_transcript::{ClearDomain, ScriptedTranscript};
 
     let layout =
         Layout::new_with_configuration(4, 5, 0, Configuration::RV64I.with(Addon::M)).unwrap();
@@ -58,6 +58,7 @@ fn repeated_endpoints_keep_their_own_translation_limits() {
             ScriptedTranscript::with_script(recorded_fixture(b"endpoint terms"), draws.clone());
         let composition = SourceComposition::of(claims.iter().map(|claim| claim.source));
         let gathers = combine_gathers(
+            &ClearDomain,
             ops.iter().copied().map(Some).zip(&claims),
             placement,
             &[(SourceId::Rs2Value, budget)],
@@ -114,6 +115,39 @@ fn scaled_lane_weights_share_the_unscaled_contraction() {
         );
     }
     assert_eq!(contractions.values.len(), 1);
+}
+
+// keep: (c) neighboring lane terms can share the point, row, both, or neither
+#[test]
+fn adjacent_lane_contractions_match_fresh_evaluation() {
+    let record = point(29, 5);
+    let bits = point(7, WORD_BITS);
+    let point = PointSlice::new(point(23, 3));
+    let table = Arc::new((1..=256).map(F128::from_raw).collect::<Vec<_>>());
+    let mut cache = WeightContractions::default();
+    for (start, len, row, low_log) in [
+        (0, 3, 0, 1),
+        (0, 3, 2, 1),
+        (16, 3, 2, 1),
+        (16, 2, 2, 1),
+        (16, 2, 2, 0),
+        (16, 2, 2, 0),
+    ] {
+        let tensor = OmegaTensor::on_rows(
+            start,
+            point.prefix(len),
+            TableBits::Word,
+            Arc::clone(&table),
+            row,
+            low_log,
+        )
+        .unwrap();
+        let weight = Omega::tensors(vec![tensor]).unwrap();
+        assert_eq!(
+            cache.evaluate(&weight, &record, &bits).unwrap(),
+            weight.evaluate(&record, &bits).unwrap()
+        );
+    }
 }
 
 // keep: (c) a 64-row table window contracts its shared bit row once in the cache

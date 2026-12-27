@@ -260,7 +260,7 @@ pub(super) fn observe(
         {
             let reason = json!({"error":"StageClaimOutputMismatch","batch":"router.slots","upstream_stage":3});
             let check = site(
-                "bitz/bridge/slots/stream.rs::verify_inputs",
+                "bitz/bridge/slots/stream.rs::verify_stream",
                 "coefficient * term != value",
                 &reason,
             );
@@ -271,7 +271,7 @@ pub(super) fn observe(
             (
                 reason.clone(),
                 site(
-                    "stages/hosted.rs::HostedRounds::check_terminal",
+                    "stages/engine.rs::verify",
                     "expected != value",
                     &reason,
                 ),

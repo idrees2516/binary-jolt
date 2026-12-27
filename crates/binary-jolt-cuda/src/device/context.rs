@@ -461,6 +461,7 @@ impl ProofContext {
     }
 
     pub(crate) fn new(device: Arc<DeviceInner>) -> Result<Self, GpuError> {
+        device.check_healthy()?;
         if device
             .active
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -652,9 +653,15 @@ impl ProofContext {
         let mut state = lock(&self.inner.state);
         state.healthy()?;
         let device = self.device();
+        device.check_healthy()?;
         // SAFETY: the runtime uses the ordinal associated with the arena and streams.
-        state.check("cudaSetDevice", unsafe { cuda_set_device(device.ordinal) })?;
-        f(device, &mut state)
+        let result = state
+            .check("cudaSetDevice", unsafe { cuda_set_device(device.ordinal) })
+            .and_then(|()| f(device, &mut state));
+        if let Some(fault) = &state.fault {
+            device.record_fault(GpuError::Device(fault.clone()));
+        }
+        result
     }
 
     fn wait_for_copy(
@@ -1012,7 +1019,11 @@ impl ProofContext {
     pub fn sync(&self) -> Result<(), GpuError> {
         let mut state = lock(&self.inner.state);
         let _ = self.inner.drain_locked(&mut state);
-        state.healthy()
+        if let Err(error) = state.healthy() {
+            self.inner.device.record_fault(error.clone());
+            return Err(error);
+        }
+        self.inner.device.check_healthy()
     }
 
     pub(crate) fn finish_cut(self) -> Result<(), GpuError> {
@@ -1022,6 +1033,7 @@ impl ProofContext {
         drop(self);
         let active = device.active.load(Ordering::Acquire);
         lock(&state).healthy()?;
+        device.check_healthy()?;
         if active {
             return Err(GpuError::Busy {
                 ordinal: device.ordinal as usize,
@@ -1030,18 +1042,8 @@ impl ProofContext {
         Ok(())
     }
 
-    pub(crate) fn is_strict_teardown(&self) -> bool {
-        self.inner.device.strict_teardown
-    }
-
     pub(crate) fn record_worker_fault(&self, error: &GpuError) {
-        if !self.inner.device.strict_teardown {
-            return;
-        }
-        self.inner
-            .device
-            .teardown_faulted
-            .store(true, Ordering::Release);
+        self.inner.device.record_fault(error.clone());
         let mut state = lock(&self.inner.state);
         if state.fault.is_none() {
             let fault = match error {
@@ -1058,7 +1060,14 @@ impl ProofContext {
         drop(self);
         let healthy = lock(&state).healthy();
         let ordinal = device.ordinal as usize;
-        let mut inner = Arc::try_unwrap(device).map_err(|_| GpuError::Busy { ordinal })?;
+        let mut inner = match Arc::try_unwrap(device) {
+            Ok(inner) => inner,
+            Err(arc) => {
+                healthy?;
+                arc.check_healthy()?;
+                return Err(GpuError::Busy { ordinal });
+            }
+        };
         let released = inner.release_resources();
         healthy?;
         released
@@ -1115,13 +1124,15 @@ impl Drop for ContextInner {
         let fenced = self.drain_locked(&mut state);
         self.flush_graphs_locked(&mut state, !fenced);
         let whir_idle = state.whir_staged == 0 && !state.whir_readbacks_pending;
+        if let Err(error) = state.healthy() {
+            self.device.record_fault(error);
+        }
         if fenced && whir_idle && state.copy_drained() {
             self.device.active.store(false, Ordering::Release);
-        } else if self.device.strict_teardown {
-            self.device.teardown_faulted.store(true, Ordering::Release);
-        }
-        if self.device.strict_teardown && state.healthy().is_err() {
-            self.device.teardown_faulted.store(true, Ordering::Release);
+        } else {
+            self.device.record_fault(GpuError::Busy {
+                ordinal: self.device.ordinal as usize,
+            });
         }
     }
 }

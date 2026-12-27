@@ -8,9 +8,26 @@ import Mathlib.Tactic.LinearCombination
 /-!
 # Single rounds of the Keccak layer sum-check
 
-Splitting off the low bit gives the endpoint check. The equality factor in a pack round
-is used only at the endpoints, leaving a quadratic. A position round also varies the
-position weights, giving a cubic.
+A layer runs `yVars` pack and segment rounds, then eleven position rounds. This file treats
+one round of each kind.
+
+The pieces fit as follows.
+* Splitting off the round's variable gives the endpoint check (`split_suffix`, `mixPoint_bit`).
+* `packCoeffs` and `positionCoeffs` are the honest round coefficients. In a pack round the
+  equality factor is used only at the endpoints, so two coefficients remain. A position round
+  also varies the position weights, so it is a cubic.
+* `pack_step` and `position_step` show that an honest round keeps the running claim true.
+* `pack_error` and `position_error` bound the chance that a dishonest round makes it true. Both
+  use `uniformProb_roots_le`: a nonzero polynomial of degree `d` has at most `d` roots.
+
+## Main statements
+
+* `uniformProb_roots_le`: the root bound.
+* `packCoeffs`, `positionCoeffs`, `pack_step`, `position_step`: completeness of one round.
+* `pack_error`, `position_error`: soundness of one round.
+
+Each round is `Transcript::sumcheck_round`
+(`crates/binary-jolt-keccak-gkr/src/transcript.rs:249`).
 -/
 
 namespace BinaryJoltQed.Piop.Keccak
@@ -34,47 +51,46 @@ theorem uniformProb_roots_le [DecidableEq F] (space : Finset F) (event : F → P
     ((Multiset.toFinset_card_le _).trans ((card_roots' p).trans hdeg))
   exact ENNReal.div_le_div_right (Nat.cast_le.mpr bound) _
 
-/-- A function represented by a polynomial of degree at most `d`. -/
-private def Fits (d : ℕ) (f : F → F) : Prop :=
-  ∃ p : Polynomial F, p.natDegree ≤ d ∧ ∀ x, f x = p.eval x
+/-- A polynomial of degree at most `d` that represents a function. It is data, so the honest
+round coefficients below are explicit terms. -/
+private def Fits (d : ℕ) (f : F → F) : Type :=
+  { p : Polynomial F // p.natDegree ≤ d ∧ ∀ x, f x = p.eval x }
 
 variable {d e : ℕ} {f g : F → F}
 
 /-- A constant fits any degree bound. -/
-private theorem Fits.const (c : F) : Fits d (fun _ => c) :=
+private noncomputable def Fits.const (c : F) : Fits d (fun _ => c) :=
   ⟨C c, by simp, fun _ => (eval_C).symm⟩
 
 /-- The drawn coordinate has degree one. -/
-private theorem Fits.draw : Fits 1 (fun x : F => x) :=
+private noncomputable def Fits.draw : Fits 1 (fun x : F => x) :=
   ⟨X, by simp, fun _ => (eval_X).symm⟩
 
 /-- The complementary coordinate has degree one. -/
-private theorem Fits.complement : Fits 1 (fun x : F => 1 - x) :=
+private noncomputable def Fits.complement : Fits 1 (fun x : F => 1 - x) :=
   ⟨1 - X, (natDegree_sub_le _ _).trans (by simp), fun _ => by simp⟩
 
 /-- Addition preserves a common degree bound. -/
-private theorem Fits.add (hf : Fits d f) (hg : Fits d g) : Fits d (fun x => f x + g x) := by
-  obtain ⟨p, hp, ep⟩ := hf
-  obtain ⟨q, hq, eq⟩ := hg
-  exact ⟨p + q, natDegree_add_le_of_degree_le hp hq, fun x => by simp only [ep, eq, eval_add]⟩
+private noncomputable def Fits.add (hf : Fits d f) (hg : Fits d g) :
+    Fits d (fun x => f x + g x) :=
+  ⟨hf.1 + hg.1, natDegree_add_le_of_degree_le hf.2.1 hg.2.1,
+    fun x => by simp only [hf.2.2, hg.2.2, eval_add]⟩
 
 /-- Degrees add under multiplication. -/
-private theorem Fits.mul (hf : Fits d f) (hg : Fits e g) : Fits (d + e) (fun x => f x * g x) := by
-  obtain ⟨p, hp, ep⟩ := hf
-  obtain ⟨q, hq, eq⟩ := hg
-  exact ⟨p * q, natDegree_mul_le_of_le hp hq, fun x => by simp only [ep, eq, eval_mul]⟩
+private noncomputable def Fits.mul (hf : Fits d f) (hg : Fits e g) :
+    Fits (d + e) (fun x => f x * g x) :=
+  ⟨hf.1 * hg.1, natDegree_mul_le_of_le hf.2.1 hg.2.1,
+    fun x => by simp only [hf.2.2, hg.2.2, eval_mul]⟩
 
 /-- Summing over unbound indices preserves a uniform degree bound. -/
-private theorem Fits.sum {ι : Type} [Fintype ι] {term : F → ι → F}
-    (h : ∀ i, Fits d (fun x => term x i)) : Fits d (fun x => ∑ i, term x i) := by
-  unfold Fits at h
-  choose p hp ep using h
-  refine ⟨∑ i, p i, natDegree_sum_le_of_forall_le _ _ (fun i _ => hp i), ?_⟩
-  intro x
-  simp only [ep, eval_finsetSum]
+private noncomputable def Fits.sum {ι : Type} [Fintype ι] {term : F → ι → F}
+    (h : ∀ i, Fits d (fun x => term x i)) : Fits d (fun x => ∑ i, term x i) :=
+  ⟨∑ i, (h i).1, natDegree_sum_le_of_forall_le _ _ (fun i _ => (h i).2.1), fun x => by
+    rw [eval_finsetSum]
+    exact Finset.sum_congr rfl fun i _ => (h i).2.2 x⟩
 
 /-- Updating the last drawn coordinate is affine in the equality polynomial. -/
-private theorem fits_eqAt (k : Fin n) (r : Fin n → F) (b : ℕ) :
+private noncomputable def fits_eqAt (k : Fin n) (r : Fin n → F) (b : ℕ) :
     Fits 1 (fun x => eqAt (Function.update r k x) b) := by
   let factor (i : Fin n) (y : F) := if b.testBit i.val then y else 1 - y
   have extract (x : F) : eqAt (Function.update r k x) b =
@@ -93,8 +109,9 @@ private theorem fits_eqAt (k : Fin n) (r : Fin n → F) (b : ℕ) :
     · exact Fits.draw
   exact affine.mul (Fits.const (d := 0) _)
 
-/-- In a mixed point, the value of an updated coordinate can be installed last. -/
-private theorem mixPoint_update (k : Fin n) (r : Fin n → F) (b : ℕ) (x : F) :
+/-- **An updated coordinate passes through mixing.** Mixing at `k + 1` a point whose
+coordinate `k` is updated equals updating coordinate `k` of the mixed point. -/
+theorem mixPoint_update (k : Fin n) (r : Fin n → F) (b : ℕ) (x : F) :
     mixPoint (k.val + 1) (Function.update r k x) b =
       Function.update (mixPoint (k.val + 1) r b) k x := by
   funext i
@@ -103,8 +120,9 @@ private theorem mixPoint_update (k : Fin n) (r : Fin n → F) (b : ℕ) (x : F) 
     simp [mixPoint]
   · simp [mixPoint, Function.update_of_ne hi]
 
-/-- Split a sum over all suffixes into even and odd indices. -/
-private theorem split_suffix (k : Fin n) (term : ℕ → F) :
+/-- **A suffix sum split by its low bit.** A sum over the `n - k` free bits splits into
+the terms with low bit zero and the terms with low bit one. -/
+theorem split_suffix (k : Fin n) (term : ℕ → F) :
     ∑ b : Fin (2 ^ (n - k.val)), term b.val =
       (∑ b : Fin (2 ^ (n - (k.val + 1))), term (Nat.bit false b.val)) +
       ∑ b : Fin (2 ^ (n - (k.val + 1))), term (Nat.bit true b.val) := by
@@ -122,8 +140,9 @@ private theorem split_suffix (k : Fin n) (term : ℕ → F) :
   rw [show n - k.val = n - (k.val + 1) + 1 by omega, pow_succ']
   exact split _
 
-/-- The low bit of a suffix becomes the next fixed coordinate. -/
-private theorem mixPoint_bit (k : Fin n) (r : Fin n → F) (b : ℕ) (bit : Bool) :
+/-- **The low bit of a suffix becomes coordinate `k`.** Mixing at `k` with the suffix
+`Nat.bit bit b` equals mixing at `k + 1` with coordinate `k` set to that bit. -/
+theorem mixPoint_bit (k : Fin n) (r : Fin n → F) (b : ℕ) (bit : Bool) :
     mixPoint k.val r (Nat.bit bit b) =
       mixPoint (k.val + 1) (Function.update r k (if bit then 1 else 0)) b := by
   funext i
@@ -188,14 +207,14 @@ private theorem position_endpoints (r : Fin shape.yVars → F) (k : Fin localVar
   simp only [mixPoint_bit, Bool.false_eq_true, ↓reduceIte]
 
 /-- The packed chi expression multiplies at most two affine functions. -/
-private theorem fits_chi (κ : F) {a b c : F → F}
+private noncomputable def fits_chi (κ : F) {a b c : F → F}
     (ha : Fits 1 a) (hb : Fits 1 b) (hc : Fits 1 c) :
     Fits 2 (fun x => κ * a x + (κ + b x) * c x) :=
   ((Fits.const (d := 1) κ).mul ha).add (((Fits.const κ).add hb).mul hc)
 
 /-- After factoring out the current equality coordinate, each term of chi contains
 at most two factors that vary with the draw. -/
-private theorem fits_pack (k : Fin shape.yVars) (r : Fin shape.yVars → F) :
+private noncomputable def fits_pack (k : Fin shape.yVars) (r : Fin shape.yVars → F) :
     Fits 2 (fun x => packValue frame (k.val + 1) (Function.update r k x)) := by
   unfold packValue
   apply Fits.sum
@@ -215,7 +234,7 @@ private theorem fits_pack (k : Fin shape.yVars) (r : Fin shape.yVars → F) :
   exact (Fits.const (d := 0) _).mul (fits_chi _ (affine 0) (affine 1) (affine 2))
 
 /-- Position rounds include the varying multilinear extension of the weights. -/
-private theorem fits_position (r : Fin shape.yVars → F) (k : Fin localVars)
+private noncomputable def fits_position (r : Fin shape.yVars → F) (k : Fin localVars)
     (p : Fin localVars → F) :
     Fits 3 (fun x => positionValue frame r (k.val + 1) (Function.update p k x)) := by
   unfold positionValue
@@ -237,19 +256,37 @@ private theorem fits_position (r : Fin shape.yVars → F) (k : Fin localVars)
     exact ((Fits.const (d := 0) _).mul (fits_eqAt k _ _)).mul (Fits.const (d := 0) _)
   exact weights.mul (fits_chi _ (affine 0) (affine 1) (affine 2))
 
+/-- **The honest coefficients of pack round `k`.** Leave coordinate `k` free and sum the layer's
+summand over the later coordinates. The equality factor of coordinate `k` set aside, the result
+is a quadratic in the free coordinate. The prover sends its linear and quadratic coefficients.
+The verifier recovers the constant one from the claimed value.
+`crates/binary-jolt-keccak-gkr/src/backend.rs:404` (`ProvingClaim::prove_layer`) -/
+noncomputable def packCoeffs (k : Fin shape.yVars) (r : Fin shape.yVars → F) : Fin 2 → F :=
+  ![(fits_pack frame k r).1.coeff 1, (fits_pack frame k r).1.coeff 2]
+
+/-- **The honest coefficients of position round `k`.** Leave local coordinate `k` free and sum
+the layer's summand over the later local coordinates. The result is a cubic in the free
+coordinate. The prover sends its constant, quadratic and cubic coefficients. The verifier
+recovers the linear one from the claimed value.
+`crates/binary-jolt-keccak-gkr/src/backend.rs:404` (`ProvingClaim::prove_layer`) -/
+noncomputable def positionCoeffs (r : Fin shape.yVars → F) (k : Fin localVars)
+    (p : Fin localVars → F) : Fin 3 → F :=
+  ![(fits_position frame r k p).1.coeff 0, (fits_position frame r k p).1.coeff 2,
+    (fits_position frame r k p).1.coeff 3]
+
 variable [CharP F 2]
 
-/-- The honest prover sends the two nonconstant coefficients of the residual quadratic. -/
-theorem pack_step (k : Fin shape.yVars) (r : Fin shape.yVars → F) (value : F)
+/-- A pack round sends the coefficients of a quadratic that represents the residual sum. -/
+private theorem pack_step_of (k : Fin shape.yVars) (r : Fin shape.yVars → F) (value : F)
+    (p : Polynomial F) (deg : p.natDegree ≤ 2)
+    (ev : ∀ x, packValue frame (k.val + 1) (Function.update r k x) = p.eval x)
     (h : frame.PackHolds k.val r value) :
-    ∃ c : Fin 2 → F, ∀ x, frame.PackHolds (k.val + 1) (Function.update r k x)
-      (eqRound (frame.point k) c x value) := by
-  obtain ⟨p, deg, ev⟩ := fits_pack frame k r
+    ∀ x, frame.PackHolds (k.val + 1) (Function.update r k x)
+      (eqRound (frame.point k) ![p.coeff 1, p.coeff 2] x value) := by
   have formula (x : F) : packValue frame (k.val + 1) (Function.update r k x) =
       p.coeff 0 + p.coeff 1 * x + p.coeff 2 * x ^ 2 := by
     simpa [Finset.sum_range_succ] using
       (ev x).trans (eval_eq_sum_range' (Nat.lt_succ_of_le deg) x)
-  refine ⟨![p.coeff 1, p.coeff 2], ?_⟩
   intro x
   change value = packValue frame k.val r at h
   change eqRound _ _ _ _ = packValue frame _ _
@@ -257,17 +294,17 @@ theorem pack_step (k : Fin shape.yVars) (r : Fin shape.yVars → F) (value : F)
   simp only [eqRound, Matrix.cons_val_zero, Matrix.cons_val_one]
   linear_combination frame.point k * (p.coeff 1 + p.coeff 2) * CharTwo.two_eq_zero (R := F)
 
-/-- The honest prover sends the constant, quadratic and cubic coefficients. -/
-theorem position_step (r : Fin shape.yVars → F) (k : Fin localVars)
-    (p : Fin localVars → F) (value : F) (h : frame.PositionHolds r k.val p value) :
-    ∃ c : Fin 3 → F, ∀ x, frame.PositionHolds r (k.val + 1) (Function.update p k x)
-      (cubicRound c x value) := by
-  obtain ⟨q, deg, ev⟩ := fits_position frame r k p
+/-- A position round sends the coefficients of a cubic that represents the residual sum. -/
+private theorem position_step_of (r : Fin shape.yVars → F) (k : Fin localVars)
+    (p : Fin localVars → F) (value : F) (q : Polynomial F) (deg : q.natDegree ≤ 3)
+    (ev : ∀ x, positionValue frame r (k.val + 1) (Function.update p k x) = q.eval x)
+    (h : frame.PositionHolds r k.val p value) :
+    ∀ x, frame.PositionHolds r (k.val + 1) (Function.update p k x)
+      (cubicRound ![q.coeff 0, q.coeff 2, q.coeff 3] x value) := by
   have formula (x : F) : positionValue frame r (k.val + 1) (Function.update p k x) =
       q.coeff 0 + q.coeff 1 * x + q.coeff 2 * x ^ 2 + q.coeff 3 * x ^ 3 := by
     simpa [Finset.sum_range_succ] using
       (ev x).trans (eval_eq_sum_range' (Nat.lt_succ_of_le deg) x)
-  refine ⟨![q.coeff 0, q.coeff 2, q.coeff 3], ?_⟩
   intro x
   change value = positionValue frame r k.val p at h
   change cubicRound _ _ _ = positionValue frame _ _ _
@@ -275,6 +312,30 @@ theorem position_step (r : Fin shape.yVars → F) (k : Fin localVars)
   simp only [cubicRound, Matrix.cons_val_zero, Matrix.cons_val_one, Matrix.cons_val_two,
     Matrix.tail_cons, Matrix.head_cons]
   linear_combination (q.coeff 0 + q.coeff 2 + q.coeff 3) * x * CharTwo.two_eq_zero (R := F)
+
+/-- **The honest pack round is accepted.** Suppose the residual sum before pack round `k` has
+the claimed value. Send `packCoeffs`. Then for every draw `x` of coordinate `k`, the verifier's
+updated value is the residual sum with coordinate `k` set to `x`. The field has characteristic
+two, which the round's endpoint formula uses.
+`crates/binary-jolt-keccak-gkr/src/backend.rs:404` (`ProvingClaim::prove_layer`) -/
+theorem pack_step (k : Fin shape.yVars) (r : Fin shape.yVars → F) (value : F)
+    (h : frame.PackHolds k.val r value) (x : F) :
+    frame.PackHolds (k.val + 1) (Function.update r k x)
+      (eqRound (frame.point k) (packCoeffs frame k r) x value) :=
+  pack_step_of frame k r value _ (fits_pack frame k r).2.1
+    (fun x => (fits_pack frame k r).2.2 x) h x
+
+/-- **The honest position round is accepted.** Suppose the residual sum before position round
+`k` has the claimed value. Send `positionCoeffs`. Then for every draw `x` of local coordinate
+`k`, the verifier's updated value is the residual sum with that coordinate set to `x`. The field
+has characteristic two, which the round's endpoint formula uses.
+`crates/binary-jolt-keccak-gkr/src/backend.rs:404` (`ProvingClaim::prove_layer`) -/
+theorem position_step (r : Fin shape.yVars → F) (k : Fin localVars)
+    (p : Fin localVars → F) (value : F) (h : frame.PositionHolds r k.val p value) (x : F) :
+    frame.PositionHolds r (k.val + 1) (Function.update p k x)
+      (cubicRound (positionCoeffs frame r k p) x value) :=
+  position_step_of frame r k p value _ (fits_position frame r k p).2.1
+    (fun x => (fits_position frame r k p).2.2 x) h x
 
 variable [Fintype F] [DecidableEq F]
 

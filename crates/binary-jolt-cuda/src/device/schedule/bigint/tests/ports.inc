@@ -71,16 +71,11 @@
         .iter()
         .map(|m| m.check().relation())
         .collect();
+    let id = mul_geom.id;
     let port_group = Group {
-        family: Family::Port { id: mul_geom.id },
-        degrees: mul_group_degrees.clone(),
-        sender: 0,
-        fields: pf.schedule().fields[0],
+        relations: mul_port_rels.iter().copied().map(Some).collect(),
+        ..Group::sending(Family::Port { id }, mul_group_degrees.clone(), pf.schedule().fields[0])
     };
-    assert_eq!(
-        expected_port_relations(mul_geom, port_group.degrees.len()).expect("exp rels"),
-        mul_port_rels
-    );
     let port_plan = PortProjectionPlan::declare(&mut port_shape, mul_geom, &port_group, 0, 0)
         .expect("port plan");
     // End-to-end production wiring: declare_bigint_ports -> attach_resident_bigint (bind_port_views
@@ -309,7 +304,6 @@
     let mul_img = CompactPortFamilyImage::lower(
         &mul_sym_carriers,
         &port_group,
-        &mul_port_rels,
         &mul_geom.family,
         mul_records.len(),
     )
@@ -326,7 +320,6 @@
     assert!(CompactPortFamilyImage::lower(
         &build_mul_carriers(&swapped_rels, &mul_geom.family, &mul_sym_tables.opened),
         &port_group,
-        &mul_port_rels,
         &mul_geom.family,
         mul_records.len(),
     )
@@ -334,7 +327,6 @@
     assert!(CompactPortFamilyImage::lower(
         &build_mul_carriers(&mul_port_rels, &inv_geom.family, &mul_sym_tables.opened),
         &port_group,
-        &mul_port_rels,
         &mul_geom.family,
         mul_records.len(),
     )
@@ -347,7 +339,6 @@
     assert!(CompactPortFamilyImage::lower(
         &build_mul_carriers(&mul_port_rels, &mul_geom.family, &bad_opened),
         &port_group,
-        &mul_port_rels,
         &mul_geom.family,
         mul_records.len(),
     )
@@ -474,11 +465,10 @@
             inv_members.iter().map(|m| m.check().degrees()).collect();
         let inv_rels: Vec<RecordRelation> =
             inv_members.iter().map(|m| m.check().relation()).collect();
+        let id = inv_geom.id;
         let inv_group = Group {
-            family: Family::Port { id: inv_geom.id },
-            degrees: inv_degrees.clone(),
-            sender: 0,
-            fields: pf.schedule().fields[1],
+            relations: inv_rels.iter().copied().map(Some).collect(),
+            ..Group::sending(Family::Port { id }, inv_degrees.clone(), pf.schedule().fields[1])
         };
         let mut inv_shape = Shape::new(log_t, 12, Vec::new());
         let id_ih = inv_shape.table::<u32>(4, 0..=10).expect("ih");
@@ -562,7 +552,6 @@
         let inv_img = CompactPortFamilyImage::lower(
             &inv_sym_carriers,
             &inv_group,
-            &inv_rels,
             &inv_geom.family,
             inv_records.len(),
         )

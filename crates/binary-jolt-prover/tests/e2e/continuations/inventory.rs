@@ -9,6 +9,7 @@ use binary_jolt_verifier::{
     verifier::replay_chunk_bytes,
     whir::params::DEFAULT_SET_ID,
 };
+use jolt_transcript::ClearDomain;
 use jolt_transcript::TranscriptEvent;
 
 use super::*;
@@ -53,12 +54,10 @@ fn inventory_for_mode(mode: ProgramMode) {
             wire_log::capture(|| prove(p, &chunk.statement, &chunk.witness, backend()).unwrap());
         let snapshot_values = snapshots(&proof, &logs[0]);
         let header = inspect(&proof, p, &chunk.statement).unwrap();
-        let recorded: RecordedTranscript = replay_chunk_bytes(VerifyRequest::chunk_bytes(
-            p.verifier(),
-            &chunk.statement,
-            &proof,
-            Chunk::default(),
-        ))
+        let recorded: RecordedTranscript = replay_chunk_bytes(
+            VerifyRequest::chunk_bytes(p.verifier(), &chunk.statement, &proof, Chunk::default()),
+            &mut ClearDomain,
+        )
         .unwrap();
         let device = &chunk.statement.device;
         let m = &device.memory_layout;

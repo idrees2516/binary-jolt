@@ -51,6 +51,7 @@ pub mod bitz;
 pub mod chains;
 pub mod claims;
 pub mod commitment;
+pub mod domain;
 pub mod error;
 mod field;
 pub mod format;
@@ -78,7 +79,12 @@ pub mod transcript;
 pub mod verifier;
 pub mod whir;
 
+pub mod certified_advice;
 pub mod continuation;
 pub mod snapshot;
 
 pub use hash_suite::{HashSuite, SuiteHasher};
+pub use jolt_poly::WireFormat;
+#[cfg(any(test, feature = "shape-replay"))]
+pub use jolt_transcript::FieldTranscript;
+pub use jolt_transcript::{ClaimDomain, ClearDomain};

@@ -19,6 +19,10 @@ the interval bound for successful draws.
 
 ## Main results
 
+* `splitExponentFront_perfectly_complete`: `SplitExponentFrontPerfectlyComplete`.
+* `splitExponentFront_round_by_round_sound`: `SplitExponentFrontRoundByRoundSound`.
+* `exponentFrontPerfectlyComplete_of_split`, `exponentFrontRoundByRoundSound_of_split`: the
+  M-extension instances of the generic statements.
 * `exponentFront_perfectly_complete`: `ExponentFrontPerfectlyComplete`.
 * `exponentFront_round_by_round_sound`: `ExponentFrontRoundByRoundSound`.
 * `exponentFront_knowledge_sound`: `ExponentFrontKnowledgeSound`.
@@ -40,14 +44,38 @@ namespace BinaryJoltQed.Piop.Integer
 
 open Interactive
 
+/-- The exponent argument is perfectly complete over any split sources with the split identity.
+-/
+theorem splitExponentFront_perfectly_complete : SplitExponentFrontPerfectlyComplete :=
+  fun s sum a => ExponentModel.front_complete_of_sum s a sum
+
+/-- The exponent argument is round-by-round sound with the ledger errors over any split sources
+and leaf mode with the mode's identity. -/
+theorem splitExponentFront_round_by_round_sound : SplitExponentFrontRoundByRoundSound := by
+  intro s mode total a
+  cases mode with
+  | boolean => exact ExponentModel.front_sound s a .boolean total
+  | physical read => exact ExponentModel.front_sound s a (.physical read) total
+
+/-- **The M-extension instance of the generic completeness**: the split identity of the
+M-extension sources is `CompiledSourceSumEq`. -/
+theorem exponentFrontPerfectlyComplete_of_split (h : SplitExponentFrontPerfectlyComplete) :
+    ExponentFrontPerfectlyComplete :=
+  fun s a => h s (compiledSourceSum_eq s) a
+
+/-- **The M-extension instance of the generic soundness**, in the Boolean mode, whose identity
+is `CompiledSourceSumEq`. -/
+theorem exponentFrontRoundByRoundSound_of_split (h : SplitExponentFrontRoundByRoundSound) :
+    ExponentFrontRoundByRoundSound :=
+  fun s a => h s .boolean (compiledSourceSum_eq s) a
+
 /-- The exponent argument is perfectly complete. -/
-theorem exponentFront_perfectly_complete : ExponentFrontPerfectlyComplete := by
-  exact ExponentModel.front_complete
+theorem exponentFront_perfectly_complete : ExponentFrontPerfectlyComplete :=
+  exponentFrontPerfectlyComplete_of_split splitExponentFront_perfectly_complete
 
 /-- The exponent argument is round-by-round sound with the ledger errors. -/
-theorem exponentFront_round_by_round_sound : ExponentFrontRoundByRoundSound := by
-  intro s a
-  exact ExponentModel.front_sound s a none
+theorem exponentFront_round_by_round_sound : ExponentFrontRoundByRoundSound :=
+  exponentFrontRoundByRoundSound_of_split splitExponentFront_round_by_round_sound
 
 /-- The exponent argument is round-by-round knowledge sound with the ledger errors. -/
 theorem exponentFront_knowledge_sound : ExponentFrontKnowledgeSound := by
@@ -94,7 +122,8 @@ theorem idealFullBitzFront_preserves : IdealFullBitzFrontPreserves := by
 /-- The exponent argument is round-by-round sound for the physical product and parity equations. -/
 theorem physicalExponentFront_round_by_round_sound : PhysicalExponentFrontRoundByRoundSound := by
   intro s a placement
-  exact ExponentModel.front_sound s a (some placement)
+  exact ExponentModel.front_sound s a (.physical placement.toPhysicalRead)
+    (ExponentModel.leafMode_total s (some placement))
 
 /-- The projected languages equal the physical ones by `adviceQuery_iff` and
 `adviceClaims_iff`, so the physical soundness carries over with the same errors. -/

@@ -16,8 +16,8 @@ local notation "F" => ConcreteBF128Ghash
 open Interactive Interaction OracleComp Choreo
 open scoped ENNReal
 
-variable (s : LeafSources) (a : ExponentSchedule s.system.logBits)
-  (mode : Option (AdvicePlacement s))
+variable (s : SplitSources) (a : ExponentSchedule s.system.logBits)
+  (mode : LeafMode s)
 local notation "D" => OracleBundle.Data (exponentOracles s a)
 local notation "V" => Fin (2 ^ a.columnLog a.terminal) → Word
 
@@ -89,7 +89,7 @@ theorem slot_step (d : D) (h : ¬ AtColumn s a mode z v x d) :
   · exact (prEvent_eq_zero_of_forall_not _ _ fun _ ht => hp ht.2).trans_le bot_le
 
 /-- Slot testing followed by the layer and leaf reductions. -/
-theorem slots_sound :
+theorem slots_sound (total : mode.TotalEq) :
     (oracleVerifier (fromSlots s a z v x)).rbrSoundnessUsing
       {i | AtColumn s a mode z v x i.2} (outputLanguage s a mode) ⟨uniformDraw _⟩
       (combineDraw (m := fun _ => ℝ≥0∞) oracleRoles (slotPointProtocolSpec a)
@@ -104,14 +104,14 @@ theorem slots_sound :
     (fun _ => LayerProof.loop s a z.point v) (start s a v x roots)
     (fun _ => {i | i ∈ LayerProof.correct s a z.point (entries s a mode) 0 ∧
       Parities a z.point (entries s a mode i.2) v})
-    (fun _ _ h => h) (fun _ => LayerProof.loop_sound s a z.point v mode)
+    (fun _ _ h => h) (fun _ => LayerProof.loop_sound s a z.point v mode total)
   refine ⟨_,_,_,_,_,_,_,roots,d,hn,uniform_bind hd ht,?_⟩
   intro tr ha
   rw [oracleVerifier_validAcceptance_iff] at ha ⊢
   exact ha
 
 /-- Round-by-round soundness from either input language with the ledger's exact costs. -/
-theorem front_sound :
+theorem front_sound (total : mode.TotalEq) :
     (oracleVerifier (exponentFront s a)).rbrSoundnessUsing (inputLanguage s a mode)
       (outputLanguage s a mode) ⟨uniformDraw (exponentFrontProtocolSpec a s)⟩
       (exponentFrontRoundError a s) := by
@@ -123,7 +123,7 @@ theorem front_sound :
       (fun point : X => point) (fun point => {i | AtColumn s a mode query words point i.2})
       (fun _ _ h => h) (fun point => uniform_bind
         (send_sound a.nonterminalCount (rootVector s a query point)
-          (AtColumn s a mode query words point)) (slots_sound s a mode query words point))
+          (AtColumn s a mode query words point)) (slots_sound s a mode query words point total))
   have hwords := fun (query : BitQuery s.system) =>
     specialize_sound (L := {i | ForestHolds s a mode query i.1 i.2})
       (fun words => fun r : V =>
@@ -141,7 +141,7 @@ theorem front_sound :
 
 /-- Honest roots and the true terminal powers give the loop invariant for every slot point. -/
 theorem honest_start (d : D) (he : ExactWords s a z v d) (hu : u = rootVector s a z x d)
-    (y : Y) : AtSlot s a none z v x u y d := by
+    (y : Y) : AtSlot s a .boolean z v x u y d := by
   let b := frontTables s a d
   have hc := true_column a z.point b v x he
   refine ⟨initial_claim a z.point _ v x u y hc ?_, true_parities a z.point b v he⟩
@@ -160,7 +160,7 @@ theorem specialize_complete {A C E : Type} {I O : OracleBundle} {p : OracleProto
   fun i w h => ht i.1 (f i.1, i.2) w (hk i.1 i.2 w h)
 
 /-- Honest root messages suffice for every column and slot challenge. -/
-theorem slots_complete :
+theorem slots_complete (sum : s.SplitSumEq) :
     PerfectlyComplete (fromSlots s a z v x)
       {i | ExactWords s a z v i.1.2 ∧ i.1.1 = rootVector s a z x i.1.2}
       {o | o.1 ∈ exponentClaimsLanguage s a} := by
@@ -171,18 +171,18 @@ theorem slots_complete :
     (fun _ _ _ h => h) fun roots => ?_
   have hd := draw_complete («B» := B) («X» := U) a.slotLog
     (fun d => ExactWords s a z v d ∧ roots = rootVector s a z x d)
-    (AtSlot s a none z v x roots) (fun d h => honest_start s a z v x roots d h.1 h.2)
+    (AtSlot s a .boolean z v x roots) (fun d h => honest_start s a z v x roots d h.1 h.2)
   have ht : PerfectlyComplete (fun y : Y => LayerProof.loop s a z.point v (start s a v x roots y))
-      {i | AtSlot s a none z v x roots i.1.1 i.1.2}
+      {i | AtSlot s a .boolean z v x roots i.1.1 i.1.2}
       {o | o.1 ∈ exponentClaimsLanguage s a} := by
     exact specialize_complete (fun _ => LayerProof.loop s a z.point v) (start s a v x roots)
-      (fun _ => {i | i.1 ∈ LayerProof.correct s a z.point (entries s a none) 0 ∧
-        Parities a z.point (entries s a none i.1.2) v})
-      (fun _ _ _ h => h) (fun _ => LayerProof.loop_complete s a z.point v)
+      (fun _ => {i | i.1 ∈ LayerProof.correct s a z.point (entries s a .boolean) 0 ∧
+        Parities a z.point (entries s a .boolean i.1.2) v})
+      (fun _ _ _ h => h) (fun _ => LayerProof.loop_complete s a z.point v sum)
   exact PerfectlyComplete.bind hd ht
 
 /-- The honest vector agrees with the table even when the message is empty. -/
-theorem columns_complete :
+theorem columns_complete (sum : s.SplitSumEq) :
     PerfectlyComplete (fromColumns s a z v)
       {i | ExactWords s a z v i.1.2} {o | o.1 ∈ exponentClaimsLanguage s a} := by
   refine specialize_complete (fun point => fun r : X =>
@@ -191,10 +191,10 @@ theorem columns_complete :
     (fun _ _ _ h => h) fun point => ?_
   have hs := send_complete («B» := B) («X» := X) a.nonterminalCount
     (rootVector s a z point) (ExactWords s a z v)
-  exact PerfectlyComplete.bind hs (slots_complete s a z v point)
+  exact PerfectlyComplete.bind hs (slots_complete s a z v point sum)
 
 /-- Exact disclosed and committed words suffice for every column challenge. -/
-theorem words_complete :
+theorem words_complete (sum : s.SplitSumEq) :
     PerfectlyComplete (fromWords s a z)
       {i | ExactWords s a z i.1.1 i.1.2} {o | o.1 ∈ exponentClaimsLanguage s a} := by
   refine specialize_complete (fun words => fun r : V =>
@@ -203,11 +203,13 @@ theorem words_complete :
     (fun _ _ _ h => h) fun words => ?_
   have hd := draw_complete («B» := B) («X» := V) a.maxColumnLog
     (ExactWords s a z words) (fun _ => ExactWords s a z words) (fun _ h _ => h)
-  exact PerfectlyComplete.bind hd (columns_complete s a z words)
+  exact PerfectlyComplete.bind hd (columns_complete s a z words sum)
 
-/-- The optional honest payload and the terminal disclosure establish the forest invariant. -/
-theorem front_complete : ExponentFrontPerfectlyComplete := by
-  intro s a
+/-- The optional honest payload and the terminal disclosure establish the forest invariant,
+for any split sources whose honest class values sum to the logical claim. -/
+theorem front_complete_of_sum (sum : s.SplitSumEq) :
+    PerfectlyComplete (exponentFront s a) (exponentRelation s a)
+      {output | output.1 ∈ exponentClaimsLanguage s a} := by
   have harg : PerfectlyComplete (exponentArgument s a)
       {i | HonestInput s a i.1.1 i.1.2}
       {o | o.1 ∈ exponentClaimsLanguage s a} := by
@@ -215,7 +217,11 @@ theorem front_complete : ExponentFrontPerfectlyComplete := by
       (terminalCheck s a query).bind (fromWords s a query)) (fun _ => ())
       (fun query => {j | HonestInput s a query j.1.2}) (fun _ _ _ h => h) fun query => ?_
     exact PerfectlyComplete.bind (terminal_complete s a query)
-      (words_complete s a query)
+      (words_complete s a query sum)
   exact PerfectlyComplete.bind (payload_complete s a a.hasAuxiliary rfl) harg
+
+/-- The exponent argument of the M-extension sources is perfectly complete. -/
+theorem front_complete : ExponentFrontPerfectlyComplete :=
+  fun s a => front_complete_of_sum s a (compiledSourceSum_eq s)
 
 end BinaryJoltQed.Piop.Integer.ExponentModel

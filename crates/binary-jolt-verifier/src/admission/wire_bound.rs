@@ -8,6 +8,7 @@ use crate::commitment::{BitsGeometry, StaticGeometry};
 use crate::grinding::{GrindBits, PhaseTable};
 use crate::stages::link::binary::descriptor::KeccakRecordShape;
 use crate::whir::{
+    base::BaseClose,
     fold::FoldForm,
     join::{CommittedOpeningProof, JoinContext},
     join_schedule::Selection,
@@ -131,8 +132,7 @@ impl OpeningWireBound {
         let mut bound = Self::default();
         bound.nonce(schedule.parameters().bridge_grind_bits)?;
         for (index, level) in schedule.levels().iter().enumerate() {
-            let previous = index.checked_sub(1).and_then(|i| schedule.levels().get(i));
-            bound.nonce(previous.and_then(|level| level.next_batch_grind_bits))?;
+            bound.entry(schedule, index)?;
             bound.fields(product(
                 count(level.kind.fold_form().slots())?,
                 count(level.k)?,
@@ -141,11 +141,16 @@ impl OpeningWireBound {
                 bound.nonce(bits)?;
             }
             bound.fields(count(level.overflow_len())?)?;
-            if index + 1 == schedule.levels().len() {
-                bound.fields(power_of_two(schedule.res())?)?;
-            } else {
+            if index + 1 < schedule.levels().len() {
                 bound.add_bytes(32)?;
                 bound.fields(count(schedule.samples_after(index))?)?;
+            } else if schedule.masked() {
+                let coefficients = BaseClose::coefficients(schedule);
+                let coefficients = coefficients.ok_or(WireBoundError::OpeningEncoding)?;
+                bound.fields(sum(count(coefficients)?, 3)?)?;
+                bound.nonce(schedule.base_grind_bits())?;
+            } else {
+                bound.fields(power_of_two(schedule.res())?)?;
             }
             bound.nonce(level.grind_bits)?;
             bound.merkle(level, None)?;
@@ -192,6 +197,13 @@ impl OpeningWireBound {
         let bytes = usize::from(bits.is_some()) * size_of::<u64>();
         self.nonce_bytes = sum(self.nonce_bytes, count(bytes)?)?;
         self.add_bytes(count(bytes)?)
+    }
+
+    /// A private level's mask claim `μ`, then the nonce of the site that
+    /// enters level `index`.
+    fn entry(&mut self, schedule: &Schedule, index: usize) -> Result<(), WireBoundError> {
+        self.fields(u64::from(schedule.masked()))?;
+        self.nonce(schedule.batch_grind_bits(index))
     }
 
     fn merkle(&mut self, level: &Level, common: Option<usize>) -> Result<(), WireBoundError> {
@@ -242,6 +254,15 @@ pub struct BackendWireBound {
     pub opening: OpeningWireBound,
 }
 
+/// The wire bytes of a private trace commitment and opening, with the same
+/// exclusions as [`BackendWireBound`]. It reports no Merkle or transcript work:
+/// private leaves hash their tag, position and mask beyond the clear count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrivateWireBound {
+    pub framed_commitment_bytes: u64,
+    pub framed_opening_bytes: u64,
+}
+
 impl BackendWireBound {
     /// The bound of the public trace schedule.
     pub fn public(
@@ -250,17 +271,28 @@ impl BackendWireBound {
     ) -> Result<Self, WireBoundError> {
         let schedule = Schedule::public_trace(geometry, parameters)
             .map_err(|_| WireBoundError::OpeningEncoding)?;
-        Self::for_public_schedule(&schedule, parameters)
+        Self::for_schedule(&schedule)
     }
 
-    pub(crate) fn for_public_schedule(
-        schedule: &Schedule,
-        _parameters: ParameterSet,
-    ) -> Result<Self, WireBoundError> {
+    pub(crate) fn for_schedule(schedule: &Schedule) -> Result<Self, WireBoundError> {
         Self::assemble(
             schedule.commit_samples(),
             OpeningWireBound::for_schedule(schedule)?,
         )
+    }
+
+    /// The wire bound of a private trace schedule, whose opening
+    /// [`OpeningWireBound::for_schedule`] counts with its mask claims and base
+    /// close.
+    pub fn private(schedule: &Schedule) -> Result<PrivateWireBound, WireBoundError> {
+        if !schedule.masked() {
+            return Err(WireBoundError::OpeningEncoding);
+        }
+        let bound = Self::for_schedule(schedule)?;
+        Ok(PrivateWireBound {
+            framed_commitment_bytes: bound.framed_commitment_bytes,
+            framed_opening_bytes: bound.framed_opening_bytes,
+        })
     }
 
     /// The bound of the committed opening `context` selects
@@ -324,12 +356,7 @@ impl BackendWireBound {
             return Err(WireBoundError::OpeningEncoding);
         }
         for (index, level) in schedule.levels().iter().take(levels).enumerate() {
-            bound.nonce(
-                index
-                    .checked_sub(1)
-                    .and_then(|i| schedule.levels().get(i))
-                    .and_then(|level| level.next_batch_grind_bits),
-            )?;
+            bound.entry(schedule, index)?;
             for &bits in &level.fold_grind_bits {
                 bound.fields(count(level.kind.fold_form().slots())?)?;
                 bound.nonce(bits)?;

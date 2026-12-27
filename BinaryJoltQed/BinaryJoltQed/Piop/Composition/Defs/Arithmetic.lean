@@ -3,6 +3,7 @@ import BinaryJoltQed.Piop.Composition.Proofs.Front
 import BinaryJoltQed.Piop.Integer.Proofs.PrimePlan
 import BinaryJoltQed.Piop.Integer.Proofs.Phases
 import BinaryJoltQed.Piop.Integer.Bridge.Defs.Hosted.Openings
+import BinaryJoltQed.Piop.Integer.Defs.SampledArithmetic
 
 /-!
 # The configured BitZ argument
@@ -13,7 +14,6 @@ after the modular reductions and before the first exponent challenge.
 
 ## Main definitions
 
-* `idealInterval` uses the published endpoints and only a nonemptiness proof.
 * `LivePlan.front` reads the logical vector from the placed records.
 * `LivePlan.arithmetic` runs the prime and exponent checks and the sparse prologue.
 
@@ -27,27 +27,6 @@ noncomputable section
 namespace BinaryJoltQed.Piop.Composition
 
 open Interactive Interaction Integer Integer.Records Integer.Bridge Spec Verifier.Transcript
-
-/-- A uniform draw among all primes in the selected interval. The lower bound stored
-here witnesses nonemptiness. The soundness statement separately requires the published
-prime counts to justify the ledger price.
-`crates/binary-jolt-verifier/src/bitz/plan/prime.rs::PrimeSource::choose` -/
-def idealInterval (rank : Fin 12) (choice : Fin 5) : SamplingInterval where
-  low := modulusLowAt rank choice
-  high := modulusHighAt rank
-  primeCountLower := 1
-  low_ge := by revert rank choice; decide
-  low_lt_high := by revert rank choice; decide
-  high_lt := by revert rank; decide
-  low_even := by revert rank choice; decide
-  high_even := by revert rank; decide
-  primeCountLower_pos := Nat.one_pos
-  prime_count_lower_le := interval_nonempty rank choice
-
-/-- A fixed plan makes no prime draw.
-`crates/binary-jolt-verifier/src/bitz/plan/prime.rs::ProthPrime::q0` -/
-def fixedSource (rank : Fin 12) : Integer.PrimeSource :=
-  .fixed (fixedPrimeAt rank) (prothPrimes_prime rank) (fixed_bounds rank).1 (fixed_bounds rank).2
 
 /-- With a fixed prime the joint arithmetic challenge is the first draw.
 `crates/binary-jolt-verifier/src/grinding/coverage/bitz.rs::arithmetic_rows` -/

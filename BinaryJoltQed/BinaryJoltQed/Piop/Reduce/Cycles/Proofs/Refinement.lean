@@ -47,7 +47,7 @@ theorem reduceCycles_decision_agreement : ReduceCyclesDecisionAgreement := by
   dsimp only
   simp only [List.all_eq_true, hchecks]
   unfold run sumcheck
-  simp only [FS.runReplay_bind, hcoeff, absorb_replay, hbatch, hrounds, pure, FS.runReplay]
+  simp only [FS.runReplay_bind, hcoeff, hbatch, hrounds, pure, FS.runReplay]
   split
   · rw [FS.runReplay_bind, absorb_replay]
     rfl
@@ -76,7 +76,7 @@ theorem reduceCycles_input_claims_iff : ReduceCyclesInputClaimsIff := by
   let i := (projectInput upstream r).base
   let rows := view.traceRow data
   have hw : 256 ≤ view.traceColumns := by
-    unfold TableView.traceColumns
+    unfold SizedTable.traceColumns
     exact Nat.le_mul_of_pos_right _ (Nat.two_pow_pos _)
   have hmirror (k : Fin shape.mirror.chunks.card) :=
     mirrorClaim_iff_residualEval adm shape.mirror i (fun j => sheetZero (rows j)) k

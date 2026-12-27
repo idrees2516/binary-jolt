@@ -58,7 +58,7 @@ private theorem rowVariant_eq {admitted : Verifier.Admitted}
       exact ih
     | true =>
       obtain ⟨variant, lookup⟩ := defined selector active
-      simp [List.findSome?_cons, List.find?_cons, active, lookup]
+      simp [active, lookup]
 
 -- CHECK: `crates/binary-jolt-verifier/src/stages/reduce/cycles/chunk_mirror.rs::ChunkMirror::new_shared`
 -- includes the bytecode address chunks. Their one-hot check makes the fetch select one row.

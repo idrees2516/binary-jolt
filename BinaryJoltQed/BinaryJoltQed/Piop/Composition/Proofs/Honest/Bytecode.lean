@@ -49,8 +49,6 @@ variable (native : Bytecode.NativeConfiguration admitted)
   (placement : PortPlacement geometry view) (claims : MemoryClaims native placement)
   (occupancy : Bytecode.Occupancy) (data : bundle.Data)
 
--- Comparing the fifteen openings unfolds both memory projections and the router slot map.
-set_option maxHeartbeats 1000000 in
 /-- The router supplies ten native openings, the read batch three and the value batch two. -/
 private theorem reported_bytecode_openings
     (sameTrace : (valueTables native placement).trace data = fieldTable (trace data))

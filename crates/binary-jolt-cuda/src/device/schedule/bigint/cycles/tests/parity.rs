@@ -503,7 +503,6 @@ pub(super) fn assert_group_parity(
         branch: F128::zero(),
         should_branch: F128::zero(),
         exit: None,
-        common_inc_link: None,
         ports: PortLinkValues::default(),
         straddle: None,
     };

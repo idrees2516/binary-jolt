@@ -32,8 +32,6 @@ variable {shape : Spec.Shape} {inst : Spec.Instance shape} {B : OracleBundle}
   (matched : live.Matches read v) (scope : shape.configuration.InScope = true)
   (ordered : ReadPlanMatches v reads.get)
 
-set_option maxRecDepth 4096
-set_option maxHeartbeats 800000
 
 private def changed :
     Fin (gatherHost inst v p coverage record reads).gatherBatch.count → Cycles.CycleMember v.admitted B :=

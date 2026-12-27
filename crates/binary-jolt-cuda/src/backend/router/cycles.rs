@@ -1,16 +1,16 @@
-#[cfg(all(test, not(feature = "cuda")))]
-mod audit;
 mod prove;
 mod terminals;
 #[cfg(test)]
 mod tests;
 
 use crate::device::telemetry::Phase;
+use binary_jolt_transcript::event::{Action, ClearSends, Message, Sends};
 use binary_jolt_transcript::schedule::Output as WireOutput;
 use std::ffi::c_int;
 use std::fmt::{Debug, Formatter, Result as FmtResult};
 use std::sync::{Arc, OnceLock};
 
+use binary_jolt_arith::straddle::Family;
 use binary_jolt_arith::{Bytecode, BytecodeRow, Layout};
 use binary_jolt_kernels::router::{
     cycle::RouterRoundPlan,
@@ -21,19 +21,19 @@ use binary_jolt_kernels::source::{layout::TraceLayout, trace::TraceShape, Source
 use binary_jolt_prover::error::BinaryJoltProverError;
 use binary_jolt_prover::optimized::routers::router_shapes;
 use binary_jolt_prover::plane::DigitWord;
-use binary_jolt_prover::prover::{CpuBackend, CpuKernels, ProvingBackend};
-use binary_jolt_prover::recorder::{ClaimBinding, ClaimLayout, ClaimRecorder};
+use binary_jolt_prover::prover::CpuKernels;
+use binary_jolt_prover::recorder::{ClaimRecorder, Step};
 use binary_jolt_prover::stages::hosted::device::{
     AttachedLinkSpec, CycleLinkSpec, CycleTermsSpec, DeviceMemberTerminal, HostedDeviceSpec,
     NativeCyclesSpec, ResidentJoinPosition,
 };
 use binary_jolt_prover::stages::hosted::HostedProver;
 use binary_jolt_prover::stages::router::cycles::{
-    prepare_router_cycles_device, LinkWitness, PortLinkRecords,
+    prepare_router_cycles_device, LinkWitness, PortLinkRecords, PreparedRouterCycles,
 };
-use binary_jolt_prover::state::{Host, PublishHosted, RestoreHosted, TakeHosted};
+use binary_jolt_prover::state::{device_outcomes, HostCycles, TakeCycles};
 use binary_jolt_transcript::schedule::{
-    extract, Channel, ClaimChannels, EndState, Failure, Op, Schedule, ValueRange, Values,
+    extract, Channel, ClaimChannels, EndState, Failure, Run, Schedule, Values,
 };
 use binary_jolt_verifier::bitz::bridge::bigint::BigintCycleValues;
 use binary_jolt_verifier::bitz::bridge::gather::CYCLE_DEGREE;
@@ -41,22 +41,24 @@ use binary_jolt_verifier::commitment::BitsCommitmentScheme;
 use binary_jolt_verifier::error::BinaryJoltVerifierError;
 use binary_jolt_verifier::grinding::VectorProver;
 use binary_jolt_verifier::ids::Router;
-use binary_jolt_verifier::proof::{RouterCycleValues, RouterFoldValues};
+use binary_jolt_verifier::proof::{LinkPresence, RouterCycleValues, RouterFoldValues};
 use binary_jolt_verifier::public::routes::{
     variant_count_weights, RouteTensors, ROUTERS, SHORT_VARIABLES,
 };
 use binary_jolt_verifier::stages::router::{
-    cycles::{ports::PortLinks, verify, Output, RouterCyclesBatchSumchecks},
+    cycles::ports::{IncOwner, PortLinks},
+    cycles::{output_claims, verify, CycleMember, CyclesShape, Output, RouterCyclesBatchSumchecks},
     slots::Output as Slots,
 };
 use binary_jolt_verifier::stages::spartan::lane::Output as Outer;
+use binary_jolt_verifier::stages::wire::Plan;
 use binary_jolt_verifier::statement::{CheckedInputs, FamilyDescriptor};
 use binary_jolt_verifier::transcript::PreparedTranscript;
 use jolt_field::{One, Zero, F128};
 use jolt_sumcheck::GroupMemberInput;
 
 use super::schedule::{error, hosted_schedule, HostedWindow};
-use super::{device, finish_and_replay, prover, seed, shape_error, values, FieldSource, CYCLES};
+use super::{device, finish_and_replay, mark_skipped, prover, seed, shape_error, values, CYCLES};
 use crate::device::schedule::{
     router_cycles::{
         bridge::{BridgeError, ProjectedCycleWeights},
@@ -210,30 +212,21 @@ impl CycleProducer {
                 producer,
                 hosted_before,
             } => {
-                let res_len = producer.wire_fields();
                 let (before, rest) = wire
                     .split_at_checked(*hosted_before)
                     .ok_or_else(shape_error)?;
-                let (mid, after) = rest.split_at_checked(res_len).ok_or_else(shape_error)?;
-                let mut combined = if after.is_empty() {
-                    hosted.terminal(coefficient, before)?
-                } else if before.is_empty() {
-                    hosted.terminal(coefficient, after)?
-                } else {
-                    let mut hosted_wire = Vec::with_capacity(before.len() + after.len());
-                    hosted_wire.extend_from_slice(before);
-                    hosted_wire.extend_from_slice(after);
-                    hosted.terminal(coefficient, &hosted_wire)?
-                };
-                let mid_terminal = producer.terminal(coefficient, mid, native_wire)?;
-                combined.final_claim += mid_terminal.final_claim;
-                if combined.output_claims.len() != before.len() + after.len() {
+                let (mid, after) =
+                    (rest.split_at_checked(producer.wire_fields())).ok_or_else(shape_error)?;
+                let mut terminal = hosted.terminal(coefficient, &[before, after].concat())?;
+                terminal.final_claim += producer
+                    .terminal(coefficient, mid, native_wire)?
+                    .final_claim;
+                // Both parts publish every field, so the outcome is the wire in order.
+                if terminal.output_claims.len() != before.len() + after.len() {
                     return Err(shape_error());
                 }
-                let tail = combined.output_claims.split_off(*hosted_before);
-                combined.output_claims.extend(mid_terminal.output_claims);
-                combined.output_claims.extend(tail);
-                Ok(combined)
+                terminal.output_claims = wire.to_vec();
+                Ok(terminal)
             }
         }
     }
@@ -432,30 +425,12 @@ fn all_port_links_resident(port_links: &PortLinks, records: &[PortLinkRecords]) 
             })
 }
 
-macro_rules! router_member_order {
-    (@router variant, required) => { Some(Router::Variant) };
-    (@router shift, required) => { Some(Router::Shift) };
-    (@router memory, required) => { Some(Router::Memory) };
-    (@router compare, required) => { Some(Router::Compare) };
-    (@router branch, required) => { Some(Router::Branch) };
-    (@router $member:ident, optional) => { None };
-    (batch = $batch:ident, label = $label:literal, aggregates = { $($aggregates:tt)* },
-     shape = $shape:ident,
-     members = [ $({name: $member:ident, relation: $relation:ident, presence: $presence:ident},)+ ]) => {
-        fn router_member_order() -> impl Iterator<Item = Router> {
-            [$(router_member_order!(@router $member, $presence)),+].into_iter().flatten()
-        }
-    };
-}
-binary_jolt_verifier::router_cycles_batch_sumchecks_members!(router_member_order);
-
 #[derive(Debug)]
 pub(crate) struct CyclesLayout {
     pub(super) origin: TraceOrigin,
     columns: Arc<TraceLayout>,
     shapes: Vec<RouterShape>,
     terminals: NativeTerminals,
-    native_members: [usize; ROUTERS.len()],
     job: RouterCyclesLayout,
     pub(crate) program: Arc<ResidentProgram>,
     straddle_codes: OnceLock<Vec<F128>>,
@@ -497,10 +472,11 @@ impl CyclesLayout {
             families,
         )
         .map_err(|_| shape_error())?;
+        let presence = LinkPresence::of_families(families);
         let terminals = NativeTerminals::new(
             layout,
             batch.variant.sends_advice(),
-            batch.memory.sends_inc(),
+            PortLinks::default().inc_owner(presence) == Some(IncOwner::Existing),
             families.straddle_records().map(|record| record.is_some()),
         );
         let (lift, round) = plans(&shapes, &columns, cycles, bytecode.rows().len(), &x)?;
@@ -521,21 +497,7 @@ impl CyclesLayout {
         .map_err(|_| shape_error())?;
         let mut openings = terminals.openings();
         let live = ROUTER_CYCLES..=ROUTER_CYCLES;
-        let mut schedule = schedule(&batch, terminals, openings.len())?;
-        let order = router_member_order().collect::<Vec<_>>();
-        if schedule
-            .batch_claim()
-            .map(|claim| claim.inputs.len as usize)
-            != Some(order.len())
-        {
-            return Err(shape_error());
-        }
-        let native_members = ROUTERS
-            .iter()
-            .map(|router| order.iter().position(|member| member == router))
-            .collect::<Option<Vec<_>>>()
-            .and_then(|indices| indices.try_into().ok())
-            .ok_or_else(shape_error)?;
+        let mut schedule = schedule(&batch, openings.len())?;
         let mut hosted = Vec::new();
         let count = hosted_capacity.len();
         if count != 0 {
@@ -571,7 +533,7 @@ impl CyclesLayout {
             schedule,
             &openings,
             image.device_fields(),
-            native_members,
+            std::array::from_fn(|member| member),
             terminals.additive(),
             live,
         )?;
@@ -580,7 +542,6 @@ impl CyclesLayout {
             columns,
             shapes,
             terminals,
-            native_members,
             job,
             program,
             straddle_codes: OnceLock::new(),
@@ -613,51 +574,166 @@ fn plans(
     Ok((lift, round))
 }
 
-// Hosted schedules relocate inputs after the native terminals. Resolve claims
-// in transcript order, then coalesce omissions in physical slot order.
-fn cycle_slots(
-    schedule: &Schedule,
-    layout: &ClaimLayout,
-    values: &mut Values,
-) -> Result<Vec<ClaimBinding>, ScheduleError> {
-    let mut slots = vec![ClaimBinding::Absorb; schedule.slot_counts().0 as usize];
-    let inputs = schedule.batch_claim().ok_or_else(shape_error)?.inputs;
-    for i in 0..inputs.len {
-        slots[(inputs.start + i) as usize] = layout.input(i as usize);
-    }
-    let mut terminal = 0;
-    for op in schedule.ops() {
-        if let Op::Absorb {
-            source: FieldSource::Computed,
-            values: range,
-            ..
-        } = op
-        {
-            for slot in range.start..range.start + range.len {
-                slots[slot as usize] = layout.output(terminal);
-                terminal += 1;
-            }
-        }
-    }
-    let mut start = 0;
-    for group in slots.chunk_by(|a, b| a == b) {
-        let len = group.len() as u32;
-        if group.first() == Some(&ClaimBinding::Skip) {
-            values
-                .mark_derived(ValueRange { start, len })
-                .map_err(|_| shape_error())?;
-        }
-        start += len;
-    }
-    Ok(slots)
+fn cells(steps: &[Step], message: Message) -> Vec<Action> {
+    let steps = steps.iter().filter(|(_, id)| id.message == message);
+    steps
+        .flat_map(|&(action, id)| std::iter::repeat_n(action, id.width))
+        .collect()
 }
 
+/// The device route's translation of the `router.cycles` plan, fixed before
+/// the link draws: each schedule slot's action, the plan's events, and each
+/// hosted member's device fields with whether its last field is the
+/// device-only Inc copy of a straddle load.
+pub(super) struct Translation {
+    slots: Vec<Action>,
+    events: Vec<Step>,
+    members: Vec<(usize, bool)>,
+}
+
+impl Translation {
+    /// Translates `plan` onto `schedule`, whose hosted members compute
+    /// `device` fields each. The schedule's inputs are exactly the plan's.
+    /// The computed terminals are the plan's outputs without the native
+    /// aliases, which the device does not compute. A straddle load may
+    /// compute one more field, its Inc copy, which is skipped and which the
+    /// caller checks against Memory's Inc.
+    pub(super) fn new(
+        schedule: &Schedule,
+        (shape, plan): (&CyclesShape<'_>, &Plan),
+        device: &[usize],
+    ) -> Result<Self, ScheduleError> {
+        let events: Vec<Step> = plan.events().collect();
+        let mut slots = vec![Action::Absorb; schedule.slot_counts().0 as usize];
+        let inputs = schedule.batch_claim().ok_or_else(shape_error)?.inputs;
+        let actions = cells(&events, Message::Input);
+        if actions.len() != inputs.len as usize {
+            return Err(shape_error());
+        }
+        for (slot, action) in (inputs.start as usize..).zip(actions) {
+            *slots.get_mut(slot).ok_or_else(shape_error)? = action;
+        }
+        let native = shape.native();
+        let outputs = cells(&events, Message::Output).into_iter().enumerate();
+        let outputs = outputs.filter(|&(at, _)| native.get(at) != Some(&Action::Skip));
+        let mut outputs: Vec<_> = outputs.map(|(_, action)| action).collect();
+        let mut hosted = outputs.split_off(shape.native_sent()).into_iter();
+        let widths: Vec<usize> = shape.widths().collect();
+        if device.len() != widths.len() || hosted.len() != widths.iter().sum::<usize>() {
+            return Err(shape_error());
+        }
+        let mut members = Vec::with_capacity(device.len());
+        for ((member, width), &fields) in shape.members().zip(widths).zip(device) {
+            outputs.extend(hosted.by_ref().take(width));
+            let inc = match (fields.checked_sub(width), member) {
+                (Some(0), _) => false,
+                (Some(1), CycleMember::Straddle(Family::StraddleLoad)) => true,
+                _ => return Err(shape_error()),
+            };
+            if inc {
+                outputs.push(Action::Skip);
+            }
+            members.push((fields, inc));
+        }
+        let mut terminals = outputs.into_iter();
+        for slot in schedule.computed_slots() {
+            let action = terminals.next().ok_or_else(shape_error)?;
+            *slots.get_mut(slot as usize).ok_or_else(shape_error)? = action;
+        }
+        if terminals.next().is_some() {
+            return Err(shape_error());
+        }
+        Ok(Self {
+            slots,
+            events,
+            members,
+        })
+    }
+
+    /// Each hosted member's device fields, and whether the last is its Inc copy.
+    pub(super) fn members(&self) -> &[(usize, bool)] {
+        &self.members
+    }
+
+    /// Whether the replay writes `slot`: exactly the sent cells.
+    pub(super) fn writes(&self, slot: usize) -> bool {
+        self.slots.get(slot) == Some(&Action::Send)
+    }
+
+    /// Marks each run of skipped slots derived.
+    pub(super) fn derive(&self, values: &mut Values) -> Result<(), ScheduleError> {
+        mark_skipped(&self.slots, values)
+    }
+
+    /// Passes the sent input claims through the sink under the plan's events.
+    pub(super) fn send_inputs(&self, claims: &mut [F128]) -> Result<(), ScheduleError> {
+        let actions = cells(&self.events, Message::Input);
+        if actions.len() != claims.len() {
+            return Err(shape_error());
+        }
+        let sent = claims.iter_mut().zip(actions);
+        let sent = sent.filter_map(|(claim, action)| (action == Action::Send).then_some(claim));
+        send(&self.events, Message::Input, sent)
+    }
+
+    /// Passes the device run's rounds and sent terminals through the sink
+    /// under the plan's events before the replay writes them.
+    pub(super) fn send_run(&self, schedule: &Schedule, run: &mut Run) -> Result<(), ScheduleError> {
+        let rounds = self
+            .events
+            .iter()
+            .filter(|(_, id)| id.message == Message::Round);
+        if rounds.clone().count() != run.records.rounds.len() {
+            return Err(shape_error());
+        }
+        for ((_, id), message) in rounds.zip(&mut run.records.rounds) {
+            if id.width != message.compressed.len() {
+                return Err(shape_error());
+            }
+            message.compressed = ClearSends.send(id, &message.compressed).into_owned();
+        }
+        let sent = schedule
+            .computed_slots()
+            .map(|slot| self.writes(slot as usize));
+        let cells = run.records.computed.iter_mut().zip(sent);
+        send(
+            &self.events,
+            Message::Output,
+            cells.filter_map(|(cell, sent)| sent.then_some(cell)),
+        )
+    }
+}
+
+/// Passes the sent cells of one message through the sink under the plan's
+/// sent events, which must cover them exactly.
+fn send<'a>(
+    events: &[Step],
+    message: Message,
+    cells: impl IntoIterator<Item = &'a mut F128>,
+) -> Result<(), ScheduleError> {
+    let mut cells: Vec<_> = cells.into_iter().collect();
+    let mut rest = cells.as_mut_slice();
+    let sent = events
+        .iter()
+        .filter(|(a, id)| id.message == message && *a == Action::Send);
+    for (_, id) in sent {
+        let (run, tail) = rest
+            .split_at_mut_checked(id.width)
+            .ok_or_else(shape_error)?;
+        let fields: Vec<_> = run.iter().map(|cell| **cell).collect();
+        for (cell, sent) in run.iter_mut().zip(ClearSends.send(id, &fields).iter()) {
+            **cell = *sent;
+        }
+        rest = tail;
+    }
+    rest.is_empty().then_some(()).ok_or_else(shape_error)
+}
+
+/// The native schedule over `sent` zero native cells.
 fn schedule(
     batch: &RouterCyclesBatchSumchecks<F128>,
-    terminals: NativeTerminals,
-    device_openings: usize,
+    sent: usize,
 ) -> Result<Schedule, ScheduleError> {
-    let wire = terminals.zero_wire()?;
     let claims = verify::input_values(&RouterFoldValues {
         variant: F128::zero(),
         shift: F128::zero(),
@@ -669,10 +745,7 @@ fn schedule(
         .draw_challenges(&mut seed())
         .map_err(|_| shape_error())?;
     let degrees = batch.degree_schedule().map_err(|_| shape_error())?;
-    let outputs = batch.opening_values(&verify::expand(&wire));
-    if outputs.len() != batch.output_claim_count() || outputs.len() != device_openings {
-        return Err(shape_error());
-    }
+    let outputs = vec![F128::zero(); sent];
     extract(
         ClaimRecorder::default(),
         ClaimChannels {
@@ -740,6 +813,22 @@ fn admit_attached_link<'a>(
 }
 
 impl CyclesLayout {
+    /// The translation of `plan` onto the declared schedule and hosted
+    /// widths, or `None` when the declared members are not the shape's.
+    fn translate(
+        &self,
+        shape: &CyclesShape<'_>,
+        plan: &Plan,
+    ) -> Result<Option<Translation>, ScheduleError> {
+        if self.hosted.len() != shape.members().count() {
+            return Ok(None);
+        }
+        let device: Vec<_> = (self.hosted.iter())
+            .map(|(capacity, _)| capacity.total_wire_fields())
+            .collect();
+        Translation::new(self.job.schedule(), (shape, plan), &device).map(Some)
+    }
+
     fn image(&self, x: &[F128]) -> Result<RouterCyclesImage, ScheduleError> {
         let rows = self.program.rows().len();
         let cycles = 1 << self.job.plan().log_t();

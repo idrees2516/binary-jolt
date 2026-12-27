@@ -7,14 +7,14 @@ use binary_jolt_prover::stages::hosted::HostedProver;
 use binary_jolt_transcript::schedule::{
     extract, Channel, ClaimChannels, Failure, FieldSource, Op, Schedule, ValueRange, Values,
 };
-use binary_jolt_verifier::error::BinaryJoltVerifierError;
 use binary_jolt_verifier::grinding::RoundBatch;
 use binary_jolt_verifier::hosting::Hosting;
-use binary_jolt_verifier::stages::hosted::{
-    in_member_order, HostSchedule, HostedEndpoint, HostedMember,
-};
-use jolt_field::{Zero, F128};
+use binary_jolt_verifier::stages::engine::Endpoint;
+use binary_jolt_verifier::stages::hosted::HostSchedule;
+use binary_jolt_verifier::stages::memory::bytecode::verify::Shape as Members;
+use jolt_field::{One, Zero, F128};
 use jolt_sumcheck::{BatchMember, BatchPrelude, SumcheckError, SumcheckRecorder};
+use jolt_transcript::ClearDomain;
 
 use super::{DEGREE, OUTPUTS};
 use crate::device::schedule::ram::batch::Member;
@@ -86,20 +86,18 @@ impl RecordSchedule {
                 ))
             })
             .collect::<Result<Vec<_>, ScheduleError>>()?;
-        let ordered = in_member_order(
-            iter::once((
-                Source::Native,
-                Member {
-                    offset: host.native_offset(),
-                    degrees: native
-                        .iter()
-                        .map(|&(degree, _)| u8::try_from(degree).map_err(|_| malformed()))
-                        .collect::<Result<_, _>>()?,
-                    outputs: native_outputs,
-                },
-            )),
-            records,
-        )
+        let ordered = iter::once((
+            Source::Native,
+            Member {
+                offset: host.native_offset(),
+                degrees: native
+                    .iter()
+                    .map(|&(degree, _)| u8::try_from(degree).map_err(|_| malformed()))
+                    .collect::<Result<_, _>>()?,
+                outputs: native_outputs,
+            },
+        ))
+        .chain(records)
         .collect::<Vec<_>>();
         let outputs = ordered.iter().try_fold(0_usize, |total, (_, member)| {
             total.checked_add(member.outputs).ok_or_else(malformed)
@@ -205,65 +203,63 @@ impl RecordSchedule {
         Ok(values)
     }
 
-    pub(crate) fn public_columns(&self, values: &mut Values) -> Result<(), ScheduleError> {
-        let native = self
-            .members
-            .iter()
-            .find(|member| member.source == Source::Native)
-            .filter(|member| member.outputs.len as usize == OUTPUTS)
-            .ok_or(ScheduleError::at(0, Failure::ClaimShape))?;
-        // Preserve the native address claim at the head of the output range.
-        values
-            .mark_derived(ValueRange {
-                start: native.outputs.start + 1,
-                len: native.outputs.len - 1,
-            })
-            .map_err(|kind| ScheduleError::at(0, kind))
-    }
-
+    /// Checks each member's endpoint against the replayed batch: its point is
+    /// the tail of `point` and its weight is the member's coefficient in
+    /// `slots` times the zero-extension scale of the rounds before it.
+    /// `spans` holds each family's decoded outputs.
     pub(crate) fn terminals(
         &self,
         queued: &[Box<dyn HostedProver>],
-        checks: &[&dyn HostedMember],
-        endpoints: Vec<HostedEndpoint>,
+        (shape, spans): (&Members<'_, ClearDomain>, &[Vec<F128>]),
+        endpoints: Vec<Endpoint<F128>>,
         point: &[F128],
         slots: &Values,
     ) -> Result<Vec<DeviceMemberTerminal>, BinaryJoltProverError> {
         let malformed =
             || BinaryJoltProverError::Device(Box::new(ScheduleError::at(0, Failure::ClaimShape)));
-        if checks.len() != queued.len()
-            || checks.len() != endpoints.len()
+        let claim = self.schedule.batch_claim().ok_or_else(malformed)?;
+        let senders = shape.members().collect::<Vec<_>>();
+        if senders.len() != queued.len()
+            || senders.len() != endpoints.len()
             || queued.len() + 1 != self.members.len()
         {
             return Err(malformed());
         }
-        checks
-            .iter()
-            .zip(queued)
-            .zip(endpoints)
-            .enumerate()
-            .map(|(i, ((check, member), endpoint))| {
-                let wire = self
-                    .outputs(Source::Record(i), slots)
-                    .map_err(|_| malformed())?;
-                if check.input_claim() != member.input_claim()
-                    || check.degrees() != member.degrees()
-                    || check.defers()
-                    || check.output_claims() != wire
-                    || !point.ends_with(&endpoint.point)
-                    || endpoint.point.len() != check.degrees().len()
-                {
-                    return Err(malformed());
-                }
-                Ok(DeviceMemberTerminal {
-                    coefficient: endpoint.coefficient,
-                    final_claim: check
-                        .expected_final_claim(&endpoint.point)
-                        .map_err(BinaryJoltVerifierError::from)?,
-                    output_claims: wire.to_vec(),
-                    completion: DeviceCompletion::Wire,
-                })
-            })
+        (senders.into_iter().zip(queued).zip(endpoints).enumerate())
+            .map(
+                |(i, (((family, sender, index, degrees), member), endpoint))| {
+                    let source = Source::Record(i);
+                    let wire = self.outputs(source, slots).map_err(|_| malformed())?;
+                    let slot = (self.members.iter())
+                        .position(|m| m.source == source)
+                        .ok_or_else(malformed)?;
+                    let coefficient = slots
+                        .read_field(claim.coefficients.start + slot as u32)
+                        .map_err(|_| malformed())?;
+                    let head = point.len().checked_sub(endpoint.point.len());
+                    let idle = head
+                        .and_then(|head| point.get(..head))
+                        .ok_or_else(malformed)?;
+                    let scale: F128 = idle.iter().map(|&r| F128::one() - r).product();
+                    let span = spans.get(family).ok_or_else(malformed)?;
+                    if sender.input(index, &mut ClearDomain)? != member.input_claim()
+                        || degrees != member.degrees()
+                        || !point.ends_with(&endpoint.point)
+                        || endpoint.point.len() != degrees.len()
+                        || endpoint.weight != coefficient * scale
+                    {
+                        return Err(malformed());
+                    }
+                    let terminal =
+                        sender.terminal(index, span, &endpoint.point, &mut ClearDomain)?;
+                    Ok(DeviceMemberTerminal {
+                        coefficient,
+                        final_claim: terminal.affine,
+                        output_claims: wire.to_vec(),
+                        completion: DeviceCompletion::Wire,
+                    })
+                },
+            )
             .collect()
     }
 

@@ -18,8 +18,8 @@ local notation "F" => ConcreteBF128Ghash
 open Interactive Interaction OracleComp Choreo
 open scoped ENNReal
 
-variable (s : LeafSources) (a : ExponentSchedule s.system.logBits)
-  (mode : Option (AdvicePlacement s))
+variable (s : SplitSources) (a : ExponentSchedule s.system.logBits)
+  (mode : LeafMode s)
 local notation "D" => OracleBundle.Data (exponentOracles s a)
 local notation "V" => Fin (2 ^ a.columnLog a.terminal) → Word
 

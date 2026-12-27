@@ -67,9 +67,9 @@ private theorem checked_terminal {n : ℕ} (claims : Fin n → TensorClaim view)
     familyTerm view claims γ point (columnValuesAt view point data) =
       familyGrowthValue view claims γ point data := by
   have hs : view.logTraceSheets = view.logCommittedSheets :=
-    le_antisymm view.trace_le (by simpa [TableView.grows] using hg)
+    le_antisymm view.trace_le (by simpa [SizedTable.grows] using hg)
   have hw : view.traceColumns = 256 * 2 ^ view.logCommittedSheets := by
-    rw [TableView.traceColumns, hs]
+    rw [SizedTable.traceColumns, hs]
   refine Finset.sum_congr rfl fun i _ => congrArg (γ i * ·) ?_
   exact (finCongr hw).sum_comp (fun z => Protocol.EvalContext.mleAt point
     (fun j => (claims i).weight j z) * committedValuesAt view point data z)

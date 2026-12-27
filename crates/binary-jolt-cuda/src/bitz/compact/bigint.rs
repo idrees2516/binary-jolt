@@ -9,8 +9,6 @@ use super::{Coefficients, CompactError, PayloadLayout, Prepared, CLASS_WORDS, TE
 pub(crate) struct BigintPayloadLayout {
     spans: [Option<BigintSpan>; BIGINT_CLASSES],
     bytes: usize,
-    #[cfg(test)]
-    live: usize,
 }
 
 struct BigintSpan {
@@ -18,8 +16,6 @@ struct BigintSpan {
     logical: usize,
     pointers: usize,
     live: usize,
-    #[cfg(test)]
-    start: usize,
 }
 
 impl BigintPayloadLayout {
@@ -45,8 +41,6 @@ impl BigintPayloadLayout {
                 logical,
                 pointers,
                 live,
-                #[cfg(test)]
-                start,
             });
             start += live;
         }
@@ -55,12 +49,7 @@ impl BigintPayloadLayout {
         if start > u32::MAX as usize {
             return Err(CompactError::Overflow);
         }
-        Ok(Self {
-            spans,
-            bytes,
-            #[cfg(test)]
-            live: start,
-        })
+        Ok(Self { spans, bytes })
     }
 
     pub(crate) fn bytes(&self) -> usize {
@@ -148,36 +137,37 @@ impl<P> Prepared<P> {
             for side in Side::ALL {
                 let form = equation_form(equation, side).ok_or(CompactError::Shape)?;
                 let start = self.terms.len() / TERM_WORDS;
-                let fq = match coefficients {
-                    Coefficients::Host(fq) => *fq,
-                    Coefficients::Device(recipes) => {
+                match coefficients {
+                    #[cfg(all(test, feature = "test-utils"))]
+                    Coefficients::Host(fq) => {
+                        let lowered = form.lower_wide(&InField(fq));
+                        for (coefficient, slice) in lowered.slices {
+                            let bits = InField::bigint_slice_span(class, slice)
+                                .ok_or(CompactError::Shape)?;
+                            let word = Self::montgomery(fq, fq.mul(coefficient, fq.radix()));
+                            self.terms.extend([
+                                u64::from(bits.start),
+                                u64::from(bits.end - bits.start),
+                                word.lo,
+                                word.hi,
+                            ]);
+                        }
+                        let constant = if start == self.terms.len() / TERM_WORDS {
+                            lowered.constant
+                        } else {
+                            fq.mul(lowered.constant, fq.radix())
+                        };
+                        self.end_form(Self::montgomery(fq, constant), start);
+                    }
+                    Coefficients::Device(recipes, _) => {
                         let constant = self.recipe_form(recipes, form, true, |slice| {
                             let bits = InField::bigint_slice_span(class, slice)
                                 .ok_or(CompactError::Shape)?;
                             Ok([u64::from(bits.start), u64::from(bits.end - bits.start)])
                         })?;
                         self.end_form(constant, start);
-                        continue;
                     }
-                };
-                let lowered = form.lower_wide(&InField(fq));
-                for (coefficient, slice) in lowered.slices {
-                    let bits =
-                        InField::bigint_slice_span(class, slice).ok_or(CompactError::Shape)?;
-                    let word = Self::montgomery(fq, fq.mul(coefficient, fq.radix()));
-                    self.terms.extend([
-                        u64::from(bits.start),
-                        u64::from(bits.end - bits.start),
-                        word.lo,
-                        word.hi,
-                    ]);
                 }
-                let constant = if start == self.terms.len() / TERM_WORDS {
-                    lowered.constant
-                } else {
-                    fq.mul(lowered.constant, fq.radix())
-                };
-                self.end_form(Self::montgomery(fq, constant), start);
             }
             self.finish_equation(live, rounds)?;
             self.initial_words = live
@@ -204,9 +194,3 @@ impl<P> Prepared<P> {
         Ok(())
     }
 }
-
-#[cfg(all(test, feature = "test-utils"))]
-#[path = "bigint_fixture.rs"]
-mod fixture;
-#[cfg(all(test, feature = "test-utils"))]
-pub use fixture::PackedBigintClassInput;

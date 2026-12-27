@@ -165,8 +165,6 @@ private theorem shared_covered (p : RecordPlacement) {rank index : ℕ}
   unfold RecordPlacement.sharedSpans
   exact covered_span hr hi
 
--- The dependent cell type compares the physical and logical presentations of the same plan.
-set_option maxHeartbeats 800000 in
 include matched in
 /-- The shared advice tensor reads the packed word, including any interleaved upper half. -/
 theorem LivePlan.shared_cell (rank index : ℕ) (hr : rank < live.front.packing.placement.ranks)
@@ -185,8 +183,6 @@ theorem LivePlan.shared_cell (rank index : ℕ) (hr : rank < live.front.packing.
   exact group_read live matched data p.sharedSpans 0 rank index
     (shared_sizes p live.placement_admitted) (shared_covered p hr hi) addr same
 
--- Identifying the upper spans unfolds both the placement and the arithmetic plan.
-set_option maxHeartbeats 800000 in
 include matched in
 /-- The upper tensor reads the upper span that contains the compact slot. -/
 theorem LivePlan.upper_cell (rank index : ℕ) (mixed : live.front.packing.placement.mixed)

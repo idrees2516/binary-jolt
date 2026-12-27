@@ -18,6 +18,9 @@ use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::sync::Arc;
 
+/// The sent field and the public constant of each endpoint value.
+pub(super) type Constants = Vec<(usize, F128)>;
+
 /// One segment's part of a field: its local linear weights, after the
 /// public constant is removed.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -221,7 +224,7 @@ impl EndpointPlan {
         &mut self,
         key: Functional,
         linear: Linear<'_>,
-        indices: &mut [Option<NonZeroUsize>; 15],
+        indices: &mut [Option<NonZeroUsize>],
         blocks: &BlockRuns<'_>,
         chunk: usize,
     ) -> Result<(), PortError> {
@@ -278,11 +281,17 @@ impl PortFamily {
                 .iter()
                 .map(|port| port.entries.len() + port.chunks * 6 + 1)
                 .sum::<usize>();
+        // Ordered intervals have at most chunks + blocks intersections.
+        // Padding can contribute one additional copy of each block.
+        let block_capacity = std::iter::once(&self.segments.cycle)
+            .chain(&self.segments.bases)
+            .map(|pointer| pointer.chunks.len() + 2 * pointer.blocks.len())
+            .sum();
         let mut groups = EndpointPlan {
             linked: reads.linked,
             fields: Vec::with_capacity(capacity),
             aliases: Vec::new(),
-            blocks: Vec::new(),
+            blocks: Vec::with_capacity(block_capacity),
         };
         let runs = PointerRuns::new(self, &mut groups.blocks);
         for &form in &words {
@@ -397,7 +406,8 @@ impl PortFamily {
                 )?;
             }
         }
-        let mut cycle = vec![[None; 15]; self.cycle.chunks().len()];
+        // Plain cycle reads can alias only at index zero (affine binary digits).
+        let mut cycle = vec![[None; 1]; self.cycle.chunks().len()];
         let core_cycles = [
             Some(CyclePoint::Read),
             self.lowering.writes().then_some(CyclePoint::Value),
@@ -536,33 +546,29 @@ impl PortFamily {
             .collect()
     }
 
-    /// Verifier fast path: computes functional values directly from `reads`
-    /// without materializing per-field `SegmentRead` vectors.
+    /// Verifier fast path: each endpoint value's sent field and public
+    /// constant, without materializing per-field `SegmentRead` vectors, and
+    /// the number of sent fields.
     pub(super) fn endpoint_values_for_verifier(
         &self,
         reads: PortReads,
         admitted: &Arc<EndpointPlan>,
-        sent: &[F128],
-    ) -> Result<(DeferredEnd, Vec<F128>), PortError> {
+    ) -> Result<(DeferredEnd, Constants, usize), PortError> {
         let groups = if admitted.linked() == reads.linked() {
             Arc::clone(admitted)
         } else {
             Arc::new(self.grouped(&reads.plan)?)
         };
-        if groups.len() != sent.len() {
-            return Err(PortError::Geometry("one sent value per endpoint field"));
-        }
-        let mut values = Vec::with_capacity(groups.len() + groups.aliases.len());
-        for (group, &sent_value) in groups.fields().zip(sent) {
-            let constant = reads.constant(self, *group.first)?;
-            values.push(sent_value + constant);
+        let mut constants = Vec::with_capacity(groups.len() + groups.aliases.len());
+        for (field, group) in groups.fields().enumerate() {
+            constants.push((field, reads.constant(self, *group.first)?));
             for &key in group.aliases {
-                let constant = reads.constant(self, key)?;
-                values.push(sent_value + constant);
+                constants.push((field, reads.constant(self, key)?));
             }
         }
+        let width = groups.len();
         let deferred = DeferredEnd(Arc::new(DeferredPortEnd { reads, groups }));
-        Ok((deferred, values))
+        Ok((deferred, constants, width))
     }
 
     pub(super) fn word_reads(
@@ -667,7 +673,10 @@ impl PortFamily {
         let segments = &run.segments;
         match key {
             Functional::Padding { port } => {
-                if let Some(padding) = &run.padding {
+                if let Padding::Packed(range) = &run.padding {
+                    return Ok(range.clone());
+                }
+                if let Padding::Selected(padding) = &run.padding {
                     blocks.extend(
                         segments
                             .iter()
@@ -686,6 +695,9 @@ impl PortFamily {
                 }
             }
             Functional::Straddle(StraddleRead::Padding | StraddleRead::Base) => {
+                if let Padding::Packed(range) = &run.padding {
+                    return Ok(range.clone());
+                }
                 blocks.extend_from_slice(segments);
             }
             Functional::Word(_)
@@ -717,10 +729,16 @@ impl PortFamily {
     }
 }
 
+enum Padding {
+    Packed(Range<usize>),
+    Selected(Vec<bool>),
+    BySegment,
+}
+
 /// The committed segments intersecting each digit, ordered by segment.
 struct BlockRuns<'a> {
     segments: Cow<'a, [PointerSegment]>,
-    padding: Option<Vec<bool>>,
+    padding: Padding,
     column_order: bool,
     chunks: Vec<Range<usize>>,
     overlaps: Vec<Range<usize>>,
@@ -739,6 +757,42 @@ impl<'a> BlockRuns<'a> {
             .all(|pair| matches!(pair, [left, right] if left.segment < right.segment));
         if !segment_order {
             segments.to_mut().sort_by_key(|block| block.segment);
+        } else if let Some(first) = geometry.packed_start(layout) {
+            let start = blocks.len();
+            blocks.extend_from_slice(&segments);
+            let column = layout.flag_columns().end;
+            let overlaps = segments
+                .iter()
+                .map(|block| {
+                    let run = &block.columns;
+                    column + (run.start - first)..column + (run.end - first)
+                })
+                .collect::<Vec<_>>();
+            // Every support lies within its digit. Adjacent digits can share
+            // the same unsplit boundary block without clipping it twice.
+            let mut next = 0;
+            let mut chunks = Vec::with_capacity(layout.chunks().len());
+            for chunk in layout.chunks() {
+                let begin = next;
+                while overlaps
+                    .get(next)
+                    .is_some_and(|run| run.end <= chunk.columns.end)
+                {
+                    next += 1;
+                }
+                let shared = overlaps
+                    .get(next)
+                    .is_some_and(|run| run.start < chunk.columns.end);
+                chunks.push(begin..next + usize::from(shared));
+            }
+            return Self {
+                segments,
+                padding: Padding::Packed(start..blocks.len()),
+                column_order: true,
+                chunks,
+                overlaps,
+                start,
+            };
         }
         let column_order = segments
             .windows(2)
@@ -780,7 +834,7 @@ impl<'a> BlockRuns<'a> {
         }
         Self {
             segments,
-            padding,
+            padding: padding.map_or(Padding::BySegment, Padding::Selected),
             column_order,
             chunks,
             overlaps,

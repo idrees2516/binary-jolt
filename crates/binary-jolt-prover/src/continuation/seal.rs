@@ -19,6 +19,7 @@ use binary_jolt_arith::{records::ExecutionRecords, BitsRow, SHEET_COLUMNS};
 use binary_jolt_kernels::memory::ports::{RamPortBuffers, RamPortWord};
 use binary_jolt_pcs::{release_large_slabs, snapshot::Snapshot};
 use binary_jolt_tracer::segment::ColumnBuffers;
+use binary_jolt_transcript::event::ClearSends;
 use binary_jolt_verifier::snapshot::{SnapshotCertificate, SnapshotRequest};
 use binary_jolt_verifier::{
     advice::CheckedAdvisedExecution,
@@ -30,12 +31,13 @@ use binary_jolt_verifier::{
     verifier::{verify, Chunk, VerifyRequest},
 };
 use jolt_field::F128;
+use std::collections::VecDeque;
 use std::mem::size_of;
 use std::sync::{
     mpsc::{channel, Sender},
     Arc, Mutex, PoisonError, Weak,
 };
-use std::thread::{self, Builder, JoinHandle};
+use std::thread::{Builder, JoinHandle};
 
 struct PendingSeal {
     index: usize,
@@ -324,51 +326,46 @@ fn release_retired_witness(mut retired: Box<RetiredWitness>) {
 pub struct RetirementDropper {
     sender: Option<Sender<Box<RetiredWitness>>>,
     worker: Option<JoinHandle<()>>,
-    warm: bool,
 }
 
 impl Drop for RetirementDropper {
     fn drop(&mut self) {
-        if !self.warm {
-            drop(self.sender.take());
-            if let Some(handle) = self.worker.take() {
-                let _ = handle.join();
-            }
-            return;
-        }
-        let _lease = crate::prover::enter_warm_teardown_lease(thread::panicking());
         drop(self.sender.take());
         if let Some(handle) = self.worker.take() {
-            if let Err(payload) = handle.join() {
-                crate::prover::record_warm_teardown_fault(|| {
-                    "witness retirement thread panicked".to_owned()
-                });
-                crate::prover::dispose_panic_payload(payload);
-            }
+            let _ = handle.join();
         }
     }
 }
 
-#[derive(Default)]
 pub(super) struct RetirementSlot {
-    pending: Mutex<Option<Box<RetiredWitness>>>,
+    capacity: usize,
+    pending: Mutex<VecDeque<Box<RetiredWitness>>>,
     dropper: Mutex<Option<Sender<Box<RetiredWitness>>>>,
+}
+
+impl Default for RetirementSlot {
+    fn default() -> Self {
+        Self::with_capacity(1)
+    }
 }
 
 impl Drop for RetirementSlot {
     fn drop(&mut self) {
-        let pending = self
-            .pending
+        let pending = std::mem::take(
+            self.pending
+                .get_mut()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        if pending.is_empty() {
+            return;
+        }
+        let sender = self
+            .dropper
             .get_mut()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
-        if let Some(retired) = pending {
-            let sender = self
-                .dropper
-                .get_mut()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take();
-            if let Some(tx) = sender {
+        for retired in pending {
+            if let Some(tx) = &sender {
                 let _ = tx.send(retired);
             } else {
                 drop(retired);
@@ -378,11 +375,29 @@ impl Drop for RetirementSlot {
 }
 
 impl RetirementSlot {
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            capacity,
+            pending: Mutex::new(VecDeque::with_capacity(capacity)),
+            dropper: Mutex::new(None),
+        }
+    }
+
+    fn push(&self, retired: RetiredWitness) -> Option<RetiredWitness> {
+        let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        if pending.len() < self.capacity {
+            pending.push_back(Box::new(retired));
+            None
+        } else {
+            Some(retired)
+        }
+    }
+
     fn take(&self) -> Option<Box<RetiredWitness>> {
         self.pending
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .take()
+            .pop_back()
     }
 
     fn set_dropper(&self, tx: Sender<Box<RetiredWitness>>) {
@@ -471,16 +486,15 @@ impl RetiredWitness {
         admission: WitnessAdmission,
         witness: BinaryJoltWitness,
     ) {
-        let retired = Self {
+        let mut retired = Self {
             chunk,
             buffers: Some((admission, witness)),
         };
         if let Some(slot) = slot.and_then(Weak::upgrade) {
-            let mut pending = slot.pending.lock().unwrap_or_else(PoisonError::into_inner);
-            if pending.is_none() {
-                *pending = Some(Box::new(retired));
+            let Some(overflow) = slot.push(retired) else {
                 return;
-            }
+            };
+            retired = overflow;
         }
         if let Some(tx) = dropper {
             let _ = tx.send(Box::new(retired));
@@ -518,7 +532,11 @@ fn retired_witness_is_bounded_and_released_on_disconnect() -> Result<(), BinaryJ
 /// Proves ordered witnesses and joins adjacent receipts without retaining witnesses.
 /// A failed or terminal proof closes the sealer. Whole-execution admission and
 /// seam verification still belong to the verifier's `join::compose`.
-pub struct ChunkSealer<'a, S: BitsCommitmentProver, B: ProvingBackend = CpuBackend> {
+pub struct ChunkSealer<
+    'a,
+    S: BitsCommitmentProver,
+    B: ProvingBackend<Sink = ClearSends> = CpuBackend,
+> {
     preprocessing: &'a ProverPreprocessing<S>,
     parameters: &'a S::TraceParameters,
     identity: Identity,
@@ -530,7 +548,7 @@ pub struct ChunkSealer<'a, S: BitsCommitmentProver, B: ProvingBackend = CpuBacke
     pub(super) advice: Option<ChunkAdvice>,
 }
 
-impl<'a, S: BitsCommitmentProver, B: ProvingBackend> ChunkSealer<'a, S, B> {
+impl<'a, S: BitsCommitmentProver, B: ProvingBackend<Sink = ClearSends>> ChunkSealer<'a, S, B> {
     pub(super) fn new_with_backend(
         preprocessing: &'a ProverPreprocessing<S>,
         parameters: &'a S::TraceParameters,
@@ -560,24 +578,10 @@ impl<'a, S: BitsCommitmentProver, B: ProvingBackend> ChunkSealer<'a, S, B> {
     /// Spawns a request-scoped background thread to release unrecycled retired
     /// witness slabs off the seal thread. Dropping the returned handle joins it.
     pub fn spawn_dropper(&mut self) -> Result<RetirementDropper, ChunkingError> {
-        self.spawn_dropper_with_policy(false)
-    }
-
-    /// Warm-runner variant of [`spawn_dropper`](Self::spawn_dropper) with
-    /// watchdog-bounded join and fault reporting on drop.
-    pub fn spawn_warm_dropper(&mut self) -> Result<RetirementDropper, ChunkingError> {
-        self.spawn_dropper_with_policy(true)
-    }
-
-    fn spawn_dropper_with_policy(
-        &mut self,
-        warm: bool,
-    ) -> Result<RetirementDropper, ChunkingError> {
         if cfg!(any(target_os = "zkvm", feature = "continuation-heap")) {
             return Ok(RetirementDropper {
                 sender: None,
                 worker: None,
-                warm,
             });
         }
         let (tx, rx) = channel::<Box<RetiredWitness>>();
@@ -599,7 +603,6 @@ impl<'a, S: BitsCommitmentProver, B: ProvingBackend> ChunkSealer<'a, S, B> {
         Ok(RetirementDropper {
             sender: Some(tx),
             worker: Some(handle),
-            warm,
         })
     }
 
@@ -612,8 +615,8 @@ impl<'a, S: BitsCommitmentProver, B: ProvingBackend> ChunkSealer<'a, S, B> {
         retire
     }
 
-    pub(super) fn recycle_columns(&mut self) -> Arc<RetirementSlot> {
-        let slot = Arc::new(RetirementSlot::default());
+    pub(super) fn recycle_columns(&mut self, capacity: usize) -> Arc<RetirementSlot> {
+        let slot = Arc::new(RetirementSlot::with_capacity(capacity));
         if let Some(tx) = self.dropper.clone() {
             slot.set_dropper(tx);
         }
@@ -624,7 +627,7 @@ impl<'a, S: BitsCommitmentProver, B: ProvingBackend> ChunkSealer<'a, S, B> {
     /// Borrow the ordered seal state for one cut. The working backend must
     /// share the original advice and snapshot provider.
     #[cfg(feature = "test-utils")]
-    pub fn with_cut_backend<C: ProvingBackend, T>(
+    pub fn with_cut_backend<C: ProvingBackend<Sink = ClearSends>, T>(
         &mut self,
         proving: &C,
         seal: impl FnOnce(&mut ChunkSealer<'_, S, C>) -> Result<T, ChunkingError>,
@@ -883,14 +886,14 @@ impl<'a, S: BitsCommitmentProver, B: ProvingBackend> ChunkSealer<'a, S, B> {
         let preprocessing = self.preprocessing;
         let backend = self.backend;
         let proving = self.proving;
+        let resident = matches!(snapshot_out, Some(SealSnapshot::Resident(_)));
+        let slot = resident.then_some(&self.retirement);
+        let dropper = self.dropper.as_ref();
+        let retire = |admission, witness| {
+            RetiredWitness::release(slot, dropper, index, admission, witness);
+        };
         let proof = match &mut self.advice {
             Some(advice) => {
-                let slot = matches!(snapshot_out, Some(SealSnapshot::Resident(_)))
-                    .then_some(&self.retirement);
-                let dropper = self.dropper.as_ref();
-                let retire = |admission, witness| {
-                    RetiredWitness::release(slot, dropper, index, admission, witness);
-                };
                 let common = Arc::clone(advice.execution.context());
                 if index >= common.n_max() as usize
                     || (snapshot_out.is_some() && index + 1 >= common.n_max() as usize)
@@ -944,6 +947,7 @@ impl<'a, S: BitsCommitmentProver, B: ProvingBackend> ChunkSealer<'a, S, B> {
                 proving,
                 self.parameters,
                 |_| {},
+                retire,
             ),
         }?;
         Ok((ChunkProof { statement, proof }, snapshot_out))
@@ -978,25 +982,34 @@ impl<'a, S: BitsCommitmentProver, B: ProvingBackend> ChunkSealer<'a, S, B> {
 
 #[cfg(test)]
 mod tests {
-    use super::RetirementDropper;
-    use crate::prover::{WarmFaultScope, WarmRequestFault};
-    use std::sync::Arc;
-    use std::thread;
+    use super::{RetiredWitness, RetirementSlot};
+    use std::sync::mpsc::channel;
 
-    // keep: (b) panicked witness retirement thread records a warm teardown fault on Drop
+    // keep: (b) two-slot retirement retains two spares without evicting and drains all on drop
     #[test]
-    #[expect(clippy::panic, reason = "test simulates a panicked retirement worker")]
-    fn retirement_dropper_records_panicked_join_in_warm_scope() {
-        let fault = Arc::new(WarmRequestFault::default());
-        let _scope = WarmFaultScope::enter(Arc::clone(&fault));
-        let worker = thread::spawn(|| panic!("simulated retirement worker panic"));
-        drop(RetirementDropper {
-            sender: None,
-            worker: Some(worker),
-            warm: true,
-        });
-        assert!(fault.is_faulted());
-        let error = fault.take_error();
-        assert_eq!(error.as_deref(), Some("witness retirement thread panicked"));
+    fn retirement_slot_capacity_retains_two_spares_and_bounds_overflow() {
+        let empty = |chunk| RetiredWitness {
+            chunk,
+            buffers: None,
+        };
+        let default_slot = RetirementSlot::default();
+        assert!(default_slot.push(empty(0)).is_none());
+        assert_eq!(default_slot.push(empty(1)).map(|r| r.chunk), Some(1));
+
+        let slot = RetirementSlot::with_capacity(2);
+        assert!(slot.push(empty(0)).is_none());
+        assert!(slot.push(empty(1)).is_none());
+        assert_eq!(slot.push(empty(2)).map(|r| r.chunk), Some(2));
+        assert_eq!(slot.take().map(|r| r.chunk), Some(1));
+        assert_eq!(slot.take().map(|r| r.chunk), Some(0));
+        assert!(slot.take().is_none());
+
+        let (tx, rx) = channel();
+        slot.set_dropper(tx);
+        assert!(slot.push(empty(3)).is_none());
+        assert!(slot.push(empty(4)).is_none());
+        drop(slot);
+        let drained: Vec<_> = rx.try_iter().map(|r| r.chunk).collect();
+        assert_eq!(drained, [3, 4]);
     }
 }

@@ -46,6 +46,8 @@ mod certify;
 #[path = "support/segment_columns.rs"]
 mod segment_columns;
 
+#[path = "support/memory_verify.rs"]
+mod memory_verify;
 #[path = "support/stream_checks.rs"]
 mod stream_checks;
 

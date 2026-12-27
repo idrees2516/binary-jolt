@@ -1,8 +1,8 @@
-use super::{Encoder, FusedPart, FusedShape, FusedSpan, FUSED_PIECES_PER_THREAD};
+use super::{Encoder, EncoderGeometry, FusedPart, FusedShape, FusedSpan, FUSED_PIECES_PER_THREAD};
 use crate::merkle::{MerkleBuilder, MerkleTree};
 use crate::open::test_support::{eq_e, on_threads, packed, packed_rows, Words};
 use binary_jolt_verifier::hash_suite::HashSuite;
-use binary_jolt_verifier::whir::code::{encode_by_definition, DomainTable};
+use binary_jolt_verifier::whir::code::{encode_by_definition, Domain, DomainTable};
 use binary_jolt_verifier::whir::error::{WhirError, WhirPart};
 use jolt_field::{Field, One, Zero, F128, F8};
 use rayon::prelude::{
@@ -18,9 +18,8 @@ fn word(raw: u64) -> F128 {
 
 /// The first `c` normalized subspace polynomials at each position, from their
 /// roots, independently of `DomainTable` and `Encoder`.
-fn subspace_values(c: usize, positions: &[usize]) -> Vec<Vec<F128>> {
-    let subspace =
-        |l, x: usize| (0..1usize << l).fold(F128::one(), |p, root| p * word((x ^ root) as u64));
+fn subspace_values(c: usize, positions: &[usize], offset: u64) -> Vec<Vec<F128>> {
+    let subspace = |l, x: u64| (0..1u64 << l).fold(F128::one(), |p, root| p * word(x ^ root));
     let inverses: Vec<_> = (0..c)
         .map(|l| subspace(l, 1 << l).inverse().unwrap())
         .collect();
@@ -29,7 +28,7 @@ fn subspace_values(c: usize, positions: &[usize]) -> Vec<Vec<F128>> {
         .map(|&x| {
             let layers = inverses.iter().enumerate();
             layers
-                .map(|(l, &inverse)| subspace(l, x) * inverse)
+                .map(|(l, &inverse)| subspace(l, x as u64 ^ offset) * inverse)
                 .collect()
         })
         .collect()
@@ -48,7 +47,7 @@ fn basis_value(subspaces: &[F128], w: usize) -> F128 {
 #[test]
 fn encodings_match_direct_polynomial_at_every_position() {
     let mut rng = Words(42);
-    let table = DomainTable::<F128>::new(7, 8).unwrap();
+    let table = DomainTable::<F128>::for_domain(Domain::Clear, 7, 8).unwrap();
     for d in 2..=8 {
         for c in 1..d {
             for k in [0, 1, 3, 4, 5, 6] {
@@ -74,7 +73,7 @@ fn encodings_match_direct_polynomial_at_every_position() {
 fn packed_lane_groups_match_the_polynomial_at_every_position() {
     let mut rng = Words(57);
     let (c, d, lanes, width) = (5, 7, 16, 4);
-    let table = DomainTable::<F128>::new(c, d).unwrap();
+    let table = DomainTable::<F128>::for_domain(Domain::Clear, c, d).unwrap();
     let encoder = Encoder::new(&table, c, d, lanes).unwrap();
     let rows = rng.rows(c + 3);
     let message = packed_rows(&rows);
@@ -100,7 +99,7 @@ fn u4_snapshot_lane_encoder_matches_literal_packed_polynomials() {
         let first = &schedule.levels()[0];
         let (c, d) = (first.c, first.d);
         let lanes = 1 << first.k;
-        let table = DomainTable::<F128>::new(c, d).unwrap();
+        let table = DomainTable::<F128>::for_domain(Domain::Clear, c, d).unwrap();
         let encoder = Encoder::new(&table, c, d, lanes).unwrap();
         let low = c.min(5);
         let window = 1 << low;
@@ -141,7 +140,7 @@ fn u4_snapshot_lane_encoder_matches_literal_packed_polynomials() {
 fn every_tiny_shape_matches_direct_encoding_and_transpose() {
     for d in 0..=5 {
         for c in 0..=d {
-            let domain = DomainTable::<F128>::new(c, d).unwrap();
+            let domain = DomainTable::<F128>::for_domain(Domain::Clear, c, d).unwrap();
             for k in 0..=3 {
                 let lanes = 1usize << k;
                 let message: Vec<_> = (0..(1 << c) * lanes)
@@ -190,7 +189,7 @@ fn small_encoding_cutoff_obeys_definition_on_twelve_threads() {
     on_threads(12, || {
         let c = 5;
         let lanes = 16;
-        let table = DomainTable::<F128>::new(c, 13).unwrap();
+        let table = DomainTable::<F128>::for_domain(Domain::Clear, c, 13).unwrap();
         let mut rng = Words(712);
         let message = rng.elements((1 << c) * lanes);
         let rows = rng.rows(c + 3);
@@ -231,9 +230,9 @@ fn every_fused_layer_split_matches_definition() {
         (10, 11, &[32][..]),
         (12, 12, &[1][..]),
     ] {
-        let table = DomainTable::<F128>::new(c, d).unwrap();
+        let table = DomainTable::<F128>::for_domain(Domain::Clear, c, d).unwrap();
         let positions: Vec<_> = (0..1 << d).collect();
-        let subspaces = subspace_values(c, &positions);
+        let subspaces = subspace_values(c, &positions, 0);
         for &lanes in lane_counts {
             let message = rng.elements((1 << c) * lanes);
             let mut expected = vec![F128::zero(); (1 << d) * lanes];
@@ -311,7 +310,7 @@ fn every_fused_layer_split_matches_definition() {
 fn every_fused_layer_split_matches_definition_over_f8() {
     let mut rng = Words(1011);
     let (c, d) = (7, 8);
-    let table = DomainTable::<F8>::new(c, d).unwrap();
+    let table = DomainTable::<F8>::for_domain(Domain::Clear, c, d).unwrap();
     for lanes in [1, 4, 32] {
         let message: Vec<_> = (0..(1 << c) * lanes)
             .map(|_| F8::from_raw(rng.next().to_le_bytes()[0]))
@@ -365,7 +364,7 @@ fn fused_split_budget_caps_pieces() {
     // Runs, row length and tile give 8192, 4096, 3 and 5 tiles; split
     // as far as allowed, the pieces still cover every tile once.
     let mut rng = Words(1021);
-    let table = DomainTable::<F128>::new(16, 17).unwrap();
+    let table = DomainTable::<F128>::for_domain(Domain::Clear, 16, 17).unwrap();
     let encoder = Encoder::new(&table, 16, 17, 1).unwrap();
     for (runs, row_len, tile, budget) in [
         (2, 1 << 12, 1, 32),
@@ -414,7 +413,7 @@ fn fused_passes_stay_within_budget_on_one_fifo_worker() {
     // A FIFO worker reports queued jobs it pops as migrated, so Rayon's
     // own counter can keep resetting; the piece budget still caps joins.
     let mut rng = Words(1019);
-    let table = DomainTable::<F128>::new(16, 17).unwrap();
+    let table = DomainTable::<F128>::for_domain(Domain::Clear, 16, 17).unwrap();
     let encoder = Encoder::new(&table, 16, 17, 1).unwrap();
     let fifo = ThreadPoolBuilder::new()
         .num_threads(1)
@@ -475,7 +474,7 @@ fn fused_passes_stay_within_budget_on_one_fifo_worker() {
 #[test]
 fn encoding_linearity_and_lane_fold_commutation() {
     let mut rng = Words(190);
-    let table = DomainTable::<F128>::new(5, 7).unwrap();
+    let table = DomainTable::<F128>::for_domain(Domain::Clear, 5, 7).unwrap();
     let a = rng.elements(3);
     let eq: Vec<_> = (0..8).map(|u| eq_e(&a, u)).collect();
     let message = rng.elements(32 * 8);
@@ -514,11 +513,43 @@ fn encoding_linearity_and_lane_fold_commutation() {
     );
 }
 
+// keep: (c) On the shifted domain the encoder evaluates seven coefficients at β_32 + β(x) by
+// definition, both transposes return exactly those basis weights, excluding padding, and the
+// linear layer bases, which omit the shift, are refused.
+#[test]
+fn shifted_encoding_and_transpose_match_the_definition() {
+    let geometry = EncoderGeometry::new(4, 3, 1, 16).unwrap();
+    let table = DomainTable::for_domain(Domain::Shifted, 3, 4).unwrap();
+    let encoder = Encoder::for_geometry(&table, geometry, HashSuite::default()).unwrap();
+    let coordinates = subspace_values(3, &(0..16).collect::<Vec<_>>(), 1 << 32);
+    let mut message = Words(29).elements(7);
+    message.push(F128::zero());
+    let code = encoder.encode_extension(&message).unwrap();
+    for (value, subspaces) in code.iter().zip(&coordinates) {
+        let direct = (0..7).map(|w| message[w] * basis_value(subspaces, w));
+        assert_eq!(*value, direct.sum::<F128>());
+    }
+    let mut data = vec![F128::zero(); 16];
+    data[11] = F128::one();
+    let expected: Vec<_> = (0..7).map(|i| basis_value(&coordinates[11], i)).collect();
+    assert_eq!(
+        encoder.transpose_sparse(data.clone(), &[11]).unwrap(),
+        expected
+    );
+    assert_eq!(encoder.transpose(&mut data).unwrap(), expected);
+    assert_eq!(
+        encoder.layer_bases(),
+        Err(WhirError::UnsupportedDomain {
+            domain: Domain::Shifted
+        })
+    );
+}
+
 // keep: (c) transpose satisfies the inner-product identity
 #[test]
 fn transpose_inner_product_identity_dense_and_sparse() {
     let mut rng = Words(509);
-    let table = DomainTable::<F128>::new(7, 8).unwrap();
+    let table = DomainTable::<F128>::for_domain(Domain::Clear, 7, 8).unwrap();
     for d in 2..=8 {
         for c in 1..d {
             let encoder = Encoder::new(&table, c, d, 1).unwrap();
@@ -550,10 +581,10 @@ fn transpose_inner_product_identity_dense_and_sparse() {
 #[test]
 fn transpose_across_cache_windows_matches_direct_sparse_weights() {
     let mut rng = Words(910);
-    let table = DomainTable::<F128>::new(13, 14).unwrap();
+    let table = DomainTable::<F128>::for_domain(Domain::Clear, 13, 14).unwrap();
     let positions = [0usize, 73, 8191, 8192, 16383];
     let values: Vec<_> = positions.iter().map(|_| rng.element()).collect();
-    let subspaces = subspace_values(13, &positions);
+    let subspaces = subspace_values(13, &positions, 0);
     let expected: Vec<F128> = (0..1 << 13)
         .map(|w| {
             let queried = values.iter().zip(&subspaces);
@@ -580,7 +611,7 @@ fn transpose_across_cache_windows_matches_direct_sparse_weights() {
 // keep: (c) base transform and constant polynomial evaluations
 #[test]
 fn literal_smallest_transform_and_constant_message() {
-    let table = DomainTable::<F128>::new(2, 3).unwrap();
+    let table = DomainTable::<F128>::for_domain(Domain::Clear, 2, 3).unwrap();
     let base = [word(3), word(5)];
     let out = Encoder::new(&table, 1, 2, 1)
         .unwrap()
@@ -600,7 +631,7 @@ fn literal_smallest_transform_and_constant_message() {
 // keep: (e) transform rejects malformed dimensions
 #[test]
 fn bad_transform_dimensions_are_typed_errors() {
-    let table = DomainTable::<F128>::new(2, 3).unwrap();
+    let table = DomainTable::<F128>::for_domain(Domain::Clear, 2, 3).unwrap();
     for (c, lanes, expected) in [
         (4, 1, WhirPart::Levels),
         (2, 0, WhirPart::Leaves),
@@ -616,8 +647,21 @@ fn bad_transform_dimensions_are_typed_errors() {
     }
     assert!(matches!(
         Encoder::new(&table, 2, 3, 1usize << (usize::BITS - 1)),
-        Err(WhirError::LengthOverflow { .. })
+        Err(WhirError::LengthOverflow {
+            part: WhirPart::FinalValues
+        })
     ));
+    #[cfg(target_pointer_width = "64")]
+    {
+        let domain = DomainTable::<F128>::for_domain(Domain::Clear, 0, 32).unwrap();
+        assert_eq!(
+            Encoder::new(&domain, 0, 32, 1 << 28).unwrap().code_len(),
+            1 << 60
+        );
+    }
+    let extended = EncoderGeometry::new(2, 1, 2, 8).unwrap();
+    let encoder = Encoder::for_geometry(&table, extended, HashSuite::default()).unwrap();
+    assert!(encoder.encode_rows(&[[0; 4]; 2]).is_err());
     let shape = |part, expected, actual| WhirError::Shape {
         part,
         expected,
@@ -643,7 +687,7 @@ fn bad_transform_dimensions_are_typed_errors() {
 #[test]
 fn parallel_cache_windows_obey_definition() {
     let mut rng = Words(47);
-    let table = DomainTable::<F128>::new(13, 14).unwrap();
+    let table = DomainTable::<F128>::for_domain(Domain::Clear, 13, 14).unwrap();
     // Unit messages evaluate to their literal basis polynomial; the message
     // size crosses the cache boundary without a quadratic reference encoder.
     for threads in [1, 12] {
@@ -677,7 +721,7 @@ fn fused_global_passes_match_sampled_polynomial_values() {
             | (1 << 3)
             | 1
             | if c == 18 { 7 << (c - 3) } else { 0 };
-        let table = DomainTable::<F128>::new(c, d).unwrap();
+        let table = DomainTable::<F128>::for_domain(Domain::Clear, c, d).unwrap();
         let mut positions = vec![
             0usize, 1, 9, 127, 128, 1023, 1024, 2047, 2048, 16383, 16384, 65535, 65536, 131_072,
             262_143,
@@ -685,7 +729,7 @@ fn fused_global_passes_match_sampled_polynomial_values() {
         if c == 18 {
             positions.extend([262_144, 393_216, 524_287]);
         }
-        let subspaces = subspace_values(c, &positions);
+        let subspaces = subspace_values(c, &positions, 0);
         let coefficient = packed([3, 5]);
 
         for threads in [1, 12] {

@@ -121,7 +121,11 @@ impl<F: JoltField> BytecodeMembership<F> {
         relation: &BytecodeReadAddress<F>,
         kappa: F,
     ) -> Result<Self, KernelError<F>> {
-        let index = relation.final_index()?;
+        let (index, factor) = if relation.checks_final_row() {
+            (relation.final_index()?, kappa)
+        } else {
+            (0, F::zero())
+        };
         if index >= bytecode.rows().len() {
             return Err(KernelError::geometry(
                 "final index exceeds the bytecode domain",
@@ -129,7 +133,7 @@ impl<F: JoltField> BytecodeMembership<F> {
         }
         Ok(Self {
             index,
-            factor: kappa,
+            factor,
             valid: if let Some(panic) = relation.halt() {
                 bytecode
                     .rows()

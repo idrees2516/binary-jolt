@@ -2,7 +2,7 @@
 use super::bitz::{
     finish_strict_bigint_slot, invalidate_strict_bigint_slot, BitzError, StrictBigintState,
 };
-use super::front::commit::ResidentTraceLease;
+use super::resident::ResidentTraceLease;
 use super::{
     device, scheme, CudaOracle, CudaResidentRows, CudaSession, History, ProofBinding,
     ReplayAdmission, TraceSource,
@@ -380,71 +380,6 @@ impl CudaSession<'_> {
             self.diagnostic(),
             Arc::downgrade(&self.proofs),
         )
-    }
-
-    #[cfg_attr(
-        any(not(test), feature = "cuda"),
-        expect(
-            dead_code,
-            reason = "resident ingress tracking is wired for strict release resident drivers and tests"
-        )
-    )]
-    pub(super) fn track_resident_ingress<S: BitsCommitmentScheme>(
-        &self,
-        checked: &CheckedInputs<'_, S>,
-        generation: u64,
-        ready_event: u64,
-        stage: impl FnOnce() -> Result<(), BinaryJoltProverError>,
-    ) -> Result<(), BinaryJoltProverError> {
-        #[cfg(any(test, feature = "test-utils"))]
-        let diag = self.diagnostic();
-        #[cfg(not(any(test, feature = "test-utils")))]
-        let diag = false;
-        let (result, events) = run_observed(diag, || observe_batch(Stage::Ingress, stage));
-        let strict = self.shape.requires_device();
-        let invalid_ingress = result.is_ok() && !has_valid_ingress(&events, strict);
-        let mut history = self.proofs.lock().unwrap_or_else(PoisonError::into_inner);
-        let proof = history.proofs.len();
-        history.proofs.push(ProofExecution {
-            #[cfg(any(test, feature = "test-utils"))]
-            session: self.session_id(),
-            proof,
-            cut: checked.continuation().map(|header| header.index()),
-            scope: None,
-            integer: checked.families().has_integer_records(),
-            image: checked.preprocessing().key().is_some() && !checked.role().has_input(),
-            #[cfg(any(test, feature = "test-utils"))]
-            diagnostic: diag,
-            events,
-        });
-        if invalid_ingress {
-            return Err(device(CapabilityMiss::Stage { stage: "ingress" }));
-        }
-        if result.is_ok() {
-            history.pending.retain(|entry| {
-                entry.resident_generation.is_some()
-                    || (entry.admission.strong_count() != 0
-                        && entry
-                            .rows
-                            .as_ref()
-                            .is_some_and(|rows| rows.strong_count() != 0))
-            });
-            history.pending.push(ProofBinding {
-                ram_ports: Default::default(),
-                compact_ports: Default::default(),
-                rows: None,
-                admission: Arc::downgrade(checked.shared_io()),
-                proof,
-                #[cfg(any(test, feature = "test-utils"))]
-                diagnostic: diag,
-                thread: thread::current().id(),
-                program: *checked.preprocessing().program().binding_digest(),
-                resident_generation: Some(generation),
-                resident_ready_event: Some(ready_event),
-                history: Arc::downgrade(&self.proofs),
-            });
-        }
-        result
     }
 
     pub(super) fn open_tracked<S: BitsCommitmentProver, T: PreparedTranscript>(

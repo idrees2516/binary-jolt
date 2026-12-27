@@ -35,13 +35,17 @@ pub use geometry::{
 };
 pub use late::{Placement, SparseDims};
 pub use layout::{Layout, Part, Rectangle};
+#[cfg(feature = "fixture-generation")]
+pub use prime::Charge;
 pub use prime::{FqGrind, FqSites, PrimeSource};
 #[cfg(feature = "test-utils")]
 pub use schedule::domain_level_chains;
 pub(crate) use schedule::BigintFrontier;
 pub use schedule::Schedule;
 #[cfg(feature = "fixture-generation")]
-pub use schedule::{render_frontier, vector_frontiers};
+pub use schedule::{
+    render_frontier, vector_frontiers, zk_candidates, Splits, ZkCandidate, ZkInputs,
+};
 #[cfg(all(test, feature = "test-utils"))]
 pub(crate) use version::BIGINT_LAYOUT_SEARCHES;
 pub(crate) use version::SQUEEZE_BYTES;
@@ -248,13 +252,7 @@ pub(crate) fn plan_bigint_with_frontier(
     check_trace_length(log_T)?;
     let version = &BitzVersion::XBIGINT;
     version.check_execution_model()?;
-    let mut present = Present::all(&catalog_counts(m_counts))?;
-    for (class, count) in present_classes(IntegerClass::BIGINT, bigint_counts) {
-        if count > 1u64 << log_T {
-            return Err(PlanError::BigintRecordShape);
-        }
-        present.push(Present::bigint(class, count)?);
-    }
+    let present = present_records(&catalog_counts(m_counts), bigint_counts, log_T)?;
     match prepared {
         Some((frontier, pointer)) => plan_present_with(
             &present,
@@ -266,6 +264,23 @@ pub(crate) fn plan_bigint_with_frontier(
         ),
         None => plan_present(&present, log_T, version, None, ScheduleRequest::plan),
     }
+}
+
+/// The reserved records of the M counts and of the Xbigint counts, in flavour order, after
+/// [`check_trace_length`]. An Xbigint count above `2^log_T` is refused.
+fn present_records(
+    m_counts: &[u64; IntegerClass::COUNT],
+    bigint_counts: &[u64],
+    log_T: u8,
+) -> Result<Vec<Present>, PlanError> {
+    let mut present = Present::all(m_counts)?;
+    for (class, count) in present_classes(IntegerClass::BIGINT, bigint_counts) {
+        if count > 1u64 << log_T {
+            return Err(PlanError::BigintRecordShape);
+        }
+        present.push(Present::bigint(class, count)?);
+    }
+    Ok(present)
 }
 
 fn plan_selected(
@@ -371,39 +386,13 @@ fn plan_present_with(
     if present.is_empty() {
         return Ok(None);
     }
-    let layout = Layout::new(present)?;
-    if layout.log_N > version.log_n_max {
-        return Err(PlanError::LayoutTooLarge {
-            needed: layout.log_N,
-            limit: version.log_n_max,
-        });
-    }
-    let total_cap = present
-        .iter()
-        .try_fold(0u64, |acc, p| acc.checked_add(p.cap))
-        .and_then(u64::checked_next_power_of_two)
-        .ok_or(PlanError::Overflow)?;
-    let fq_rows: u64 = present
-        .iter()
-        .map(|p| u64::from(p.descriptor.fq_rows))
-        .sum();
-    let guards = fq_rows > present.len() as u64;
-    let log_records = total_cap.trailing_zeros() as u8;
-    let fq_multiplications =
-        frontend::multiplications(present, &layout, log_records, version.includes_xbigint())?;
-    let request = ScheduleRequest {
-        log_N: layout.log_N,
-        defect_bits: present
-            .iter()
-            .map(|p| p.descriptor.defect_bits)
-            .max()
-            .unwrap_or(0),
-        log_records,
+    let (layout, request) = schedule_request(present, version)?;
+    let ScheduleRequest {
         fq_rows,
         fq_multiplications,
-        late: Placement::of(present),
         guards,
-    };
+        ..
+    } = request;
     let schedule = match frontier.as_deref_mut() {
         Some(priced) => priced.schedule_for(&request)?,
         None => select(&request, version)?,
@@ -436,6 +425,46 @@ fn plan_present_with(
         late: request.late,
         shared_width: None,
     }))
+}
+
+/// P1 and the P5 inputs of the present classes, which are not empty.
+fn schedule_request(
+    present: &[Present],
+    version: &BitzVersion,
+) -> Result<(Layout, ScheduleRequest), PlanError> {
+    let layout = Layout::new(present)?;
+    if layout.log_N > version.log_n_max {
+        return Err(PlanError::LayoutTooLarge {
+            needed: layout.log_N,
+            limit: version.log_n_max,
+        });
+    }
+    let total_cap = present
+        .iter()
+        .try_fold(0u64, |acc, p| acc.checked_add(p.cap))
+        .and_then(u64::checked_next_power_of_two)
+        .ok_or(PlanError::Overflow)?;
+    let fq_rows: u64 = present
+        .iter()
+        .map(|p| u64::from(p.descriptor.fq_rows))
+        .sum();
+    let log_records = total_cap.trailing_zeros() as u8;
+    let fq_multiplications =
+        frontend::multiplications(present, &layout, log_records, version.includes_xbigint())?;
+    let request = ScheduleRequest {
+        log_N: layout.log_N,
+        defect_bits: present
+            .iter()
+            .map(|p| p.descriptor.defect_bits)
+            .max()
+            .unwrap_or(0),
+        log_records,
+        fq_rows,
+        fq_multiplications,
+        late: Placement::of(present),
+        guards: fq_rows > present.len() as u64,
+    };
+    Ok((layout, request))
 }
 
 fn plan_shared(

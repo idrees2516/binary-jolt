@@ -88,7 +88,7 @@ private theorem unflatten {a b i j w : ℕ} (hi : i < w) (hj : j < w)
   exact ⟨rfl, Nat.add_right_cancel he⟩
 
 /-- A placed position determines its slot and logical bit. -/
-theorem position_injective (l : MLayout) (ha : l.Admitted) {s t i j p : ℕ}
+theorem position_injective (l : MLayout) (ha : l.Placed) {s t i j p : ℕ}
     (h : l.bitPosition s i = some p) (h' : l.bitPosition t j = some p) :
     s = t ∧ i = j := by
   cases he : l.placement with
@@ -126,7 +126,7 @@ theorem placed_class (s : LeafSources) {slot i p record : ℕ} {op : MOpcode}
     have hi := (List.getElem?_eq_some_iff.mp hc).choose
     rw [reads_length] at hi
     obtain ⟨r, hr, first, a, get, eq, hl, hu⟩ :=
-      LayoutProof.first_rectangle he s.admitted
+      LayoutProof.first_rectangle he s.placed
         (List.mem_map.mpr ⟨b, List.mem_of_getElem? hb, hop.symm⟩) hi
     refine List.mem_flatMap.mpr ⟨r, List.mem_filter.mpr ⟨hr, beq_iff_eq.mpr first⟩, ?_⟩
     rw [get]
@@ -136,7 +136,7 @@ theorem placed_class (s : LeafSources) {slot i p record : ℕ} {op : MOpcode}
     rw [List.getElem?_take, List.getElem?_drop, Nat.add_sub_of_le hl]
     simp [show i - r.firstBit < 2 ^ r.logWidth by omega, hc]
   | shared w ts =>
-    obtain ⟨block, present, rfl⟩ := List.mem_map.mp (LayoutProof.slot_class s.admitted hs)
+    obtain ⟨block, present, rfl⟩ := List.mem_map.mp (LayoutProof.slot_class s.placed hs)
     refine List.mem_flatMap.mpr ⟨block, present, ?_⟩
     exact List.mem_map.mpr ⟨c, List.mem_flatten.mpr ⟨cs, List.mem_of_getElem? hc, hm⟩, rfl⟩
 

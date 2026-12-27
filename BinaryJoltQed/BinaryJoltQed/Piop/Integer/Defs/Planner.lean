@@ -3,6 +3,7 @@ import BinaryJoltQed.Piop.Integer.Defs.PrimePlan
 import BinaryJoltQed.Piop.Integer.Exponent.Defs.Schedule
 import BinaryJoltQed.Piop.Integer.Records.Defs.Layout
 import BinaryJoltQed.Verifier.Decode
+import BinaryJoltQed.Spec.Full.Defs.Header
 
 /-!
 # The prime schedule selected for an M layout
@@ -72,20 +73,16 @@ def constantForms (block : Block) : ℕ :=
     ([equation.left, equation.right, equation.output].filter fun form =>
       decide (form.constantTerm ≠ 0)).length).sum
 
-/-- The sizes of the dyadic tiles in a live prefix, given by the positions of its set bits. -/
-def tileLogs (live : ℕ) : List ℕ :=
-  (List.range live.size).filter live.testBit
-
 /-- The planner includes every reserved opcode in catalogue order, even at zero live count.
 `crates/binary-jolt-verifier/src/bitz/plan/layout.rs::Present::all` -/
 def presentOpcodes (layout : MLayout) : List MOpcode :=
   MOpcode.all.filter fun opcode => decide (layout.capacities opcode ≠ 0)
 
 /-- The most set bits of a record count up to a capacity: the set bits of the capacity, or the
-exponent of its highest bit when that is larger.
-`crates/binary-jolt-arith/src/family/capacity.rs::tile_charge` -/
-def tileCharge (capacity : ℕ) : ℕ :=
-  max (tileLogs capacity).length (Nat.log 2 capacity)
+exponent of its highest bit when that is larger. It is the header's `Full.tileCharge`.
+`crates/binary-jolt-arith/src/family/capacity.rs:66` (`tile_charge`) -/
+abbrev tileCharge (capacity : ℕ) : ℕ :=
+  BinaryJoltQed.Full.tileCharge capacity
 
 /-- **The number of prime-field multiplications in the modular prefix.** A P1 layout charges
 every block's weight and constants and every piece's record factor and position, and charges
@@ -171,8 +168,7 @@ def siteWork (layout : MLayout) (modulus : ℕ) : ℕ :=
 /-- The projection grind of an interval, including the error of accepting a composite.
 `crates/binary-jolt-verifier/src/bitz/plan/prime.rs::projection_grind` -/
 def projectionBits (layout : MLayout) (rank : Fin 12) (choice : Fin 5) : ℕ :=
-  projectionGrindBitsOf (primeFactorCap (modulusLowAt rank choice) layout.logBound)
-    (publishedPrimeCountFloor rank choice)
+  projectionGrindBitsAt layout.logBound rank choice
 
 /-- The common denominator of the expected grinding costs. Every interval has length
 $(8-e)2^{125-r}$ for $2 ≤ e ≤ 6$ and $1 ≤ r ≤ 12$. -/
@@ -353,17 +349,21 @@ def totalWork (layout : MLayout) (products : ℕ) (rank : Fin 12) (choice : Fin 
 
 /-- **The ordering of feasible schedules**: the combined cost, then expected proof bytes, total
 work, expected grind, auxiliary symbol bytes, number of levels and the row exponents in order.
-The combined cost adds to the expected bytes one byte per 64 work units, 512 bytes per level and
-one byte per 65536 symbol bytes, all in units of $2^{-128}$ bytes.
+In the default version the combined cost adds to the expected bytes one byte per 64 work units,
+512 bytes per level and one byte per 65536 symbol bytes, all in units of $2^{-128}$ bytes. In the
+Xbigint version it is the expected bytes alone.
 `crates/binary-jolt-verifier/src/bitz/plan/schedule.rs::Score`,
 `crates/binary-jolt-verifier/src/bitz/plan/schedule.rs::cost` -/
-def score (layout : MLayout) (products : ℕ) (rank : Fin 12) (choice : Fin 5) : List ℕ :=
+def score (layout : MLayout) (products : ℕ) (rank : Fin 12) (choice : Fin 5)
+    (version : BitzVersion := .default) : List ℕ :=
   let (closing, symbols) := (auxiliaryCost levels).getD (0, 0)
   let grind := if fixedSource layout rank then grindScale * siteWork layout (fixedPrimeAt rank)
     else intervalWork layout rank choice
   let bytes := plainBytes levels layout * 2 ^ 128 + closing
   let work := totalWork levels layout products rank choice
-  [bytes + (work / 64 + 512 * levels.levelCount + symbols / 65536) * 2 ^ 128, bytes, work, grind,
+  let extra := if version.scoreCountsWork then work / 64 + 512 * levels.levelCount + symbols / 65536
+    else 0
+  [bytes + extra * 2 ^ 128, bytes, work, grind,
     symbols, levels.levelCount] ++ (List.range levels.levelCount).map levels.logRows
 
 /-- The largest row exponent the default version allows for a bit vector of $2^n$ bits: 9 up to
@@ -371,18 +371,18 @@ $n = 22$, 10 up to 26, 11 up to 28 and 12 above, and never more than $n$.
 `crates/binary-jolt-verifier/src/bitz/plan/version.rs::BitzVersion::r_log_cap_for`,
 `crates/binary-jolt-verifier/src/bitz/plan/schedule.rs::ScheduleRequest::fixed_costs` -/
 def rowLogCap (logBits : ℕ) : ℕ :=
-  min logBits (if logBits ≤ 22 then 9 else if logBits ≤ 26 then 10 else if logBits ≤ 28 then 11
-    else 12)
+  BitzVersion.default.rowLogCap logBits
 
 /-- **A schedule passes the planner's limits.** The levels determine the row maximum used for
-prime selection, which the tiered row cap bounds. The terminal-column cost is included in the
-work cap, and an auxiliary commitment must have a feasible rate.
+prime selection, which the version's row cap bounds. The terminal-column cost is included in the
+version's work cap, and an auxiliary commitment must have a feasible rate.
 `crates/binary-jolt-verifier/src/bitz/plan/schedule.rs::ScheduleRequest::select` -/
-def Feasible (layout : MLayout) (products : ℕ) (rank : Fin 12) (choice : Fin 5) : Prop :=
-  levels.maxRowLog = rank.val + 1 ∧ rank.val + 1 ≤ rowLogCap logBits ∧
+def Feasible (layout : MLayout) (products : ℕ) (rank : Fin 12) (choice : Fin 5)
+    (version : BitzVersion := .default) : Prop :=
+  levels.maxRowLog = rank.val + 1 ∧ rank.val + 1 ≤ version.rowLogCap logBits ∧
     levels.levelCount ≤ logBits - 8 + 1 ∧
     ChoosesSource layout rank choice ∧ (auxiliaryCost levels).isSome = true ∧
-    totalWork levels layout products rank choice ≤ workBudget
+    totalWork levels layout products rank choice ≤ version.workBudget
 
 /-! ### Selection of the logical layout -/
 
@@ -395,13 +395,14 @@ def primaryLayout (counts : MOpcode → ℕ) : MLayout :=
 
 /-- **The primary attempt fails in a way that permits a retry**: pricing succeeds and no schedule
 at the primary dimension is feasible. A P1 vector above $2^{36}$ bits or a missing weight plan
-rejects the plan without a retry.
+rejects the plan without a retry. The Xbigint version never retries.
 `crates/binary-jolt-verifier/src/bitz/plan/mod.rs::plan_selected`,
 `crates/binary-jolt-verifier/src/bitz/plan/mod.rs::plan_present_with` -/
-def AllowsFallback (primary : MLayout) : Prop :=
+def AllowsFallback (primary : MLayout) (version : BitzVersion := .default) : Prop :=
+  version.allowsSharedFallback = true ∧
   primary.logBits ≤ 36 ∧ ∃ products, layoutProducts primary = some products ∧
     ∀ (chain : ExponentSchedule primary.logBits) rank choice,
-      ¬ Feasible chain primary products rank choice
+      ¬ Feasible chain primary products rank choice version
 
 /-- The planner prices the selected geometry with all reserved ranks in use.
 The shared layout keeps its dimensions and replaces the live tiles by the capacity tiles.
@@ -438,39 +439,40 @@ the live counts fit and that binding them produces the configured layout exactly
 `crates/binary-jolt-verifier/src/bitz/plan/mod.rs::plan_selected`,
 `crates/binary-jolt-verifier/src/bitz/prepared.rs::placed_layout`,
 `crates/binary-jolt-verifier/src/bitz/piop/layout.rs::IntegerLayout::bind_bigint_counts` -/
-def SelectedLayout (layout : MLayout) (logT : ℕ) : Prop :=
+def SelectedLayout (layout : MLayout) (logT : ℕ) (version : BitzVersion := .default) : Prop :=
   let caps := layout.capacities
   let reserved := (MOpcode.all.map caps).sum
   1 ≤ logT ∧ logT ≤ Verifier.Decode.logTMax ∧ 0 < reserved ∧ reserved ≤ 2 ^ logT ∧
     (∀ opcode, layout.counts opcode ≤ caps opcode) ∧
     (layout = p1Layout caps layout.counts (optimalWidenMask caps) ∨
-      (AllowsFallback (primaryLayout caps) ∧ SharedLayout layout))
+      (AllowsFallback (primaryLayout caps) version ∧ SharedLayout layout))
 
 end Planner
 
 /-- **The planner prices the reservation and the verifier checks the bound system.**
-The supplied levels must minimize the score among feasible chains for the reserved layout.
+The supplied levels must minimize the version's score among its feasible chains for the reserved
+layout.
 Rust precomputes a frontier to prune this search.
 The reservation is the selected work minus its sampler charge. The cursor comes from the
 transcript at entry, since the first absorb can cross a rate boundary.
 `crates/binary-jolt-verifier/src/bitz/plan/schedule.rs::ScheduleRequest::select`,
 `crates/binary-jolt-verifier/src/bitz/plan/schedule/generate.rs::frontier_bucket`,
 `crates/binary-jolt-verifier/src/bitz/prime/mod.rs::verify_planned` -/
-def PrimeSchedule.MatchesPlanner (schedule : PrimeSchedule)
+def PrimeSchedule.MatchesPlanner {version : BitzVersion} (schedule : PrimeSchedule version)
     (levels : ExponentSchedule schedule.system.logBits) (layout : MLayout) (cursor : LaneCursor)
     (logT : ℕ) : Prop :=
   let reserved := Planner.reservedLayout layout
-  Planner.SelectedLayout layout logT ∧
+  Planner.SelectedLayout layout logT version ∧
   layout.Admitted ∧ (∃ hBound, schedule.system = layout.toIntegerSystem hBound) ∧
   reserved.logBits ≤ 36 ∧
   schedule.entryCursor = cursor ∧ cursor.absorbed ≤ laneRate ∧ cursor.squeezed ≤ laneRate ∧
   (cursor.absorbed = 0 ∨ cursor.squeezed = laneRate) ∧
   ∃ products, Planner.layoutProducts reserved = some products ∧
-    Planner.Feasible levels reserved products schedule.rank schedule.choice ∧
+    Planner.Feasible levels reserved products schedule.rank schedule.choice version ∧
     schedule.reservation = Planner.reservation levels reserved products ∧
     ∀ (other : ExponentSchedule schedule.system.logBits) rank choice,
-      Planner.Feasible other reserved products rank choice →
-        ¬ List.Lex (· < ·) (Planner.score other reserved products rank choice)
-          (Planner.score levels reserved products schedule.rank schedule.choice)
+      Planner.Feasible other reserved products rank choice version →
+        ¬ List.Lex (· < ·) (Planner.score other reserved products rank choice version)
+          (Planner.score levels reserved products schedule.rank schedule.choice version)
 
 end BinaryJoltQed.Piop.Integer

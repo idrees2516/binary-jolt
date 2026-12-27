@@ -36,7 +36,8 @@ and $\prod_{i < t}(1 + (r_4)_i)$ of the executable verifier
   and protected words for a native or configured program.
 * `ReadBits`, `readFieldTable`: the trace columns of the witness and their field values.
 * `addressIndex`, `cycleIndex`, `registerIndex`: the parts of a Boolean point.
-* `registersFactors`, `ramReadFactors`, `outputFactors`, `memberFactors`: the factor tables.
+* `registerStateFactors`, `registersFactors`, `ramReadFactors`, `outputFactors`,
+  `memberFactors`: the factor tables.
 * `twoPartValue`, `threePartValue`: multilinear extensions of tables on two and three parts.
 * `protectedResidual`: the protected-write residual $P[i, j]$.
 * `ReadValues`: the seven values that the batch outputs, by name.
@@ -168,13 +169,14 @@ section Factors
 
 variable (config : ReadConfig) (bits : ReadBits config)
 
-/-- The three factor tables of the registers read-checking member: the placement indicator
-times $\mathrm{eq}(r_3, j)$, the read addresses combined by $\gamma$, and the register state at
-the bit point $p$. Their product sums over the cube to
-$\gamma_1 \widetilde{\mathrm{Rs1}}(p, r_3) + \gamma_2 \widetilde{\mathrm{Rs2}}(p, r_3) +
-\gamma_3 \widetilde{\mathrm{RdPre}}(p, r_3)$.
+/-- **The three factor tables of the registers read-checking member over a register state**:
+the placement indicator times $\mathrm{eq}(r_3, j)$, the read addresses combined by $\gamma$, and
+the register state `state` at the bit point $p$. Read `state k i j` as bit $i$ of register $k$
+before cycle $j$. Without register pairs it is `Tables.regVal` (`registersFactors`). With them it
+also counts the high halves of pair writes (`pairRegisterState`).
 `crates/binary-jolt-verifier/src/stages/memory/read/registers_read_checking.rs::derive_output_term` -/
-def registersFactors (p : Fin 6 → F128) (r₃ : Fin config.logT → F128) (γ : Fin 3 → F128) :
+def registerStateFactors (state : Fin 32 → Fin 64 → Fin (2 ^ config.logT) → F128)
+    (p : Fin 6 → F128) (r₃ : Fin config.logT → F128) (γ : Fin 3 → F128) :
     Fin 3 → BooleanPoint config → F128 :=
   let table := readFieldTable bits
   ![fun point => lowAddressZero point * Protocol.eq r₃ (Protocol.bits (cycleIndex point)),
@@ -182,9 +184,25 @@ def registersFactors (p : Fin 6 → F128) (r₃ : Fin config.logT → F128) (γ 
       γ 0 * Tables.rs1Ra config.widths table config.pub (registerIndex point) (cycleIndex point) +
       γ 1 * Tables.rs2Ra config.widths table config.pub (registerIndex point) (cycleIndex point) +
       γ 2 * Tables.rdWa config.widths table config.pub (registerIndex point) (cycleIndex point),
-    fun point => mleAt p fun bit =>
-      Tables.regVal config.widths table config.pub (registerIndex point) bit
-        (cycleIndex point)]
+    fun point => mleAt p fun bit => state (registerIndex point) bit (cycleIndex point)]
+
+/-- The three factor tables of the registers read-checking member: the placement indicator
+times $\mathrm{eq}(r_3, j)$, the read addresses combined by $\gamma$, and the register state at
+the bit point $p$. Their product sums over the cube to
+$\gamma_1 \widetilde{\mathrm{Rs1}}(p, r_3) + \gamma_2 \widetilde{\mathrm{Rs2}}(p, r_3) +
+\gamma_3 \widetilde{\mathrm{RdPre}}(p, r_3)$. It is `registerStateFactors` over the native
+register state `Tables.regVal`.
+`crates/binary-jolt-verifier/src/stages/memory/read/registers_read_checking.rs::derive_output_term` -/
+def registersFactors (p : Fin 6 → F128) (r₃ : Fin config.logT → F128) (γ : Fin 3 → F128) :
+    Fin 3 → BooleanPoint config → F128 :=
+  registerStateFactors config bits
+    (Tables.regVal config.widths (readFieldTable bits) config.pub) p r₃ γ
+
+/-- The registers factors over the native register state are `registersFactors`. -/
+theorem registerStateFactors_regVal :
+    registerStateFactors config bits
+        (Tables.regVal config.widths (readFieldTable bits) config.pub) =
+      registersFactors config bits := rfl
 
 /-- The three factor tables of the RAM read-checking member: $\mathrm{eq}(r_3, j)$, the RAM
 address table, and the protected RAM state at the bit point $p$ with coefficient $\gamma_p$

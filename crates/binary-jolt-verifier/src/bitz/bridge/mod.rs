@@ -12,13 +12,13 @@
 //!    exits after them: the prover sends the native residual `c_native` and the
 //!    verifier keeps `c_gather = c_prefix - c_native` as a
 //!    [`claims::PendingCycleClaim`] ([`crate::stages::hosted::PrefixExit`]).
-//! 3. `router.cycles` hosts [`gather::CycleGather`], which reduces the pending
+//! 3. `router.cycles` hosts the gather ([`gather::cycle_pairs`]), which reduces the pending
 //!    claim to the native source words at `(r_bit, r_3)` and the prover's
 //!    pushed weights `W_j(r_3, r_bit)`.
 //!    A primitive source without a router output adds its committed `Bits`
 //!    column reads at `r_3` to those outputs; `reduce.cycles` authenticates
 //!    them ([`reads`]).
-//! 4. [`coverage::RecordCheck`] authenticates the pushed weights and aggregate
+//! 4. [`coverage::RecordReduction`] authenticates the pushed weights and aggregate
 //!    coverage over the records in `memory.bytecode`, ending at primitive pointer
 //!    digit claims.
 

@@ -20,7 +20,7 @@ use binary_jolt_verifier::{
     stages::link::keccak::RoutedClaims,
 };
 use jolt_field::{One, Zero, F128};
-use jolt_transcript::{FieldTranscript, Transcript};
+use jolt_transcript::{ClearDomain, FieldTranscript, Transcript};
 use std::{collections::BTreeMap, slice};
 
 fn field([lo, hi]: Field) -> F128 {
@@ -98,7 +98,7 @@ pub(in crate::keccak_gkr) fn check_receipt(
         }
     }
     assert_eq!(r.weights as usize, j);
-    let gathers = claims.register_ram(transcript).unwrap();
+    let gathers = claims.register_ram(&ClearDomain, transcript).unwrap();
     assert!(claims.ram_endpoints().is_empty());
     for gather in &gathers {
         for (provider, offset, omega) in gather.port_weights() {

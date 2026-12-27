@@ -25,8 +25,7 @@ prime-table index.
 namespace BinaryJoltQed.Piop.Integer.Records
 
 open Spec
-open private Candidate Candidate.plan priceSchedule bestSchedule
-  from BinaryJoltQed.Spec.Defs.Plan
+open Spec.BitzPlanner (Candidate Candidate.plan priceSchedule bestSchedule)
 open private exponents from BinaryJoltQed.Piop.Integer.Records.Proofs.Selected.Suffix
 
 namespace Admission

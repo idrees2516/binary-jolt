@@ -14,7 +14,7 @@ noncomputable section
 namespace BinaryJoltQed.Piop.Integer.Bridge.DiscrepancyProofs
 
 open Interactive Hosted MvPolynomial Verifier.Transcript
-open private direct_read liveMask_vertex from BinaryJoltQed.Piop.Integer.Bridge.Proofs.Record
+open private direct_read from BinaryJoltQed.Piop.Integer.Bridge.Proofs.Record
 
 variable {O : OracleBundle} (v : BridgeView O) (c : PointerCertificateView v)
   (w : Fin v.sourceCount → Fin (2 ^ v.logRecords) → Fin (2 ^ wordBits) → F128)
@@ -27,7 +27,7 @@ private lemma vertex (i : Fin (2 ^ v.logRecords)) :
       (recordWeightTable w b (gatherCoefficients d) i +
         coverageCoefficient d * (if i.val < v.live then 1 else 0)) * digitProduct c data p i +
       cubeWeight (certificatePoint d) i * pointerResidual c data p (mirrorCoefficients d) i := by
-  simp only [recordSummand, pointerResidual, PointerCertificateView.residual, map_add, map_mul,
+  simp only [recordSummand, pointerResidual, PointerCertificateView.residual_eq, map_add, map_mul,
     map_prod, map_one, map_sum, aeval_X, aeval_C, algebraMap_eq, eval_C, eval_X, Option.elim,
     eval_tableExtension_vertex, liveMask_vertex _ v.live_le, digitProduct,
     direct_read v c p data (mirrorCoefficients d)]
@@ -51,18 +51,20 @@ private lemma total :
   rw [Finset.sum_comm]
   simp only [ite_mul, one_mul, zero_mul, mul_ite, mul_zero]
 
-/-- A linear combination in a block of the shared challenge. -/
-private def linear {n k : ℕ} (f : Fin k → Fin n) (a : Fin k → F128) :=
+/-- **A linear combination in a block of the shared challenge**: $\sum_i a_i X_{f(i)}$, where
+`f` picks the challenge coordinate of term `i`. The binary record reduction reuses it. -/
+def linear {n k : ℕ} (f : Fin k → Fin n) (a : Fin k → F128) :=
   ∑ i, X (f i) * C (a i)
 
-/-- A linear combination has degree at most one even for an empty block. -/
-private lemma linear_le {n k : ℕ} (f : Fin k → Fin n) (a : Fin k → F128) :
+/-- **A linear combination has total degree at most one**, also for an empty block. -/
+lemma linear_le {n k : ℕ} (f : Fin k → Fin n) (a : Fin k → F128) :
     (linear f a).totalDegree ≤ 1 := by
   refine totalDegree_finsetSum_le fun i _ => (totalDegree_mul _ _).trans ?_
   simp
 
-/-- Each factor of a cube weight costs at most one degree. -/
-private lemma weight_le (n i : ℕ) : (cubeWeightPolynomial n i).totalDegree ≤ n := by
+/-- **The equality polynomial of an index in `n` variables has total degree at most `n`**: each
+factor costs at most one degree. -/
+lemma weight_le (n i : ℕ) : (cubeWeightPolynomial n i).totalDegree ≤ n := by
   refine (totalDegree_finsetProd _ _).trans ?_
   apply le_trans _ (show (∑ _ : Fin n, 1 : ℕ) ≤ n by simp)
   refine Finset.sum_le_sum fun j _ => ?_

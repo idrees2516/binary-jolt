@@ -22,7 +22,7 @@ None. The security statements are in `Statements.lean`.
 
 ## References
 
-* `docs/executable-layer/mask3-events.md`.
+* `docs/arklib-model/epoch1-events.md`, section "Trace opening".
 -/
 
 noncomputable section
@@ -76,7 +76,7 @@ def columnWeight (claim : CyclesOutput view shape) (δ : Fin view.traceColumns �
 /-- The polynomial $\alpha \Psi(z) A(z)$ for the honest prover, with $A(z)$ the extension
 of all committed column values at $r_6$. Each factor is multilinear in the column and
 sheet variables, so the product has degree at most two in each variable.
-`crates/binary-jolt-verifier/src/stages/reduce/cycles/columns.rs::verify` -/
+`crates/binary-jolt-verifier/src/stages/reduce/cycles/columns.rs::verify_stream` -/
 def columnSummand (claim : CyclesOutput view shape) (δ : Fin view.traceColumns → F128)
     (α : F128) (data : O.Data) : Sumcheck.Input F128 2 (columnRounds view) :=
   let weights := fun vertex => α * columnWeight claim δ vertex
@@ -90,7 +90,7 @@ def columnSummand (claim : CyclesOutput view shape) (δ : Fin view.traceColumns 
 $\delta_y$ per trace column, then scales the mixed claim by a fresh $\alpha$. The compressed
 quadratic rounds bind column bits before sheet bits. At the resulting point $q$ the verifier
 computes $\Psi(q)$ from the public weights and queries the oracle once for $A(q)$.
-`crates/binary-jolt-verifier/src/stages/reduce/cycles/columns.rs::verify` -/
+`crates/binary-jolt-verifier/src/stages/reduce/cycles/columns.rs::verify_stream` -/
 def openColumns (view : TableView admitted O) (shape : BatchShape admitted)
     (access : ColumnAccess view) :
     Choreo.OracleScript (CyclesOutput view shape) O Unit O

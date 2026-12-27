@@ -54,8 +54,15 @@ private theorem value_lt (w : ℕ) (hw : 0 < w) (r : MRecord) (kind : ViewKind) 
       · exact Nat.pow_lt_pow_right (by decide) (by omega)
       · exact Nat.two_pow_pos _
 
-/-- The packed prefix is bounded, and every bit below its end reads its original view. -/
-private theorem packed_prefix (off value width : ℕ → ℕ)
+/-- **Views packed side by side keep their bits.** Pack the first `n` views, view `v` shifted
+left by `off v` bits. The packed number is below $2^{\mathrm{off}\,n}$, and its bit `off v + i`
+is bit `i` of view `v`, for each `i` below the view's width.
+
+Read `off`, `value` and `width` as the offset, value and bit width of each view. The premise
+`step` says each view starts where its predecessor ends. The premise `fits` says each value fits
+its width, so no view reaches into the next.
+`crates/binary-jolt-arith/src/integer/bigint.rs::place` -/
+theorem packedViews_lt_and_testBit (off value width : ℕ → ℕ)
     (step : ∀ v, off (v + 1) = off v + width v) (fits : ∀ v, value v < 2 ^ width v)
     (n : ℕ) :
     let packed := ((List.range n).map fun v => value v * 2 ^ off v).sum
@@ -106,7 +113,7 @@ theorem decodedViews_record (op : MOpcode) (record : MRecord) (bits : ℕ → Bo
     | some kind =>
       have hw : 0 < cls.width := by rcases op with op | op <;> cases op <;> decide
       exact value_lt _ hw _ kind
-  have packed := packed_prefix cls.viewOffset (cls.viewValues record) (viewWidth cls)
+  have packed := packedViews_lt_and_testBit cls.viewOffset (cls.viewValues record) (viewWidth cls)
     (offset_succ cls) fits cls.views.length
   funext v
   apply Nat.eq_of_testBit_eq
@@ -166,8 +173,9 @@ theorem bitCoefficient_eq_zero (op : MOpcode) (e : ℕ) (side : FormSide) (bit :
       simp only [ite_eq_right (show ¬ (op.integerClass.viewOffset v + lo ≤ bit ∧
         bit < op.integerClass.viewOffset v + lo + len) by omega)]
 
-/-- Binary expansion of the low bits, with integer coefficients. -/
-private theorem low_bits_sum (x len : ℕ) :
+/-- **The low bits of a number sum to the number cut to those bits.** Bit $j$ of $x$ times
+$2^j$, summed over $j < \mathrm{len}$, is $x \bmod 2^{\mathrm{len}}$, over $\mathbb{Z}$. -/
+theorem sum_two_pow_mul_testBit (x len : ℕ) :
     (∑ j ∈ Finset.range len, (2 : ℤ) ^ j * (if x.testBit j then 1 else 0)) =
       ↑(x % 2 ^ len) := by
   induction len with
@@ -176,8 +184,10 @@ private theorem low_bits_sum (x len : ℕ) :
     rw [Finset.sum_range_succ, ih, Nat.mod_pow_succ, Nat.testBit_eq_decide_div_mod_eq]
     rcases Nat.mod_two_eq_zero_or_one (x / 2 ^ n) with h | h <;> simp [h]
 
-/-- Restrict a sum to its supported interval and index from zero. -/
-private theorem interval_sum (start len n : ℕ) (fit : start + len ≤ n) (f : ℕ → ℤ) :
+/-- **A sum supported on an interval, reindexed from zero.** Summing over $i < n$ a term that is
+zero outside $[\mathrm{start}, \mathrm{start} + \mathrm{len})$ is the sum over $j < \mathrm{len}$
+of the term at $\mathrm{start} + j$. The premise `fit` keeps the interval inside $[0, n)$. -/
+theorem sum_range_ite_interval (start len n : ℕ) (fit : start + len ≤ n) (f : ℕ → ℤ) :
     (∑ i ∈ Finset.range n, if start ≤ i ∧ i < start + len then f i else 0) =
       ∑ j ∈ Finset.range len, f (start + j) := by
   rw [show n = start + len + (n - (start + len)) by omega,
@@ -212,7 +222,7 @@ private theorem slice_eval (op : MOpcode) (bits : ℕ → Bool) (v lo len : ℕ)
     unfold start
     omega
   simp only [ite_mul, zero_mul]
-  rw [interval_sum _ _ _ hend, ← low_bits_sum, Finset.mul_sum]
+  rw [sum_range_ite_interval _ _ _ hend, ← sum_two_pow_mul_testBit, Finset.mul_sum]
   apply Finset.sum_congr rfl
   intro j hj
   have below : j + lo < viewWidth op.integerClass v := by

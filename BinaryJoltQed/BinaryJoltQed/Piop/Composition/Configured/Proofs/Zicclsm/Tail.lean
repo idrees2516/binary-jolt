@@ -25,19 +25,6 @@ variable {s : Spec.Shape} {B : OracleBundle} {a : Verifier.Admitted}
   {claims : MemoryClaims native placement} {d : B.Data} {bits : BitTable a}
   {router : RouterClaims a g} {trace : B.Data → BitTable a}
 
-private theorem carry_and {P Q : List F128 → Prop} (p : Read.CarriesThroughRounds P)
-    (q : Read.CarriesThroughRounds Q) : Read.CarriesThroughRounds (fun l => P l ∧ Q l) := by
-  refine ⟨fun l h t => ⟨p.keep l h.1 t, q.keep l h.2 t⟩, ?_⟩
-  intro l bad
-  by_cases h : P l
-  · exact (Set.ncard_le_ncard (s := {r | P (l ++ [r]) ∧ Q (l ++ [r])})
-      (t := {r | Q (l ++ [r])}) (fun _ hx => hx.2)).trans (q.bound _ fun k => bad ⟨h,k⟩)
-  exact (Set.ncard_le_ncard (s := {r | P (l ++ [r]) ∧ Q (l ++ [r])})
-    (t := {r | P (l ++ [r])}) (fun _ hx => hx.1)).trans (p.bound _ h)
-
-private theorem carry_fixed (P : Prop) : Read.CarriesThroughRounds (fun _ => P) :=
-  ⟨fun _ h _ => h, fun _ h => by simp [h]⟩
-
 private def AddressCarry (n : Bytecode.NativeConfiguration a) (p : PortPlacement g v)
     (d : B.Data) (l : List F128) : Prop :=
   ∀ f : MvPolynomial (Fin (readConfig n).logKRam) F128, (∀ i, f.degreeOf i ≤ 2) →
@@ -65,6 +52,8 @@ private theorem end_address (m : MemoryClaims native placement)
       simp [List.getD_eq_getElem?_getD, List.getElem?_append_left, i.isLt])]
   exact all m params
 
+/-- **The reports after the memory batches.** The bytecode and port claims are in their input
+languages. Some bytecode output and later claims reduce the memory claims `m` on `d`. -/
 def LastReports (occ : Bytecode.Occupancy) (m : MemoryClaims native placement) (d : B.Data)
     (b : BitTable a) :=
   (m.bytecode occ, b) ∈ Bytecode.configuredInputLanguage a native occ ∧
@@ -111,7 +100,6 @@ variable (n : Bytecode.NativeConfiguration a) (p : PortPlacement g v)
 
 include rows same missing occupied tail
 
-set_option maxHeartbeats 600000 in
 private theorem checked_value (ht : a.logT = s.logT)
     (y : Read.ConfiguredOutput (readConfig n) (memoryPlan g)) :
     let a := Read.ConfiguredOutput.native (memoryPlan g) y
@@ -143,6 +131,10 @@ private theorem checked_value (ht : a.logT = s.logT)
   · rintro ⟨values, addresses, compared, ends, carried⟩
     exact ⟨⟨read_values same r a₀ point addresses values, protection, compared, ends⟩, carried⟩
 
+/-- **The memory suffix proves the memory facts.** The read and value batches carry four
+conditions to the sampled point. These are the parameter identities, the router mirrors, a fixed
+proposition `P` and the address check. The premises `ht`, `ha` and `geo` match the configured dimensions and ports with
+the shape. -/
 theorem checked_memory (ht : a.logT = s.logT) (ha : (readConfig n).logKRam = s.logKRam.toNat)
     (geo : g = headerPorts s) {records : List Rv64i.StraddleRecord}
     (hist : History n p (b data) records data) :
@@ -151,7 +143,7 @@ theorem checked_memory (ht : a.logT = s.logT) (ha : (readConfig n).logKRam = s.l
         P ∧ ¬ LinkProof.AddressFailure n p data) := by
   let M := Carried n p (b data) data r P
   have carry : Read.CarriesThroughRounds M :=
-    carry_and (carry_fixed _) (carry_and (mirror_carry _ _ _) (carry_address n p data))
+    (Read.CarriesThroughRounds.const _).and ((mirror_carry _ _ _).and (carry_address n p data))
   refine (read_step B (readConfig n) b (memoryPlan g) (readHooks n p) data (readSource n r)
     ha ht (congrArg memoryPlan geo) M carry
     (fun y => Batches.applyBatch (Value.recordProtocol _ (valueView n p r))

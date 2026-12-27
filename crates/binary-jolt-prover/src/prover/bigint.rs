@@ -180,7 +180,7 @@ pub fn prepare_bigint_for_test<S: BitsCommitmentProver, T: PreparedTranscript>(
     proof: ProofScope,
     active_cycles: usize,
     family: &FamilyWitness,
-    proving: &impl ProvingBackend,
+    proving: &impl ProvingBackend<Sink = ClearSends>,
     transcript: &mut T,
     vectors: &mut VectorProver,
 ) -> Result<Option<IntegerRun>, BinaryJoltProverError> {
@@ -197,7 +197,7 @@ pub fn prepare_bigint_for_test<S: BitsCommitmentProver, T: PreparedTranscript>(
         Some(&mut input),
         None,
         proving,
-        (transcript, vectors, &mut wire),
+        (transcript, vectors, &mut wire, &mut ClearSends),
         #[cfg(not(target_os = "zkvm"))]
         None,
     )?;
@@ -207,7 +207,7 @@ pub fn prepare_bigint_for_test<S: BitsCommitmentProver, T: PreparedTranscript>(
 }
 
 /// Exercises the production shared Keccak + `BigintSchedule::prepare` front
-/// (`promote_bigint_resident` -> `prepare_bigint_resident` -> `prove_ticked_resident`
+/// (`promote_bigint_resident` -> `prepare_bigint_resident` -> `prove_ticked_resident_deferred`
 /// -> `prove_bigint_resident` -> `register_bigint_resident`) on an admitted
 /// `BinaryJoltWitness`, returning `(integer_run, front_bytes, keccak_splits)`.
 #[cfg(all(feature = "test-utils", not(target_os = "zkvm")))]
@@ -220,7 +220,7 @@ pub fn prove_shared_front_for_test<S: BitsCommitmentProver, T: PreparedTranscrip
     admission: &WitnessAdmission,
     witness: &BinaryJoltWitness,
     proof: ProofScope,
-    proving: &impl ProvingBackend,
+    proving: &impl ProvingBackend<Sink = ClearSends>,
     transcript: &mut T,
     vectors: &mut VectorProver,
 ) -> Result<(Option<IntegerRun>, Vec<u8>, Vec<F128>), BinaryJoltProverError> {
@@ -270,7 +270,7 @@ pub fn prove_shared_front_for_test<S: BitsCommitmentProver, T: PreparedTranscrip
         Some(&mut input),
         None,
         proving,
-        (transcript, vectors, &mut wire),
+        (transcript, vectors, &mut wire, &mut ClearSends),
         keccak_chain
             .as_mut()
             .filter(|chain| chain.has_shared_ticks()),
@@ -513,12 +513,12 @@ fn prove_inner<S: BitsCommitmentProver, A: ProverAdvice>(
     advice_replay: Option<&AdviceReplay>,
     make_advice: impl FnOnce(&CheckedInputs<'_, S>, u8) -> Result<A, BinaryJoltProverError>,
 ) -> Result<Vec<u8>, BinaryJoltProverError> {
-    prove_with_input::<S, BinaryJoltTranscript, A>(
+    prove_with_input::<S, BinaryJoltTranscript, A, _>(
         preprocessing,
         statement,
         witness,
         backend,
-        &CpuBackend,
+        (&CpuBackend, &mut ClearSends),
         input,
         advice_replay,
         &preprocessing.registered_parameters()?,
@@ -532,16 +532,21 @@ fn prove_inner<S: BitsCommitmentProver, A: ProverAdvice>(
     clippy::too_many_arguments,
     reason = "proof input, record source, trace parameters and advice constructor"
 )]
-pub(super) fn prove_with_input<S: BitsCommitmentProver, T: PreparedTranscript, A: ProverAdvice>(
+pub(super) fn prove_with_input<
+    S: BitsCommitmentDriver,
+    T: PreparedTranscript,
+    A: ProverAdvice,
+    E: StageSink,
+>(
     preprocessing: &ProverPreprocessing<S>,
     statement: &Statement,
     witness: &BinaryJoltWitness,
     backend: &BinaryJoltBackend<F128>,
-    proving: &impl ProvingBackend,
+    (proving, sends): (impl DriverBackend<S, E>, &mut E),
     input: Option<RecordInput>,
     advice_replay: Option<&AdviceReplay>,
     parameters: &S::TraceParameters,
-    make_advice: impl FnOnce(&CheckedInputs<'_, S>, u8) -> Result<A, BinaryJoltProverError>,
+    make_advice: impl FnOnce(&CheckedInputs<'_, S::Scheme>, u8) -> Result<A, BinaryJoltProverError>,
     observe: impl FnMut(&'static str),
 ) -> Result<(Vec<u8>, T), BinaryJoltProverError> {
     let purpose = advice_replay.map_or(IntegerAdmission::Full, IntegerAdmission::Untrusted);
@@ -556,10 +561,10 @@ pub(super) fn prove_with_input<S: BitsCommitmentProver, T: PreparedTranscript, A
                 AdmissionRows::Supplied,
                 input,
             )?;
-            prove_fresh::<S, T, A, _>(
+            prove_fresh::<S, T, A, _, E>(
                 preprocessing,
                 backend,
-                proving,
+                (proving, sends),
                 admitted,
                 parameters,
                 make_advice,
@@ -576,10 +581,10 @@ pub(super) fn prove_with_input<S: BitsCommitmentProver, T: PreparedTranscript, A
                 AdmissionRows::Supplied,
                 input,
             )?;
-            prove_fresh::<S, T, A, _>(
+            prove_fresh::<S, T, A, _, E>(
                 preprocessing,
                 &BinaryJoltBackend::optimized(),
-                proving,
+                (proving, sends),
                 admitted,
                 parameters,
                 make_advice,
@@ -590,17 +595,18 @@ pub(super) fn prove_with_input<S: BitsCommitmentProver, T: PreparedTranscript, A
 }
 
 pub(super) fn prove_fresh<
-    S: BitsCommitmentProver,
+    S: BitsCommitmentDriver,
     T: PreparedTranscript,
     A: ProverAdvice,
     D: DigitWord,
+    E: StageSink,
 >(
     preprocessing: &ProverPreprocessing<S>,
     backend: &BinaryJoltBackend<F128, D>,
-    proving: &impl ProvingBackend,
+    (proving, sends): (impl DriverBackend<S, E>, &mut E),
     (checked, log_K_ram, trace, family): Admitted<'_, '_, S, D>,
     parameters: &S::TraceParameters,
-    make_advice: impl FnOnce(&CheckedInputs<'_, S>, u8) -> Result<A, BinaryJoltProverError>,
+    make_advice: impl FnOnce(&CheckedInputs<'_, S::Scheme>, u8) -> Result<A, BinaryJoltProverError>,
     observe: impl FnMut(&'static str),
 ) -> Result<(Vec<u8>, T), BinaryJoltProverError> {
     let advice = make_advice(&checked, S::transcript_parameter_set(parameters))?;
@@ -613,23 +619,28 @@ pub(super) fn prove_fresh<
             family.as_ref().map(|family| (family, None)),
         ),
         backend,
-        proving,
+        (proving, sends),
         parameters,
         advice,
         observe,
     )
 }
 
-pub(super) fn prove_checked<S: BitsCommitmentProver, T: PreparedTranscript, D: DigitWord>(
+pub(super) fn prove_checked<
+    S: BitsCommitmentDriver,
+    T: PreparedTranscript,
+    D: DigitWord,
+    E: StageSink,
+>(
     preprocessing: &ProverPreprocessing<S>,
     (checked, log_K_ram, trace, family): (
-        CheckedInputs<'_, S>,
+        CheckedInputs<'_, S::Scheme>,
         u8,
         TraceRef<'_, D>,
         Option<AdmittedFamily<'_>>,
     ),
     backend: &BinaryJoltBackend<F128, D>,
-    proving: &impl ProvingBackend,
+    (proving, sends): (impl DriverBackend<S, E>, &mut E),
     parameters: &S::TraceParameters,
     advice: impl ProverAdvice,
     observe: impl FnMut(&'static str),
@@ -639,7 +650,7 @@ pub(super) fn prove_checked<S: BitsCommitmentProver, T: PreparedTranscript, D: D
         preprocessing,
         (checked, log_K_ram, trace, family),
         backend,
-        proving,
+        (proving, sends),
         parameters,
         advice,
         observe,
@@ -651,17 +662,22 @@ pub(super) fn prove_checked<S: BitsCommitmentProver, T: PreparedTranscript, D: D
     clippy::too_many_arguments,
     reason = "the CPU kernel registry and the proving backend are separate inputs"
 )]
-pub(super) fn prove_checked_in<S: BitsCommitmentProver, T: PreparedTranscript, D: DigitWord>(
+pub(super) fn prove_checked_in<
+    S: BitsCommitmentDriver,
+    T: PreparedTranscript,
+    D: DigitWord,
+    E: StageSink,
+>(
     mut execution: ProofExecution,
     preprocessing: &ProverPreprocessing<S>,
     (checked, log_K_ram, trace, family): (
-        CheckedInputs<'_, S>,
+        CheckedInputs<'_, S::Scheme>,
         u8,
         TraceRef<'_, D>,
         Option<AdmittedFamily<'_>>,
     ),
     backend: &BinaryJoltBackend<F128, D>,
-    proving: &impl ProvingBackend,
+    (proving, sends): (impl DriverBackend<S, E>, &mut E),
     parameters: &S::TraceParameters,
     advice: impl ProverAdvice,
     observe: impl FnMut(&'static str),
@@ -672,17 +688,17 @@ pub(super) fn prove_checked_in<S: BitsCommitmentProver, T: PreparedTranscript, D
         integer: None,
     });
     execution.run(|execution| {
-        prove_in_execution_with::<S, T, D>(
+        prove_in_execution_with::<S, T, D, _, _>(
             preprocessing,
             checked,
             log_K_ram,
             trace,
             family,
             backend,
-            proving,
+            (proving, sends),
             parameters,
             execution,
-            None,
+            (None, None),
             advice,
             observe,
         )

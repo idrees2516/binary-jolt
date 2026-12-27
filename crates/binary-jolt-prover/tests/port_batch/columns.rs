@@ -11,15 +11,19 @@ use binary_jolt_prover::commitment::BitsCommitmentProver;
 use binary_jolt_prover::stages::hosted::{prove_standalone, HostedProver};
 use binary_jolt_prover::stages::link::ports::PortRecord;
 use binary_jolt_prover::stages::reduce::cycles::family::{
-    column_values, evaluate, prove_columns, FamilyProver,
+    column_values, evaluate, prove_columns_stream, FamilyProver,
 };
+use binary_jolt_transcript::event::ClearSends;
+use binary_jolt_transcript::schedule::Output;
 use binary_jolt_verifier::commitment::{BitsCommitmentScheme, BitsGeometry, BitsOpening};
+use binary_jolt_verifier::domain::Sum;
 use binary_jolt_verifier::error::BinaryJoltVerifierError;
 use binary_jolt_verifier::hash_suite::HashSuite;
 use binary_jolt_verifier::program::ProgramMode;
-use binary_jolt_verifier::stages::hosted::{verify_standalone, HostedMember};
-use binary_jolt_verifier::stages::reduce::cycles::columns;
-use binary_jolt_verifier::stages::reduce::cycles::family::{Closure, FamilyMember, TensorClaim};
+use binary_jolt_verifier::proof::stream::{ProofChannel, Stream};
+use binary_jolt_verifier::stages::engine::{Hosted, HostedOnly};
+use binary_jolt_verifier::stages::reduce::cycles::columns::{self, ColumnsClaim};
+use binary_jolt_verifier::stages::reduce::cycles::family::{FamilyMember, TensorClaim};
 use binary_jolt_verifier::stages::reduce::ports::PortFamily;
 use binary_jolt_verifier::sumcheck::degree_schedule;
 use binary_jolt_verifier::transcript::recorded_fixture;
@@ -27,7 +31,7 @@ use binary_jolt_verifier::verifier::SheetFold;
 use binary_jolt_verifier::whir::error::WhirError;
 use binary_jolt_verifier::whir::{params::ParameterSet, params::TraceOpening, WhirBits};
 use jolt_field::{One, F128};
-use jolt_transcript::FieldTranscript;
+use jolt_transcript::{ClearDomain, FieldTranscript};
 use std::iter::once;
 use std::sync::Arc;
 
@@ -136,6 +140,39 @@ fn close(kinds: &[Kind]) -> bool {
     .unwrap()
 }
 
+const STAGE: &str = "reduce.cycles";
+
+/// The family member over the trace columns `C`, which its terminal reads.
+struct Family<'a> {
+    member: &'a FamilyMember,
+    degrees: Vec<usize>,
+    trace: &'a [F128],
+}
+
+impl Hosted<ClearDomain, F128, Vec<F128>> for Family<'_> {
+    fn degrees(&self) -> &[usize] {
+        &self.degrees
+    }
+
+    fn input(&self, _: &F128, _: &mut ClearDomain) -> Result<F128, BinaryJoltVerifierError> {
+        Ok(self.member.input_claim())
+    }
+
+    fn terminal(
+        &self,
+        _: &Vec<F128>,
+        point: &[F128],
+        _: &mut ClearDomain,
+    ) -> Result<Option<Sum<F128>>, BinaryJoltVerifierError> {
+        if self.member.defers_columns() {
+            return Ok(None);
+        }
+        Ok(Some(Sum::new(
+            self.member.trace_terminal(point, self.trace)?,
+        )))
+    }
+}
+
 /// The verifier's first rejection while closing port claims.
 #[derive(Debug)]
 pub enum Rejection {
@@ -175,45 +212,52 @@ pub fn close_claims(
     if verified == claims {
         assert_eq!(checked, member);
     }
-    let hosted = checked.hosted(trace);
-    let members: [&dyn HostedMember; 1] = [&hosted];
-    let endpoints = verify_standalone(
-        "reduce.cycles",
-        &members,
-        &schedule,
-        &recorded.proof,
-        &mut v,
-    )
-    .map_err(|error| Rejection::Cycles(error.into()))?;
+    let family = Family {
+        member: &checked,
+        degrees: checked.degrees(),
+        trace,
+    };
+    let batch = HostedOnly::new(STAGE, &schedule, vec![(&family, checked.input_claim(), 0)]);
+    let endpoints = batch
+        .verify(&mut v, &recorded.proof, Vec::new())
+        .map_err(Rejection::Cycles)?;
+    let endpoint = endpoints.into_iter().next().unwrap();
+    let cycle = endpoint.point.clone();
     let geometry = BitsGeometry {
         log_rows: log_T + log_committed,
     };
     let (columns_claim, folded, rho);
-    let opening = match checked.closure(&endpoints[0]).map_err(Rejection::Cycles)? {
-        Closure::Columns {
-            point,
-            weight,
-            residual,
-        } => {
-            let (proof, _) =
-                prove_columns(&member, rows, &point, trace, weight, residual, &mut p).unwrap();
-            columns_claim =
-                columns::verify(&checked, &point, trace, weight, residual, &proof, &mut v)
-                    .map_err(Rejection::Cycles)?;
-            columns_claim.opening()
-        }
-        Closure::Checked => {
-            let _ = SheetFold::new(layout, trace, point, &mut p).unwrap();
-            let _ = p.challenge_vector(LOG_SHEET_COLUMNS).unwrap();
-            folded = SheetFold::new(layout, trace, &endpoints[0].point, &mut v)
-                .map_err(Rejection::Cycles)?;
-            rho = v.challenge_vector(LOG_SHEET_COLUMNS).unwrap();
-            BitsOpening {
-                geometry,
-                column_point: &rho,
-                row_point: &folded.row_point,
-                columns: &folded.columns,
-            }
+    let grows = checked.grows();
+    let opening = if let Some(deferred) = checked.defer(endpoint).map_err(Rejection::Cycles)? {
+        let mut wire = Output::default();
+        let (weight, residual) = (deferred.weight, deferred.residual);
+        let point = &deferred.point;
+        let channels = (&mut p, &mut wire);
+        let sends = &mut ClearSends;
+        let _ = prove_columns_stream(
+            &member, rows, point, trace, weight, residual, channels, sends,
+        )
+        .unwrap();
+        let bytes = wire.into_bytes();
+        let mut channel = ProofChannel {
+            stream: Stream::new(&bytes, 0),
+            transcript: v,
+        };
+        let verified = columns::verify_stream(&deferred, trace, &mut channel, &mut ClearDomain);
+        v = channel.transcript;
+        let (q, partials) = verified.map_err(Rejection::Cycles)?;
+        columns_claim = ColumnsClaim::at(point, &q, partials);
+        columns_claim.opening()
+    } else {
+        let _ = SheetFold::new(layout, trace, point, &mut p).unwrap();
+        let _ = p.challenge_vector(LOG_SHEET_COLUMNS).unwrap();
+        folded = SheetFold::new(layout, trace, &cycle, &mut v).map_err(Rejection::Cycles)?;
+        rho = v.challenge_vector(LOG_SHEET_COLUMNS).unwrap();
+        BitsOpening {
+            geometry,
+            column_point: &rho,
+            row_point: &folded.row_point,
+            columns: &folded.columns,
         }
     };
     let bits: Arc<[BitsRow]> = committed.into();
@@ -244,7 +288,7 @@ pub fn close_claims(
     let proof = WhirBits::open(&(), state, &opening, &mut p).unwrap();
     WhirBits::verify_opening(&(), retained, &opening, &proof, &mut v)
         .map_err(Rejection::Opening)?;
-    Ok(checked.grows())
+    Ok(grows)
 }
 
 // keep: (a) port claims on trace-sheet segments close through the trace terminal and the opening

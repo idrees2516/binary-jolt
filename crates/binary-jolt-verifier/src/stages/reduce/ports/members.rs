@@ -236,7 +236,6 @@ impl PortFamily {
     pub(super) fn plan_bounds(&self, reads: &ReadPlan) -> Result<MemberPlan, PortError> {
         let mut builder = Builder::new(self, reads);
         let equality = builder.column(PortColumn::Equality);
-        let mut carries = Vec::new();
         for (f, port, lowering) in self.lowering.active() {
             let selector = builder.selector(f);
             let bound = reads
@@ -250,9 +249,13 @@ impl PortFamily {
                 continue;
             }
             let selector = builder.column(selector);
+            let mut starts = Vec::new();
+            let mut end = 0;
             for product in products {
-                carries.clear();
-                carries.extend(product.map(|(chunk, generate, addend)| {
+                let mut start = None;
+                let carries: Vec<_> = (product.map(|(chunk, generate, addend)| {
+                    start = start.or(Some(chunk));
+                    end = chunk + 1;
                     let kind = if generate {
                         CarryKind::Generate
                     } else {
@@ -264,8 +267,16 @@ impl PortFamily {
                         kind,
                         addend,
                     }))
-                }));
-                builder.indexed(Coefficient::Eta(port), &[equality, selector], &carries);
+                }))
+                .collect();
+                starts.extend(start.map(|start| (start, carries)));
+            }
+            // A lone start stays one product, so its last pair stays pending.
+            if let [(_, carries)] = starts.as_slice() {
+                builder.indexed(Coefficient::Eta(port), &[equality, selector], carries);
+            } else {
+                let chain = builder.chain(starts)?;
+                builder.carry(Coefficient::Eta(port), &[equality, selector], chain, end);
             }
         }
         builder.finish(RecordRelation::PortBounds, false)

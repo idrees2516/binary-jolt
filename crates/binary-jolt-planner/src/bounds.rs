@@ -7,7 +7,7 @@ use std::sync::OnceLock;
 
 use num::bigint::BigUint;
 use num::integer::Roots;
-use num::{BigInt, One};
+use num::BigInt;
 
 use crate::cache::Cache;
 use crate::exact::{Dyadic, FIELD_BITS};
@@ -300,11 +300,12 @@ pub fn affine_mca(n: u64, degree: u64, agree: u64) -> Option<Mca> {
         })
 }
 
-/// `C(ell, 2) (2^m - 1)^samples / q^samples`: two of `ell` distinct `m`-variable
-/// messages agree on `samples` independent univariate samples (commit and out-of-domain samples).
-pub fn separation_error(ell: u64, m: u32, samples: u32) -> Dyadic {
+/// `C(ell, 2) (N - 1)^samples / q^samples`: two of `ell` distinct messages of `N`
+/// sampled coefficients agree on `samples` independent univariate samples (commit and
+/// out-of-domain samples). For `N >= 3` this bounds `1 / (q^2 - 1)` too.
+pub fn separation_error(ell: u64, prefix: u64, samples: u32) -> Dyadic {
     let pairs = BigUint::from(ell) * BigUint::from(ell.saturating_sub(1)) / 2u32;
-    let degree = (BigUint::one() << m) - 1u32;
+    let degree = BigUint::from(prefix - 1);
     Dyadic::new(
         pairs * num::pow::pow(degree, samples as usize),
         u64::from(FIELD_BITS) * u64::from(samples),
@@ -322,7 +323,7 @@ pub fn sample_batching_units(nu: u64, samples: u64, ell: u64) -> u64 {
 #[expect(clippy::unwrap_used, reason = "tests")]
 mod tests {
     use num::bigint::BigInt;
-    use num::BigRational;
+    use num::{BigRational, One};
 
     use super::*;
 

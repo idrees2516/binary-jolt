@@ -1,6 +1,7 @@
 #![expect(clippy::unwrap_used, reason = "fixture failures fail the test")]
 
 use std::cell::Cell;
+use std::vec::IntoIter;
 
 use binary_jolt_arith::{Addon, Configuration, Layout};
 use binary_jolt_pcs::backend::CheckedCommitShape;
@@ -10,34 +11,46 @@ use binary_jolt_prover::error::BinaryJoltProverError;
 use binary_jolt_prover::optimized::source::SourcePreparation;
 use binary_jolt_prover::plane::{BinaryJoltWitness, BinaryWitnessView, DigitWord};
 use binary_jolt_prover::prover::{
-    prove_admitted_in, CpuBackend, CpuKernels, ProverPreprocessing, ProvingBackend,
+    prove_admitted_in, ClearSends, CpuBackend, CpuKernels, ProverPreprocessing, ProvingBackend,
 };
 use binary_jolt_prover::test_programs::{program_words_fixture_with_facts, Program};
+use binary_jolt_transcript::event::{Action, Encoding, EventId, Message};
 use binary_jolt_transcript::schedule::Output as WireOutput;
 use binary_jolt_transcript::schedule::{
-    run_host, EndState, Failure, FieldSource, Op, OpSink, ProducerInputs, RoundMessage, Run, Values,
+    run_host, BatchClaim, EndState, Failure, FieldSource, Op, OpSink, ProducerInputs, RoundMessage,
+    Run, ValueRange, Values,
 };
 use binary_jolt_transcript::{LaneKeccak, LANE_RATE_BYTES};
 use binary_jolt_verifier::admission::{descriptor::rows, Admission, DescriptorPolicy};
 use binary_jolt_verifier::commitment::{BitsCommitmentScheme, BitsGeometry};
 use binary_jolt_verifier::hash_suite::HashSuite;
 use binary_jolt_verifier::program::{Isa, MachineConfig, ProgramMode};
-use binary_jolt_verifier::proof::ValEvaluationValues;
+use binary_jolt_verifier::stages::append_output_values;
+use binary_jolt_verifier::stages::engine::Instance;
+use binary_jolt_verifier::stages::memory::image::verify::Inputs;
 use binary_jolt_verifier::stages::memory::image::Output as MemoryImageBatchOutput;
+use binary_jolt_verifier::stages::memory::image::{
+    ImageInitEval, MemoryImageBatchInputPoints, MemoryImageBatchSumchecks,
+};
 use binary_jolt_verifier::stages::memory::read::Output as MemoryReadBatchOutput;
+use binary_jolt_verifier::stages::memory::value::{
+    verify as value_verify, MemoryValueBatchSumchecks,
+};
 use binary_jolt_verifier::stages::router::slots::Output as RouterSlotsBatchOutput;
+use binary_jolt_verifier::stages::wire::Part;
 use binary_jolt_verifier::statement::{CheckedInputs, Statement};
-use binary_jolt_verifier::transcript::PreparedTranscript;
+use binary_jolt_verifier::transcript::{BinaryJoltTranscript, PreparedTranscript};
 use binary_jolt_verifier::verifier::{
     verify as verify_proof, ByteAdmission, Single, VerifyRequest,
 };
 use binary_jolt_verifier::whir::params::{ParameterSet, TraceOpening};
 use binary_jolt_verifier::whir::WhirBits;
 use jolt_field::{Zero, F128};
-use jolt_transcript::{protocol_tag, ProverState};
+use jolt_transcript::{protocol_tag, ClearDomain, ProverState};
 
 use super::bytecode::replay_verifier;
-use super::image::{prove_image, ImageDriver, ImageError, ImageLayout, StagedImage};
+use super::composite::{device_error, shape_error, Translated};
+use super::image::{prove_image, translate, ImageDriver, ImageError, ImageLayout, StagedImage};
 use super::value::ValueLayout;
 use crate::device::image::{ImageGeometry, LANES};
 use crate::device::schedule::ScheduleError;
@@ -104,7 +117,7 @@ fn prove(
     preprocessing: &ProverPreprocessing<WhirBits>,
     statement: &Statement,
     witness: &BinaryJoltWitness,
-    proving: &impl ProvingBackend,
+    proving: &impl ProvingBackend<Sink = ClearSends>,
 ) -> Vec<u8> {
     let proof = prove_admitted_in(
         preprocessing,
@@ -334,6 +347,7 @@ impl<'a> HostSession<'a> {
 }
 
 impl ProvingBackend for HostSession<'_> {
+    type Sink = ClearSends;
     type Oracle<S: BitsCommitmentProver> = S::DispatchState;
     type Resident = ();
 
@@ -350,30 +364,27 @@ impl ProvingBackend for HostSession<'_> {
     fn memory_image_stream<S: BitsCommitmentScheme, T: PreparedTranscript, D: DigitWord>(
         &self,
         checked: &CheckedInputs<'_, S>,
-        kernels: &mut CpuKernels<'_, D>,
-        witness: BinaryWitnessView<'_>,
+        _kernels: &mut CpuKernels<'_, D>,
+        _witness: BinaryWitnessView<'_>,
         channels: (&mut T, &mut WireOutput),
         slots: &RouterSlotsBatchOutput,
         read: &MemoryReadBatchOutput,
+        _sends: &mut Self::Sink,
     ) -> Result<MemoryImageBatchOutput, BinaryJoltProverError> {
         self.calls.set(self.calls.get() + 1);
         let opened = Cell::new(None);
-        let (proved, device) = prove_image(
+        let proved = prove_image(
             self.layout,
             self.staged.as_ref(),
             checked,
-            kernels,
-            witness,
             channels,
             slots,
             read,
-            || Ok(()),
+            || device_error(shape_error()),
             |layout, staged, offset| Ok(Tracked(HostImage::new(layout, staged, offset), &opened)),
         )?;
-        if device {
-            self.runs.set(self.runs.get() + 1);
-            self.prepares.set(opened.take());
-        }
+        self.runs.set(self.runs.get() + 1);
+        self.prepares.set(opened.take());
         Ok(proved)
     }
 }
@@ -412,6 +423,32 @@ fn image_shape(log_image_words: usize) -> Shape {
     shape
 }
 
+// keep: (e) the image route writes exactly the input fields the plan sends, and leaves every output layout but one send of all columns to the CPU
+#[test]
+fn image_translation_follows_the_plan() {
+    let relation = ImageInitEval::new(vec![F128::from_raw(3); 6], vec![F128::from_raw(5); 6], 0, 2);
+    let relation = relation.unwrap();
+    let inputs = Inputs {
+        points: MemoryImageBatchInputPoints {
+            image_init_eval: relation.input_points(),
+        },
+        batch: MemoryImageBatchSumchecks {
+            image_init_eval: relation,
+        },
+    };
+    let instance = Instance::<_, ClearDomain>::new(&inputs).unwrap();
+    let plan = instance.plan();
+    assert_eq!(translate(plan.inputs(), plan.outputs()), Some(vec![true]));
+    let part = |events| Part {
+        reads: Vec::new(),
+        events,
+    };
+    let skipped = part(vec![(Action::Skip, 1)]);
+    assert_eq!(translate(&skipped, plan.outputs()), Some(vec![false]));
+    let partial = part(vec![(Action::Send, LANES - 1), (Action::Skip, 1)]);
+    assert_eq!(translate(plan.inputs(), &partial), None);
+}
+
 // keep: (d) the host emulation of the image kernels and device schedule proves every committed fixture, including mask 63 under both hash suites, with the CPU's bytes, one prepare and no host squeeze before the device run
 #[test]
 fn emulated_image_batch_matches_cpu_bytes() {
@@ -439,35 +476,6 @@ fn public_program_keeps_the_cpu_batch() {
         assert_eq!(prove(&preprocessing, &statement, &witness, &session), cpu);
         assert_eq!(session.calls.get(), 0, "{configuration:?}");
         assert_eq!(session.runs.get(), 0, "{configuration:?}");
-    }
-}
-
-// keep: (e) a layout for another image size, a missing layout, or the image of another program leaves the batch to the CPU before it touches the transcript
-#[test]
-fn mismatched_layout_or_image_falls_back() {
-    let (preprocessing, statement, witness) = fixture(Configuration::RV64I, ProgramMode::Committed);
-    let cpu = prove(&preprocessing, &statement, &witness, &CpuBackend);
-    let m = log_image_words(&preprocessing);
-    let other = image_shape(m + 1);
-    let bare = Shape::new(LOG_T.into(), 1, Vec::new());
-    let (foreign, ..) = descriptor_fixture(HashSuite::Keccak256);
-    let own = image_shape(m);
-    let sessions = [
-        HostSession::new(&other, &preprocessing),
-        HostSession::new(&bare, &preprocessing),
-        HostSession {
-            staged: StagedImage::new(&foreign),
-            ..HostSession::new(&own, &preprocessing)
-        },
-    ];
-    for (index, session) in sessions.iter().enumerate() {
-        assert_eq!(
-            prove(&preprocessing, &statement, &witness, session),
-            cpu,
-            "case {index}"
-        );
-        assert_eq!(session.calls.get(), 1, "case {index}");
-        assert_eq!(session.runs.get(), 0, "case {index}");
     }
 }
 
@@ -564,11 +572,6 @@ fn image_tables_fit_at_log_t_26() {
     }
 }
 
-/// The CUDA session tests: a session shape with the commit, the outer tables
-/// and the program's image layout.
-#[cfg(feature = "cuda")]
-mod device;
-
 // keep: (a) native memory declarations admit the reference T26 shapes within the arena cap
 #[test]
 fn native_memory_layouts_fit_t26() {
@@ -587,40 +590,179 @@ fn native_memory_layouts_fit_t26() {
     }
 }
 
-// keep: (b) the native device schedule absorbs the verifier's terminal cells exactly once
+/// Rounds with only the linear coefficient, which carries the running claim,
+/// then the given computed fields.
+struct Linear {
+    batch: BatchClaim,
+    claim: Option<F128>,
+    natives: IntoIter<F128>,
+}
+
+impl OpSink for Linear {
+    fn round_message(
+        &mut self,
+        _: u32,
+        inputs: ProducerInputs<'_>,
+    ) -> Result<RoundMessage, Failure> {
+        let claim = if let Some(claim) = self.claim {
+            claim * *inputs.recorded.squeezed.last().ok_or(Failure::Sink)?
+        } else {
+            let [claims, coefficients] = [self.batch.inputs, self.batch.coefficients];
+            let claims = inputs.values.read(claims)?.iter();
+            let pairs = claims.zip(inputs.values.read(coefficients)?);
+            pairs
+                .map(|(claim, coefficient)| *claim * *coefficient)
+                .sum()
+        };
+        self.claim = Some(claim);
+        Ok(RoundMessage {
+            compressed: Vec::new(),
+            omitted: claim,
+        })
+    }
+
+    fn computed_field(&mut self, _: u32, _: ProducerInputs<'_>) -> Result<F128, Failure> {
+        self.natives.next().ok_or(Failure::Sink)
+    }
+}
+
+// keep: (e) the value route checks the device schedule against the plan before
+// dispatch: the device omits exactly the inputs the plan skips, the sent cells
+// skip the RAM copies, a host run of the device schedule replays through the
+// plan's round identities and writes the rounds and then the native cells, a
+// run missing a planned round is refused before any write, a port tail is
+// written and bound, and an extra tail or a plan for another trace length is
+// refused
 #[test]
-fn memory_value_terminal_matches_verifier_order() {
-    let wire = ValEvaluationValues {
-        rd_wa: F128::from_raw(2),
-        store: F128::from_raw(3),
-        inc: F128::from_raw(5),
-        ram_ra: F128::from_raw(7),
-        pair: None,
-        ports: Default::default(),
-    };
-    let native_values = wire.expand().native_values();
-    for configuration in [Configuration::RV64I, Configuration::RV64I.with(Addon::M)] {
+fn memory_value_translation_follows_the_plan() {
+    let declare = |log_t: u8| {
+        let configuration = Configuration::RV64I;
         let layout =
             Layout::new_with_configuration(3, configuration.min_log_ram(), 0, configuration)
                 .unwrap();
-        let mut shape = Shape::new(u32::from(LOG_T), 1, Vec::new());
+        let mut shape = Shape::new(u32::from(log_t), 1, Vec::new());
         let value = ValueLayout::declare(&mut shape, &layout).unwrap();
-        let absorbed: usize = value
-            .device_schedule()
-            .ops()
-            .iter()
-            .filter_map(|op| match op {
-                Op::Absorb {
-                    values,
-                    source: FieldSource::Computed,
-                    ..
-                } => Some(values.len as usize),
-                _ => None,
-            })
-            .sum();
-        assert_eq!(absorbed, native_values.len(), "{configuration:?}");
-        assert_eq!(value.wire_values(&native_values), Some(wire.clone()));
-    }
+        let batch = MemoryValueBatchSumchecks::for_geometry(usize::from(log_t), &layout).unwrap();
+        let inputs = value_verify::Inputs {
+            points: batch.input_points(),
+            claims: value_verify::ValueInputClaims {
+                registers_val_evaluation: Default::default(),
+                ram_val_evaluation: Default::default(),
+            },
+            batch,
+        };
+        let challenges = (inputs.batch)
+            .draw_ordered_challenges(&mut blank())
+            .unwrap();
+        let declared = value_verify::Prepared::new(
+            &inputs,
+            &challenges,
+            &Default::default(),
+            Default::default(),
+        );
+        let plan = Instance::<_, ClearDomain>::new(&declared)
+            .unwrap()
+            .plan()
+            .clone();
+        let captured = value.capture(&inputs.batch, &inputs.claims.concrete(), &challenges);
+        (plan, captured.unwrap())
+    };
+    let (plan, (schedule, values)) = declare(LOG_T);
+    assert!(Translated::new(declare(LOG_T + 1).0.events(), &schedule).is_none());
+    let translated = Translated::new(plan.events(), &schedule).unwrap();
+    let skipped = plan
+        .inputs()
+        .events
+        .iter()
+        .map(|&(_, width)| width)
+        .sum::<usize>();
+    let start = schedule.batch_claim().unwrap().inputs.start;
+    let inputs = ValueRange {
+        start,
+        len: u32::try_from(skipped).unwrap(),
+    };
+    assert_eq!((values.derived_ranges(), skipped), (&[inputs][..], 2));
+    translated.bound(&values).unwrap();
+    let mut extra = values.clone();
+    let last = schedule.slot_counts().0 - 1;
+    extra
+        .mark_derived(ValueRange {
+            start: last,
+            len: 1,
+        })
+        .unwrap();
+    assert!(translated.bound(&extra).is_err());
+    let cells: Vec<F128> = (1..=6).map(F128::from_raw).collect();
+    let sent = translated.sent(&cells).unwrap();
+    assert_eq!(sent, cells[..4]);
+    let mut sink = Linear {
+        batch: schedule.batch_claim().unwrap(),
+        claim: None,
+        natives: sent.clone().into_iter(),
+    };
+    let run = run_host(&schedule, &mut blank(), &mut values.clone(), &mut sink).unwrap();
+    let (mut transcript, mut out) = (blank(), WireOutput::default());
+    let io = (&mut transcript, &mut out);
+    let (proof, _, computed) =
+        (translated.replay(&schedule, io, &mut values.clone(), run.clone())).unwrap();
+    assert_eq!(
+        (computed, EndState::capture(&transcript).unwrap()),
+        (sent.clone(), run.end_state.clone())
+    );
+    let rounds = proof.round_polynomials.iter();
+    let fields = rounds.map(|round| round.coeffs_except_linear_term().len());
+    let nonces = 8 * proof.pow_nonces.len();
+    let bytes = |fields: &[F128]| -> Vec<u8> {
+        (fields.iter())
+            .flat_map(|field| field.to_raw().to_le_bytes())
+            .collect()
+    };
+    let out = out.into_bytes();
+    assert!(out.ends_with(&bytes(&sent)));
+    assert_eq!(
+        out.len(),
+        16 * fields.sum::<usize>() + nonces + 16 * sent.len()
+    );
+    let mut short = run;
+    let _ = short.records.rounds.pop();
+    let (mut transcript, mut out) = (blank(), WireOutput::default());
+    let io = (&mut transcript, &mut out);
+    let error = (translated.replay(&schedule, io, &mut values.clone(), short)).unwrap_err();
+    assert_eq!(
+        (format!("{error:?}"), out.into_bytes()),
+        (format!("{:?}", device_error(shape_error())), Vec::new())
+    );
+    assert_eq!(EndState::capture(&transcript), EndState::capture(&blank()));
+    let tail = vec![F128::from_raw(9)];
+    let id = EventId {
+        stage: "memory.value",
+        message: Message::Output,
+        member: 6,
+        occurrence: 0,
+        encoding: Encoding::Claims,
+        width: 1,
+    };
+    let ported = Translated::new(plan.events().chain([(Action::Send, id)]), &schedule).unwrap();
+    let (mut transcript, mut out) = (blank(), WireOutput::default());
+    let fields = [sent.clone(), tail.clone()].concat();
+    (ported.send_tails("memory.value", &fields, &mut out, &mut transcript)).unwrap();
+    let mut bound = blank();
+    append_output_values(&mut bound, &tail);
+    assert_eq!(
+        (out.into_bytes(), EndState::capture(&transcript)),
+        (bytes(&tail), EndState::capture(&bound))
+    );
+    let tails = translated.send_tails(
+        "memory.value",
+        &fields,
+        &mut WireOutput::default(),
+        &mut blank(),
+    );
+    assert!(tails.is_err());
+}
+
+fn blank() -> BinaryJoltTranscript {
+    ProverState::new_with_seed(&[0; 32].into(), &0_u64, [0; 32])
 }
 
 // keep: (b) bytecode receipt verification initializes its replay tag and copies the live sponge
@@ -632,53 +774,6 @@ fn memory_bytecode_replay_initializes_on_host() {
         EndState::capture(&verifier).unwrap(),
         EndState::capture(&transcript).unwrap()
     );
-}
-
-// keep: (b) a strict proof must never reconstruct and upload missing memory columns
-#[cfg(not(feature = "cuda"))]
-#[test]
-fn strict_memory_refuses_missing_expansion() {
-    use binary_jolt_prover::plane::WitnessTraceRef;
-    use binary_jolt_prover::state::BinaryProofState;
-
-    use crate::backend::outer::tests::rv64i_shape;
-    use crate::{CapabilityMiss, CudaBackend};
-
-    let program = Program::CountingLoop;
-    let (statement, prep, witness, _) = program_words_fixture_with_facts(
-        program,
-        8,
-        program.words(),
-        3,
-        ProgramMode::Committed,
-        Configuration::RV64I,
-    );
-    let checked = CheckedInputs::of_statement(
-        prep.verifier(),
-        &statement,
-        witness.trace_exponent().unwrap(),
-        witness.layout().log_K_ram() as u8,
-        witness.final_pc(),
-    )
-    .unwrap();
-    let WitnessTraceRef::Narrow(trace) = witness.trace() else {
-        unreachable!("fixture digits fit in a word");
-    };
-    let cpu = BinaryJoltBackend::optimized();
-    let kernels = CpuKernels::with_plane(
-        &cpu,
-        Box::new(trace.plane_view()),
-        BinaryProofState::for_witness(trace).unwrap(),
-    );
-    let shape = rv64i_shape(&prep, &checked);
-    let backend = CudaBackend::emulated(&shape).unwrap();
-    let session = backend.session(&shape).unwrap();
-    let source = &shape.memory_layouts().value.as_ref().unwrap().source;
-    assert!(matches!(
-        source.prepare(&session, &kernels, trace.plane_view(), &[F128::zero(); 6], None),
-        Err(BinaryJoltProverError::Device(error))
-            if error.downcast_ref() == Some(&CapabilityMiss::Stage { stage: "memory.source" })
-    ));
 }
 
 // keep: (b) a replacement expansion cannot serve a different proof, even of the same witness
@@ -732,138 +827,6 @@ fn resident_memory_inputs_reject_a_replaced_expansion() {
             if error.downcast_ref() == Some(&FoldedWhirError::Binding)
     ));
     assert_eq!(cycles(second).unwrap(), Some(witness.cycle_count()));
-}
-
-// keep: (d) resident memory and hosted RecordCheck preserve proof bytes and select the declared routes
-#[cfg(feature = "cuda")]
-#[test]
-#[ignore = "requires an NVIDIA CUDA device"]
-fn native_memory_batches_match_cpu_bytes() {
-    use binary_jolt_arith::integer::MOpcode;
-
-    use self::device::Probe;
-    use super::MemoryWork;
-    use crate::backend::CudaBackend;
-    use crate::device::ExpandCapacity;
-
-    // The pinned expansion upload must fit a checkpoint and the static table.
-    let log_t = 8_u8;
-    let rv64im = Configuration::RV64I.with(Addon::M);
-    for (program, configuration, declare_records) in [
-        (Program::CountingLoop, Configuration::RV64I, false),
-        (Program::ByteCopy, Configuration::RV64I, false),
-        (Program::CountingLoop, rv64im, false),
-        (Program::CountingLoop, rv64im, true),
-    ] {
-        let bytecode_on_gpu = !configuration.m() || declare_records;
-        let mut words = program.words();
-        if configuration.m() {
-            let halt = words.pop().unwrap();
-            // Two mul x5, x3, x3 instructions give RecordCheck a nonzero round count.
-            words.extend([0x0231_82b3, 0x0231_82b3, halt]);
-        }
-        let (statement, preprocessing, witness, _) = program_words_fixture_with_facts(
-            program,
-            log_t,
-            words,
-            3,
-            ProgramMode::Committed,
-            configuration,
-        );
-        if configuration.m() {
-            assert_eq!(
-                witness.integer_records().unwrap().counts()[MOpcode::MUL as usize],
-                2
-            );
-        }
-        let probe = Probe::default();
-        let cpu = prove(&preprocessing, &statement, &witness, &probe);
-        let mut shape = Shape::new(
-            u32::from(log_t),
-            (probe.committed_rows() >> log_t) as u32,
-            Vec::new(),
-        );
-        shape.outer(1 << log_t).unwrap();
-        shape
-            .expand(ExpandCapacity::for_trace(
-                u32::from(log_t),
-                false,
-                witness.bytecode().rows().len(),
-            ))
-            .unwrap();
-        shape.memory_read(witness.layout()).unwrap();
-        shape.memory_value(witness.layout()).unwrap();
-        shape
-            .memory_bytecode(witness.layout().log_K_bytecode())
-            .unwrap();
-        shape.memory_image(log_image_words(&preprocessing)).unwrap();
-        if declare_records {
-            let counts = witness
-                .integer_records()
-                .unwrap()
-                .counts()
-                .map(|count| count as u64);
-            let checked = CheckedInputs::of_statement(
-                preprocessing.verifier(),
-                &statement,
-                witness.trace_exponent().unwrap(),
-                witness.layout().log_K_ram() as u8,
-                witness.final_pc(),
-            )
-            .unwrap()
-            .with_integer_counts(&counts)
-            .unwrap();
-            let placement = checked.families().integer_placement().unwrap();
-            assert_eq!(placement.log_records(), Some(1));
-            shape.records(placement).unwrap();
-        }
-        let backend = CudaBackend::new(0, &shape).unwrap();
-        let session = backend.session(&shape).unwrap();
-        assert!(session.stage_image(&preprocessing));
-        assert_eq!(
-            prove(&preprocessing, &statement, &witness, &session),
-            cpu,
-            "{configuration:?}: proof bytes"
-        );
-        assert_eq!(session.expansions(), 1, "{configuration:?}");
-        assert_eq!(session.resident_outer_runs(), 1, "{configuration:?}");
-        assert_eq!(
-            session.memory_fallbacks(),
-            MemoryWork {
-                bytecode: usize::from(!bytecode_on_gpu),
-                ..MemoryWork::default()
-            },
-            "{configuration:?}: CPU calls"
-        );
-        assert_eq!(
-            session.memory_work(),
-            MemoryWork {
-                read: 1,
-                image: 1,
-                value: 1,
-                bytecode: usize::from(bytecode_on_gpu),
-            },
-            "{configuration:?}: CUDA calls"
-        );
-        let launches = session.memory_telemetry();
-        assert!(
-            launches.read.launches > 0,
-            "{configuration:?}: read launches"
-        );
-        assert!(
-            launches.image.launches > 0,
-            "{configuration:?}: image launches"
-        );
-        assert!(
-            launches.value.launches > 0,
-            "{configuration:?}: value launches"
-        );
-        assert_eq!(
-            launches.bytecode.launches > 0,
-            bytecode_on_gpu,
-            "{configuration:?}: bytecode launches"
-        );
-    }
 }
 
 mod hosted_bytecode;

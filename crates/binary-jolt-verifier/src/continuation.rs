@@ -11,6 +11,7 @@ use crate::{
     statement::CheckedInputs,
     transcript::{absorb, Fields128},
 };
+use binary_jolt_transcript::event::{Action, Encoding, EventId, Message};
 use jolt_field::F128;
 use jolt_transcript::FieldTranscript;
 
@@ -90,10 +91,6 @@ pub enum Continuation {
     },
 }
 impl Continuation {
-    pub(crate) fn supports_configuration(configuration: Configuration) -> bool {
-        !configuration.zbc() || configuration.m()
-    }
-
     pub fn role(&self) -> Role {
         match self {
             Self::First { .. } => Role::First,
@@ -184,8 +181,7 @@ impl Continuation {
         log_K_ram: u8,
     ) -> Result<(), BinaryJoltVerifierError> {
         let _admitted = TraceExponent::try_from(u64::from(log_T))?;
-        if !Self::supports_configuration(configuration)
-            || configuration.ap() && !has_pad
+        if configuration.ap() && !has_pad
             || log_T < Self::min_log_trace(configuration)
             || log_K_ram > CHUNK_LOG_RAM_MAX
         {
@@ -287,22 +283,37 @@ pub fn requests<S: BitsCommitmentScheme, T: FieldTranscript<F128>>(
         ));
     }
     requests_with(checked, address, bit, transcript, |input| {
-        if input {
-            values.c_in.clone()
-        } else {
-            values.c_out.clone()
-        }
-        .ok_or_else(|| ProofDecodeError::ProofShape.into())
+        let columns = if input { &values.c_in } else { &values.c_out };
+        let columns = columns.clone().ok_or(ProofDecodeError::ProofShape)?;
+        let sent = columns.to_vec();
+        Ok((columns, sent))
     })
 }
 
-/// Exchange each role-selected vector at its absorb, before drawing its column point.
+/// The input (`true`) or output snapshot vector.
+pub fn snapshot_event(input: bool) -> (Action, EventId<'static>) {
+    let event = EventId {
+        stage: "memory.snapshot",
+        message: Message::Input,
+        member: 0,
+        occurrence: usize::from(!input),
+        encoding: Encoding::Vector,
+        width: 256,
+    };
+    (Action::Send, event)
+}
+
+/// The columns and the wire fields of one snapshot vector.
+pub type Exchanged = (Box<[F128; 256]>, Vec<F128>);
+
+/// Exchange each role-selected vector at its absorb, before drawing its column
+/// point. The transcript binds the wire fields; the request takes the columns.
 pub fn requests_with<S: BitsCommitmentScheme, T: FieldTranscript<F128>>(
     checked: &CheckedInputs<'_, S>,
     address: &[F128],
     bit: &[F128],
     transcript: &mut T,
-    mut exchange: impl FnMut(bool) -> Result<Box<[F128; 256]>, BinaryJoltVerifierError>,
+    mut exchange: impl FnMut(bool) -> Result<Exchanged, BinaryJoltVerifierError>,
 ) -> Result<Requests, BinaryJoltVerifierError> {
     let mut result = Requests {
         input: None,
@@ -320,8 +331,8 @@ pub fn requests_with<S: BitsCommitmentScheme, T: FieldTranscript<F128>>(
                 .ok_or(BinaryJoltVerifierError::ProofShape(
                     ProofDecodeError::ProofShape,
                 ))?;
-            let columns = exchange(is_input)?;
-            absorb(transcript, &Fields128::new(columns.as_ref(), 256)?);
+            let (columns, sent) = exchange(is_input)?;
+            absorb(transcript, &Fields128::new(&sent, 256)?);
             let column_point = transcript
                 .challenge_vector(8)?
                 .try_into()

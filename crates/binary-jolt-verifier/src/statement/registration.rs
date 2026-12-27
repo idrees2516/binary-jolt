@@ -710,7 +710,7 @@ fn check_slot_capacities(
 ) -> Result<(), DomainError> {
     let entries =
         Flags::from_slots(FamilyEntry::exponent_entries(families).zip(exponents.iter().copied()))
-            .and_then(|flags| flags.entries(capacities, capacities))
+            .and_then(|flags| flags.reservations(capacities))
             .map_err(|_| DomainError::Declarations)?;
     row.check_capacities(trace_bits, &entries)
 }

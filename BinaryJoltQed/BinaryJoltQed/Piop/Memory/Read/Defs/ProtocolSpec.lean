@@ -53,7 +53,11 @@ open Interactive Interaction PFunctor FreeM Sumcheck Verifier.Transcript
 /-- The seven opening values that the prover sends after the last round, in wire order:
 `rs1Ra`, `rs2Ra`, `rdWa`, `registersVal`, `ramRa`, `ramVal`, `ramFinal`
 (`crates/binary-jolt-verifier/src/proof/values.rs::ReadCheckingValues`). The verifier draws no
-challenge among them. -/
+challenge among them. Rust's batch plan also lists `Skip` events, for the derived input claims
+(`crates/binary-jolt-verifier/src/stages/memory/read/verify.rs::Prepared::parts`). A `Skip`
+event reuses values bound elsewhere and neither writes nor binds anything
+(`crates/binary-jolt-transcript/src/event.rs::Action::Skip`), so it has no transcript effect and
+no Lean counterpart. -/
 abbrev valuesProtocolSpec : OracleProtocolSpec :=
   OracleProtocolSpec.message F128 fun _ => OracleProtocolSpec.message F128 fun _ =>
     OracleProtocolSpec.message F128 fun _ => OracleProtocolSpec.message F128 fun _ =>
@@ -149,7 +153,12 @@ independently and uniformly. -/
 comparison phase the verifier draws $\rho_{0,P}$ and the $\beta_\pi$ as one challenge and the
 prover answers with the target $z_{0,P}$, which the transcript absorbs before the next draw. The
 `RegisterRead` phase draws $\gamma$.
-`crates/binary-jolt-verifier/src/stages/memory/read/ports.rs::RamReadPorts::draw_comparisons` at `9780f8d31a` -/
+
+Rust has no comparison phase, and epoch 1 has no comparing family
+(`Epoch1.portComparisons_toPortPlan`). The batch then uses `comparisonsProtocolSpec []`, which
+has no move, and draws $\gamma$ with $\tau$.
+The cited function places only the `RegisterRead` coefficients and the `RamProtect` phase.
+`crates/binary-jolt-verifier/src/grinding.rs::insert_read_phases` -/
 def comparisonPhasesProtocolSpec : List ComparisonShape → OracleProtocolSpec
   | [] => OracleProtocolSpec.challenge (Fin 3 → F128) OracleProtocolSpec.done
   | shape :: rest => OracleProtocolSpec.challenge (ComparisonDraw shape) <|

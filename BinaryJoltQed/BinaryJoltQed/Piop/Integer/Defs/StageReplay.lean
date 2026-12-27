@@ -41,7 +41,7 @@ structure LayerMessages (layer : ℕ) where
   /-- Coefficients in increasing degree, starting at one. -/
   coefficients : Fin (schedule.parentVars layer) → Fin 4 → F128
   /-- Each quartic round requires a nonce.
-  `crates/binary-jolt-verifier/src/bitz/exponent/gkr.rs::LayerVerifier::verify_round` -/
+  `crates/binary-jolt-verifier/src/bitz/exponent/gkr.rs::LayerVerifier::fold` -/
   roundNonces : Fin (schedule.parentVars layer) → Option UInt64
   /-- The selector has loss two.
   `crates/binary-jolt-verifier/src/bitz/exponent/gkr.rs::LayerVerifier::draw_child` -/
@@ -120,7 +120,7 @@ example (single : schedule.nonterminalCount = 0) {α : Type} (next : FS ReplayFa
 
 /-- Check the inline nonce before absorbing the round's four coefficients. The proof
 of work covers those coefficients and precedes the challenge.
-`crates/binary-jolt-verifier/src/bitz/exponent/gkr.rs::LayerVerifier::verify_round` -/
+`crates/binary-jolt-verifier/src/bitz/exponent/gkr.rs::LayerVerifier::fold` -/
 def drawLayerRounds : (count : ℕ) → (Fin count → Fin 4 → F128) →
     (Fin count → Option UInt64) → FS ReplayFailure (Fin count → F128)
   | 0, _, _ => pure Fin.elim0
@@ -139,7 +139,7 @@ example : drawLayerRounds 1 (fun _ _ => 0) (fun _ => some 512) =
 
 /-- The verifier recovers the constant coefficient from the current claim and the
 parent coordinate, then evaluates the quartic at the round challenge.
-`crates/binary-jolt-verifier/src/bitz/exponent/gkr.rs::LayerVerifier::verify_rounds` -/
+`crates/binary-jolt-verifier/src/bitz/exponent/gkr.rs::LayerVerifier::fold` -/
 def nextLayerClaim (claim parentCoordinate : F128) (coefficients : Fin 4 → F128)
     (draw : F128) : F128 :=
   claim - parentCoordinate * ∑ degree, coefficients degree +

@@ -280,7 +280,7 @@ mod tests {
     use crate::sample::SampleWeight;
     use binary_jolt_verifier::points::eq_index;
     use binary_jolt_verifier::whir::challenge::ClaimCoefficients;
-    use binary_jolt_verifier::whir::code::{encode_by_definition, DomainTable};
+    use binary_jolt_verifier::whir::code::{encode_by_definition, Domain, DomainTable};
     use binary_jolt_verifier::whir::error::{WhirError, WhirPart};
     use binary_jolt_verifier::whir::params::{Level, LevelKind, Queries};
     use binary_jolt_verifier::whir::sample::sample_value;
@@ -327,7 +327,7 @@ mod tests {
     // keep: (c) induced weights contract to ordered opening claims
     #[test]
     fn induced_weight_contracts_to_ordered_claims() {
-        let table = DomainTable::new(4, 6).unwrap();
+        let table = DomainTable::for_domain(Domain::Clear, 4, 6).unwrap();
         let level = level(2, 4, 6, Queries::Count(5));
         let positions = [0, 7, 23, 49, 63];
         let samples = [word(13), word(17)];
@@ -369,7 +369,7 @@ mod tests {
     // keep: (e) induced weights reject invalid geometry and positions before effects
     #[test]
     fn induced_weights_reject_geometry_before_observation_or_mutation() {
-        let table = DomainTable::new(2, 3).unwrap();
+        let table = DomainTable::for_domain(Domain::Clear, 2, 3).unwrap();
         for (c, d, weight_len, sample_log, positions, part) in [
             (3, 4, 8, 3, &[0][..], WhirPart::Levels),
             (2, 4, 4, 2, &[0][..], WhirPart::Levels),

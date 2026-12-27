@@ -1,68 +1,46 @@
 #![expect(clippy::unwrap_used, reason = "fixture failures fail the test")]
 
 use std::array::IntoIter;
-use std::cell::{Cell, RefCell};
-use std::error::Error as StdError;
-#[cfg(feature = "cuda")]
-use std::iter;
-use std::sync::Arc;
+use std::cell::Cell;
 
 use super::*;
-#[cfg(feature = "cuda")]
-use crate::backend::CudaResidentRows;
-use crate::continuation_plan::{continuation_fixture, AdvisedCut};
 use crate::device::bytes_of;
 use crate::device::schedule::outer::ROW_PATCH_FIELDS;
-#[cfg(feature = "cuda")]
-use crate::device::whir::FoldedWhirError;
-use crate::device::ExpandCapacity;
 use crate::device::{fits, whir, PlanError};
-use crate::{
-    CapabilityMiss, CudaBackend, CudaSession, DeviceWork, MemoryWork, Rv64iPlanError, DEVICE_BYTES,
-};
-use binary_jolt_arith::{Addon, BitsRow, Configuration, CycleFacts, TraceExponent};
+use binary_jolt_arith::family::capacity::RecordEntries;
+use binary_jolt_arith::{Addon, Configuration, CycleFacts};
 use binary_jolt_pcs::backend::CheckedCommitShape;
 use binary_jolt_prover::backend::BinaryJoltBackend;
 use binary_jolt_prover::commitment::{BitsCommitmentProver, CommitExecution, PcsDispatchError};
-use binary_jolt_prover::continuation::chunk_execution;
-use binary_jolt_prover::continuation::ChunkWitness;
-#[cfg(feature = "cuda")]
-use binary_jolt_prover::continuation::ResidentSnapshot;
 use binary_jolt_prover::error::BinaryJoltProverError;
 use binary_jolt_prover::optimized::source::SourcePreparation;
 use binary_jolt_prover::plane::{BinaryJoltWitness, BinaryWitnessView, DigitWord};
 use binary_jolt_prover::prover::{
-    prove_admitted_in, prove_with_transcript, CpuBackend, CpuKernels, ProverPreprocessing,
-    ProvingBackend, TraceCommit, TraceRows,
+    prove_admitted_in, prove_with_transcript, ClearSends, CpuBackend, CpuKernels,
+    ProverPreprocessing, ProvingBackend, TraceCommit, TraceRows,
 };
 use binary_jolt_prover::stages::spartan::lane as spartan_outer;
 use binary_jolt_prover::test_programs::{program_words_fixture_with_facts, Program};
 use binary_jolt_transcript::inspect_prover_lane;
 use binary_jolt_transcript::schedule::{run_host, OpSink, ProducerInputs, RoundMessage};
 use binary_jolt_verifier::commitment::{BitsCommitmentScheme, BitsGeometry};
-use binary_jolt_verifier::continuation::Continuation;
 use binary_jolt_verifier::grinding::PhaseTable;
 use binary_jolt_verifier::grinding::VectorProver;
-#[cfg(feature = "cuda")]
-use binary_jolt_verifier::hash_suite::HashSuite;
 use binary_jolt_verifier::program::ProgramMode;
 use binary_jolt_verifier::proof::{
     inspect_checked,
     stream::{ProofReads, Stream},
 };
-#[cfg(all(feature = "test-utils", not(feature = "cuda")))]
-use binary_jolt_verifier::stages::router::slots::Output as Slots;
+use binary_jolt_verifier::stages::engine::{self, Decoded, Instance};
 use binary_jolt_verifier::stages::spartan::lane::verify;
 use binary_jolt_verifier::statement::{CheckedInputs, Statement};
-#[cfg(feature = "cuda")]
-use binary_jolt_verifier::transcript::recorded_fixture;
 use binary_jolt_verifier::transcript::{PreparedTranscript, RecordedTranscript};
 use binary_jolt_verifier::verifier::{
-    verify as verify_proof, ByteAdmission, Chunk, Single, VerifyRequest,
+    verify as verify_proof, ByteAdmission, Chunk, Outer, OuterShape, Single, VerifyRequest,
 };
 use binary_jolt_verifier::whir::params::{ParameterSet, TraceOpening};
 use binary_jolt_verifier::whir::WhirBits;
-use jolt_transcript::TranscriptEvent;
+use jolt_transcript::{ClearDomain, TranscriptEvent};
 
 type Fixture = (
     Statement,
@@ -98,7 +76,7 @@ impl OpSink for Cpu {
     }
 }
 
-// keep: (d) the CPU's rounds, run through the device schedule, replay into the CPU batch's wire, point and end state
+// keep: (d) the CPU's rounds, run through the device schedule, replay into the CPU batch's wire, point and end state, (e) and the route leaves a plan with a member it does not host to the CPU
 #[test]
 fn cpu_rounds_replay_into_the_cpu_batch() {
     let log_t = 6;
@@ -201,7 +179,20 @@ fn cpu_rounds_replay_into_the_cpu_batch() {
     let checked = inspect_checked(&proof, preprocessing.verifier(), &statement).unwrap();
     let mut verifier = RecordedTranscript::scripted_by(cpu.inner_at(base), cpu.script().clone());
     let fresh = &mut VectorProver::for_statement(checked.phase_plan().unwrap());
-    let expected = verify::verify(&checked, &device, &mut verifier, fresh).unwrap();
+    let batch = verify::from_log_T(checked.log_T(), &mut verifier, fresh).unwrap();
+    let challenges = batch.draw_challenges(&mut verifier).unwrap();
+    let records = RecordEntries::default();
+    let shape = OuterShape {
+        sparse: &[],
+        auxiliary: None,
+        records: &records,
+    };
+    let outer = Outer::new(batch, challenges, Vec::new(), shape).unwrap();
+    let SpartanOuterOutputClaims { az, bz, cz } = device.values;
+    let fields = vec![az, bz, cz];
+    let mut evidence = Decoded::hosted("spartan.outer", &mut verifier, &device.rounds, fields);
+    let instance = Instance::new(&outer).unwrap();
+    let expected = engine::verify(instance, &mut evidence, &mut ClearDomain).unwrap();
     assert_eq!(
         output.points.spartan_outer.az,
         expected.points.spartan_outer.az
@@ -217,11 +208,10 @@ fn cpu_rounds_replay_into_the_cpu_batch() {
 struct Probe(
     Cell<Option<(usize, BitsGeometry, TraceOpening)>>,
     Cell<usize>,
-    RefCell<Option<Arc<[BitsRow]>>>,
-    #[cfg(feature = "test-utils")] Cell<Option<usize>>,
 );
 
 impl ProvingBackend for Probe {
+    type Sink = ClearSends;
     type Oracle<S: BitsCommitmentProver> = S::DispatchState;
     type Resident = ();
 
@@ -244,7 +234,6 @@ impl ProvingBackend for Probe {
     ) -> Result<(S::Commitment, S::DispatchState), PcsDispatchError> {
         let geometry = (rows.host().len(), commit.geometry, commit.trace_opening);
         self.0.set(Some(geometry));
-        let _ = self.2.replace(Some(Arc::clone(rows.host())));
         CpuBackend.commit_trace(commit, rows, transcript, execution)
     }
 
@@ -256,65 +245,11 @@ impl ProvingBackend for Probe {
         transcript: &mut T,
         vectors: &mut VectorProver,
         out: &mut WireOutput,
+        sends: &mut Self::Sink,
     ) -> Result<Output, BinaryJoltProverError> {
         self.1.set(checked.log_T());
-        #[cfg(feature = "test-utils")]
-        if self.3.get().is_some() {
-            use binary_jolt_prover::state::{Host, RestoreHosted, TakeHosted};
-            let batch = Host::Outer;
-            let mut members = kernels.apply_state(TakeHosted(batch)).unwrap();
-            self.3.set(Some(sparse::model(&mut members).unwrap()));
-            kernels
-                .apply_state(&mut RestoreHosted { batch, members })
-                .unwrap();
-        }
-        spartan_outer::prove_stream(checked, kernels, transcript, vectors, out)
+        spartan_outer::prove_stream(checked, kernels, transcript, vectors, out, sends)
     }
-
-    #[cfg(all(feature = "test-utils", not(feature = "cuda")))]
-    fn router_slots_stream<S: BitsCommitmentScheme, T: PreparedTranscript, D: DigitWord>(
-        &self,
-        checked: &CheckedInputs<'_, S>,
-        kernels: &mut CpuKernels<'_, D>,
-        witness: BinaryWitnessView<'_>,
-        transcript: &mut T,
-        outer: &Output,
-        out: &mut WireOutput,
-    ) -> Result<Slots, BinaryJoltProverError> {
-        use binary_jolt_prover::stages::hosted::device::HostedDeviceSpec;
-        use binary_jolt_prover::state::{Host, RestoreHosted, TakeHosted};
-
-        if let Some(count) = self.3.get() {
-            assert!(count > 0);
-            let batch = Host::Slots;
-            let members = kernels.apply_state(TakeHosted(batch)).unwrap();
-            assert!(!members.is_empty());
-            // CUDA sums both endpoints. The CPU pair prover derives the linear term from the claim.
-            for (i, member) in members.iter().enumerate() {
-                let Some(HostedDeviceSpec::BridgeGather(gather)) = member.device_spec() else {
-                    unreachable!("expected a bridge gather");
-                };
-                let sum = gather
-                    .pairs
-                    .iter()
-                    .zip(gather.coefficients)
-                    .map(|([a, b], &c)| c * a.iter().zip(b).map(|(&x, &y)| x * y).sum::<F128>())
-                    .sum::<F128>();
-                assert_eq!(sum, member.input_claim(), "router.slots gather {i}");
-            }
-            kernels
-                .apply_state(&mut RestoreHosted { batch, members })
-                .unwrap();
-        }
-        CpuBackend.router_slots_stream(checked, kernels, witness, transcript, outer, out)
-    }
-}
-
-#[cfg(all(feature = "test-utils", not(feature = "cuda")))]
-pub(in crate::backend) fn sparse_probe() -> impl ProvingBackend {
-    let probe = Probe::default();
-    probe.3.set(Some(0));
-    probe
 }
 
 /// Proves and verifies `statement`, returning the proof's bytes.
@@ -322,7 +257,7 @@ fn prove(
     preprocessing: &ProverPreprocessing<WhirBits>,
     statement: &Statement,
     witness: &BinaryJoltWitness,
-    proving: &impl ProvingBackend,
+    proving: &impl ProvingBackend<Sink = ClearSends>,
 ) -> Vec<u8> {
     prove_observed(preprocessing, statement, witness, proving, |_| {})
 }
@@ -332,7 +267,7 @@ fn prove_observed(
     preprocessing: &ProverPreprocessing<WhirBits>,
     statement: &Statement,
     witness: &BinaryJoltWitness,
-    proving: &impl ProvingBackend,
+    proving: &impl ProvingBackend<Sink = ClearSends>,
     observe: impl FnMut(&'static str),
 ) -> Vec<u8> {
     let backend = BinaryJoltBackend::optimized();
@@ -383,17 +318,6 @@ fn committed(
     let probe = Probe::default();
     let _ = prove(preprocessing, statement, witness, &probe);
     (probe.0.get().unwrap(), probe.1.get())
-}
-
-/// The host rows that the CPU proof of `statement` commits.
-fn committed_rows(
-    preprocessing: &ProverPreprocessing<WhirBits>,
-    statement: &Statement,
-    witness: &BinaryJoltWitness,
-) -> Arc<[BitsRow]> {
-    let probe = Probe::default();
-    let _ = prove(preprocessing, statement, witness, &probe);
-    probe.2.take().unwrap()
 }
 
 /// The device shape of the proof of `statement`: its rows, folded WHIR commit
@@ -496,383 +420,167 @@ fn every_configuration_has_a_session_shape() {
     }
 }
 
-/// A multi-chunk RV64I continuation at `log T = 7`, admitted under the experimental
-/// policy.
-fn continuation() -> (ProverPreprocessing<WhirBits>, Vec<ChunkWitness>) {
-    use binary_jolt_verifier::{admission::Admission, program::MachineConfig};
-    let (statement, base, _, facts) = fixture(Configuration::RV64I, SESSION_LOG_T + 1);
-    let preprocessing = ProverPreprocessing::<WhirBits>::admitted(
-        base.bytecode().clone(),
-        base.image(),
-        MachineConfig {
-            program: ProgramMode::Committed,
-            ..MachineConfig::default()
-        },
-        (),
-        &Admission::chunk_fixture::<WhirBits>(Configuration::RV64I, ProgramMode::Committed),
-        base.program().metadata().entry_pc,
-    )
-    .unwrap();
-    let parameters = ParameterSet::default();
-    let chunks = chunk_execution(
-        &preprocessing,
-        &statement,
-        TraceExponent::literal::<{ SESSION_LOG_T }>(),
-        &facts,
-        None,
-        &parameters,
-    )
-    .unwrap();
-    assert!(chunks.chunks.len() > 1, "multi-chunk");
-    (preprocessing, chunks.chunks)
-}
-
-fn continuation_shape(
-    preprocessing: &ProverPreprocessing<WhirBits>,
-    chunks: &[ChunkWitness],
-) -> Result<Shape, Box<dyn StdError>> {
-    let verifier = preprocessing.verifier();
-    let cuts = chunks
-        .iter()
-        .map(|chunk| {
-            let witness = &chunk.witness;
-            let checked = CheckedInputs::of_record_header(
-                verifier,
-                &chunk.statement,
-                witness.trace_exponent()?,
-                u8::try_from(witness.layout().log_K_ram())?,
-                Default::default(),
-                witness.final_pc(),
-                false,
-            )?;
-            let snapshot = chunk
-                .statement
-                .continuation
-                .as_ref()
-                .and_then(Continuation::snapshot_out)
-                .map(|snapshot| snapshot.n());
-            AdvisedCut::new(checked.families(), snapshot)
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let code = preprocessing.bytecode();
-    continuation_fixture(
-        SESSION_LOG_T,
-        verifier.program().metadata().geometry,
-        verifier.hash_suite(),
-        None,
-        code,
-        &cuts,
-        ExpandCapacity {
-            patches: 1 << SESSION_LOG_T,
-            ..ExpandCapacity::for_continuation_fixture(
-                SESSION_LOG_T.into(),
-                false,
-                code.rows().len(),
-            )
-        },
-    )
-}
-
-// keep: (a) every chunk of the continuation proves on the CPU with chunk 0's commit, so one session shape holds them all
+// keep: (b) equal trace lengths do not admit a different committed program's static opening.
 #[test]
-fn continuation_chunks_share_one_session_shape() {
-    let (preprocessing, chunks) = continuation();
-    let session = session_shape(&preprocessing, &chunks[0].statement, &chunks[0].witness);
-    let rows =
-        |chunk: &ChunkWitness| committed_rows(&preprocessing, &chunk.statement, &chunk.witness);
-    assert_ne!(rows(&chunks[0]), rows(&chunks[1]));
-    let plan = fits(&session).unwrap();
-    let shape = continuation_shape(&preprocessing, &chunks).unwrap();
-    let single = continuation_shape(&preprocessing, &chunks[chunks.len() - 1..]).unwrap();
-    for chunk in &chunks {
-        let cpu = prove(
-            &preprocessing,
-            &chunk.statement,
-            &chunk.witness,
-            &CpuBackend,
-        );
-        let checked = inspect_checked(&cpu, preprocessing.verifier(), &chunk.statement).unwrap();
-        shape.check_binding(&checked).unwrap();
-        assert_eq!(
-            single.check_binding(&checked),
-            Err(CapabilityMiss::Continuation)
-        );
-    }
-    let first = format!(
-        "{:?}",
-        committed(&preprocessing, &chunks[0].statement, &chunks[0].witness)
-    );
-    for chunk in &chunks[1..] {
-        let committed = committed(&preprocessing, &chunk.statement, &chunk.witness);
-        assert_eq!(format!("{committed:?}"), first);
-        let ((_, geometry, opening), _) = committed;
-        let commit = CheckedCommitShape::trace(geometry, ParameterSet::default(), opening).unwrap();
-        assert!(whir::admits(&plan, &commit));
-    }
-}
-
-pub(in crate::backend) fn rv64i_shape(
-    prep: &ProverPreprocessing<WhirBits>,
-    checked: &CheckedInputs<'_, WhirBits>,
-) -> Shape {
-    try_single_shape(prep, checked).unwrap()
-}
-
-fn try_single_shape(
-    prep: &ProverPreprocessing<WhirBits>,
-    checked: &CheckedInputs<'_, WhirBits>,
-) -> Result<Shape, Rv64iPlanError> {
-    let families = checked.families();
-    let capacity =
-        ExpandCapacity::for_trace(checked.log_T() as u32, false, prep.bytecode().rows().len());
-    let geometry = BitsGeometry {
-        log_rows: families.placement().log_rows(),
-    };
-    let commit =
-        CheckedCommitShape::trace(geometry, ParameterSet::default(), checked.trace_opening())
-            .unwrap()
-            .with_hash_suite(prep.hash_suite());
-    let plan = if checked.layout().configuration().m() {
-        Shape::rv64im
-    } else {
-        Shape::rv64i
-    };
-    let shape = plan(prep, families, &commit, capacity, capacity.patches)?;
-    assert!(whir::admits(&fits(&shape).unwrap(), &commit));
-    Ok(shape)
-}
-
-// keep: (a) the strict T26 counting loop must fit the 31 GiB device arena.
-#[test]
-fn rv64i_t26_arena_budget() {
-    use binary_jolt_verifier::admission::{descriptor::rows, Admission, DescriptorPolicy};
-    use binary_jolt_verifier::program::MachineConfig;
-    use std::io::{self, Write};
-
-    // Padding changes the trace exponent but leaves the halted program and final PC intact.
-    let (statement, base, witness, _) = fixture(Configuration::RV64I, SESSION_LOG_T);
-    let row = rows::benchmark(Configuration::RV64I, 2).unwrap();
-    let prep = ProverPreprocessing::<WhirBits>::admitted(
-        base.bytecode().clone(),
-        base.image(),
-        MachineConfig {
-            program: ProgramMode::Committed,
-            ..MachineConfig::default()
-        },
-        (),
-        &Admission::admit(DescriptorPolicy::experimental(), &row.encode()).unwrap(),
-        base.program().metadata().entry_pc,
-    )
-    .unwrap();
-    let checked = CheckedInputs::of_statement(
-        &prep,
-        &statement,
-        TraceExponent::literal::<26>(),
-        witness.layout().log_K_ram() as u8,
-        witness.final_pc(),
-    )
-    .unwrap();
-    let shape = rv64i_shape(&prep, &checked);
-    assert_eq!(shape.log_t(), 26);
-    assert!(shape.memory_image_bytes().is_some());
-    let bytes = fits(&shape).unwrap().bytes();
-    writeln!(io::stdout().lock(), "Shape::rv64i T26 arena: {bytes} bytes").unwrap();
-    assert!(bytes <= DEVICE_BYTES && bytes <= 31 << 30);
-}
-
-// keep: (d) the session preserves verified RV64I proof bytes and runs every planned device batch
-#[test]
-#[cfg_attr(feature = "cuda", ignore = "device suite: requires CUDA device 0")]
-fn rv64i_session_matches_cpu_bytes() -> Result<(), Box<dyn StdError>> {
-    for (program, mode) in [
-        (Program::CountingLoop, ProgramMode::Committed),
-        (Program::ByteCopy, ProgramMode::Committed),
-        (Program::CountingLoop, ProgramMode::Public),
-    ] {
-        let (st, prep, wit, _) = program_words_fixture_with_facts(
-            program,
-            8,
-            program.words(),
-            3,
-            mode,
-            Configuration::RV64I,
-        );
-        let cpu = prove(&prep, &st, &wit, &CpuBackend);
-        let checked = inspect_checked(&cpu, prep.verifier(), &st)?;
-        if mode == ProgramMode::Committed {
-            let cut = AdvisedCut::new(checked.families(), None)?;
-            let shape = continuation_fixture(
-                8,
-                checked
-                    .static_geometry()
-                    .ok_or("missing committed geometry")?,
-                prep.hash_suite(),
-                None,
-                prep.bytecode(),
-                &[cut],
-                ExpandCapacity::for_trace(8, false, prep.bytecode().rows().len()),
-            )?;
-            shape.check_binding(&checked)?;
-        }
-        let shape = rv64i_shape(&prep, &checked);
-        #[cfg(feature = "cuda")]
-        let backend = CudaBackend::new(0, &shape)?;
-        #[cfg(not(feature = "cuda"))]
-        let (backend, shape) = {
-            let backend = CudaBackend::emulated(&shape)?;
-            let strict = backend.session(&shape)?;
-            assert!(matches!(
-                strict.ingress(&checked, TraceRows::Host(&Arc::default())),
-                Err(BinaryJoltProverError::Device(error))
-                    if error.downcast_ref() == Some(&CapabilityMiss::Stage { stage: "ingress" })
-            ));
-            assert_eq!(strict.device_work(), DeviceWork::default());
-
-            // Emulated launches move no data. Expansion and modeled reduction need no readback.
-            let log_t = shape.log_t();
-            let capacity = ExpandCapacity::for_trace(log_t, false, prep.bytecode().rows().len());
-            let mut partial = Shape::new(
-                log_t,
-                u32::try_from(checked.families().placement().committed_sheets())?,
-                Vec::new(),
-            );
-            partial.expand(capacity)?;
-            partial.reduce_cycles(checked.layout(), None)?;
-            (CudaBackend::emulated(&partial)?, partial)
-        };
-        let session = backend.session(&shape)?;
-        let committed = mode == ProgramMode::Committed;
-        assert_eq!(session.stage_image(&prep), committed);
-        assert_eq!(
-            prove(&prep, &st, &wit, &session),
-            cpu,
-            "{program:?} {mode:?}"
-        );
-        let gpu = usize::from(cfg!(feature = "cuda"));
-        assert_eq!(
-            session.device_work(),
-            DeviceWork {
-                ingress: 1,
-                commits: gpu,
-                openings: gpu,
-                outer: gpu
-            }
-        );
-        assert_eq!(session.expansions(), 1);
-        assert_eq!(session.resident_outer_runs(), gpu);
-        assert_eq!(session.outer_decline(), None);
-        assert_eq!(session.router_slots_work(), gpu);
-        assert_eq!(session.router_cycles_work(), gpu);
-        assert_eq!(session.reduce_cycles_work(), 1);
-        let memory = |count| MemoryWork {
-            read: count,
-            image: count * usize::from(committed),
-            value: count,
-            bytecode: count,
-        };
-        assert_eq!(session.memory_work(), memory(gpu));
-        assert_eq!(session.memory_fallbacks(), memory(1 - gpu));
-    }
-    Ok(())
-}
-
-// keep: (b) a Single can carry advice even though it has no continuation header.
-#[cfg(not(feature = "cuda"))]
-#[test]
-fn strict_rv64i_refuses_single_advice() -> Result<(), Box<dyn StdError>> {
-    session::check_single_advice(Configuration::RV64I)
-}
-
-// keep: (b) RV64IM must refuse advice even when the trace has no M records.
-#[cfg(not(feature = "cuda"))]
-#[test]
-fn strict_rv64im_refuses_single_advice() -> Result<(), Box<dyn StdError>> {
-    session::check_single_advice(Configuration::RV64I.with(Addon::M))
-}
-
-// keep: (d) the resident outer path preserves CPU proof bytes on supported RV64I/RV64IM routes and refuses mask-63 explicitly
-#[cfg(feature = "cuda")]
-#[test]
-#[ignore = "device suite: cargo nextest run --run-ignored only -p binary-jolt-cuda (5090 rental)"]
-fn resident_outer_matches_cpu_bytes() {
-    session::check_resident_patches::<{ 1 << 15 }>();
-    session::check_resident_patches::<{ 1 << 18 }>();
-    for (configuration, program, log_t) in [
-        (Configuration::RV64I, Program::CountingLoop, SESSION_LOG_T),
-        (Configuration::RV64I.with(Addon::M), Program::ByteCopy, 10),
-    ] {
-        let (statement, preprocessing, witness, _) = program_words_fixture_with_facts(
-            program,
-            log_t,
-            program.words(),
-            3,
-            ProgramMode::Committed,
-            configuration,
-        );
-        let mut shape = session_shape(&preprocessing, &statement, &witness);
-        shape
-            .expand(ExpandCapacity::for_trace(
-                log_t.into(),
-                configuration.zicclsm(),
-                witness.bytecode().rows().len(),
-            ))
-            .unwrap();
-        let cpu = prove(&preprocessing, &statement, &witness, &CpuBackend);
-        let backend = CudaBackend::new(0, &shape).unwrap();
-        let session = backend.session(&shape).unwrap();
-        let device = prove(&preprocessing, &statement, &witness, &session);
-        assert_eq!(device, cpu, "{configuration:?}");
-        assert_eq!(session.expansions(), 1, "{configuration:?}");
-        assert_eq!(session.resident_outer_runs(), 1, "{configuration:?}");
-    }
-
-    let configuration = Configuration::from_mask(63).unwrap();
-    let (statement, preprocessing, witness, _) = program_words_fixture_with_facts(
+fn committed_programs_need_their_own_opening_plans() {
+    let (statement_a, preprocessing, witness_a, _) = fixture(Configuration::RV64I, SESSION_LOG_T);
+    let (statement_b, prep_b, witness_b, _) = program_words_fixture_with_facts::<WhirBits>(
         Program::ByteCopy,
-        10,
+        SESSION_LOG_T,
         Program::ByteCopy.words(),
         3,
         ProgramMode::Committed,
-        configuration,
+        Configuration::RV64I,
     );
-    let mut shape = session_shape(&preprocessing, &statement, &witness);
-    shape
-        .expand(ExpandCapacity::for_trace(
-            10,
-            configuration.zicclsm(),
-            witness.bytecode().rows().len(),
-        ))
-        .unwrap();
-    assert_eq!(
-        prove(&preprocessing, &statement, &witness, &Probe::default()),
-        prove(&preprocessing, &statement, &witness, &CpuBackend)
-    );
-    assert_session_refused(
-        &preprocessing,
-        &statement,
-        &witness,
-        &shape,
-        CapabilityMiss::Configuration { configuration },
-    );
+    let shape = session_shape(&preprocessing, &statement_a, &witness_a);
+    let plan = fits(&shape).unwrap();
+    let ((rows, geometry, opening), _) = committed(&prep_b, &statement_b, &witness_b);
+    let commit = CheckedCommitShape::trace(geometry, ParameterSet::default(), opening).unwrap();
+    assert!(whir::rows_offset(&plan, rows).is_some());
+    assert!(!whir::admits(&plan, &commit));
+    let shape_b = session_shape(&prep_b, &statement_b, &witness_b);
+    assert!(whir::admits(&fits(&shape_b).unwrap(), &commit));
+}
+
+// keep: (d) the resident outer patch kernel produces exact flags, patches, and error receipts.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "device suite: requires CUDA device 0"]
+fn resident_outer_patches_match_host() {
+    check_resident_patches::<{ 1 << 15 }>();
+    check_resident_patches::<{ 1 << 18 }>();
 }
 
 #[cfg(feature = "cuda")]
-fn assert_session_refused(
-    preprocessing: &ProverPreprocessing<WhirBits>,
-    statement: &Statement,
-    witness: &BinaryJoltWitness,
-    shape: &Shape,
-    expected: CapabilityMiss,
-) {
-    let backend = CudaBackend::new(0, shape).unwrap();
-    let session = backend.session(shape).unwrap();
-    crate::capability::tests::assert_ingress_refused(
-        &session,
-        preprocessing,
-        statement,
-        witness,
-        expected,
-    );
-}
+#[expect(unsafe_code, reason = "the test leases every launch argument")]
+fn check_resident_patches<const CYCLES: usize>() {
+    use crate::device::{Device, DeviceTelemetry};
+    use binary_jolt_arith::{BaseWords, LaneWitness, Variant};
+    use binary_jolt_kernels::outer::lane_rows::{irregular_rows, IRREGULAR};
 
-mod session;
+    let configuration = Configuration::RV64I;
+    let layout =
+        Layout::new_with_configuration(4, configuration.min_log_ram(), 0, configuration).unwrap();
+    let bytecode =
+        [Variant::ADD, Variant::SLTU, Variant::SD, Variant::BEQ].map(|variant| BytecodeRow {
+            variant: Some(variant),
+            ..BytecodeRow::default()
+        });
+    let descriptor = Descriptor::new(&layout, &bytecode).unwrap();
+    let mut bits = vec![[0; 4]; CYCLES];
+    let mut values = vec![0; CYCLES];
+    let mut indices = vec![0_u32; CYCLES];
+    let mut expected = Vec::new();
+    const LANE_ZERO: u8 = 8;
+    let mut expected_flags = vec![LANE_ZERO; CYCLES];
+    let mut exceptions = vec![0, 31, 32, 33, 127, 128, 16_383, 16_384];
+    if CYCLES > 65_536 {
+        exceptions.extend([65_535, 65_536, 131_071, 131_072, 196_608]);
+    }
+    exceptions.push(CYCLES - 1);
+    for (i, &cycle) in exceptions.iter().enumerate() {
+        let index = i % bytecode.len();
+        indices[cycle] = index as u32;
+        let code = &bytecode[index];
+        let value = 0xbadc_0ffe_0000_0001 | ((i as u64) << 1);
+        values[cycle] = value;
+        bits[cycle][0] = value;
+        let base = BaseWords {
+            rs1_value: value,
+            rs2_value: value,
+            rd_write_value: if code.variant.unwrap().is_store() {
+                value
+            } else {
+                0
+            },
+            rd_pre_value: value,
+            ram_read_value: value,
+            next_pc: value,
+            ..BaseWords::default()
+        };
+        let lane = LaneWitness::compute(&layout, code, &base, &bits[cycle]).lane_values();
+        assert!(!lane.holds());
+        expected_flags[cycle] = IRREGULAR;
+        expected.push(F128::from_raw(cycle as u128));
+        expected.extend(irregular_rows(cycle, &lane).1.into_iter().flatten());
+    }
+    let mut shape = Shape::new(CYCLES.ilog2(), 1, Vec::new());
+    let lengths = [
+        2 * CYCLES,
+        CYCLES / 4,
+        CYCLES / 2,
+        descriptor.words().len().div_ceil(2),
+        3 * CYCLES / 2,
+        CYCLES / 16,
+        expected.len(),
+        1,
+    ];
+    let tables = lengths.map(|n| (shape.table::<F128>(n, OUTER..=OUTER).unwrap(), n));
+    let ctx = Device::new(0, &shape).unwrap().begin().unwrap();
+    let tables = tables.map(|(id, n)| ctx.reserve(id, n).unwrap());
+    let [rows, index, trace, input, words, flags, patches, status] = &tables;
+    ctx.stage_table(rows, &bits).unwrap();
+    ctx.stage_table(index, &indices).unwrap();
+    ctx.stage_table(trace, &values).unwrap();
+    ctx.stage_table(input, descriptor.words()).unwrap();
+    let buffers = Buffers {
+        rows: rows.device().addr() as u64,
+        trace: [trace.device().addr() as u64; 8],
+        index: index.device().addr() as u64,
+        descriptor: input.device().addr() as u64,
+        words: words.device().addr() as u64,
+        flags: flags.device().addr() as u64,
+        status: status.device().addr() as u64,
+        patches: patches.device().addr() as u64,
+    };
+    let run = |capacity| {
+        let args = descriptor.args(buffers, CYCLES, capacity);
+        let before = DeviceTelemetry::local();
+        ctx.launch("bj_outer_resident", tables.iter(), |stream| {
+            // SAFETY: all tables are live and sized for CYCLES and the full patch capacity.
+            unsafe { resident::launch(&args, stream) }
+        })
+        .unwrap();
+        let receipt = status.to_host().unwrap();
+        let traffic = DeviceTelemetry::local().since(before);
+        assert_eq!((traffic.h2d_bytes, traffic.d2h_bytes), (0, 16));
+        resident::count(&receipt)
+    };
+    assert_eq!(run(exceptions.len()), Some(exceptions.len()));
+    assert_eq!(bytes_of(&flags.to_host().unwrap()), expected_flags);
+    assert_eq!(patches.to_host().unwrap(), expected);
+    if CYCLES > 65_536 {
+        ctx.write_host(words, &vec![F128::zero(); CYCLES]).unwrap();
+        let second_tile = CYCLES + 512 / 2;
+        let scratch = words.read_prefix(second_tile + 1).unwrap();
+        let offsets = scratch[second_tile].to_raw();
+        assert_eq!(
+            offsets as u32, 0,
+            "offsets must restart at the tile boundary"
+        );
+        assert_eq!((offsets >> u64::BITS) as u32, 1);
+    }
+    assert_eq!(run(exceptions.len() - 1), Some(exceptions.len()));
+    assert_eq!(run(0), Some(exceptions.len()));
+    assert_eq!(bytes_of(&flags.to_host().unwrap()), expected_flags);
+    let mut malformed = descriptor.words().to_vec();
+    malformed[0] = u64::MAX;
+    ctx.stage_table(input, &malformed).unwrap();
+    assert_eq!(run(exceptions.len()), None);
+    assert_eq!(run(0), None);
+    ctx.stage_table(input, descriptor.words()).unwrap();
+    indices[32] = bytecode.len() as u32;
+    ctx.stage_table(index, &indices).unwrap();
+    assert_eq!(run(exceptions.len()), None);
+    assert_eq!(run(0), None);
+
+    indices.fill(0);
+    bits.fill([0; 4]);
+    values.fill(0);
+    ctx.stage_table(index, &indices).unwrap();
+    ctx.stage_table(rows, &bits).unwrap();
+    ctx.stage_table(trace, &values).unwrap();
+    assert_eq!(run(0), Some(0));
+    expected_flags.fill(LANE_ZERO);
+    assert_eq!(bytes_of(&flags.to_host().unwrap()), expected_flags);
+}

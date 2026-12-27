@@ -14,7 +14,9 @@ mod tests;
 use binary_jolt_arith::integer::MOpcode;
 use binary_jolt_integer::{ProofPrime, Residue};
 use jolt_field::F128;
-use jolt_transcript::{grind_bits_for_loss, FieldTranscript, Transcript, SECURITY_BITS};
+use jolt_transcript::{
+    grind_bits_for_loss, ClaimDomain, ClearDomain, FieldTranscript, Transcript, SECURITY_BITS,
+};
 use thiserror::Error;
 
 use super::bridge::claims::{Below, SourceId, SourceShape, VirtualBitClaim};
@@ -49,16 +51,16 @@ pub enum LeavesError {
 /// The EX input retains the query's branded field and target. The caller
 /// keeps the same q lease while the PIOP and exponent protocols execute.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct QueryTensor<'q> {
+pub struct QueryTensor<'q, V = Residue<'q>> {
     pub tensor: CoefficientTensor<'q>,
-    pub target: Residue<'q>,
+    pub target: V,
 }
 
-pub fn query_tensor<'q>(
+pub fn query_tensor<'q, V: Clone>(
     fq: &ProofPrime<'q>,
     layout: &IntegerLayout,
-    query: &LogicalBitQuery<'q>,
-) -> Result<QueryTensor<'q>, LeavesError> {
+    query: &LogicalBitQuery<'q, V>,
+) -> Result<QueryTensor<'q, V>, LeavesError> {
     if query.point.len() != layout.log_bits() {
         return Err(LeavesError::Dimension);
     }
@@ -70,7 +72,7 @@ pub fn query_tensor<'q>(
                 .map(|&r| [fq.sub(fq.one(), r), r])
                 .collect(),
         ),
-        target: query.value,
+        target: query.value.clone(),
     })
 }
 
@@ -126,21 +128,21 @@ impl Piece {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CompiledClaim {
+pub struct CompiledClaim<V = F128> {
     pieces: Vec<Piece>,
     constant: F128,
-    value: F128,
+    value: V,
 }
 
-impl CompiledClaim {
+impl<V: Clone> CompiledClaim<V> {
     pub fn pieces(&self) -> &[Piece] {
         &self.pieces
     }
     pub fn constant(&self) -> F128 {
         self.constant
     }
-    pub fn value(&self) -> F128 {
-        self.value
+    pub fn value(&self) -> V {
+        self.value.clone()
     }
     pub fn split_count(&self) -> usize {
         split_arity(self.pieces.len())
@@ -148,18 +150,11 @@ impl CompiledClaim {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CompiledLeaves {
-    claims: Vec<CompiledClaim>,
+pub struct CompiledLeaves<V = F128> {
+    claims: Vec<CompiledClaim<V>>,
 }
 
 impl CompiledLeaves {
-    pub fn claims(&self) -> &[CompiledClaim] {
-        &self.claims
-    }
-    pub fn split_count(&self) -> usize {
-        self.claims.iter().map(CompiledClaim::split_count).sum()
-    }
-
     /// The payload includes every multi-class aggregate's values, in claim
     /// order then first catalog-source appearance. Absorption precedes all
     /// sum checks and exposes no coefficients or consumer endpoints on failure.
@@ -168,23 +163,48 @@ impl CompiledLeaves {
         splits: &[F128],
         transcript: &mut T,
     ) -> Result<BoundLeaves, LeavesError> {
+        self.bind_sent(&mut ClearDomain, (splits, splits), transcript)
+    }
+}
+
+impl<V: Clone> CompiledLeaves<V> {
+    pub fn claims(&self) -> &[CompiledClaim<V>] {
+        &self.claims
+    }
+    pub fn split_count(&self) -> usize {
+        self.claims.iter().map(CompiledClaim::split_count).sum()
+    }
+
+    /// Binds the `sent` wire of the split values `splits` and checks each
+    /// aggregate's split sum in `domain`.
+    pub fn bind_sent<D: ClaimDomain<F128, Value = V>, T: Transcript>(
+        self,
+        domain: &mut D,
+        (splits, sent): (&[V], &[F128]),
+        transcript: &mut T,
+    ) -> Result<BoundLeaves<V>, LeavesError> {
         let expected = self.split_count();
-        let payload = Fields128::new(splits, expected).map_err(|_| LeavesError::SplitCount {
-            expected,
-            got: splits.len(),
-        })?;
-        absorb(transcript, &payload);
+        let count = |got: usize| LeavesError::SplitCount { expected, got };
+        if splits.len() != expected {
+            return Err(count(splits.len()));
+        }
+        absorb(
+            transcript,
+            &Fields128::new(sent, expected).map_err(|_| count(sent.len()))?,
+        );
         let mut sent = splits.iter();
         let mut pieces = Vec::new();
         for (index, claim) in self.claims.into_iter().enumerate() {
-            let target = claim.value + claim.constant;
+            let target = domain.add(&claim.value, &domain.constant(claim.constant));
             let values = match claim.pieces.len() {
                 0 => Vec::new(),
-                1 => vec![target],
-                count => sent.by_ref().take(count).copied().collect(),
+                1 => vec![target.clone()],
+                count => sent.by_ref().take(count).cloned().collect(),
             };
-            if values.iter().copied().sum::<F128>() != target {
-                return Err(LeavesError::SplitSum { claim: index });
+            // A single piece carries the target itself.
+            if values.len() != 1 {
+                let sum = values.iter().fold(target, |sum, v| domain.add(&sum, v));
+                (domain.check_zero(sum)).map_err(|_| LeavesError::SplitSum { claim: index })?;
             }
             pieces.extend(
                 claim
@@ -199,12 +219,12 @@ impl CompiledLeaves {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BoundPiece {
+pub struct BoundPiece<V = F128> {
     pub piece: Piece,
-    pub value: F128,
+    pub value: V,
 }
 
-impl BoundPiece {
+impl<V> BoundPiece<V> {
     fn is_decoder(&self) -> bool {
         matches!(
             self.piece.class,
@@ -216,16 +236,16 @@ impl BoundPiece {
 /// Split-bound leaves, available to the sparse members. Q and G remain decoder
 /// inputs; tagged-G's z bit has already been separated onto ShouldBranch.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BoundLeaves {
-    pieces: Vec<BoundPiece>,
+pub struct BoundLeaves<V = F128> {
+    pieces: Vec<BoundPiece<V>>,
 }
 
-impl BoundLeaves {
-    pub fn decoder_inputs(&self) -> impl Iterator<Item = &BoundPiece> + Clone {
+impl<V> BoundLeaves<V> {
+    pub fn decoder_inputs(&self) -> impl Iterator<Item = &BoundPiece<V>> + Clone {
         self.pieces.iter().filter(|piece| piece.is_decoder())
     }
 
-    pub fn pieces(&self) -> &[BoundPiece] {
+    pub fn pieces(&self) -> &[BoundPiece<V>] {
         &self.pieces
     }
 
@@ -235,22 +255,22 @@ impl BoundLeaves {
     /// scalar bit-zero weights; Advice and Auxiliary retain their own roots.
     pub fn normalize(
         self,
-        sparse: impl FnOnce(&[BoundPiece]) -> Result<SparseEndpoints, LeavesError>,
-    ) -> Result<NormalizedLeaves, LeavesError> {
+        sparse: impl FnOnce(&[BoundPiece<V>]) -> Result<SparseEndpoints<V>, LeavesError>,
+    ) -> Result<NormalizedLeaves<V>, LeavesError> {
         let (leaves, decoder) = self.split_decoder();
         let endpoints = sparse(&decoder)?;
         leaves.normalize_endpoints(endpoints)
     }
 
-    pub fn split_decoder(self) -> (Self, Vec<BoundPiece>) {
+    pub fn split_decoder(self) -> (Self, Vec<BoundPiece<V>>) {
         let (decoder, pieces) = self.pieces.into_iter().partition(BoundPiece::is_decoder);
         (Self { pieces }, decoder)
     }
 
     pub fn normalize_endpoints(
         self,
-        sparse: SparseEndpoints,
-    ) -> Result<NormalizedLeaves, LeavesError> {
+        sparse: SparseEndpoints<V>,
+    ) -> Result<NormalizedLeaves<V>, LeavesError> {
         let mut out = NormalizedLeaves::default();
         for bound in self.pieces {
             match (bound.piece.class, bound.piece.weight) {
@@ -334,8 +354,8 @@ impl BoundLeaves {
     }
 }
 
-impl NormalizedLeaves {
-    pub fn append_sparse(&mut self, endpoints: SparseEndpoints) -> Result<(), LeavesError> {
+impl<V> NormalizedLeaves<V> {
+    pub fn append_sparse(&mut self, endpoints: SparseEndpoints<V>) -> Result<(), LeavesError> {
         for endpoint in endpoints.native {
             if endpoint.claim.source.shape() == SourceShape::Scalar
                 && !endpoint.claim.omega.is_scalar()
@@ -354,27 +374,38 @@ impl NormalizedLeaves {
 
 /// The sparse members' verified primitive outputs, including advice, Pos and
 /// flag endpoints from the claims that close incoming Q/G values.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct SparseEndpoints {
-    pub native: Vec<PrimitiveEndpoint>,
-    pub advice: Vec<AdviceEndpoint>,
-    pub positions: Vec<PositionDigitEndpoint>,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SparseEndpoints<V = F128> {
+    pub native: Vec<PrimitiveEndpoint<V>>,
+    pub advice: Vec<AdviceEndpoint<V>>,
+    pub positions: Vec<PositionDigitEndpoint<V>>,
+}
+
+impl<V> Default for SparseEndpoints<V> {
+    fn default() -> Self {
+        let (native, advice, positions) = Default::default();
+        Self {
+            native,
+            advice,
+            positions,
+        }
+    }
 }
 
 /// A sparse digit-point endpoint. Its one-hot view is expanded through
 /// seven stored indicators and the affine zero term by the primitive source's
-/// `native_claim`, at the bridge's existing word-bit point.
+/// `native_value`, at the bridge's existing word-bit point.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PositionDigitEndpoint {
+pub struct PositionDigitEndpoint<V = F128> {
     pub opcode: MOpcode,
     pub digit: Below<2>,
     pub record_point: Vec<F128>,
     pub digit_point: [F128; 3],
-    pub value: F128,
+    pub value: V,
 }
 
-impl PositionDigitEndpoint {
-    pub fn normalize(self) -> Result<PrimitiveEndpoint, LeavesError> {
+impl<V> PositionDigitEndpoint<V> {
+    pub fn normalize(self) -> Result<PrimitiveEndpoint<V>, LeavesError> {
         let mut table = equality_table(&self.digit_point).map_err(|_| LeavesError::Dimension)?;
         table.resize(64, F128::default());
         let tensor = OmegaTensor::new(0, self.record_point, TableBits::Word, table)
@@ -392,9 +423,9 @@ impl PositionDigitEndpoint {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PrimitiveEndpoint {
+pub struct PrimitiveEndpoint<V = F128> {
     pub opcode: MOpcode,
-    pub claim: VirtualBitClaim,
+    pub claim: VirtualBitClaim<V>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -408,33 +439,45 @@ pub enum AdviceKind {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AdviceEndpoint {
+pub struct AdviceEndpoint<V = F128> {
     pub kind: AdviceKind,
     pub omega: Omega,
-    pub value: F128,
+    pub value: V,
 }
 
 /// One value and a compact weight for each public cycle offset it covers.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BigintNativeEndpoint {
+pub struct BigintNativeEndpoint<V = F128> {
     pub ordinal: usize,
     pub source: SourceId,
     pub weights: Vec<(usize, Omega)>,
-    pub value: F128,
+    pub value: V,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AuxiliaryEndpoint {
+pub struct AuxiliaryEndpoint<V = F128> {
     pub terms: Vec<TensorTerm>,
-    pub value: F128,
+    pub value: V,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct NormalizedLeaves {
-    pub native: Vec<PrimitiveEndpoint>,
-    pub advice: Vec<AdviceEndpoint>,
-    pub auxiliary: Vec<AuxiliaryEndpoint>,
-    pub bigint_native: Vec<BigintNativeEndpoint>,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NormalizedLeaves<V = F128> {
+    pub native: Vec<PrimitiveEndpoint<V>>,
+    pub advice: Vec<AdviceEndpoint<V>>,
+    pub auxiliary: Vec<AuxiliaryEndpoint<V>>,
+    pub bigint_native: Vec<BigintNativeEndpoint<V>>,
+}
+
+impl<V> Default for NormalizedLeaves<V> {
+    fn default() -> Self {
+        let (native, advice, auxiliary, bigint_native) = Default::default();
+        Self {
+            native,
+            advice,
+            auxiliary,
+            bigint_native,
+        }
+    }
 }
 
 /// Compiled term counts for each native parent and each original-root advice piece.
@@ -579,13 +622,13 @@ pub fn combine<T: FieldTranscript<F128>>(
     })
 }
 
-pub(super) fn from_combined_terms(
+pub(super) fn from_combined_terms<V>(
     layout: &IntegerLayout,
     levels: &Levels,
     schedule: &LeafSchedule,
     terms: Vec<TensorTerm>,
-    value: F128,
-) -> Result<CompiledLeaves, LeavesError> {
+    value: V,
+) -> Result<CompiledLeaves<V>, LeavesError> {
     if terms.is_empty() {
         return Ok(CompiledLeaves { claims: Vec::new() });
     }

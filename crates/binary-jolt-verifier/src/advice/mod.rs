@@ -47,7 +47,7 @@ pub enum AdvicePolicy {
 }
 
 impl AdvicePolicy {
-    pub(crate) fn check(self, present: bool) -> Result<(), AdviceError> {
+    pub fn check(self, present: bool) -> Result<(), AdviceError> {
         match (self, present) {
             (Self::Forbid, true) => Err(AdviceError::Forbidden),
             (Self::Require, false) => Err(AdviceError::Required),
@@ -92,10 +92,24 @@ pub struct AdviceRegion {
 
 impl AdviceRegion {
     pub fn new(layout: &MemoryLayout, byte_length: u64) -> Result<Self, AdviceError> {
+        Self::sized(layout, byte_length, false)
+    }
+
+    /// The region of `byte_length` bytes of advice, sized by capacity when `by_capacity`.
+    fn sized(
+        layout: &MemoryLayout,
+        byte_length: u64,
+        by_capacity: bool,
+    ) -> Result<Self, AdviceError> {
         let capacity_bytes = layout.max_untrusted_advice_size;
         if byte_length == 0 || byte_length > capacity_bytes {
             return Err(AdviceError::Region);
         }
+        let byte_length = if by_capacity {
+            capacity_bytes
+        } else {
+            byte_length
+        };
         let start_word = layout
             .remapped_word_address(layout.untrusted_advice_start)
             .map_err(|_| AdviceError::Region)?;
@@ -116,6 +130,17 @@ impl AdviceRegion {
             byte_length,
             log_words,
         })
+    }
+
+    /// The region `row` admits for `byte_length` bytes of advice. A zero-knowledge row keeps
+    /// the length hidden: its geometry, session and execution payload take the capacity
+    /// `A = max_untrusted_advice_size` in its place.
+    pub fn admitted(
+        layout: &MemoryLayout,
+        row: &RegistrationDescriptor,
+        byte_length: u64,
+    ) -> Result<Self, AdviceError> {
+        Self::sized(layout, byte_length, row.is_zero_knowledge())
     }
 
     pub(crate) fn aligned_capacity_words(
@@ -206,6 +231,17 @@ impl AdviceRegion {
         bytes
     }
 
+    /// `M` of `specs/zk-formats.md`: the metadata fields as words, with the commitment's
+    /// component `set` and the guest `convention` in place of the clear set and length.
+    pub fn metadata_words(self, set: u8, convention: u64) -> [u64; 8] {
+        let [version, role, encoding, set, log_words] =
+            [VERSION, UNTRUSTED_ROLE, PACKED_LE64, set, self.log_words].map(u64::from);
+        let (start, capacity) = (self.start_word, self.capacity_bytes);
+        [
+            version, role, encoding, set, log_words, start, capacity, convention,
+        ]
+    }
+
     pub fn commit_session<T: SessionTranscript>(self) -> Result<T, AdviceError> {
         let metadata = self.metadata();
         let mut instance = PayloadBuffer::new();
@@ -224,6 +260,17 @@ pub(crate) struct CensusAdvice<'a> {
     pub(crate) n_max: u32,
     pub(crate) digest: &'a [u8; 32],
     pub(crate) identity: &'a AdviceIdentity,
+}
+
+/// The advice of a shape replay: the horizon, the clear execution digest, the capacity `A` in
+/// place of a length and the WHIR commitment, without the nonce of the zero-knowledge identity.
+#[cfg(any(test, feature = "shape-replay"))]
+#[derive(Clone, Debug)]
+pub struct ShapeAdvice {
+    pub n_max: u32,
+    pub digest: [u8; 32],
+    pub capacity: u64,
+    pub commitment: WhirCommitment,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -491,8 +538,3 @@ fn advice_alignment_matches_remainder() {
         }
     }
 }
-
-#[cfg(feature = "test-utils")]
-pub(crate) const MAX_TRACE_BITS: u8 = 24;
-#[cfg(feature = "test-utils")]
-pub(crate) const MAX_RAM_BITS: u8 = 26;

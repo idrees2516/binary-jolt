@@ -8,6 +8,7 @@ use rayon::prelude::*;
 
 #[path = "affine.rs"]
 mod affine;
+pub(crate) use affine::level_block_len;
 pub(crate) use affine::AffineLevel;
 pub use affine::AffineResponse;
 #[cfg(feature = "test-utils")]
@@ -94,15 +95,14 @@ pub(crate) struct RoundState<F: OpeningField = OpeningElement> {
 }
 
 impl<F: OpeningField> RoundState<F> {
+    /// A nonempty message and its weight. A scalar round takes a power of
+    /// two values and an affine level `l·D`, which each entrance checks.
     pub(crate) fn new(message: Vec<F>, weight: Vec<F>) -> Result<Self, WhirError> {
-        if !message.len().is_power_of_two() {
+        if message.is_empty() {
             return Err(WhirError::Shape {
                 part: WhirPart::FinalValues,
-                expected: message
-                    .len()
-                    .checked_next_power_of_two()
-                    .unwrap_or(usize::MAX),
-                actual: message.len(),
+                expected: 1,
+                actual: 0,
             });
         }
         if weight.len() != message.len() {
@@ -618,6 +618,28 @@ mod tests {
                 ..
             })
         ));
+        // A level of `D·2^count` values takes any length, so its row check fails first.
+        for (len, c) in [(3, 0), (1, 1)] {
+            let state = RoundState::new(vec![F128::one(); len], vec![F128::one(); len]).unwrap();
+            assert!(matches!(
+                state.start_affine_level(c, 1, false).err(),
+                Some(WhirError::Shape {
+                    part: WhirPart::Rounds,
+                    expected: 0,
+                    actual: 1
+                })
+            ));
+        }
+        // The clear test-utils entrance keeps the power-of-two first error.
+        #[cfg(feature = "test-utils")]
+        assert_eq!(
+            super::affine_level(vec![F128::one(); 3], vec![F128::one(); 3], 0, &[]).err(),
+            Some(WhirError::Shape {
+                part: WhirPart::FinalValues,
+                expected: 4,
+                actual: 3
+            })
+        );
     }
 
     // keep: (e) the incremental fold cursors reject invalid geometry and excess rounds
@@ -669,7 +691,7 @@ mod tests {
         use binary_jolt_verifier::hash_suite::HashSuite;
         use binary_jolt_verifier::whir::bridge::BridgeWeight;
         use binary_jolt_verifier::whir::challenge::ClaimCoefficients;
-        use binary_jolt_verifier::whir::code::{encode_by_definition, DomainTable};
+        use binary_jolt_verifier::whir::code::{encode_by_definition, Domain, DomainTable};
         use binary_jolt_verifier::whir::field::OpeningField;
         use binary_jolt_verifier::whir::merkle::{digest_lanes, sibling_indices};
         use binary_jolt_verifier::whir::params::{Level, LevelKind, Queries};
@@ -714,7 +736,7 @@ mod tests {
         for bit in 0..8 {
             assert_eq!(F8::from_raw(1 << bit).to_raw().count_ones(), 1);
         }
-        let domain = DomainTable::<F8>::new(4, 5).unwrap();
+        let domain = DomainTable::<F8>::for_domain(Domain::Clear, 4, 5).unwrap();
         let mut state = RoundState::new(message, weight).unwrap();
         let mut bridge = BridgeWeight::<F8>::new();
         let mut batch = Vec::new();
@@ -877,10 +899,10 @@ mod tests {
     #[test]
     fn gf256_exact_code_line_and_quadratic_discrepancy_root_counts() {
         use crate::ntt::Encoder;
-        use binary_jolt_verifier::whir::code::DomainTable;
+        use binary_jolt_verifier::whir::code::{Domain, DomainTable};
         use jolt_field::{Field, F8};
 
-        let domain = DomainTable::<F8>::new(1, 2).unwrap();
+        let domain = DomainTable::<F8>::for_domain(Domain::Clear, 1, 2).unwrap();
         let encoder = Encoder::new(&domain, 1, 2, 2).unwrap();
         let a = encoder
             .encode_extension(&[1, 3, 5, 7].map(F8::from_raw))

@@ -4,13 +4,9 @@ use binary_jolt_verifier::join::{
     group::{AuthenticatedNode, IntervalReceipt, VerifiedInterval},
     union::{encode_output, NodePublicInput, NODE_PHASE_WORD, NODE_SUCCESS},
 };
-#[cfg(feature = "node-row-profile")]
-use binary_jolt_verifier::{join::union::MAX_CHUNK_CHILDREN, node_row_profile::RowPhase};
 use common::jolt_device::MemoryLayout;
 use jolt_riscv::RamAccess;
 use serde::{Deserialize, Serialize};
-#[cfg(feature = "node-row-profile")]
-use serde_json::Map;
 use serde_json::{json, Value};
 
 use super::{
@@ -44,103 +40,6 @@ pub(crate) struct NodeCensus {
     phase_start: usize,
     observed_rows: usize,
     profile: Option<PcProfile>,
-    #[cfg(feature = "node-row-profile")]
-    details: ChildRows,
-    #[cfg(feature = "node-row-profile")]
-    detail_start: usize,
-}
-
-#[cfg(feature = "node-row-profile")]
-#[derive(Default)]
-struct ChildRows {
-    rows: [[usize; RowPhase::NAMES.len()]; MAX_CHUNK_CHILDREN],
-    scopes: [usize; RowPhase::NAMES.len()],
-    depth: usize,
-    seen: bool,
-    invalid: bool,
-}
-
-#[cfg(feature = "node-row-profile")]
-impl ChildRows {
-    fn marker(&mut self, phase: Option<Phase>, elapsed: usize, marker: u64) -> bool {
-        let child = match phase {
-            Some(Phase::Decode(i)) => Some((i, RowPhase::Decode)),
-            Some(Phase::Admission(i)) => Some((i, RowPhase::Shape)),
-            Some(Phase::Prepare(i) | Phase::Verify(i) | Phase::Between(i)) => {
-                Some((i, RowPhase::Runtime))
-            }
-            Some(Phase::Setup | Phase::Export) | None => None,
-        };
-        if let Some((child, default)) = child {
-            let category = self
-                .depth
-                .checked_sub(1)
-                .map_or(default as usize, |d| self.scopes[d]);
-            if let Some(rows) = self.rows.get_mut(child as usize) {
-                rows[category] += elapsed;
-            } else {
-                self.invalid = true;
-            }
-        }
-        match marker {
-            RowPhase::ENTER..RowPhase::LEAVE => {
-                self.seen = true;
-                let category = (marker - RowPhase::ENTER) as usize;
-                if let Some(scope) = self
-                    .scopes
-                    .get_mut(self.depth)
-                    .filter(|_| category < RowPhase::NAMES.len())
-                {
-                    *scope = category;
-                    self.depth += 1;
-                } else {
-                    self.invalid = true;
-                }
-                true
-            }
-            RowPhase::LEAVE..0xa0 => {
-                let category = (marker - RowPhase::LEAVE) as usize;
-                if let Some(depth) = self
-                    .depth
-                    .checked_sub(1)
-                    .filter(|&d| self.scopes[d] == category)
-                {
-                    self.depth = depth;
-                } else {
-                    self.invalid = true;
-                }
-                true
-            }
-            _ => {
-                self.invalid |= self.depth != 0;
-                false
-            }
-        }
-    }
-
-    fn report(&self) -> Option<Value> {
-        if !self.seen || self.invalid || self.depth != 0 {
-            return None;
-        }
-        let rows: Vec<_> = self
-            .rows
-            .iter()
-            .enumerate()
-            .filter_map(|(child, rows)| {
-                let total: usize = rows.iter().sum();
-                if total == 0 {
-                    return None;
-                }
-                let by_phase: Map<_, _> = RowPhase::NAMES
-                    .into_iter()
-                    .zip(rows.iter().map(|rows| json!(rows)))
-                    .map(|(name, rows)| (name.to_owned(), rows))
-                    .collect();
-                Some(json!({"child": child, "phases": by_phase, "total": total}))
-            })
-            .collect();
-        Some(json!(rows))
-    }
 }
 
 impl NodeCensus {
@@ -156,17 +55,6 @@ impl NodeCensus {
             if write.address == layout.output_start {
                 self.status = Some(write.post_value);
             } else if write.address == layout.output_start + NODE_PHASE_WORD as u64 * 8 {
-                #[cfg(feature = "node-row-profile")]
-                {
-                    let elapsed = self.observed_rows - self.detail_start;
-                    self.detail_start = self.observed_rows;
-                    if self.details.marker(self.phase, elapsed, write.post_value) {
-                        if let Some(profile) = &mut self.profile {
-                            profile.observe(row, pc, self.phase);
-                        }
-                        return;
-                    }
-                }
                 *self.rows.entry(self.phase).or_default() += self.observed_rows - self.phase_start;
                 self.phase_start = self.observed_rows;
                 self.phase = Phase::from_marker(write.post_value);
@@ -190,7 +78,7 @@ impl NodeCensus {
             .iter()
             .map(|(phase, rows)| json!({"phase": format!("{phase:?}"), "rows": rows}))
             .collect();
-        let report = json!({
+        json!({
             "phases": phases,
             "executed_rows": self.observed_rows,
             "natural_rows": self.observed_rows,
@@ -199,16 +87,7 @@ impl NodeCensus {
             "guest_status": self.status.map(|status| if status == NODE_SUCCESS { 0 } else { status }),
             "bigint_counts": counts.bigint,
             "straddle_counts": [counts.straddle_load, counts.straddle_store],
-        });
-        #[cfg(feature = "node-row-profile")]
-        let report = {
-            let mut report = report;
-            if let Some(rows) = self.details.report() {
-                report["child_rows"] = rows;
-            }
-            report
-        };
-        report
+        })
     }
 }
 
@@ -232,12 +111,6 @@ impl HostNode {
         let (report, trace, profile) = self.profile_trace(public, advice, profile);
         let geometry = trace.map(|replay| replay.geometry);
         (report, geometry, profile)
-    }
-
-    #[cfg(feature = "node-row-profile")]
-    pub(crate) fn census_profile(&self, public: &[u8], advice: &[u8]) -> (Value, NodeResult<()>) {
-        let (report, trace, _) = self.profile_trace(public, advice, None);
-        (report, trace.map(|_| ()))
     }
 
     fn profile_trace(
@@ -365,31 +238,5 @@ impl ScopedNodeGeometry {
             log_ram: self.log_ram,
             final_pc: self.final_pc,
         })
-    }
-}
-
-#[cfg(all(test, feature = "node-row-profile"))]
-mod tests {
-    use super::{ChildRows, Phase, RowPhase};
-
-    // keep: (c) nested Merkle spans charge each row once and only to the active child
-    #[test]
-    fn child_rows_attribute_nested_spans() {
-        let mut rows = ChildRows::default();
-        let child = Some(Phase::Verify(1));
-        let whir = RowPhase::Whir as u64;
-        let merkle = RowPhase::Merkle as u64;
-        assert!(rows.marker(child, 2, RowPhase::ENTER + whir));
-        assert!(rows.marker(child, 3, RowPhase::ENTER + merkle));
-        assert!(rows.marker(child, 5, RowPhase::LEAVE + merkle));
-        assert!(rows.marker(child, 7, RowPhase::LEAVE + whir));
-        assert!(!rows.marker(child, 11, Phase::Between(1).marker()));
-        assert!(rows.report().is_some());
-        let mut expected = [0; RowPhase::NAMES.len()];
-        expected[RowPhase::Whir as usize] = 10;
-        expected[RowPhase::Merkle as usize] = 5;
-        expected[RowPhase::Runtime as usize] = 13;
-        assert_eq!(rows.rows[1], expected);
-        assert_eq!(rows.rows[0], [0; RowPhase::NAMES.len()]);
     }
 }

@@ -11,8 +11,8 @@ bytecode address point $a_{\mathrm{bc}}$, which reduces 15 claims of `router.cyc
 `memory.read` and `memory.value` to the address claim and the static bytecode columns at
 $a_{\mathrm{bc}}$. Rust paths are under `crates/binary-jolt-verifier/src/` unless they say
 otherwise; the driver calls `stages/memory/bytecode/verify.rs::draw_host_challenges`,
-`stages/memory/bytecode/verify.rs::Inputs::reduce_stream` and
-`stages/memory/bytecode/verify.rs::Inputs::finish_stream`. The
+`stages/memory/bytecode/verify.rs::verify` and
+`stages/memory/bytecode/verify.rs::finish`. The
 relation is `stages/memory/bytecode/bytecode_read.rs::BytecodeReadAddress`.
 See `docs/executable-layer/verifier.md`. The scope is a public
 `RV64I` program: no consumer or capture coefficient, no halt tag, and the 256 columns computed
@@ -30,10 +30,10 @@ accepting replay of Lean's `run`.
    `claims/bytecode_read.rs::BytecodeReadAddressChallenges`), drawn one at a time
    (`stages/memory/bytecode/bytecode_read.rs::BytecodeReadAddress::draw_challenges`);
 3. draw the batching coefficient β before reading any round. Rust reads and checks each round and its nonce only when the round runs
-   (`crates/binary-jolt-verifier/src/sumcheck/stream.rs::Channel::reduce_rounds`,
+   (`crates/binary-jolt-verifier/src/sumcheck/stream.rs::Channel::reduce_rounds_in`,
    `crates/binary-jolt-verifier/src/sumcheck/stream.rs::Channel::reduce_window`), because
-   `crates/binary-jolt-verifier/src/stages/hosted.rs::reduce_stream` passes `begin` no round evidence; the input claim $c_{\mathrm{in}}$ (`inputClaim`) is derived, so the
-   stage does not absorb it (`crates/binary-jolt-verifier/src/stages/hosted.rs::begin`);
+   `crates/binary-jolt-verifier/src/stages/engine.rs::verify` passes no round evidence; the input claim $c_{\mathrm{in}}$ (`inputClaim`) is derived, so the
+   stage does not absorb it (`crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs::Bytecode::parts`);
 4. run the $b$ compressed rounds from $\beta \cdot c_{\mathrm{in}}$ (`Sumcheck.rounds`; the batch
    driver weights the member's input claim by its β);
 5. compute the 256 static columns at $a_{\mathrm{bc}}$ (`Exec.openStaticAll`, Rust's
@@ -41,13 +41,12 @@ accepting replay of Lean's `run`.
 6. compare the reduced claim with $\beta (\mathrm{addr} + \kappa \cdot \mathrm{eq}(a_{\mathrm{bc}},
    f) \cdot \sum_{y < 45} \mathrm{col}_y)$: `expected_output` gives the unweighted member term
    (`stages/memory/bytecode/bytecode_read.rs::BytecodeReadAddress::expected_output`), and
-   `check_terminal` multiplies it by β
-   (`crates/binary-jolt-verifier/src/stages/hosted.rs::HostedRounds::check_terminal`).
+   the engine multiplies it by β
+   (`crates/binary-jolt-verifier/src/stages/engine.rs::verify`).
    A mismatch is `outputMismatch 6` (see `docs/executable-layer/verifier.md`).
 7. absorb the address claim alone; the verifier computes the 256 columns, so it does not absorb
-   them (`transcript_outputs`,
-   `crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs::transcript_outputs`, after
-   the terminal check);
+   them (`crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs::Bytecode::parts`;
+   the engine appends the sent fields after the terminal check);
 8. derive the five bytecode folds from the opened columns and the geometric PC and FT lifts
    (`crates/binary-jolt-verifier/src/public/bytecode.rs::BytecodeWeights::from_columns`), with no
    transcript effect.
@@ -82,7 +81,7 @@ requires $r_4$ and $r_5$ to have as many coordinates as $r_3$, and `batch_from_p
 $r_3$ to have $t$. `derive_opening_points` checks the round point's length. On $x$,
 $a_{\mathrm{ram}}$, $r_3$ and the round point these checks are type facts here, as are
 the round widths that `crates/binary-jolt-verifier/src/sumcheck/stream.rs::Channel::reduce_window` checks as each round runs. The checks on $r_4$ and $r_5$ have no counterpart, since `In`
-does not carry them. `packed_bytecode_columns` rejects $b > 28$; admission bounds $b$ by 24, so Lean
+does not carry them. `packed_bytecode_columns` rejects $b > 28$; admission bounds $b$ by 28, so Lean
 has no such check. Rust passes $r_4$ and $r_5$ into the member's input points. The stage uses $r_3$
 for its input claim.
 -/
@@ -315,8 +314,8 @@ $\beta (\mathrm{addr} + \kappa \cdot \mathrm{eq}(a_{\mathrm{bc}}, f) \cdot \sum_
 `stages/memory/bytecode/bytecode_read.rs::BytecodeReadAddress::expected_output`, which gives the
 unweighted member term; `eq_final`,
 `stages/memory/bytecode/bytecode_read.rs::BytecodeReadAddress::eq_final`; the factor β is the
-member's batching coefficient, which `check_terminal` applies,
-`crates/binary-jolt-verifier/src/stages/hosted.rs::HostedRounds::check_terminal`): one
+member's batching coefficient, which the engine applies,
+`crates/binary-jolt-verifier/src/stages/engine.rs::verify`): one
 `eqIndex`, read off `ltEqFast` with at most three products per coordinate, one `laneSum` and three
 products: $O(b)$. -/
 def expected (adm : Admitted) {b : Nat} (κ β addr : F128) (aBc : Vector F128 b)
@@ -345,7 +344,7 @@ def verifyPrepared (adm : Admitted) (i : In adm.logKRam adm.logT) (m : Msg adm.l
   pure (⟨γ, β, rs⟩, ⟨m.addressClaim, cols, rs, foldsFromColumns inp (fun y => cols[y])⟩)
 
 /-- Between these calls Rust assembles the hosted list in batch order, including
-the M members prepared before Read (`crates/binary-jolt-verifier/src/verifier/memory.rs::BytecodeHosts::members`,
+the M members prepared before Read (`crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs::Shape`,
 `verifier/memory/stream.rs::verify`). Public RV64I has no hosted members. Total cost is $O(t + 2^b)$ field operations. -/
 def run (adm : Admitted) (i : In adm.logKRam adm.logT) (m : Msg adm.logKBytecode) :
     FS StageError (Draws adm.logKBytecode × Out adm.logKBytecode) := do

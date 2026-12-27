@@ -8,15 +8,16 @@ pub fn double<T: Copy>(coefficient: T, add: impl FnOnce(T, T) -> T) -> T {
     add(coefficient, coefficient)
 }
 
-pub fn residual<T>(
+/// `sum + eta (ab - c)` for the slot's product `ab = a b`, with no `eta` in slot 0.
+pub fn residual<T, S>(
     sum: T,
-    [a, b, c]: [T; 3],
-    eta: Option<T>,
-    mul: impl Fn(T, T) -> T,
+    [ab, c]: [T; 2],
+    eta: Option<S>,
+    mul: impl FnOnce(S, T) -> T,
     sub: impl FnOnce(T, T) -> T,
     add: impl FnOnce(T, T) -> T,
 ) -> T {
-    let delta = sub(mul(a, b), c);
+    let delta = sub(ab, c);
     add(
         sum,
         match eta {
@@ -26,22 +27,22 @@ pub fn residual<T>(
     )
 }
 
-pub fn accumulate<T>(
+pub fn accumulate<T, S>(
     sum: T,
-    lambda: T,
+    lambda: S,
     claim: T,
-    mul: impl FnOnce(T, T) -> T,
+    mul: impl FnOnce(S, T) -> T,
     add: impl FnOnce(T, T) -> T,
 ) -> T {
     add(sum, mul(lambda, claim))
 }
 
-pub fn correct<T>(
+pub fn correct<T, S>(
     sum: T,
-    constant: T,
-    mass: Option<T>,
-    mul: impl FnOnce(T, T) -> T,
-    sub: impl FnOnce(T, T) -> T,
+    constant: S,
+    mass: Option<S>,
+    mul: impl FnOnce(S, S) -> S,
+    sub: impl FnOnce(T, S) -> T,
 ) -> T {
     sub(
         sum,

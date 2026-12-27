@@ -27,13 +27,13 @@ offset after it.
 
 **Program.** `run` follows `verify_outer_stream` (`verifier/outer.rs::verify_outer_stream`), which runs the
 batch driver with no hosted member
-(`crates/binary-jolt-verifier/src/proof.rs::batch_geometry`,
-`crates/binary-jolt-verifier/src/stages/hosted.rs::reduce_stream`,
-`crates/binary-jolt-verifier/src/sumcheck/stream.rs::Channel::reduce_rounds`):
+(`crates/binary-jolt-verifier/src/proof.rs::batch_prelude`,
+`crates/binary-jolt-verifier/src/stages/engine.rs::verify`,
+`crates/binary-jolt-verifier/src/sumcheck/stream.rs::Channel::reduce_rounds_in`):
 1. draw $\tau$, $6 + t$ coordinates, at the `F2` site of the vector schedule (`from_log_T`,
    `verify.rs::from_log_T`);
 2. draw the batching coefficient β without absorbing the member's derived input claim, zero
-   (`crates/binary-jolt-verifier/src/stages/hosted.rs::begin`); `SpartanOuter` draws no
+   (`crates/binary-jolt-verifier/src/stages/engine.rs::verify`); `SpartanOuter` draws no
    challenges;
 3. run the $6 + t$ compressed rounds from the claim $\beta \cdot 0$ (`Sumcheck.rounds`);
 4. compare the reduced claim with the expected final claim
@@ -43,7 +43,7 @@ batch driver with no hosted member
    evaluated at `stages/spartan/lane/spartan_outer.rs::expected_output`,
    `stages/spartan/lane/spartan_outer.rs::derive_output_term`); a mismatch is
    `TerminalMismatch { batch: "spartan.outer" }`
-   (`crates/binary-jolt-verifier/src/stages/hosted.rs::HostedRounds::check_terminal`,
+   (`crates/binary-jolt-verifier/src/stages/engine.rs::verify`,
    `verifier/outer.rs::verify_outer_stream`);
 5. absorb `az`, `bz` and `cz`, one message each (`append_output_values`,
    `stages/mod.rs::append_output_values`).
@@ -62,7 +62,7 @@ of the wrong length (`spartan_outer.rs::new`); here `log_T` comes from `Admitted
 $\tau$ is in its type. Rust reads and checks each round, its width and its nonce only when the
 round runs (`crates/binary-jolt-verifier/src/sumcheck/stream.rs::Channel::reduce_window`, through
 `crates/binary-jolt-verifier/src/proof/stream.rs::Stream::round`), because
-`crates/binary-jolt-verifier/src/stages/hosted.rs::reduce_stream` passes `begin` no round evidence. Here the round count and
+the stream evidence of `crates/binary-jolt-verifier/src/stages/engine.rs::verify` admits no round before the draws. Here the round count and
 widths are in the type of `Msg`, and `decode` reads the whole stage, with the nonce range checks of
 `NonceSchedule.ofList`, before `run` starts. Both reject the same proofs, but on a malformed round
 Lean reports the decode error before any transcript event, where Rust first runs the earlier

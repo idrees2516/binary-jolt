@@ -25,10 +25,13 @@ use binary_jolt_transcript::schedule::{
 };
 use binary_jolt_transcript::LaneKeccak;
 use binary_jolt_verifier::points::equality_table;
+use binary_jolt_verifier::stages::engine::Hosted;
+use binary_jolt_verifier::stages::hosted::gf::ProductHost;
 use binary_jolt_verifier::stages::link::record::{RecordCheck, RecordGeometry};
 use jolt_field::One;
 use jolt_poly::UnivariatePoly;
 use jolt_sumcheck::{ProveRounds, SumcheckError};
+use jolt_transcript::ClearDomain;
 use jolt_transcript::{protocol_tag, FieldTranscript as _, ProverState, TAG_BYTES};
 
 const TAG: [u8; TAG_BYTES] = protocol_tag(b"hosted record rounds");
@@ -840,23 +843,6 @@ fn run_program(
     (run, transcript, log)
 }
 
-#[cfg(not(feature = "cuda"))]
-impl RecordImage {
-    pub(crate) fn check_occupied(member: &dyn HostedProver) {
-        let degrees = member.degrees();
-        let image = Self::lower_strict(&member.device_spec().unwrap(), degrees).unwrap();
-        let schedule = standalone_schedule(degrees, image.outputs.len()).unwrap();
-        let program =
-            RecordProgram::new(&mut host_shape(), image, schedule.clone(), 0..=0).unwrap();
-        let (run, _, _) = run_program(&program, &schedule, program.values(member.input_claim()));
-        let terminal = program.terminal(&run).unwrap();
-        if degrees.is_empty() {
-            assert_eq!(terminal.final_claim, member.input_claim());
-            assert_eq!(terminal.output_claims, member.output_claims().unwrap());
-        }
-    }
-}
-
 pub(super) fn check_projection(member: Box<dyn HostedProver>) -> HostedOutcome {
     let image = RecordImage::lower(&member.device_spec().unwrap(), member.degrees()).unwrap();
     check_image(member, image)
@@ -865,8 +851,6 @@ pub(super) fn check_projection(member: Box<dyn HostedProver>) -> HostedOutcome {
 // keep: (d) The product image must match CPU rounds, endpoint and transcript for every live prefix.
 #[test]
 fn outer_product_prefixes_match_cpu() {
-    use binary_jolt_verifier::stages::hosted::HostedMember;
-
     for (n, capacity) in [(0, 1), (3, 5), (9, 257)] {
         let tau = fields(7, n);
         let bound = RecordImage::outer_product_caps(n, capacity).unwrap();
@@ -888,14 +872,18 @@ fn outer_product_prefixes_match_cpu() {
             };
             let outcome = check_image(product.fixture_member().unwrap(), image);
             assert_eq!(outcome.point.len(), n);
-            let values = outcome.output_claims.try_into().unwrap();
-            assert_eq!(
-                product
-                    .check(values)
-                    .expected_final_claim(&outcome.point)
-                    .unwrap(),
-                outcome.final_claim
+            let host = ProductHost {
+                tau: &tau,
+                degrees: &[],
+                index: 0,
+            };
+            let terminal = Hosted::<ClearDomain, (), Vec<F128>>::terminal(
+                &host,
+                &outcome.output_claims,
+                &outcome.point,
+                &mut ClearDomain,
             );
+            assert_eq!(terminal.unwrap().unwrap().affine, outcome.final_claim);
         }
     }
     assert!(RecordImage::outer_product(&[], &[[ZERO; 4]; 2]).is_err());

@@ -1,4 +1,5 @@
 use super::{StraddleDraws, StraddleValues};
+use jolt_transcript::ClearDomain;
 use crate::stages::reduce::ports::{kind_projection, LinkDraws};
 use binary_jolt_arith::AccessKind;
 use jolt_field::{Zero, F128};
@@ -45,7 +46,7 @@ fn empty_families_have_no_router_members() {
         links: [None, None],
     };
     let values = empty();
-    assert_eq!(values.members(&draws, 4).unwrap().len(), 0);
+    assert_eq!(values.pairs(&ClearDomain, &draws).unwrap().len(), 0);
     let link = LinkDraws {
         alpha: [f(1); 2],
         u: vec![],
@@ -53,5 +54,5 @@ fn empty_families_have_no_router_members() {
     let unsent = StraddleDraws {
         links: [Some(link), None],
     };
-    assert!(values.members(&unsent, 4).is_err());
+    assert!(values.pairs(&ClearDomain, &unsent).is_err());
 }

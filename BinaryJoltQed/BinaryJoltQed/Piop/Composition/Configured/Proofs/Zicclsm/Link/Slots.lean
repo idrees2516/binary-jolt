@@ -20,8 +20,6 @@ open private SlotProofs.gathered from BinaryJoltQed.Piop.Integer.Bridge.Proofs.S
 
 attribute [local instance] SpartanOuter.fieldComparison SpartanOuter.lawfulFieldComparison
 
--- Splitting the transcript unfolds all seventeen rounds and the dependent gather outputs.
-set_option maxHeartbeats 1200000
 
 variable {shape : Spec.Shape} {bundle : OracleBundle} {domain : TraceDomain}
   (routing : NativeRouting domain bundle) (input : Input domain) (data : bundle.Data)

@@ -10,13 +10,14 @@ use thiserror::Error;
 
 use binary_jolt_verifier::whir::params::LevelKind;
 
+use crate::candidates::Candidates;
 use crate::certificate::Certified;
 use crate::cost::STATIC_ROW_EXPONENTS;
 use crate::join::{committed_openings, Opening};
 use crate::phases::{Phase, Site};
 use crate::report::Openings;
 use crate::row::{Role, Row, RowId};
-use crate::search::{has_row, parameter_sets, trace_parameter_sets, SNAPSHOT_EXPONENTS};
+use crate::search::{has_row, SNAPSHOT_EXPONENTS};
 
 mod committed;
 
@@ -149,16 +150,17 @@ fn header() -> String {
     )
 }
 
-/// One trace record per `(set, t)`, empty only for an unsupported auxiliary shape.
-pub fn johnson_trace_text(traces: &[Row]) -> Result<String, ExportError> {
-    let sets = parameter_sets();
+/// One trace record per `(set, t)` of the candidates, empty only for an unsupported
+/// auxiliary shape.
+pub fn johnson_trace_text(traces: &[Row], candidates: &Candidates) -> Result<String, ExportError> {
+    let sets = candidates.sets();
     let mut out = header();
     let _ = writeln!(
         out,
         "pub(super) const JOHNSON_ROWS: [(u8, [&[u8]; 32]); {}] = [",
         sets.len()
     );
-    for set in sets {
+    for &set in sets {
         let _ = writeln!(out, "    ({}, [", set.id());
         for t in 1..=32 {
             let id = RowId::Trace { t, set };
@@ -219,7 +221,7 @@ fn tables_with_openings(
     Ok([
         Table {
             file: "trace_johnson.rs",
-            text: johnson_trace_text(&tops)?,
+            text: johnson_trace_text(&tops, certified.candidates())?,
         },
         Table {
             file: "static_johnson.rs",
@@ -231,7 +233,7 @@ fn tables_with_openings(
         },
         Table {
             file: "committed_johnson.rs",
-            text: johnson_committed_text(openings, &coverage)?,
+            text: johnson_committed_text(openings, &certified.candidates().trace(), &coverage)?,
         },
     ])
 }
@@ -258,7 +260,11 @@ pub fn johnson_committed_table(openings: &Openings) -> Result<Table, ExportError
     let coverage = committed_coverage(openings.certified());
     Ok(Table {
         file: "committed_johnson.rs",
-        text: johnson_committed_text(openings.list(), &coverage)?,
+        text: johnson_committed_text(
+            openings.list(),
+            &openings.certified().candidates().trace(),
+            &coverage,
+        )?,
     })
 }
 
@@ -271,11 +277,8 @@ pub fn johnson_tables_from(openings: &Openings) -> Result<[Table; 4], ExportErro
 /// The four Johnson tables of a certified manifest, with the committed selections of
 /// every trace parameter set.
 pub fn johnson_tables(certified: &Certified) -> Result<[Table; 4], ExportError> {
-    let openings = committed_openings(
-        certified.traces(),
-        certified.statics(),
-        &trace_parameter_sets(),
-    );
+    let sets = certified.candidates().trace();
+    let openings = committed_openings(certified.traces(), certified.statics(), &sets, &sets);
     tables_with_openings(certified, &openings)
 }
 
@@ -286,6 +289,7 @@ mod tests {
     use crate::certificate::{check, check_snapshot, check_static, check_trace};
     use crate::cost::TRACE_EXPONENTS;
     use crate::emit::{parse_manifest, Manifest};
+    use crate::join::Choice;
     use crate::report::openings;
     use crate::search::has_row;
     use binary_jolt_verifier::commitment::BitsGeometry;
@@ -295,7 +299,7 @@ mod tests {
     fn manifest() -> Manifest {
         parse_manifest(
             include_str!("../../../scripts/binary_jolt_johnson_schedules.json"),
-            &parameter_sets(),
+            &Candidates::legacy(),
         )
         .unwrap()
     }
@@ -332,7 +336,7 @@ mod tests {
     #[test]
     fn every_johnson_bridge_matches_its_certified_phase() {
         let manifest = manifest();
-        for set in parameter_sets() {
+        for &set in Candidates::legacy().sets() {
             for t in (1..=32).filter(|&t| has_row(t, set)) {
                 let row = johnson_row(&manifest, t, set);
                 let site = if row.levels[0].level.kind == LevelKind::Johnson {
@@ -378,13 +382,18 @@ mod tests {
         let manifest = manifest();
         let mut traces = Vec::new();
         for t in 1..=32 {
-            for set in parameter_sets().into_iter().filter(|&set| has_row(t, set)) {
+            for set in Candidates::legacy()
+                .sets()
+                .iter()
+                .copied()
+                .filter(|&set| has_row(t, set))
+            {
                 let top = johnson_row(&manifest, t, set);
                 traces.push(top);
             }
         }
         assert!(
-            johnson_trace_text(&traces).unwrap()
+            johnson_trace_text(&traces, &Candidates::legacy()).unwrap()
                 == include_str!("../../binary-jolt-verifier/src/whir/trace_johnson.rs"),
             "stale Johnson trace table; run `{JOHNSON_COMMAND}`"
         );
@@ -419,7 +428,7 @@ mod tests {
     #[test]
     fn committed_table_is_current() {
         let manifest = manifest();
-        let sets = trace_parameter_sets();
+        let sets = Candidates::legacy().trace();
         let mut traces = Vec::new();
         for t in 1..=32 {
             for &set in &sets {
@@ -434,7 +443,7 @@ mod tests {
         let statics: Vec<_> = STATIC_ROW_EXPONENTS
             .map(|b_s| check_static(&manifest, b_s).unwrap())
             .collect();
-        let openings = committed_openings(&traces, &statics, &sets);
+        let openings = committed_openings(&traces, &statics, &sets, &sets);
         let mut coverage: Vec<(u8, u32)> = Vec::new();
         for row in &traces {
             if let RowId::Trace { t, set } = row.id {
@@ -446,7 +455,7 @@ mod tests {
         }
         coverage.sort_unstable_by_key(|&(id, _)| id);
         assert!(
-            johnson_committed_text(&openings, &coverage).unwrap()
+            johnson_committed_text(&openings, &sets, &coverage).unwrap()
                 == include_str!("../../binary-jolt-verifier/src/whir/committed_johnson.rs"),
             "stale Johnson committed table; run `{JOHNSON_COMMAND}`"
         );
@@ -476,11 +485,49 @@ mod tests {
     #[test]
     fn committed_table_rejects_partial_sets() {
         let certified = check(&manifest()).unwrap();
-        let sets = trace_parameter_sets();
+        let sets = Candidates::legacy().trace();
         let partial = openings(&certified, &sets[..1]).unwrap();
         assert!(matches!(
             johnson_committed_table(&partial),
             Err(ExportError::MissingOpening { .. })
         ));
+    }
+
+    // keep: (e) a cheaper join tail or source outside the candidates is never selected
+    #[test]
+    fn foreign_tails_are_not_selected() {
+        let certified = check(&manifest()).unwrap();
+        let (traces, statics) = (certified.traces(), certified.statics());
+        let used = |opening: &Opening| {
+            let tail = match opening.choice {
+                Choice::SliceJoin(join) | Choice::TwoRecursions { forced: Some(join) } => {
+                    Some(join.tail.id())
+                }
+                Choice::TwoRecursions { forced: None } => None,
+            };
+            [Some(opening.source.set.id()), tail]
+        };
+        let six = [ParameterSet::new(6).unwrap()];
+        let tails = certified.candidates().trace();
+        let all = committed_openings(traces, statics, &six, &tails);
+        let probe = all.iter().find(|o| (o.t, o.b_s) == (17, 29)).unwrap();
+        assert_eq!(used(probe), [Some(2), Some(4)]);
+        for foreign in [2, 4] {
+            let rest: Vec<_> = tails
+                .iter()
+                .copied()
+                .filter(|s| s.id() != foreign)
+                .collect();
+            let restricted = committed_openings(traces, statics, &six, &rest);
+            assert_eq!(restricted.len(), all.len());
+            let mut dearer = false;
+            for (old, new) in all.iter().zip(&restricted) {
+                assert_eq!((old.t, old.b_s), (new.t, new.b_s));
+                assert!(!used(new).contains(&Some(foreign)));
+                assert!(new.bytes >= old.bytes);
+                dearer |= new.bytes > old.bytes;
+            }
+            assert!(dearer, "set {foreign} was never the cheaper tail or source");
+        }
     }
 }

@@ -1,8 +1,12 @@
 import BinaryJoltQed.Constraints.Run.Defs.Tables
 import BinaryJoltQed.Piop.Integer.Bridge.Defs.Pointer
 import BinaryJoltQed.Piop.Integer.Bridge.Defs.Sources
-import BinaryJoltQed.Piop.Memory.Bytecode.Defs.Configured
+import BinaryJoltQed.Piop.ScaleClaim
+import BinaryJoltQed.Piop.Straddle.Defs.Columns
+import BinaryJoltQed.Piop.WitnessOracle
+import BinaryJoltQed.Protocol.Bytecode.Configured
 import BinaryJoltQed.Protocol.Constraints.Entries
+import BinaryJoltQed.Verifier.Stages.Memory.Bytecode
 
 /-!
 # The tables that the bridge reads
@@ -182,7 +186,7 @@ def BridgeView.otherCountTable (view : BridgeView O) (_data : O.Data) :
 /-- The native source on the Boolean cube. Scalars are constant across all 64 word bits.
 Position digits use the seven stored indicators and the restored indicator of zero.
 `crates/binary-jolt-verifier/src/bitz/bridge/claims.rs::SourceId::shape`,
-`crates/binary-jolt-verifier/src/bitz/bridge/claims.rs::SourceId::native_claim` -/
+`crates/binary-jolt-verifier/src/bitz/bridge/claims.rs::SourceId::native_value` -/
 def BridgeView.nativeSource (view : BridgeView O) (source : SourceId) (data : O.Data)
     (bit : Fin (2 ^ wordBits)) (cycle : Fin (2 ^ view.logT)) : F128 :=
   let widths := view.admitted.widths
@@ -284,7 +288,7 @@ def weightAtBit {logRecords : ℕ} (weight : Fin (2 ^ logRecords) → Fin (2 ^ w
 /-- **The pushed weight** of a record weight $\omega$: the trace table
 $W(b, t) = \sum_{i < \mathit{live}} \omega(i, b) \, P_i(t)$, which places each live record's
 weight on the cycle its pointer names.
-`crates/binary-jolt-verifier/src/bitz/bridge/gather.rs::CycleGather` -/
+`crates/binary-jolt-verifier/src/bitz/bridge/gather.rs::cycle_pairs` -/
 def pushedWeightTable (view : BridgeView O)
     (weight : Fin (2 ^ view.logRecords) → Fin (2 ^ wordBits) → F128) (data : O.Data) :
     Fin (2 ^ wordBits) → Fin (2 ^ view.logT) → F128 :=

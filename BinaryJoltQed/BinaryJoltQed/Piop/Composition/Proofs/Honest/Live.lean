@@ -36,8 +36,6 @@ private theorem original_table {admitted : Verifier.Admitted}
   rw [same]
   rfl
 
--- The registered view and the sparse host use dependent types indexed by the same report.
-set_option maxHeartbeats 1000000 in
 /-- Register the native endpoints in the prepared order and open advice on the original sheets. -/
 private theorem outer_bridge_complete {read : bundle.Data → Witness shape} (view : BridgeView bundle)
     (matched : live.Matches read view) (certificate : PointerCertificateView view)
@@ -103,8 +101,6 @@ private theorem after_prologue_complete (read : bundle.Data → Witness shape)
     ⟨_, rfl, live.certificate_placed read⟩ extend split prologue opening data honest unchanged valid
     (opens _ (live.bridge_matches read))
 
--- The two arithmetic continuations specialize the same bridge at different oracle bundles.
-set_option maxHeartbeats 800000 in
 /-- Both exponent schedules finish with the openings authenticated by their outer report. -/
 theorem complete {sheets : Witness shape} (honest : HonestProverInput inst sheets) :
     live.batches.CompleteAt sheets := by

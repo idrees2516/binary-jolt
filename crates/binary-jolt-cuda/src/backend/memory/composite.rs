@@ -1,17 +1,18 @@
 use std::error::Error;
-use std::ops::{Range, RangeInclusive};
+use std::ops::RangeInclusive;
 
 use binary_jolt_arith::{BitLinearMap, Layout};
 use binary_jolt_kernels::source::layout::TraceLayout;
 use binary_jolt_prover::error::BinaryJoltProverError;
-use binary_jolt_prover::plane::{BinaryWitnessView, DigitWord};
-use binary_jolt_prover::prover::CpuKernels;
+use binary_jolt_prover::plane::BinaryWitnessView;
 use binary_jolt_prover::recorder::ClaimRecorder;
+use binary_jolt_transcript::event::{Action, ClearSends, EventId, Message, Sends};
 use binary_jolt_transcript::schedule::{
     extract, replay_filtered, Channel, ClaimChannels, EndState, ExtractionTranscript, Failure,
-    FieldSource, Op, Output, ReducedClaim, Schedule, ScheduleRecorder, Values,
+    FieldSource, Op, Output, ReducedClaim, Run, Schedule, ScheduleRecorder, ValueRange, Values,
 };
-use binary_jolt_verifier::points::{equality_table, WordLift};
+use binary_jolt_verifier::points::equality_table;
+use binary_jolt_verifier::stages::append_output_values;
 use binary_jolt_verifier::statement::FamilyDescriptor;
 use binary_jolt_verifier::transcript::BinaryJoltTranscript;
 use jolt_field::{Zero, F128};
@@ -24,21 +25,121 @@ use super::CudaSession;
 use crate::device::schedule::ram::batch::{Batch, BoundMember};
 use crate::device::schedule::ram::{RamTrace, MAX_POINT_BITS};
 use crate::device::schedule::registers::{
-    gather_operands, lift_inc, pack_operands, pack_paired_operands, INC_MAP_FIELDS,
+    gather_operands, lift_inc, pack_paired_operands, INC_MAP_FIELDS,
 };
 use crate::device::schedule::ScheduleError;
 use crate::device::{
     DeviceTable, ExpandedTrace, GpuError, ProofContext, Shape, StaticInput, TableId,
 };
 
-pub(super) fn shape_error() -> ScheduleError {
+pub(crate) fn shape_error() -> ScheduleError {
     ScheduleError::Op {
         op_index: 0,
         kind: Failure::TableShape,
     }
 }
 
-pub(super) fn device_error(error: impl Error + Send + Sync + 'static) -> BinaryJoltProverError {
+/// A plan's events as a device route makes them: the device sends the rounds
+/// and the native cells, the first output event, and the host sends each later
+/// output `Send` as a tail. Every sent field passes through the clear sink
+/// under its plan identity. A skipped cell is a copy that the device does not
+/// compute.
+pub(crate) struct Translated {
+    derived: ValueRange,
+    rounds: Vec<EventId<'static>>,
+    native: EventId<'static>,
+    tails: Vec<(Action, EventId<'static>)>,
+}
+
+impl Translated {
+    /// Checks the device schedule against a plan's events: the plan skips
+    /// every input, as many as the batch claim's inputs, names one round per
+    /// round absorb, and its first output event sends exactly the computed
+    /// absorbs.
+    pub(crate) fn new(
+        events: impl Iterator<Item = (Action, EventId<'static>)>,
+        schedule: &Schedule,
+    ) -> Option<Self> {
+        let (mut inputs, mut rounds, mut outputs) = (0, Vec::new(), Vec::new());
+        for (action, id) in events {
+            match (id.message, action) {
+                (Message::Input, Action::Skip) => inputs += id.width,
+                (Message::Round, _) => rounds.push(id),
+                (Message::Output, _) => outputs.push((action, id)),
+                (Message::Input | Message::Exit, _) => return None,
+            }
+        }
+        let computed = schedule.computed_slots().count();
+        let absorbs = (schedule.ops().iter())
+            .filter(|op| matches!(op, Op::AbsorbRound { .. }))
+            .count();
+        let derived = schedule.batch_claim()?.inputs;
+        match outputs.split_first()? {
+            (&(Action::Send, native), tails)
+                if inputs == derived.len as usize
+                    && rounds.len() == absorbs
+                    && native.width == computed =>
+            {
+                Some(Self {
+                    derived,
+                    rounds,
+                    native,
+                    tails: tails.to_vec(),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// Refuses `values` unless they omit exactly the inputs the plan skips.
+    pub(crate) fn bound(&self, values: &Values) -> Result<(), BinaryJoltProverError> {
+        (values.derived_ranges() == [self.derived])
+            .then_some(())
+            .ok_or_else(|| device_error(shape_error()))
+    }
+
+    /// The widths of the host tails.
+    pub(super) fn tails(&self) -> impl Iterator<Item = usize> + '_ {
+        (self.tails.iter())
+            .filter(|(action, _)| *action == Action::Send)
+            .map(|(_, id)| id.width)
+    }
+
+    /// The sent cells of `cells`, all of a batch's output cells in plan order.
+    pub(super) fn sent(&self, cells: &[F128]) -> Option<Vec<F128>> {
+        let mut sent = cells.get(..self.native.width)?.to_vec();
+        let mut rest = cells.get(self.native.width..)?;
+        for (action, id) in &self.tails {
+            let (cells, next) = rest.split_at_checked(id.width)?;
+            if *action == Action::Send {
+                sent.extend_from_slice(cells);
+            }
+            rest = next;
+        }
+        rest.is_empty().then_some(sent)
+    }
+
+    /// Writes and binds the host tails of `fields`, the sent cells in plan order.
+    pub(super) fn send_tails(
+        &self,
+        label: &'static str,
+        fields: &[F128],
+        out: &mut Output,
+        transcript: &mut BinaryJoltTranscript,
+    ) -> Result<(), ScheduleError> {
+        let mut rest = fields.get(self.native.width..).ok_or_else(shape_error)?;
+        for (_, id) in (self.tails.iter()).filter(|(action, _)| *action == Action::Send) {
+            let (tail, next) = rest.split_at_checked(id.width).ok_or_else(shape_error)?;
+            let tail = ClearSends.send(id, tail);
+            out.fields(label, &tail);
+            append_output_values(transcript, &tail);
+            rest = next;
+        }
+        rest.is_empty().then_some(()).ok_or_else(shape_error)
+    }
+}
+
+pub(crate) fn device_error(error: impl Error + Send + Sync + 'static) -> BinaryJoltProverError {
     BinaryJoltProverError::Device(Box::new(error))
 }
 
@@ -84,47 +185,152 @@ pub(super) fn capture<E>(
     Ok((schedule, values))
 }
 
-type Receipt = (CompressedSumcheckProof<F128>, ReducedClaim, Vec<F128>);
+pub(crate) type Receipt = (CompressedSumcheckProof<F128>, ReducedClaim, Vec<F128>);
 
+fn device_run(
+    batch: &Batch,
+    ctx: &ProofContext,
+    transcript: &BinaryJoltTranscript,
+    values: &mut Values,
+    members: &[BoundMember<'_>],
+    run_span: Span,
+) -> Result<Run, BinaryJoltProverError> {
+    let start = EndState::capture(transcript)
+        .map_err(|kind| device_error(ScheduleError::Op { op_index: 0, kind }))?;
+    run_span
+        .in_scope(|| batch.run(ctx, &start, values, members))
+        .map_err(device_error)
+}
+
+/// The round fields a batch replays and, per computed field in absorb order,
+/// whether the replay writes it.
+pub(crate) type Sent = (Vec<F128>, Vec<bool>);
+
+/// Writes every round and computed field of a batch as the device made it.
+pub(in crate::backend) fn send_all(
+    rounds: &[F128],
+    computed: &[F128],
+) -> Result<Sent, BinaryJoltProverError> {
+    Ok((rounds.to_vec(), vec![true; computed.len()]))
+}
+
+/// Runs `batch` on the device, passes its round fields and computed fields
+/// to `send`, and replays the fields `send` returns on the host.
 pub(in crate::backend) fn run_batch(
     batch: &Batch,
     ctx: &ProofContext,
-    (transcript, out, derived): (&mut BinaryJoltTranscript, &mut Output, Range<usize>),
+    (transcript, out, send): (
+        &mut BinaryJoltTranscript,
+        &mut Output,
+        impl FnOnce(&[F128], &[F128]) -> Result<Sent, BinaryJoltProverError>,
+    ),
     values: &mut Values,
     members: &[BoundMember<'_>],
     run_span: Span,
     replay_span: Span,
 ) -> Result<Receipt, BinaryJoltProverError> {
-    let start = EndState::capture(transcript)
-        .map_err(|kind| device_error(ScheduleError::Op { op_index: 0, kind }))?;
-    let run = run_span
-        .in_scope(|| batch.run(ctx, &start, values, members))
-        .map_err(device_error)?;
+    let run = device_run(batch, ctx, transcript, values, members, run_span)?;
     let _replay = replay_span.entered();
-    let wire = run
-        .records
-        .rounds
-        .iter()
+    let reduced = replay(batch.schedule(), (transcript, out, send), values, &run)?;
+    Ok(receipt(run, reduced))
+}
+
+/// [`run_batch`] on a route that [`Translated::new`] checked: the rounds and
+/// the native cells pass through the clear sink under their plan identities,
+/// and the replay writes the native cells.
+pub(super) fn run_sent(
+    batch: &Batch,
+    ctx: &ProofContext,
+    io: (&mut BinaryJoltTranscript, &mut Output),
+    values: &mut Values,
+    members: &[BoundMember<'_>],
+    (run_span, replay_span): (Span, Span),
+    sent: &Translated,
+) -> Result<Receipt, BinaryJoltProverError> {
+    sent.bound(values)?;
+    let run = device_run(batch, ctx, io.0, values, members, run_span)?;
+    let _replay = replay_span.entered();
+    sent.replay(batch.schedule(), io, values, run)
+}
+
+impl Translated {
+    pub(crate) fn replay(
+        &self,
+        schedule: &Schedule,
+        io: (&mut BinaryJoltTranscript, &mut Output),
+        values: &mut Values,
+        mut run: Run,
+    ) -> Result<Receipt, BinaryJoltProverError> {
+        if run.records.rounds.len() != self.rounds.len() {
+            return Err(device_error(shape_error()));
+        }
+        let wire = (run.records.rounds.iter().zip(&self.rounds))
+            .flat_map(|(round, id)| ClearSends.send(id, &round.compressed).into_owned())
+            .collect::<Vec<_>>();
+        run.records.computed = ClearSends
+            .send(&self.native, &run.records.computed)
+            .into_owned();
+        let reduced = replay_wire(schedule, io, values, &run, &wire, |index| {
+            self.writes(index)
+        })?;
+        Ok(receipt(run, reduced))
+    }
+
+    /// Whether the replay writes the computed field at absorb-order `index`.
+    pub(crate) fn writes(&self, index: usize) -> bool {
+        index < self.native.width
+    }
+}
+
+fn receipt(run: Run, reduced: ReducedClaim) -> Receipt {
+    let proof = CompressedSumcheckProof {
+        round_polynomials: (run.records.rounds.into_iter())
+            .map(|round| CompressedPoly::new(round.compressed))
+            .collect(),
+        pow_nonces: run.records.nonces.into_iter().flatten().collect(),
+    };
+    (proof, reduced, run.records.computed)
+}
+
+/// Passes `run`'s round fields and computed fields to `send` and replays the
+/// fields `send` returns on `schedule`, writing the computed fields its mask
+/// selects.
+pub(crate) fn replay(
+    schedule: &Schedule,
+    (transcript, out, send): (
+        &mut BinaryJoltTranscript,
+        &mut Output,
+        impl FnOnce(&[F128], &[F128]) -> Result<Sent, BinaryJoltProverError>,
+    ),
+    values: &mut Values,
+    run: &Run,
+) -> Result<ReducedClaim, BinaryJoltProverError> {
+    let wire = (run.records.rounds.iter())
         .flat_map(|round| round.compressed.iter().copied())
         .collect::<Vec<_>>();
-    let slots = (batch.schedule().ops().iter())
-        .filter_map(|op| match op {
-            Op::Absorb {
-                values,
-                source: FieldSource::Computed,
-                ..
-            } => Some(values.start..values.start + values.len),
-            _ => None,
-        })
-        .flatten();
-    let mut computed = slots.zip(run.records.computed.iter().copied());
+    let (wire, written) = send(&wire, &run.records.computed)?;
+    let write = |index: usize| written.get(index).copied().unwrap_or(false);
+    replay_wire(schedule, (transcript, out), values, run, &wire, write)
+}
+
+/// Replays `wire` and `run`'s computed fields on `schedule`, writing the
+/// computed fields whose absorb-order index `write` selects.
+fn replay_wire(
+    schedule: &Schedule,
+    (transcript, out): (&mut BinaryJoltTranscript, &mut Output),
+    values: &mut Values,
+    run: &Run,
+    wire: &[F128],
+    mut write: impl FnMut(usize) -> bool,
+) -> Result<ReducedClaim, BinaryJoltProverError> {
+    let mut computed = (schedule.computed_slots()).zip(run.records.computed.iter().copied());
     let mut index = 0;
-    let reduced = replay_filtered(
-        batch.schedule(),
+    replay_filtered(
+        schedule,
         transcript,
         values,
-        &run,
-        &wire,
+        run,
+        wire,
         |slot, _| {
             let (at, value) = computed.next().ok_or(Failure::UnsetValue)?;
             (slot == at).then_some(value).ok_or(Failure::UnsetValue)
@@ -133,9 +339,8 @@ pub(in crate::backend) fn run_batch(
             if source != FieldSource::Computed {
                 return false;
             }
-            let send = !derived.contains(&index);
             index += 1;
-            send
+            write(index - 1)
         }),
     )
     .map_err(|error| {
@@ -144,17 +349,7 @@ pub(in crate::backend) fn run_batch(
             kind: error.0.kind,
         })
     })?
-    .ok_or_else(|| device_error(shape_error()))?;
-    let proof = CompressedSumcheckProof {
-        round_polynomials: run
-            .records
-            .rounds
-            .into_iter()
-            .map(|round| CompressedPoly::new(round.compressed))
-            .collect(),
-        pow_nonces: run.records.nonces.into_iter().flatten().collect(),
-    };
-    Ok((proof, reduced, run.records.computed))
+    .ok_or_else(|| device_error(shape_error()))
 }
 
 #[derive(Debug)]
@@ -164,7 +359,6 @@ pub(super) struct SourceLayout {
     static_operands: TableId<F128>,
     inc: TableId<F128>,
     inc_map: TableId<F128>,
-    trace: TableId<F128>,
     log_t: usize,
     ram_bits: usize,
     log_bytecode: usize,
@@ -193,6 +387,7 @@ impl SourceLayout {
         let bytecode_capacity = 1_usize
             .checked_shl(layout.log_K_bytecode() as u32)
             .ok_or_else(shape_error)?;
+        let _ = shape.declare_memory_trace()?;
         Ok(Self {
             pair: capacity
                 .map(|cap| PairLayout::declare(shape, cap, live.clone()))
@@ -205,7 +400,6 @@ impl SourceLayout {
             )?,
             inc: shape.table(cycles, live.clone())?,
             inc_map: shape.table(INC_MAP_FIELDS, live)?,
-            trace: shape.declare_memory_trace()?,
             log_t,
             ram_bits,
             log_bytecode: layout.log_K_bytecode(),
@@ -223,146 +417,74 @@ impl SourceLayout {
             && self.log_bytecode == layout.log_K_bytecode()
     }
 
-    pub(super) fn prepare<D: DigitWord>(
+    pub(super) fn prepare(
         &self,
         session: &CudaSession<'_>,
-        kernels: &CpuKernels<'_, D>,
         witness: BinaryWitnessView<'_>,
         r_bit: &[F128],
-        expanded: Option<&ExpandedTrace>,
+        expanded: &ExpandedTrace,
     ) -> Result<SourceTables, BinaryJoltProverError> {
         let ctx = session.context();
         let cycles = 1usize << self.log_t;
         if witness.cycle_count() > cycles {
             return Err(device_error(shape_error()));
         }
-        if let Some(expanded) = expanded {
-            let trace = expanded
-                .ram_trace()
-                .filter(|trace| {
-                    trace.address_bits() == self.ram_bits && trace.log_t() == self.log_t
-                })
-                .ok_or_else(|| device_error(shape_error()))?;
-            let raw = expanded
-                .words()
-                .get(TraceLayout::inc_word())
-                .filter(|table| table.len() == cycles)
-                .ok_or_else(|| device_error(shape_error()))?;
-            let index = expanded.index();
-            if index.len() != cycles || witness.cycle_count() != cycles {
-                return Err(device_error(shape_error()));
-            }
-            let static_words = witness.bytecode().rows();
-            let packed = pack_paired_operands(static_words.iter().map(|row| {
+        let trace = expanded
+            .ram_trace()
+            .filter(|trace| trace.address_bits() == self.ram_bits && trace.log_t() == self.log_t)
+            .ok_or_else(|| device_error(shape_error()))?;
+        let raw = expanded
+            .words()
+            .get(TraceLayout::inc_word())
+            .filter(|table| table.len() == cycles)
+            .ok_or_else(|| device_error(shape_error()))?;
+        let index = expanded.index();
+        if index.len() != cycles || witness.cycle_count() != cycles {
+            return Err(device_error(shape_error()));
+        }
+        let static_words = witness.bytecode().rows();
+        let pack = || {
+            pack_paired_operands(static_words.iter().map(|row| {
                 (
                     [row.rs1.into(), row.rs2.into(), row.rd.into()],
                     row.variant.is_some_and(|variant| variant.is_store()),
                     row.pair,
                 )
-            }));
-            let statics = match expanded.rows().and_then(|rows| rows.stream.as_ref()) {
-                Some(cache) => cache.fields(ctx, self.static_operands, packed.len(), &packed),
-                None => upload(ctx, self.static_operands, &packed),
-            }
-            .map_err(device_error)?;
-            let map = self.inc_map(ctx, r_bit)?;
-            let inc = lift_inc(ctx, raw, &map, self.inc).map_err(device_error)?;
-            let pair = self
-                .pair
-                .as_ref()
-                .map(|layout| layout.prepare(ctx, witness, map))
-                .transpose()
-                .map_err(device_error)?;
-            let operands = gather_operands(
+            }))
+        };
+        let statics = match expanded.rows().and_then(|rows| rows.stream.as_ref()) {
+            Some(cache) => cache.source_fields(
                 ctx,
-                index,
-                &statics,
-                static_words.len(),
-                witness.cycle_count(),
-                self.operands,
-            )
-            .map_err(device_error)?;
-            return Ok(SourceTables {
-                pair,
-                operands,
-                inc,
-                trace: trace.clone(),
-            });
+                self.static_operands,
+                static_words.len().div_ceil(4),
+                static_words,
+                pack,
+            ),
+            None => upload(ctx, self.static_operands, &pack()),
         }
-        if self.pair.is_some() {
-            return Err(device_error(shape_error()));
-        }
-        session.allow_host("memory.source")?;
-        let lift = WordLift::new(r_bit)?;
-        let reader = kernels
-            .session()
-            .cycle_reader(witness)
-            .map_err(device_error)?;
-        let mut operands = Vec::with_capacity(cycles);
-        let mut inc = Vec::with_capacity(cycles);
-        let mut addresses = Vec::with_capacity(cycles);
-        let mut stores = Vec::with_capacity(cycles);
-        for cycle in 0..witness.cycle_count() {
-            let parts = reader.parts(cycle)?;
-            let store = parts.variant.is_store();
-            let row = parts.fetched;
-            operands.push(([row.rs1.into(), row.rs2.into(), row.rd.into()], store));
-            inc.push(lift.evaluate(parts.sources.inc));
-            addresses.push(parts.sources.ram_index);
-            stores.push(store);
-        }
-        addresses.resize(cycles, 0);
-        stores.resize(cycles, false);
-        inc.resize(cycles, F128::zero());
-        operands.resize(cycles, ([0; 3], false));
-        Ok(SourceTables {
-            pair: None,
-            operands: upload(ctx, self.operands, &pack_operands(operands)).map_err(device_error)?,
-            inc: upload(ctx, self.inc, &inc).map_err(device_error)?,
-            trace: RamTrace::upload(
-                ctx,
-                self.trace,
-                &addresses,
-                &stores,
-                self.ram_bits,
-                self.log_t,
-            )
-            .map_err(device_error)?,
-        })
-    }
-
-    // The admission audit reserves the destinations of the two CUDA-only
-    // kernels. It can check the real source uploads and bind both G2 producers.
-    #[cfg(all(test, not(feature = "cuda")))]
-    pub(super) fn audit_registers<D: DigitWord>(
-        &self,
-        session: &CudaSession<'_>,
-        kernels: &CpuKernels<'_, D>,
-        witness: BinaryWitnessView<'_>,
-        r_bit: &[F128],
-    ) -> Result<SourceTables, BinaryJoltProverError> {
-        let ctx = session.context();
-        let cycles = 1usize << self.log_t;
+        .map_err(device_error)?;
         let map = self.inc_map(ctx, r_bit)?;
+        let inc = lift_inc(ctx, raw, &map, self.inc).map_err(device_error)?;
         let pair = self
             .pair
             .as_ref()
-            .ok_or_else(|| device_error(shape_error()))?
-            .prepare(ctx, witness, map)
+            .map(|layout| layout.prepare(ctx, witness, map))
+            .transpose()
             .map_err(device_error)?;
-        let trace = session.with_proof_expansion(kernels.session().proof_scope(), |expanded| {
-            expanded
-                .and_then(ExpandedTrace::ram_trace)
-                .cloned()
-                .ok_or_else(|| device_error(shape_error()))
-        })?;
+        let operands = gather_operands(
+            ctx,
+            index,
+            &statics,
+            static_words.len(),
+            witness.cycle_count(),
+            self.operands,
+        )
+        .map_err(device_error)?;
         Ok(SourceTables {
-            pair: Some(pair),
-            operands: ctx
-                .reserve(self.operands, cycles.div_ceil(4))
-                .map_err(device_error)?,
-            inc: ctx.reserve(self.inc, cycles).map_err(device_error)?,
-            trace,
+            pair,
+            operands,
+            inc,
+            trace: trace.clone(),
         })
     }
 

@@ -2,12 +2,12 @@
 //! schedule.
 
 use crate::{
-    bitz::front::FrontError, error::BinaryJoltVerifierError, grinding::GrindBits,
-    proof::stream::Stream,
+    bitz::front::FrontError, domain::PrimeDomain, error::BinaryJoltVerifierError,
+    grinding::GrindBits, proof::stream::Stream,
 };
 use binary_jolt_integer::{ProofPrime, Residue};
-use jolt_sumcheck::{round_pow_bits, SingleReduction};
-use jolt_transcript::{FieldTranscript, Transcript};
+use jolt_sumcheck::round_pow_bits;
+use jolt_transcript::{ClearDomain, FieldTranscript, RuntimePrimeChallenge, Transcript};
 
 use super::claims::recipe;
 use super::layout::IntegerLayout;
@@ -32,6 +32,24 @@ pub fn draw_bits<'q, T: FieldTranscript<Residue<'q>>>(loss: usize) -> Result<u32
     round_pow_bits::<Residue<'q>, T>(loss).map_err(|_| PiopError::Difficulty)
 }
 
+/// Fails unless this thread leases `fq`'s modulus, which the clear domain's
+/// operators read.
+pub fn require_lease(fq: &ProofPrime<'_>) -> Result<(), PiopError> {
+    let leased = Residue::modulus() == fq.modulus().value();
+    leased.then_some(()).ok_or(PiopError::Lease)
+}
+
+/// One prime-field message of the PIOP, in transcript order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PiopSend {
+    /// A round of the zerocheck, or of the bit query when `inner`.
+    Round { inner: bool, round: usize },
+    /// The zerocheck's `3E` terminal claims.
+    Claims,
+    /// The bit query's terminal value `u`.
+    Value,
+}
+
 /// The zerocheck's challenges after `q`: `tau` over the record variables and
 /// the guard coefficients `eta_1..eta_(E-1)`, with `eta_0 = 1` prepended.
 pub struct OuterChallenges<'q> {
@@ -47,38 +65,40 @@ impl<'q> OuterChallenges<'q> {
         Self { tau: draw, eta }
     }
 
-    /// Checks the normalized claim against the ordered A, B, C terminals.
-    pub fn check_residual(
+    /// Checks the normalized claim against the ordered A, B, C terminals,
+    /// with one product `A * B` per equation slot. Fails with
+    /// [`PiopError::Lease`] unless the thread leases `fq`'s modulus.
+    pub fn check_residual<P: PrimeDomain<'q>>(
         &self,
-        fq: &ProofPrime<'q>,
+        (fq, domain): (&ProofPrime<'q>, &mut P),
         equation_slots: usize,
-        claims: &[Residue<'q>],
-        output_claim: Residue<'q>,
-    ) -> Result<(), PiopError> {
+        claims: &[P::Value],
+        output_claim: P::Value,
+    ) -> Result<(), BinaryJoltVerifierError> {
         let (triples, remainder) = claims.as_chunks::<3>();
         if triples.len() != equation_slots
             || self.eta.len() != equation_slots
             || !remainder.is_empty()
         {
-            return Err(PiopError::ClaimCount);
+            return Err(PiopError::ClaimCount.into());
         }
-        let residual = triples.iter().zip(&self.eta).enumerate().fold(
-            fq.zero(),
-            |sum, (slot, (&[a, b, c], &eta))| {
-                recipe::residual(
-                    sum,
-                    [a, b, c],
-                    (slot != 0).then_some(eta),
-                    |x, y| fq.mul(x, y),
-                    |x, y| fq.sub(x, y),
-                    |x, y| fq.add(x, y),
-                )
-            },
-        );
-        if output_claim != residual {
-            return Err(PiopError::OuterCheck);
+        require_lease(fq)?;
+        let mismatch = |error| P::error(error, || PiopError::OuterCheck.into());
+        let mut residual = domain.constant(fq.zero());
+        for (slot, ([a, b, c], &eta)) in triples.iter().zip(&self.eta).enumerate() {
+            let ab = domain.product(a.clone(), b.clone()).map_err(mismatch)?;
+            residual = recipe::residual(
+                residual,
+                [ab, c.clone()],
+                (slot != 0).then_some(eta),
+                |e, x| domain.scale(&x, e),
+                |x, y| domain.sub(&x, &y),
+                |x, y| domain.add(&x, &y),
+            );
         }
-        Ok(())
+        domain
+            .check_zero(domain.sub(&output_claim, &residual))
+            .map_err(mismatch)
     }
 }
 
@@ -87,7 +107,8 @@ impl<'q> OuterChallenges<'q> {
 ///
 /// The transcript must already bind q (step `spartan.integer-prime`), and the
 /// caller must hold the modulus lease `fq` came from: the
-/// sumcheck verifier uses the field operators, which read it.
+/// sumcheck verifier uses the field operators, which read it. Without it,
+/// `verify` fails with [`PiopError::Lease`] before any draw.
 ///
 /// Schedule: grind at loss [`IntegerLayout::outer_draw_loss`];
 /// draw `tau || eta`; the normalized degree-2 zerocheck from claim 0 (see [`super::rounds`]); absorb the `3E`
@@ -104,27 +125,40 @@ pub fn verify<'q, T: FieldTranscript<Residue<'q>>>(
     {
         return Err(PiopError::OuterSumcheck);
     }
-    run(fq, layout, Input::Component(proof), transcript).map_err(|error| {
-        if let BinaryJoltVerifierError::Integer(FrontError::Piop(error)) = error {
-            error
-        } else {
-            PiopError::Wire
-        }
-    })
+    run(
+        fq,
+        layout,
+        Input::Component(proof),
+        transcript,
+        &mut ClearDomain,
+    )
+    .map_err(PiopError::from)
 }
 
-pub(crate) fn verify_stream<'q, T: FieldTranscript<Residue<'q>>>(
+pub(crate) fn verify_stream<'q, T: FieldTranscript<Residue<'q>>, P: PrimeDomain<'q>>(
     fq: &ProofPrime<'q>,
     layout: &IntegerLayout,
     stream: &mut Stream<'_>,
     transcript: &mut T,
-) -> Result<LogicalBitQuery<'q>, BinaryJoltVerifierError> {
-    run(fq, layout, Input::Body(stream), transcript)
+    domain: &mut P,
+) -> Result<LogicalBitQuery<'q, P::Value>, BinaryJoltVerifierError> {
+    run(fq, layout, Input::Body(stream), transcript, domain)
 }
 
 impl From<PiopError> for BinaryJoltVerifierError {
     fn from(error: PiopError) -> Self {
         Self::Integer(FrontError::Piop(error))
+    }
+}
+
+/// The PIOP error of a component proof; any other failure is a wire error.
+impl From<BinaryJoltVerifierError> for PiopError {
+    fn from(error: BinaryJoltVerifierError) -> Self {
+        if let BinaryJoltVerifierError::Integer(FrontError::Piop(error)) = error {
+            error
+        } else {
+            Self::Wire
+        }
     }
 }
 
@@ -159,13 +193,14 @@ impl Input<'_, '_> {
         Ok(())
     }
 
-    fn terminal<'q, T: Transcript>(
+    /// The sent residues' values in `domain`.
+    fn terminal<'q, T: Transcript, P: PrimeDomain<'q>>(
         &mut self,
-        fq: &ProofPrime<'q>,
+        (fq, domain): (&ProofPrime<'q>, &mut P),
         transcript: &mut T,
-        count: usize,
+        (send, count): (PiopSend, usize),
         select: impl FnOnce(&PiopProof) -> &[u128],
-    ) -> Result<Vec<Residue<'q>>, BinaryJoltVerifierError> {
+    ) -> Result<Vec<P::Value>, BinaryJoltVerifierError> {
         let (words, values);
         let canonical = match self {
             Self::Component(proof) => {
@@ -190,16 +225,19 @@ impl Input<'_, '_> {
         };
         let payload = Integers128::new(canonical, count).map_err(|_| PiopError::ClaimCount)?;
         absorb(transcript, &payload);
-        Ok(values)
+        domain.receive(send);
+        Ok(values.iter().map(|&value| domain.private(value)).collect())
     }
 }
 
-fn run<'q, T: FieldTranscript<Residue<'q>>>(
+fn run<'q, T: FieldTranscript<Residue<'q>>, P: PrimeDomain<'q>>(
     fq: &ProofPrime<'q>,
     layout: &IntegerLayout,
     mut input: Input<'_, '_>,
     transcript: &mut T,
-) -> Result<LogicalBitQuery<'q>, BinaryJoltVerifierError> {
+    domain: &mut P,
+) -> Result<LogicalBitQuery<'q, P::Value>, BinaryJoltVerifierError> {
+    require_lease(fq)?;
     let log_slots = layout.log_slots();
     let outer_rounds = layout.zerocheck_rounds();
     let claim_count = 3 * layout.equation_slots();
@@ -214,7 +252,8 @@ fn run<'q, T: FieldTranscript<Residue<'q>>>(
         .challenge_vector(log_slots + layout.equation_slots() - 1)
         .map_err(|_| PiopError::Transcript)?;
     let challenges = OuterChallenges::new(fq, draw, log_slots);
-    let outer = match outer_rounds {
+    let zero = domain.constant(fq.zero());
+    let (rho, outer) = match outer_rounds {
         Some(_) => reduce_stream(
             fq,
             match &mut input {
@@ -222,18 +261,19 @@ fn run<'q, T: FieldTranscript<Residue<'q>>>(
                 Input::Body(stream) => Rounds::Body(stream),
             },
             transcript,
-            fq.zero(),
+            (zero, &mut *domain),
             log_slots,
             Some(&challenges.tau),
         )?,
-        None => SingleReduction {
-            challenges: Vec::new(),
-            output_claim: fq.zero(),
-        },
+        None => (Vec::new(), zero),
     };
-    let rho = outer.challenges;
-    let claims = input.terminal(fq, transcript, claim_count, |p| &p.claims)?;
-    challenges.check_residual(fq, layout.equation_slots(), &claims, outer.output_claim)?;
+    let claims = input.terminal(
+        (fq, &mut *domain),
+        transcript,
+        (PiopSend::Claims, claim_count),
+        |p| &p.claims,
+    )?;
+    challenges.check_residual((fq, &mut *domain), layout.equation_slots(), &claims, outer)?;
 
     input.grind(transcript, draw_bits::<T>(1)?, PiopError::InnerGrind, |p| {
         p.inner_nonce
@@ -242,26 +282,28 @@ fn run<'q, T: FieldTranscript<Residue<'q>>>(
         .challenge_vector(claim_count)
         .map_err(|_| PiopError::Transcript)?;
     let weights = block_weights(fq, layout, &rho);
-    let claim = batched_claim(fq, layout, &weights, &lambdas, &claims);
-    let inner = reduce_stream(
+    let claim = batched_claim((fq, &*domain), layout, &weights, &lambdas, &claims)?;
+    let (point, output) = reduce_stream(
         fq,
         match &mut input {
             Input::Component(proof) => Rounds::Component(&proof.inner),
             Input::Body(stream) => Rounds::Body(stream),
         },
         transcript,
-        claim,
+        (claim, &mut *domain),
         layout.log_bits(),
         None,
     )?;
-    let point = inner.challenges;
-    let value = input
-        .terminal(fq, transcript, 1, |p| std::slice::from_ref(&p.value))?
-        .pop()
-        .ok_or(PiopError::ClaimCount)?;
+    let values = input.terminal((fq, &mut *domain), transcript, (PiopSend::Value, 1), |p| {
+        std::slice::from_ref(&p.value)
+    })?;
+    let Some(value) = values.into_iter().next() else {
+        return Err(PiopError::ClaimCount.into());
+    };
     let weight = coefficient_at(fq, layout, &weights, &rho, &lambdas, &point);
-    if inner.output_claim != fq.mul(weight, value) {
-        return Err(PiopError::InnerCheck.into());
-    }
+    let difference = domain.sub(&output, &domain.scale(&value, weight));
+    domain
+        .check_zero(difference)
+        .map_err(|error| P::error(error, || PiopError::InnerCheck.into()))?;
     Ok(LogicalBitQuery { point, value })
 }

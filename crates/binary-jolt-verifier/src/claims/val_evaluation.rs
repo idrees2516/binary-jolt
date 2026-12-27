@@ -32,7 +32,7 @@ pub struct RegistersValEvaluationInputClaims<C> {
 #[derive(Clone, Debug, PartialEq, Eq, OutputClaims, Serialize, Deserialize)]
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 #[protocol(ids = crate::ids)]
-#[claims(crate = "jolt_protocol_traits::claims")]
+#[claims(crate = "jolt_protocol_traits::claims", map_cells)]
 pub struct RegistersValEvaluationOutputClaims<C> {
     #[opening(RdWa, from = RegistersValEvaluation)]
     pub rd_wa: C,
@@ -59,7 +59,7 @@ pub struct RamValEvaluationInputClaims<C> {
 #[derive(Clone, Debug, PartialEq, Eq, OutputClaims, Serialize, Deserialize)]
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 #[protocol(ids = crate::ids)]
-#[claims(crate = "jolt_protocol_traits::claims")]
+#[claims(crate = "jolt_protocol_traits::claims", map_cells)]
 #[relation(RamValEvaluation)]
 pub struct RamValEvaluationOutputClaims<C> {
     #[opening(RamRa)]

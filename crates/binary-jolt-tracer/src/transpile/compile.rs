@@ -22,7 +22,7 @@ use super::{
 };
 
 const REGIONS_PER_UNIT: usize = 64;
-pub(super) const COMPILER_WORKING_DIR: &str = "/";
+const COMPILER_WORKING_DIR: &str = "/";
 pub(super) const SEGMENT_COMPILER: &str = "clang";
 const RTLD_NOW: c_int = 2;
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
@@ -289,12 +289,6 @@ fn loader_error() -> String {
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum PrebuiltBinary<'a> {
-    Bytes(&'a [u8]),
-    Path(&'a Path),
-}
-
-#[derive(Clone, Copy)]
 pub(super) enum CaptureAbi<'a> {
     Node(&'a Bytecode),
     Base(NativeBasePlan<'a>),
@@ -340,7 +334,7 @@ pub(super) fn create_temp_dir(
 }
 
 pub(super) fn persist_library(built: &Path, destination: &Path) -> Result<PathBuf, TranspileError> {
-    fs::set_permissions(built, Permissions::from_mode(0o700))?;
+    fs::set_permissions(built, Permissions::from_mode(0o755))?;
     fs::rename(built, destination)?;
     Ok(destination.to_path_buf())
 }
@@ -485,7 +479,7 @@ pub(super) fn compile_flags(
         .filter(move |flag| native_tuning || !matches!(*flag, "-mcpu=native" | "-march=native"))
 }
 
-pub(super) fn single_unit_command(
+fn single_unit_command(
     compiler: &str,
     level: Optimization,
     native_tuning: bool,
@@ -501,7 +495,7 @@ pub(super) fn single_unit_command(
     command
 }
 
-pub(super) fn object_command(
+fn object_command(
     compiler: &str,
     level: Optimization,
     native_tuning: bool,
@@ -518,7 +512,7 @@ pub(super) fn object_command(
     command
 }
 
-pub(super) fn link_command(compiler: &str, objects: &[PathBuf], library: &Path) -> Command {
+fn link_command(compiler: &str, objects: &[PathBuf], library: &Path) -> Command {
     let mut command = compiler_command(compiler);
     let _ = command.arg("-shared").args(objects).arg("-o").arg(library);
     command

@@ -24,6 +24,7 @@ proof:
 | Bigint | an execution proof for a configuration with Xbigint |
 | Staged native and arithmetic | the native and BitZ halves of an M or Xbigint proof, sent separately |
 | Advised | an envelope around an execution proof, for rows with untrusted advice or chunks |
+| Zero-knowledge execution | reserved for a zero-knowledge execution proof; every clear entry rejects it, and no row admits it yet |
 
 ## Statement
 
@@ -76,8 +77,9 @@ The body follows the stage order of [Layout and stage order](05-layout.md):
    one write evaluation per writing family.
 5. the genesis image and advice reductions, when the proof starts at genesis and needs them;
 6. the snapshot columns of a continuation chunk;
-7. value evaluation and the bytecode sum-check, with the family records they host;
-8. the cycle reduction;
+7. value evaluation, with the port writes, and the bytecode sum-check, which hosts the family
+   records;
+8. the cycle reduction, then the column continuation when growth sheets exist;
 9. the openings: the main WHIR opening, then any BitZ auxiliary and advice openings.
 
 The continuation seal comes from the transcript and takes no proof bytes.
@@ -154,6 +156,13 @@ the route, which says whether the row proves single executions or continuation c
 treats advice, and every consumer reads its result. The function is partial: admission rejects a
 descriptor whose fields select no route.
 
+Parameter validation recognizes only listed pairs of commitment backend and parameter set. The
+zero-knowledge backend takes the set IDs 128 to 255 and the clear sets keep 1 to 127, so no set ID
+names two definitions. A separate zero-knowledge catalogue allocates those sets, and admission reads
+a generated projection of it that CI checks against the catalogue. Recognition enables no route: until
+the zero-knowledge schedules are published, admission rejects every zero-knowledge row under every
+policy.
+
 Admission is the only way to admit a descriptor. The release admission policy requires WHIR trace
 parameter set 5 and accepts a descriptor only when every declaration the descriptor allows lies
 inside the soundness certificate that the planner generates. An advised multi-chunk row must also
@@ -165,7 +174,9 @@ and the reasons for a subset test.
 **One format per build.** A verifier build reads exactly the format that its format epoch names.
 Any change to the bytes of a proof, a program key, a descriptor or a transcript increments the epoch
 and replaces the reader, and no build keeps a reader for an earlier epoch. Within one epoch, a code
-change must keep every proof and key byte.
+change must keep every proof and key byte. A fresh kind or parameter set may add a canonical
+encoding for a combination that no earlier reader admitted. Each admitted combination still has
+exactly one reader, and no reader tries another grammar on failure.
 
 The epoch enters every identity layer: the object prefix, the descriptor, the key digest, the
 transcript session identity and the recursion context. An object from another epoch therefore fails

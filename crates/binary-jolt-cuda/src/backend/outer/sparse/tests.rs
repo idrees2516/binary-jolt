@@ -1,4 +1,8 @@
 use super::*;
+#[cfg(feature = "test-utils")]
+use crate::device::encoding::limbs;
+#[cfg(feature = "test-utils")]
+use binary_jolt_verifier::transcript::BinaryJoltTranscript;
 
 // keep: (c) the Boolean comparisons used before interpolation agree with both verifier relations
 #[test]
@@ -47,7 +51,7 @@ fn mixed_sparse_requires_a_live_terminal_stamp() -> Result<(), Box<dyn Error>> {
 }
 
 #[cfg(all(test, feature = "test-utils", feature = "cuda"))]
-// keep: (c) placed DIV and REM must match every control reply with no Raw M table.
+// keep: (c) placed DIV and REM must match the CPU prover with no Raw M table.
 #[test]
 #[ignore = "requires a CUDA device"]
 fn native_bitz_mixed_sparse() -> Result<(), Box<dyn Error>> {
@@ -62,25 +66,24 @@ fn native_bitz_mixed_sparse() -> Result<(), Box<dyn Error>> {
 fn mixed_sparse() -> Result<(), Box<dyn Error>> {
     use crate::bitz::aux_reduce::records_projection::split_catalogue;
     use crate::bitz::aux_reduce::records_projection::PlacedM;
-    use crate::bitz::compact::folded::tests::{B, SOURCE};
-    use crate::bitz::compact::folded::RecordMetadata;
+    use crate::bitz::compact::test_support::{B, SOURCE};
+    use crate::bitz::compact::RecordMetadata;
     use binary_jolt_arith::{Addon, Configuration, Layout};
     use binary_jolt_integer::Modulus;
+    use binary_jolt_prover::bitz::{piop::Witness, sparse::fixture_members};
     use binary_jolt_verifier::bitz::exponent::claims::{BitClaim, ClaimKind, TensorTerm};
     use binary_jolt_verifier::bitz::leaves::{compile, BoundPiece};
     use binary_jolt_verifier::bitz::piop::RecordCounts;
     use binary_jolt_verifier::bitz::plan::plan_bigint_records;
     use binary_jolt_verifier::bitz::prepared::PinnedArithmetic;
     use binary_jolt_verifier::bitz::sparse::{SparseGeometry, SparsePrologue};
-    use binary_jolt_verifier::stages::hosted::HostedMember;
     use joint::Decoder;
-    use jolt_transcript::{KeepChallenges, ScriptedTranscript, TranscriptEvent};
+    use jolt_transcript::{ClearDomain, KeepChallenges, ScriptedTranscript, TranscriptEvent};
     use std::cell::Cell;
     #[cfg(feature = "cuda")]
     use std::cell::RefCell;
 
     unsafe extern "C" {
-        fn binary_jolt_bitz_sparse_host(args: *const Args);
         fn binary_jolt_bitz_sparse_placed_host(
             args: *const Args,
             placed: *const PlacedM,
@@ -135,10 +138,12 @@ fn mixed_sparse() -> Result<(), Box<dyn Error>> {
     let mut slab = vec![0u64; fields * 2];
     let mut rows = vec![[0u64; 4]; active];
     let mut trace = [(); 4].map(|()| vec![0u64; active]);
+    let mut witness = Witness::default();
     let mut first = 0;
     for &(opcode, live, pointer) in &classes {
         assert_eq!(live as u64, counts[opcode as usize]);
         let r = opcode.encode(12347, 71);
+        witness.records[opcode as usize] = vec![r; live];
         let digit = |v: u8| (1_u64 << v) >> 1;
         for i in 0..live {
             let cycle = first + i + 1;
@@ -253,9 +258,14 @@ fn mixed_sparse() -> Result<(), Box<dyn Error>> {
     let mut first = 0;
     let mut endpoints = Vec::new();
     let mut claims = Vec::new();
+    let cpu_members = fixture_members(&prologue, &witness)?;
     assert_eq!(prologue.members().len(), classes.len());
-    for (ordinal, (spec, &(opcode, live, pointer))) in
-        prologue.members().iter().zip(&classes).enumerate()
+    for (ordinal, ((spec, &(opcode, live, pointer)), mut cpu)) in prologue
+        .members()
+        .iter()
+        .zip(&classes)
+        .zip(cpu_members)
+        .enumerate()
     {
         assert_eq!(spec.opcode(), opcode);
         assert!(placed.contains_class(
@@ -265,8 +275,6 @@ fn mixed_sparse() -> Result<(), Box<dyn Error>> {
             pointer as u64,
             live as u64
         ));
-        let raw = vec![raw_record(opcode.encode(12347, 71)); live];
-        let program = Program::new(spec)?;
         let (shape, range) = ranges.next().ok_or(BitzError::Shape)?;
         let member = descriptor(shape)?;
         let factors = FactorPlan::new(ordinal, opcode, member, &catalogue)?;
@@ -294,8 +302,24 @@ fn mixed_sparse() -> Result<(), Box<dyn Error>> {
         assert_eq!(input.len(), factors.input_len(member));
         let lengths = factors.lengths(member);
         let mut out = lengths.map(|n| vec![F128::default(); n]);
-        let mut control = program.lengths().map(|n| vec![F128::default(); n]);
         let end = spec.degrees().len();
+        let mut expected_replies = Vec::with_capacity(end + 1);
+        let mut running_claim = cpu.input_claim();
+        for (round, &degree) in spec.degrees().iter().enumerate() {
+            let bind = (round > 0).then(|| from_limbs(point[round - 1]));
+            let poly = cpu.prove_round(bind, round, running_claim)?;
+            let mut reply = [F128::default(); NODES];
+            for (i, slot) in reply[..=degree].iter_mut().enumerate() {
+                *slot = poly.evaluate(F128::from_raw(i as u128));
+            }
+            expected_replies.push(reply);
+            running_claim = poly.evaluate(from_limbs(point[round]));
+        }
+        cpu.finish_rounds(from_limbs(point[end - 1]))?;
+        let mut finish_reply = [F128::default(); NODES];
+        let cpu_endpoints = cpu.output_claims()?;
+        finish_reply[..cpu_endpoints.len()].copy_from_slice(&cpu_endpoints);
+        expected_replies.push(finish_reply);
         let mut device_point = point[..end].to_vec();
         device_point.push([0; 2]);
         #[cfg(feature = "cuda")]
@@ -303,11 +327,12 @@ fn mixed_sparse() -> Result<(), Box<dyn Error>> {
         let drawn = Cell::new(0);
         out[4].fill(F128::from_raw(u128::MAX));
         let mut run = |round, op, work: usize, terminal: &Terminal, input: &[F128]| {
+            device_point[end] = [terminal.ticket, drawn.get()];
             let mut args = Args {
-                pointers: control.each_mut().map(|t| t.as_mut_ptr().addr() as u64),
+                pointers: out.each_mut().map(|t| t.as_mut_ptr().addr() as u64),
                 member,
                 tiles: work.div_ceil(THREADS) as u64,
-                history: program.lengths()[4] as u64,
+                history: lengths[4] as u64,
                 round,
                 op,
                 point,
@@ -317,16 +342,6 @@ fn mixed_sparse() -> Result<(), Box<dyn Error>> {
                     opcode.dummy()
                 }),
             };
-            args.pointers[0] = raw.as_ptr().addr() as u64;
-            args.pointers[1] = program.metadata.as_ptr().addr() as u64;
-            args.pointers[2] = program.fields.as_ptr().addr() as u64;
-            if op != 4 {
-                // SAFETY: the control borrows the verifier factors and its own history and reply.
-                unsafe { binary_jolt_bitz_sparse_host(&raw const args) };
-            }
-            args.history = lengths[4] as u64;
-            args.pointers = out.each_mut().map(|t| t.as_mut_ptr().addr() as u64);
-            device_point[end] = [terminal.ticket, drawn.get()];
             args.pointers[0] = device_point.as_ptr().addr() as u64;
             args.point[0] = [input.as_ptr().addr() as u64, input.len() as u64];
             args.point[1] = [ordinal as u64, 0];
@@ -360,9 +375,9 @@ fn mixed_sparse() -> Result<(), Box<dyn Error>> {
                 if op == 4 {
                     packets.clear();
                 }
-                packets.push((args, control[7].clone()));
+                packets.push(args);
             }
-            (control[7] == out[7], out[7].clone())
+            out[7].clone()
         };
         let work = if member[0] == 2 { lengths[2] } else { live + 1 };
         if ordinal == 0 {
@@ -424,10 +439,14 @@ fn mixed_sparse() -> Result<(), Box<dyn Error>> {
                         if corrupt {
                             slab[pointer / 8] = u64::MAX;
                         }
-                        let (equal, result) = run(round as u64, op, work, &terminal, input);
+                        let result = run(round as u64, op, work, &terminal, input);
                         slab[pointer / 8] = original;
-                        if !corrupt {
-                            assert!(equal, "{opcode:?} {round} {op}");
+                        if !corrupt && matches!(op, 2 | 3) {
+                            assert_eq!(
+                                &result[..],
+                                &expected_replies[round][..],
+                                "{opcode:?} {round} {op}"
+                            );
                         }
                         reply = result;
                         Ok::<_, OuterError>(())
@@ -481,7 +500,7 @@ fn mixed_sparse() -> Result<(), Box<dyn Error>> {
                 destination: native_fault + 16,
                 ..terminal
             };
-            for (args, _) in packets.iter_mut() {
+            for args in packets.iter_mut() {
                 args.pointers = offsets.map(address);
                 args.pointers[0] = address(point_at);
                 args.pointers[7] = address(args.round as usize * NODES);
@@ -517,11 +536,11 @@ fn mixed_sparse() -> Result<(), Box<dyn Error>> {
                 )?;
             }
             let replies = scratch.read_prefix(reply_len)?;
-            for (args, expected) in packets.iter().filter(|(args, _)| matches!(args.op, 2 | 3)) {
+            for args in packets.iter().filter(|args| matches!(args.op, 2 | 3)) {
                 let at = args.round as usize * NODES;
                 assert_eq!(
                     &replies[at..at + NODES],
-                    expected,
+                    &expected_replies[args.round as usize],
                     "{opcode:?} {}",
                     args.round
                 );
@@ -561,11 +580,11 @@ fn mixed_sparse() -> Result<(), Box<dyn Error>> {
     }
     assert!(ranges.next().is_none());
     let point = point.map(from_limbs);
-    for (check, claim) in prologue.checks(&endpoints)?.iter().zip(claims) {
-        assert_eq!(
-            check.expected_final_claim(&point[..check.degrees().len()])?,
-            claim
-        );
+    let members = prologue.members().iter().zip(&endpoints);
+    for ((member, values), claim) in members.zip(claims) {
+        let point = &point[..member.degrees().len()];
+        let terminal = member.terminal_in(&mut ClearDomain, point, values.values())?;
+        assert_eq!(terminal.affine, claim);
     }
     let mut stale = terminal;
     stale.generation += 1;

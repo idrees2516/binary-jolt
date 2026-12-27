@@ -7,9 +7,11 @@ import ArkLib.Data.MvPolynomial.Multilinear
 # The committed table that the final cycle reduction reads
 
 The final cycle reduction reads the committed table through its oracle. On RV64I the table is the
-witness table `BitTable`, one row of 256 columns per cycle. Under mask 3 the table has
-$P_C = 2^{\log P_C}$ committed sheets of 256 columns, of which the first $P_T = 2^{\log P_T}$ hold
-the trace (`TableView`). Committed column $z$ = sheet $\cdot 256$ + column. The prover sends the
+witness table `BitTable`, one row of 256 columns per cycle. In general the table of a trace of
+$2^{\log T}$ cycles has $P_C = 2^{\log P_C}$ committed sheets of 256 columns, of which the first
+$P_T = 2^{\log P_T}$ hold the trace (`SizedTable`). It depends on the statement only through
+$\log T$, so committed programs and multi-sheet shapes have one too. Committed column $z$ =
+sheet $\cdot 256$ + column. The prover sends the
 values of the $256 P_T$ trace columns at the final point, and the native members read them.
 When $P_C > P_T$ the table *grows*: the family member then reads the growth sheets, which the
 verifier cannot evaluate from the trace columns.
@@ -21,8 +23,9 @@ data of the host's oracles, so the batch attaches that public data as a bundle w
 
 ## Main definitions
 
-* `TableView`, `TableView.traceColumns`, `TableView.committedColumns`, `TableView.grows`: the
-  committed table of a configuration as seen through the oracle data.
+* `SizedTable`, `SizedTable.traceColumns`, `SizedTable.committedColumns`, `SizedTable.grows`:
+  the committed table of a trace of $2^{\log T}$ cycles as seen through the oracle data.
+* `TableView`: the sized table at an admitted statement's trace length exponent.
 * `baseView`: the RV64I table, one sheet of 256 columns.
 * `cycleMle`, `columnValuesAt`, `committedValuesAt`: multilinear extensions in the cycle
   variables.
@@ -41,11 +44,13 @@ open Interactive
 open BinaryJoltQed.Protocol (EvalContext)
 open BinaryJoltQed.Verifier BinaryJoltQed.Verifier.Transcript
 
-/-- **The committed table of a configuration**, read from the data of the oracle bundle `O`:
-$2^{\log P_C}$ committed sheets of 256 columns, of which the first $2^{\log P_T}$ hold the trace.
-`cells data j z` is the cell of cycle $j$ and committed column $z$.
+/-- **The committed table of a trace of $2^{\log T}$ cycles**, read from the data of the oracle
+bundle `O`: $2^{\log P_C}$ committed sheets of 256 columns, of which the first $2^{\log P_T}$
+hold the trace. `cells data j z` is the cell of cycle $j$ and committed column $z$. The table
+depends on the statement only through the trace length exponent `logT`. So a committed program
+and a multi-sheet shape have one too.
 `crates/binary-jolt-verifier/src/stages/reduce/cycles/family/hosted.rs::FamilyMember` -/
-structure TableView (admitted : Admitted) (O : OracleBundle) where
+structure SizedTable (logT : ℕ) (O : OracleBundle) where
   /-- $\log P_T$, the number of sheet bits of the trace. -/
   logTraceSheets : ℕ
   /-- $\log P_C$, the number of sheet bits of the committed table. -/
@@ -54,36 +59,42 @@ structure TableView (admitted : Admitted) (O : OracleBundle) where
   (`FamilyMember::draw`). -/
   trace_le : logTraceSheets ≤ logCommittedSheets
   /-- The committed cells, as field elements. -/
-  cells : O.Data → Fin (2 ^ admitted.logT) → Fin (256 * 2 ^ logCommittedSheets) → F128
+  cells : O.Data → Fin (2 ^ logT) → Fin (256 * 2 ^ logCommittedSheets) → F128
 
-namespace TableView
+/-- **The committed table at an admitted statement**: the sized table at the statement's trace
+length exponent `admitted.logT`. It is an abbreviation, so every name of `SizedTable` applies.
+`crates/binary-jolt-verifier/src/stages/reduce/cycles/family/hosted.rs::FamilyMember` -/
+abbrev TableView (admitted : Admitted) (O : OracleBundle) : Type :=
+  SizedTable admitted.logT O
 
-variable {admitted : Admitted} {O : OracleBundle}
+namespace SizedTable
+
+variable {logT : ℕ} {O : OracleBundle}
 
 /-- $W_T = 256 P_T$, the number of trace columns, the length of the column vector $C$.
 `crates/binary-jolt-verifier/src/stages/reduce/cycles/family/hosted.rs::FamilyMember::trace_columns` -/
-def traceColumns (view : TableView admitted O) : ℕ := 256 * 2 ^ view.logTraceSheets
+def traceColumns (view : SizedTable logT O) : ℕ := 256 * 2 ^ view.logTraceSheets
 
 /-- $W_C = 256 P_C$, the number of committed columns.
 `crates/binary-jolt-verifier/src/stages/reduce/cycles/family/hosted.rs::FamilyMember::committed_columns` -/
-def committedColumns (view : TableView admitted O) : ℕ := 256 * 2 ^ view.logCommittedSheets
+def committedColumns (view : SizedTable logT O) : ℕ := 256 * 2 ^ view.logCommittedSheets
 
 /-- The table grows when it has more committed sheets than trace sheets.
 `crates/binary-jolt-verifier/src/stages/reduce/cycles/family/hosted.rs::FamilyMember::grows` -/
-def grows (view : TableView admitted O) : Bool :=
+def grows (view : SizedTable logT O) : Bool :=
   decide (view.logTraceSheets < view.logCommittedSheets)
 
 /-- Trace column $y$ as a committed column: the trace sheets come first. -/
-def traceColumn (view : TableView admitted O) (y : Fin view.traceColumns) :
+def traceColumn (view : SizedTable logT O) (y : Fin view.traceColumns) :
     Fin (256 * 2 ^ view.logCommittedSheets) :=
   Fin.castLE (Nat.mul_le_mul_left 256 (Nat.pow_le_pow_right (by norm_num) view.trace_le)) y
 
 /-- The trace row of cycle $j$: its $W_T$ trace columns. -/
-def traceRow (view : TableView admitted O) (data : O.Data) (j : Fin (2 ^ admitted.logT)) :
+def traceRow (view : SizedTable logT O) (data : O.Data) (j : Fin (2 ^ logT)) :
     Fin view.traceColumns → F128 :=
   fun y => view.cells data j (view.traceColumn y)
 
-end TableView
+end SizedTable
 
 /-- The first 256 entries of a row of `width` columns, the columns of sheet 0, which hold the
 RV64I layout; missing entries read as zero. -/
@@ -105,13 +116,13 @@ def cycleMle {logT : ℕ} (table : Fin (2 ^ logT) → F128) : MvPolynomial (Fin 
 /-- The value of each trace column at the cycle point `r`:
 $\mathrm{Bits}(y, r) = \sum_j \mathrm{eq}(r, j)\, \mathrm{Bits}(y, j)$. These are the honest
 prover's column values $C$. -/
-def columnValuesAt {admitted : Admitted} {O : OracleBundle} (view : TableView admitted O)
-    (r : Fin admitted.logT → F128) (data : O.Data) : Fin view.traceColumns → F128 :=
+def columnValuesAt {logT : ℕ} {O : OracleBundle} (view : SizedTable logT O)
+    (r : Fin logT → F128) (data : O.Data) : Fin view.traceColumns → F128 :=
   fun y => EvalContext.mleAt r fun j => view.traceRow data j y
 
 /-- The value of each committed column at the cycle point `r`, growth sheets included. -/
-def committedValuesAt {admitted : Admitted} {O : OracleBundle} (view : TableView admitted O)
-    (r : Fin admitted.logT → F128) (data : O.Data) :
+def committedValuesAt {logT : ℕ} {O : OracleBundle} (view : SizedTable logT O)
+    (r : Fin logT → F128) (data : O.Data) :
     Fin (256 * 2 ^ view.logCommittedSheets) → F128 :=
   fun z => EvalContext.mleAt r fun j => view.cells data j z
 

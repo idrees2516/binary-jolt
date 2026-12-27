@@ -1,6 +1,7 @@
 //! The lane fold of `docs/book/src/02-commitment.md`: the round record,
 //! the claim update and the leaf fold, shared by the prover and the verifier.
 
+use super::code::Domain;
 use super::error::{try_vec, WhirError, WhirPart};
 use super::field::{pack, OpeningElement, OpeningField};
 use super::merkle::LeafView;
@@ -122,7 +123,8 @@ fn fold_pair<F: OpeningField>(even: F, odd: F, a: F) -> F {
 }
 
 /// Folds one leaf's lanes through its level's rounds, low lane bit first, at
-/// the position's field point `β(x)`, and returns the folded value. The lane
+/// the position's field point `beta_x` ([`Domain::point`]), and returns the
+/// folded value. The lane
 /// count must be `2^rounds.len()`; the lanes are overwritten.
 pub fn fold_leaf<F: OpeningField>(
     lanes: &mut [F],
@@ -272,9 +274,10 @@ pub(super) struct LeafFold {
 }
 
 impl LeafFold {
-    /// Each opened leaf folded through its level's rounds at its position, plus
-    /// the overflow correction `H_i(β(x))` of a Johnson level: the query
-    /// claim `c_x` on the next message.
+    /// Each opened leaf folded through its level's rounds at its point on
+    /// `domain`, plus the overflow correction `H_i` of a Johnson level with
+    /// lanes of `coefficients` there: the query claim `c_x` on the next
+    /// message.
     #[expect(
         clippy::indexing_slicing,
         reason = "rounds.len() <= MAX_NORMALIZED_ROUNDS bounds fixed ratio buffers"
@@ -284,7 +287,8 @@ impl LeafFold {
         rounds: &[FoldChallenges],
         positions: &[usize],
         leaves: LeafView<'_>,
-        c: usize,
+        coefficients: usize,
+        domain: Domain,
         overflow: &[OpeningElement],
     ) -> Result<Vec<OpeningElement>, WhirError> {
         if leaves.count != positions.len() {
@@ -300,7 +304,7 @@ impl LeafFold {
         }
         let width = leaves.width / 2;
         check_fold_width(rounds.len(), width)?;
-        let overflow_prefix = OverflowScratch::prepare_prefix(c, overflow.len())?;
+        let overflow_prefix = OverflowScratch::prepare_prefix(coefficients, overflow.len())?;
         let mut offsets = [OpeningElement::zero(); MAX_NORMALIZED_ROUNDS];
         let mut slopes = [OpeningElement::zero(); MAX_NORMALIZED_ROUNDS];
         let scale = normalize(rounds, &mut offsets, &mut slopes);
@@ -328,14 +332,14 @@ impl LeafFold {
             let value = if let Some(scale) = scale {
                 let ratios = &mut ratios[..rounds.len()];
                 if has_affine {
-                    let beta = position_point(x);
+                    let beta = domain.point(x)?;
                     for (i, ratio) in ratios.iter_mut().enumerate() {
                         *ratio = offsets[i].add_product(slopes[i], beta);
                     }
                 }
                 fold_leaf_ratios(leaf, ratios, lanes) * scale
             } else if let Some((&first, remaining)) = rounds.split_first() {
-                let beta_x = position_point(x);
+                let beta_x = domain.point(x)?;
                 let pairs = leaf
                     .as_chunks::<4>()
                     .0
@@ -368,18 +372,17 @@ impl LeafFold {
                 value
             } else {
                 value
-                    + self
-                        .overflow
-                        .evaluate_prepared(c, overflow, overflow_prefix, x)
+                    + self.overflow.evaluate_prepared(
+                        coefficients,
+                        overflow,
+                        overflow_prefix,
+                        domain,
+                        x,
+                    )?
             });
         }
         Ok(values)
     }
-}
-
-/// The field point `β(x)` of position `x` in every level's domain.
-pub fn position_point<F: OpeningField>(x: usize) -> F {
-    F::from_raw_bits(x as u128)
 }
 
 #[cfg(test)]
@@ -389,7 +392,7 @@ pub fn position_point<F: OpeningField>(x: usize) -> F {
     reason = "tests fold fixed-length vectors"
 )]
 mod tests {
-    use super::{fold_leaf, FoldChallenges, FoldForm, LeafFold, LeafView, RoundRecord};
+    use super::{fold_leaf, Domain, FoldChallenges, FoldForm, LeafFold, LeafView, RoundRecord};
     use crate::whir::error::{WhirError, WhirPart};
     use jolt_field::{One, Zero, F128};
 
@@ -519,13 +522,16 @@ mod tests {
                         }
                     })
                     .collect();
-                let expected = fold_leaf(&mut lanes.clone(), &rounds, F128::from_raw(11)).unwrap();
-                assert_eq!(
-                    scratch
-                        .folded_leaf_view(&rounds, &[11], view, 0, &[])
-                        .unwrap(),
-                    [expected]
-                );
+                for domain in [Domain::Clear, Domain::Shifted] {
+                    let z = domain.point(11).unwrap();
+                    let expected = fold_leaf(&mut lanes.clone(), &rounds, z).unwrap();
+                    assert_eq!(
+                        scratch
+                            .folded_leaf_view(&rounds, &[11], view, 1, domain, &[])
+                            .unwrap(),
+                        [expected]
+                    );
+                }
             }
         }
     }

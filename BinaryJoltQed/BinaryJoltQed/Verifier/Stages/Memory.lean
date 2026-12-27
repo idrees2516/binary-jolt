@@ -12,7 +12,7 @@ returns the input of `reduce.cycles` (`crates/binary-jolt-verifier/src/verifier/
 `stages/reduce/cycles/verify.rs::from_upstream`). Read and Value accept only native members.
 Rust prepares Xbigint and M reductions before Read
 (`crates/binary-jolt-verifier/src/verifier/lanes.rs::RouterSession::read_cycles`). The M members join the Bytecode
-batch after Value (`crates/binary-jolt-verifier/src/verifier/memory.rs::BytecodeHosts::members`). Public RV64I has no family members and draws no committed column point.
+batch after Value (`crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs::Shape`). Public RV64I has no family members and draws no committed column point.
 -/
 
 namespace BinaryJoltQed.Verifier.Stages.Memory

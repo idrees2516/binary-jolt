@@ -29,6 +29,8 @@ test-utils = ["jolt-transcript/test-utils", "lane-cursor"]
 # Field codecs used by replay tests.
 test-codecs = ["jolt-transcript/binary", "jolt-transcript/bn254", "lane-cursor"]
 lane-cursor = ["spongefish/yolocrypto"]
+# The cursor of a shape replay, for the zero-knowledge pad plan.
+shape-replay = ["lane-cursor"]
 keccak-precompile = ["dep:jolt-platform", "jolt-transcript/keccak-precompile"]
 arch = ["prover-grinding", "parallel", "dep:binary-jolt-keccak-f"]
 parallel = ["jolt-transcript/parallel"]

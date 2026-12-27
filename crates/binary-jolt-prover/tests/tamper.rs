@@ -45,6 +45,8 @@ use binary_jolt_verifier::{
         image_init::word_weights,
     },
     stages::{
+        append_output_values,
+        engine::Decoded,
         memory::{
             bytecode as memory_bytecode, bytecode::Output as MemoryBytecodeBatchOutput,
             image as memory_image, image::Output as MemoryImageBatchOutput, read as memory_read,
@@ -52,7 +54,7 @@ use binary_jolt_verifier::{
         },
         reduce::cycles::verify::{self as reduce_cycles, Inputs as TerminalInputs},
     },
-    statement::Statement,
+    statement::{CheckedInputs, Statement},
     transcript::{preamble, BinaryJoltTranscript},
     verifier::{
         read_router, replay_bytes, verify, ByteAdmission, SheetFold, Single, VerifyRequest,
@@ -62,7 +64,7 @@ use jolt_field::{CanonicalBytes, Field, One, Zero, F128};
 use jolt_poly::CompressedPoly;
 use jolt_protocol_traits::claims::SumcheckChallenges;
 use jolt_sumcheck::CompressedSumcheckProof;
-use jolt_transcript::{FieldTranscript, Transcript};
+use jolt_transcript::{ClearDomain, FieldTranscript, Transcript};
 use std::{
     cell::{Cell, RefCell},
     sync::Arc,
@@ -315,14 +317,26 @@ fn terminal_batch<S: BitsCommitmentProver>(
     let header = inspect(proof, preprocessing.verifier(), statement).unwrap();
     let checked = inspect_checked(proof, preprocessing.verifier(), statement).unwrap();
     let mut session = read_router::<_, BinaryJoltTranscript>(&checked, &header, None, &[]).unwrap();
-    let cycles = session.read_cycles(&checked).unwrap().output;
+    let cycles = session
+        .read_cycles(&checked, &mut ClearDomain)
+        .unwrap()
+        .output;
     let slots = session.slots;
     let channel = &mut session.channel;
-    let read =
-        memory_read::verify::verify_stream(&checked, channel, &mut session.phases, &slots, &cycles)
-            .unwrap()
-            .output;
-    let image = memory_image::verify::verify_stream(&checked, channel, &slots, &read).unwrap();
+    let read = memory_read::verify::verify_stream(
+        &checked,
+        channel,
+        &mut session.phases,
+        &slots,
+        &cycles,
+        memory_read::verify::ReadInputs::upstream(&slots, &cycles),
+        &mut ClearDomain,
+    )
+    .unwrap()
+    .output;
+    let image =
+        memory_image::verify::verify_stream(&checked, channel, &slots, &read, &mut ClearDomain)
+            .unwrap();
     let value = memory_value::verify::verify_stream(
         &checked,
         channel,
@@ -332,13 +346,26 @@ fn terminal_batch<S: BitsCommitmentProver>(
         &Default::default(),
         Default::default(),
         |_, _| None,
+        &mut ClearDomain,
     )
     .unwrap();
     let inputs =
         memory_bytecode::verify::from_upstream(&checked, &slots, &cycles, &read, &value, None)
             .unwrap();
     let bytecode_points = inputs.batch.bytecode_read_address.public_points().clone();
-    let bytecode = inputs.verify_native_stream(&checked, channel).unwrap();
+    let draws = memory_bytecode::verify::draw_host_challenges(
+        &checked,
+        &inputs.batch,
+        &mut channel.transcript,
+    );
+    let (bytecode, ..) = memory_bytecode::verify::verify(
+        &checked,
+        inputs.view(),
+        &draws.unwrap(),
+        &Default::default(),
+        (channel, &mut ClearDomain),
+    )
+    .unwrap();
     let terminal =
         reduce_cycles::from_upstream(&checked, &slots, &cycles, &read, &value, &bytecode).unwrap();
     session.phases.finish().unwrap();
@@ -364,6 +391,26 @@ fn terminal_rounds(proof: &[u8], items: &[Item]) -> CompressedSumcheckProof<F128
         round_polynomials,
         pow_nonces,
     }
+}
+
+/// Replays `reduce.cycles` from its sent `columns` and returns its opening point.
+fn terminal_point<S: BitsCommitmentScheme>(
+    checked: &CheckedInputs<'_, S>,
+    transcript: &mut BinaryJoltTranscript,
+    inputs: TerminalInputs,
+    (proof, items): (&[u8], &[Item]),
+    columns: &[F128],
+) -> Vec<F128> {
+    let rounds = terminal_rounds(proof, items);
+    let mut evidence = Decoded::hosted("reduce.cycles", transcript, &rounds, columns.to_vec());
+    let reduced = reduce_cycles::verify_in(
+        checked,
+        &mut evidence,
+        inputs,
+        |_, _| Ok(None),
+        &mut ClearDomain,
+    );
+    reduced.unwrap().output.point
 }
 
 // keep: (e) a forged pair of padding columns can preserve an early fold
@@ -393,36 +440,27 @@ fn columns_must_be_absorbed_before_drawing_the_opening_point() {
     let mut terminal = wire::outputs(&proof, &items, "reduce.cycles");
     let geometry = BitsGeometry { log_rows: 8 };
     let (state, mut transcript, inputs, _, _) = terminal_batch(&preprocessing, &statement, &proof);
-    let challenges = inputs.batch.draw_challenges(&mut transcript).unwrap();
-    let honest = inputs.batch.expand(&terminal).unwrap();
-    let (points, _) = inputs
-        .batch
-        .verify_hosted(
-            &inputs.claims,
-            &inputs.points,
-            &challenges,
-            &honest,
-            &terminal_rounds(&proof, &items),
-            &[],
-            &mut transcript,
-            &[],
-        )
-        .unwrap();
-    let cycle = &points.bits_reduction.columns[0];
-    let first_column_event = recorded.batch_event_ends()[7] - 256;
-    assert_eq!(
-        transcript.state(),
-        recorded.inner_at(first_column_event).state()
+    let checked = inspect_checked(&proof, preprocessing.verifier(), &statement).unwrap();
+    let (_, mut fresh, reference, _, _) = terminal_batch(&preprocessing, &statement, &proof);
+    let batch = reference.batch;
+    let challenges = batch.draw_challenges(&mut fresh).unwrap();
+    let honest = batch.project(&ClearDomain, terminal.clone()).unwrap();
+    let cycle = &terminal_point(
+        &checked,
+        &mut transcript,
+        inputs,
+        (&proof, &items),
+        &terminal,
     );
-    inputs.batch.append_output_claims(&mut transcript, &honest);
-    let mut early_transcript = recorded.inner_at(first_column_event);
+    let columns_end = recorded.batch_event_ends()[7];
+    assert_eq!(transcript.state(), recorded.inner_at(columns_end).state());
+    let mut early_transcript = recorded.inner_at(columns_end - 256);
     let _ = SheetFold::new(witness.layout(), &terminal, cycle, &mut early_transcript).unwrap();
     let early_rho = early_transcript.challenge_vector(8).unwrap();
     let columns = [254, 255];
     for column in columns {
         assert_eq!(
-            inputs
-                .batch
+            batch
                 .bits_reduction
                 .column_weight(column, cycle, &challenges.bits_reduction)
                 .unwrap(),
@@ -444,7 +482,7 @@ fn columns_must_be_absorbed_before_drawing_the_opening_point() {
     for (range, value) in wire::ranges(&items, "reduce.cycles", "output").zip(&terminal) {
         proof[range].copy_from_slice(&value.to_raw().to_le_bytes());
     }
-    let malicious = inputs.batch.expand(&terminal).unwrap();
+    let malicious = batch.project(&ClearDomain, terminal.clone()).unwrap();
     assert_eq!(honest.bytecode_read_cycle, malicious.bytecode_read_cycle);
     assert_eq!(honest.ram_ra_product, malicious.ram_ra_product);
     let early = BitsOpening {
@@ -458,9 +496,7 @@ fn columns_must_be_absorbed_before_drawing_the_opening_point() {
         ..early
     };
     assert_eq!(early.value(), early_honest.value());
-    inputs
-        .batch
-        .append_output_claims(&mut early_transcript, &malicious);
+    append_output_values(&mut early_transcript, &malicious.bits_reduction.columns);
     let rows = items
         .iter()
         .find(|item| item.label == "trace.rows")
@@ -478,8 +514,8 @@ fn columns_must_be_absorbed_before_drawing_the_opening_point() {
         ),
         Err(TransparentError::Evaluation)
     ));
-    let mut proper = recorded.inner_at(first_column_event);
-    inputs.batch.append_output_claims(&mut proper, &malicious);
+    let mut proper = recorded.inner_at(columns_end - 256);
+    append_output_values(&mut proper, &malicious.bits_reduction.columns);
     let _ = SheetFold::new(witness.layout(), &terminal, cycle, &mut proper).unwrap();
     let rho = proper.challenge_vector(8).unwrap();
     assert_ne!(rho, early_rho);

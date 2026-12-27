@@ -19,7 +19,7 @@ use crate::{
 #[cfg(all(test, feature = "test-utils"))]
 use crate::{commitment::BitsWire, whir::WhirBits};
 
-fn commitment_geometry<S: BitsCommitmentScheme>(
+pub(super) fn commitment_geometry<S: BitsCommitmentScheme>(
     checked: &CheckedInputs<'_, S>,
 ) -> Result<usize, BinaryJoltVerifierError> {
     let family = checked.families().has_bigint_classes()
@@ -70,10 +70,23 @@ pub(crate) fn fixture_trace_commitment<T: SessionTranscript>(
     (trace.transcript, trace.state)
 }
 
-struct TraceCommitment<T, V> {
+/// A bound trace commitment: the transcript after it and the scheme's state.
+pub struct TraceCommitment<T, V> {
     transcript: T,
     state: V,
     advice_state: Option<WhirVerifierState>,
+}
+
+#[cfg(any(test, feature = "shape-replay"))]
+impl<T, V> TraceCommitment<T, V> {
+    /// A commitment of a bare execution that `transcript` bound into `state`.
+    pub fn new(transcript: T, state: V) -> Self {
+        Self {
+            transcript,
+            state,
+            advice_state: None,
+        }
+    }
 }
 
 fn bind_trace<S: BitsCommitmentScheme, T: SessionTranscript>(

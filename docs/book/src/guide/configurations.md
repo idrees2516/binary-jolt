@@ -52,13 +52,24 @@ limits on the statement, and whether advice and continuations are allowed. Its d
 *registration digest*, is bound into every program key and proof ([Formats and
 epochs](../08-formats.md)).
 
-The verifier crate ships three kinds of row:
+Every shipped row except the node row follows one size law. It admits traces of up to \\(2^{28}\\)
+cycles, up to \\(2^{28}\\) bytecode rows and up to \\(2^{31}\\) RAM words. Each precompile table
+holds at most one record per cycle. The M opcodes share a limit of \\(2^{27}\\) reserved records
+per proof, including unused slots. The verifier crate ships these rows, under either hash suite unless the table says otherwise:
 
 | Rows | Profile | Use |
 | --- | --- | --- |
-| Fixture rows | Every configuration without Xbigint and several with it, public or committed, either hash suite | Single proofs of moderate size, tests and examples |
-| Production block rows | All six add-ons, committed, one row per hash suite | Ethereum blocks: continuations with untrusted advice, up to \\(2^{26}\\) cycles per chunk |
-| Node row | All six add-ons, committed, SHA3-256 | The node program of recursive aggregation |
+| Fixture rows | Every configuration, public or committed | Single proofs |
+| Advice rows | Every configuration, committed | Single proofs with untrusted advice |
+| Advised continuation rows | Every configuration with Zicclsm, committed | Continuations with untrusted advice, up to \\(2^{28}\\) cycles per chunk |
+| Production block rows | The advised continuation row with all six add-ons | Ethereum blocks |
+| Node row | All six add-ons, committed, SHA3-256, up to \\(2^{26}\\) cycles | The node program of recursive aggregation |
+
+For a fixed configuration and hash suite, the non-node rows differ only in program mode and in
+whether they admit advice and continuations, so a new workload within these bounds needs no new row
+and no new certificate cell. A committed Xbigint fixture also accepts untrusted advice. The node row keeps smaller bounds because
+the node program fixes its own sizes. The limits state what the verifier accepts, not what every
+machine can prove: a single proof of \\(2^{28}\\) cycles needs far more memory than a laptop has.
 
 A deployment that needs another shape can build its own row from the public row fields. Start from a
 shipped row and change only what you need. The release policy admits the result only if the
@@ -93,7 +104,8 @@ Use **continuations** when a run is longer than one proof of the row can cover, 
 cannot hold the whole run's witness in memory. The prover cuts the run into chunks and commits a RAM
 snapshot at each cut. The verifier checks every chunk proof and the joins, or one proof of a
 recursion tree that aggregated them ([Continuations and recursion](../06-continuations.md)). Under
-`release`, the certified continuation profiles cover the two production block rows.
+`release`, the certified continuation profiles cover the advised continuation row of every
+configuration with Zicclsm, which includes the production block rows.
 
 ## What the verifier needs
 

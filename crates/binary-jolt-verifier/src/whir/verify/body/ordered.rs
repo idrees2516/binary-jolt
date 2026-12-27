@@ -1,7 +1,8 @@
 //! Drawn positions determine the exact rows and missing siblings on the wire.
 
+use super::close::{At, Private, Round};
 use super::*;
-use crate::whir::{merkle::sibling_count, params::Queries};
+use crate::whir::{base::BaseClose, merkle::sibling_count, params::Queries};
 
 const MALFORMED: WhirError = WhirError::JoinFormatMismatch;
 
@@ -45,12 +46,14 @@ impl Messages<'_, '_> {
         transcript: &mut T,
     ) -> Result<(), WhirError> {
         if walk.pending.is_some() {
-            walk.enter(
-                transcript,
-                schedule,
-                i,
-                self.nonce(batch_bits(schedule, i))?,
-            )?;
+            let mask = if schedule.masked() {
+                let [claim] = self.input.values::<1>().map_err(WhirError::wire)?;
+                Some(claim)
+            } else {
+                None
+            };
+            let nonce = self.nonce(schedule.batch_grind_bits(i))?;
+            walk.enter(transcript, schedule, i, mask, nonce)?;
         }
         walk.fold_read(transcript, level, i, |bits| {
             self.record(level.kind.fold_form(), bits)
@@ -87,18 +90,20 @@ impl Messages<'_, '_> {
             &mut self.hints.siblings,
         )
     }
+}
 
-    pub(in crate::whir::verify) fn complete<T: FieldTranscript<F128>>(
+impl Private for Messages<'_, '_> {
+    type Message = WhirLevelMessage;
+
+    fn level<T: FieldTranscript<F128>>(
         &mut self,
         walk: &mut Walk,
-        schedule: &Schedule,
-        level: &Level,
-        i: usize,
+        At { schedule, level, i }: At<'_>,
         transcript: &mut T,
-        scratch: &mut MerkleScratch,
-    ) -> Result<Option<Vec<OpeningElement>>, WhirError> {
+    ) -> Result<WhirLevelMessage, WhirError> {
         self.enter(walk, schedule, level, i, transcript)?;
-        let message = if i + 1 == schedule.levels().len() {
+        let last = i + 1 == schedule.levels().len();
+        let message = if last && !schedule.masked() {
             WhirLevelMessage::Final {
                 values: self
                     .input
@@ -109,6 +114,16 @@ impl Messages<'_, '_> {
                     .vector(level.overflow_len())
                     .map_err(WhirError::wire)?,
             }
+        } else if last {
+            let (input, wire) = (&mut *self.input, WhirError::wire);
+            let masked = BaseClose::coefficients(schedule).ok_or(MALFORMED)?;
+            WhirLevelMessage::Base(BaseClose {
+                overflow: input.vector(level.overflow_len()).map_err(wire)?,
+                scalars: input.values::<2>().map_err(wire)?,
+                nonce: input.nonce(schedule.base_grind_bits()).map_err(wire)?,
+                masked: input.vector(masked).map_err(wire)?,
+                h: input.values::<1>().map_err(wire)?[0],
+            })
         } else {
             WhirLevelMessage::Intermediate {
                 root: self.input.digest().map_err(WhirError::wire)?,
@@ -122,18 +137,26 @@ impl Messages<'_, '_> {
                     .map_err(WhirError::wire)?,
             }
         };
-        walk.complete(transcript, level, i, &message, scratch, move |transcript| {
-            let nonce = self.nonce(level.grind_bits)?;
-            let positions = Walk::positions(transcript, level, i, nonce)?;
-            let hints = self.hints(level, &positions, None)?;
-            Ok((positions, hints))
-        })?;
-        Ok(match message {
-            WhirLevelMessage::Final { values, .. } => Some(values),
-            WhirLevelMessage::Intermediate { .. } => None,
-        })
+        Ok(message)
     }
 
+    fn queries<T: FieldTranscript<F128>>(
+        &mut self,
+        transcript: &mut T,
+        At { level, i, .. }: At<'_>,
+    ) -> Result<LevelQueries<'_>, WhirError> {
+        let nonce = self.nonce(level.grind_bits)?;
+        let positions = Walk::positions(transcript, level, i, nonce)?;
+        let hints = self.hints(level, &positions, None)?;
+        Ok((positions, hints))
+    }
+
+    fn closing(&mut self, _j: usize, bits: Option<GrindBits>) -> Result<Round, WhirError> {
+        self.record(FoldForm::Scalar, bits)
+    }
+}
+
+impl Messages<'_, '_> {
     #[expect(
         clippy::too_many_arguments,
         reason = "opening state, transcript and bridge weights"

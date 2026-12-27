@@ -18,6 +18,13 @@ native joint draw of $(\tau, \gamma)$ into two phases. With a nonempty plan the 
 draws the writer address $q$ when some family writes, then $\gamma_p$, then one fold per
 comparing family and one for the bridge target $c_{\rm mem}$ when some family reads virtually.
 
+Epoch 1 has no comparing family, so its comparison list is empty and these comparison phases
+never run. A Rust port family records only its index, whether it writes, and its lowering. It
+has no comparison (`RamPortFamily`). A plan opens read-address shares for its virtual readers
+alone (`RamPortPlan::accessors`). The Lean counterpart is `Epoch1.portComparisons_toPortPlan`.
+Outside continuations, today's batch therefore draws $\tau$ with $\gamma$, then the protection
+phase.
+
 ## Main definitions
 
 * `ComparisonShape`, `PortFamily`, `PortPlan`: the occupancy.
@@ -30,9 +37,19 @@ comparing family and one for the bridge target $c_{\rm mem}$ when some family re
 
 ## References
 
-* `crates/binary-jolt-verifier/src/stages/memory/read/ports.rs::RamPortPlan`
-* `crates/binary-jolt-verifier/src/stages/memory/read/ports.rs::RamReadPorts::draw_comparisons` at `9780f8d31a`
-* `crates/binary-jolt-verifier/src/stages/memory/read/verify.rs::RamProtection::groups`
+Other files that state the comparison phases' absence point here for these lines.
+
+* `crates/binary-jolt-verifier/src/stages/memory/read/ports.rs::RamPortPlan` (lines 32 to
+  37): the families and the port bytecode.
+* `crates/binary-jolt-verifier/src/stages/memory/read/ports.rs::RamPortFamily` (lines 51
+  to 57): the fields `id`, `writes` and `lowering`, and no comparison.
+* `crates/binary-jolt-verifier/src/stages/memory/read/ports.rs::RamPortPlan::accessors` (lines 194
+  to 196): the virtual readers only, by `RamPortFamily::reads_virtually` (lines 218 to 222).
+* `crates/binary-jolt-verifier/src/grinding.rs::insert_read_phases` (lines 552 to 581):
+  only the `RegisterRead` coefficients $\gamma$, joined to the `Output` draw of $\tau$, and the
+  `RamProtect` phase. It adds no comparison phase.
+* `crates/binary-jolt-verifier/src/stages/memory/read/verify.rs::RamProtection::groups`,
+  `:222-237`: the writer address, $\gamma_p$ and one fold when some family reads virtually.
 -/
 
 namespace BinaryJoltQed.Piop.Memory.Read
@@ -40,8 +57,7 @@ namespace BinaryJoltQed.Piop.Memory.Read
 open BinaryJoltQed.Verifier.Transcript
 
 /-- The draws of one comparing family: $\nu_P + n_P$ point coordinates (`pointBits`, lane
-coordinates then record coordinates) and one coefficient per participating port (`ports`).
-`crates/binary-jolt-verifier/src/stages/memory/read/ports.rs::RamPortComparison` at `9780f8d31a` -/
+coordinates then record coordinates) and one coefficient per participating port (`ports`). -/
 structure ComparisonShape where
   /-- $\nu_P + n_P$: the coordinates of $\rho_{0,P}$. -/
   pointBits : ℕ
@@ -90,8 +106,12 @@ batch with its own fold, and zero otherwise (`RamReadPorts::read_memory`). -/
 def memoryReads (plan : PortPlan) : ℕ :=
   if plan.any PortFamily.readsVirtually then 1 else 0
 
-/-- The protection folds: one per comparing family, then one for $c_{\rm mem}$
-(`RamReadPorts::draw_folds`). -/
+/-- The protection folds: one per comparing family, then one for $c_{\rm mem}$. Rust's port
+families carry no comparison, so Rust draws only the fold of $c_{\rm mem}$. It draws that fold
+last in the `RamProtect` phase, after $\gamma_p$ and the target check, into the field `fold` of
+`RamMemoryRead`.
+`crates/binary-jolt-verifier/src/stages/memory/read/verify.rs::RamProtection::draw`,
+`crates/binary-jolt-verifier/src/stages/memory/read/ports.rs::RamMemoryRead` -/
 def foldCount (plan : PortPlan) : ℕ :=
   (portComparisons plan).length + memoryReads plan
 

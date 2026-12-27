@@ -14,7 +14,7 @@ Four rules shape its design:
 - **Planned memory.** The backend packs working tables into one arena. A streaming continuation
   also budgets for the advice and snapshots that live across chunk boundaries.
 
-## What runs on the device
+## Device work
 
 In a full device proof, every step after tracing runs on the device:
 
@@ -45,6 +45,17 @@ the transcript, and the transcript returns the next challenge. A round trip to t
 round would leave the GPU idle for most of a batch. Instead, the host compiles each batch into a
 schedule of transcript operations (absorb this round polynomial, squeeze this challenge, grind
 this nonce), and the device runs the whole batch, including the Keccak sponge of the transcript.
+The host derives the schedule's slots from the batch's plan
+([Batch declarations](../05-layout.md#batch-declarations)). The plan gives only logical actions,
+and a skipped cell may be derived or reused. The host maps the actions to device slots and to the
+writes of the replay: all prefix gathers share one slot, some reused cells have no slot, and the
+host writes the memory port vectors itself after the device result. Schedule extraction visits
+every slot, while the replay writes only the sent ones. A copy that only the device holds can still
+need a consistency check. The device backend proves only with the clear sink.
+The verifier never divides by a coefficient, but the device completion of a member takes its
+unweighted final claim. For the deferring family member of the cycle reduction, the host therefore
+divides the weighted residual by the member's coefficient. When the coefficient is zero, a zero
+residual gives zero and any other residual is a relation error.
 The device returns a receipt with the round polynomials, the grinding nonces and its final sponge
 state.
 

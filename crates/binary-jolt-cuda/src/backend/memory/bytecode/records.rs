@@ -3,38 +3,40 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use binary_jolt_arith::integer::placement::RecordPlacement;
-use binary_jolt_arith::{BitsRow, MemoryFamily, SHEET_COLUMNS};
+use binary_jolt_arith::{BitsRow, MemoryFamily};
 use binary_jolt_prover::error::BinaryJoltProverError;
 use binary_jolt_prover::prover::backend::MemoryBytecodeInputs;
+use binary_jolt_prover::prover::ClearSends;
 use binary_jolt_prover::stages::hosted::device::{
     DeviceMemberTerminal, HostedDeviceSpec, RecordCheckSpec,
 };
 use binary_jolt_prover::stages::hosted::HostedProver;
+use binary_jolt_prover::stages::memory::bytecode::queued_match;
 use binary_jolt_prover::state::{PortReplayState, ProofScope};
 use binary_jolt_transcript::schedule::EndState;
 use binary_jolt_verifier::commitment::BitsCommitmentScheme;
-use binary_jolt_verifier::error::BinaryJoltVerifierError;
-use binary_jolt_verifier::grinding::RoundBatch;
 use binary_jolt_verifier::hosting::Hosting;
 use binary_jolt_verifier::proof::BatchProof;
-use binary_jolt_verifier::stages::hosted::HostedMember;
-use binary_jolt_verifier::stages::memory::bytecode::verify::Inputs;
+use binary_jolt_verifier::stages::engine::Decoded;
+use binary_jolt_verifier::stages::memory::bytecode::verify::{
+    self, Inputs, Sender, Shape as Members,
+};
 use binary_jolt_verifier::stages::memory::bytecode::MemoryBytecodeBatchChallenges;
-use binary_jolt_verifier::stages::reduce::ports::PortFamilies;
-use binary_jolt_verifier::stages::router::cycles::ports::PortLinks;
+use binary_jolt_verifier::stages::reduce::ports::{Held, PortFamilies};
 use binary_jolt_verifier::statement::{CheckedInputs, FamilyDescriptor};
 use binary_jolt_verifier::transcript::BinaryJoltTranscript;
 use jolt_field::F128;
+use jolt_transcript::ClearDomain;
 
 use super::super::composite::{run_batch, shape_error};
-use super::{device, replay_verifier, CudaSession, Folded, ReceiptError, WireOutput};
+use super::{device, replay_verifier, CudaSession, Folded, ReceiptError, WireOutput, BATCH};
 use crate::device::schedule::bigint::{BigintBytecodePlans, BigintRecordProjectionPlan};
 use crate::device::schedule::bytecode::hosted::{RecordSchedule, Source};
 use crate::device::schedule::bytecode::projection::{
-    bind, CheckVisitor, Family, Group, ProjectionPlan, ResidentProjection, Sources,
+    bind, hosted_groups, hosted_groups_for, Family, Group, Piece, ProjectionPlan,
+    ResidentProjection, Sources,
 };
-use crate::device::schedule::bytecode::{receipt_values, BytecodeJob, BytecodeLayout};
+use crate::device::schedule::bytecode::{receipt_values, BytecodeJob, BytecodeLayout, Translation};
 use crate::device::schedule::hosted_records::ports::{
     interpolation_table, PortProjectionPlan, PortSourceBinding,
 };
@@ -53,7 +55,7 @@ use peers::K2PeerPlan;
 pub(in crate::backend::memory) struct RecordBytecodeLayout {
     batch: Batch,
     schedule: RecordSchedule,
-    descriptor: Option<Box<FamilyDescriptor>>,
+    descriptor: Box<FamilyDescriptor>,
     groups: Vec<Planned>,
     scratch: Option<(TableId<F128>, usize)>,
     port_interpolation: Option<(TableId<F128>, Vec<F128>)>,
@@ -101,38 +103,11 @@ fn malformed() -> BinaryJoltProverError {
 }
 
 impl RecordBytecodeLayout {
-    // Placement-only callers have no statement until proving. Check the
-    // resulting schedule against the checked hosting before any device work.
-    pub(in crate::backend::memory) fn declare(
-        shape: &mut Shape,
-        placement: &RecordPlacement,
-        log_k: usize,
-    ) -> Result<Self, ScheduleError> {
-        let record = RecordLayout::declare(shape, placement, MEMORY_BYTECODE..=MEMORY_BYTECODE)?;
-        let degrees = vec![usize::from(record.degree()); record.rounds()];
-        let hosting = Hosting::from_integer_schedule(&[(RoundBatch::Bytecode, &degrees)], &[]);
-        let group = Group {
-            family: Family::IntegerM,
-            degrees: vec![degrees],
-            sender: 0,
-            fields: record.outputs(),
-        };
-        Self::build(
-            shape,
-            log_k,
-            &hosting,
-            None,
-            vec![(group, Producer::Integer(record))],
-            #[cfg(any(feature = "cuda", feature = "test-utils"))]
-            None,
-        )
-    }
-
     fn build(
         shape: &mut Shape,
         log_k: usize,
         hosting: &Hosting,
-        descriptor: Option<Box<FamilyDescriptor>>,
+        descriptor: Box<FamilyDescriptor>,
         plans: Vec<(Group, Producer)>,
         #[cfg(any(feature = "cuda", feature = "test-utils"))] k2: Option<K2PeerPlan>,
     ) -> Result<Self, ScheduleError> {
@@ -217,8 +192,8 @@ impl RecordBytecodeLayout {
     ) -> bool {
         self.has_hosted_ports()
             && checked.ports_present()
-            && self.descriptor.as_deref() == Some(checked.families())
-            && Group::for_statement(checked)
+            && self.descriptor.as_ref() == checked.families()
+            && hosted_groups(checked)
                 .is_ok_and(|groups| self.groups.iter().map(|p| &p.group).eq(&groups))
     }
 
@@ -227,13 +202,11 @@ impl RecordBytecodeLayout {
         checked: &CheckedInputs<'_, S>,
         members: &[Box<dyn HostedProver>],
     ) -> Result<(), BinaryJoltProverError> {
-        let groups = Group::for_statement(checked).map_err(device)?;
-        if self
-            .descriptor
-            .as_deref()
-            .is_some_and(|d| d != checked.families())
+        let groups = hosted_groups(checked).map_err(device)?;
+        if self.descriptor.as_ref() != checked.families()
             || !self.groups.iter().map(|p| &p.group).eq(&groups)
             || self.schedule.members().count() != members.len() + 1
+            || !queued_match(&groups, members.iter().map(|m| m.bytecode_member()))
         {
             return Err(malformed());
         }
@@ -316,9 +289,12 @@ impl RecordBytecodeLayout {
             Option<&PortReplayState>,
         ),
         queued: &[Box<dyn HostedProver>],
-        admitted: &Inputs,
-        challenges: &MemoryBytecodeBatchChallenges<F128>,
-        (transcript, out): (&mut BinaryJoltTranscript, &mut WireOutput),
+        (admitted, challenges, translation): (
+            &Inputs,
+            &MemoryBytecodeBatchChallenges<F128>,
+            &Translation,
+        ),
+        (transcript, out, sends): (&mut BinaryJoltTranscript, &mut WireOutput, &mut ClearSends),
         checked: &CheckedInputs<'_, S>,
     ) -> Result<(Folded, Vec<F128>, Vec<DeviceMemberTerminal>), BinaryJoltProverError> {
         let ctx = session.context();
@@ -399,7 +375,6 @@ impl RecordBytecodeLayout {
             committed: record_rows.as_ref(),
             upstream,
             before_host,
-            ports: checked,
             port_replay,
             port_interpolation: port_interpolation.as_ref(),
             port_fault: port_fault.as_ref(),
@@ -473,22 +448,14 @@ impl RecordBytecodeLayout {
             }
         }
         let committed = checked.preprocessing().key().is_some();
-        let derived = if committed {
-            0..0
-        } else {
-            self.schedule.public_columns(&mut slots).map_err(device)?;
-            let first = 1 + self
-                .schedule
-                .members()
-                .take_while(|(source, _)| *source != Source::Native)
-                .map(|(_, member)| member.outputs)
-                .sum::<usize>();
-            first..first + SHEET_COLUMNS
+        (translation.derive(self.batch.schedule(), &mut slots)).map_err(|_| malformed())?;
+        let send = |rounds: &[F128], computed: &[F128]| {
+            (translation.send(sends, (rounds, computed))).map_err(|_| malformed())
         };
         let (rounds, reduced, _) = run_batch(
             &self.batch,
             ctx,
-            (transcript, out, derived),
+            (transcript, out, send),
             &mut slots,
             &members,
             tracing::info_span!("cuda.memory.bytecode.record_check"),
@@ -512,44 +479,65 @@ impl RecordBytecodeLayout {
             .schedule
             .outputs(Source::Native, &slots)
             .map_err(device)?;
-        let (values, claims) = receipt_values(native, committed).ok_or_else(malformed)?;
-        let wires = self
-            .groups
-            .iter()
-            .map(|plan| {
-                let sender = plan.range.start + plan.group.sender;
-                self.schedule
-                    .outputs(Source::Record(sender), &slots)
-                    .map_err(device)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut verified = None;
-        with_checks(&self.groups, &prepared, &wires, &mut |checks| {
-            if verified.is_some() || checks.len() != queued.len() {
-                return Err(malformed());
+        let (values, _) = receipt_values(native, committed).ok_or_else(malformed)?;
+        let sent = if committed { native.len() } else { 1 };
+        let mut fields = native.get(..sent).ok_or_else(malformed)?.to_vec();
+        let mut senders: Vec<Box<dyn Sender<ClearDomain> + '_>> = Vec::new();
+        let (mut ports, mut port_wires) = (None, Vec::new());
+        for (plan, producer) in self.groups.iter().zip(&prepared) {
+            let sender = Source::Record(plan.range.start + plan.group.sender);
+            let wire = self.schedule.outputs(sender, &slots).map_err(device)?;
+            fields.extend_from_slice(wire);
+            let projection = match producer {
+                Prepared::Integer(_, spec) => {
+                    senders.push(Box::new(&spec.reduction));
+                    continue;
+                }
+                Prepared::Projection(projection) => projection,
+            };
+            match projection.piece()? {
+                Piece::Keccak(partition) => senders.push(Box::new(partition)),
+                Piece::Binary(reduction) => senders.push(Box::new(reduction)),
+                Piece::Bigint(reduction) => senders.push(Box::new(reduction)),
+                Piece::Ports(spec) => {
+                    ports = ports.or(Some(spec));
+                    port_wires.push(wire);
+                }
             }
-            let (points, endpoints) = admitted.batch.verify_hosted(
-                &admitted.claims,
-                &admitted.points,
+        }
+        let run = |held: &[Held<'_>]| {
+            let mut senders: Vec<Box<dyn Sender<ClearDomain> + '_>> = senders;
+            senders.extend(held.iter().map(|held| Box::new(held) as _));
+            let shape = Members {
+                senders,
+                columns: None,
+            };
+            let mut evidence = Decoded::hosted(BATCH, &mut verifier, &rounds, fields);
+            let (claims, points, spans, endpoints) = verify::verify_batch(
+                checked,
+                admitted.view(),
                 challenges,
-                &claims,
-                &rounds,
-                checks,
-                &mut verifier,
-                if committed { native } else { &native[..1] },
+                &shape,
+                (&mut evidence, &mut ClearDomain),
             )?;
             let capture =
                 |t: &BinaryJoltTranscript| EndState::capture(t).map_err(ReceiptError::Capture);
             if capture(transcript).map_err(device)? != capture(&verifier).map_err(device)? {
                 return Err(device(ReceiptError::State));
             }
-            let terminals =
-                self.schedule
-                    .terminals(queued, checks, endpoints, &reduced.point, &slots)?;
-            verified = Some((points, terminals));
-            Ok(())
-        })?;
-        let (points, terminals) = verified.ok_or_else(malformed)?;
+            let terminals = (self.schedule).terminals(
+                queued,
+                (&shape, &spans),
+                endpoints,
+                &reduced.point,
+                &slots,
+            )?;
+            Ok((claims, points, terminals))
+        };
+        let (claims, points, terminals) = match ports {
+            Some(spec) => sources.port_checks(checked, spec, &port_wires, run)?,
+            None => run(&[])?,
+        };
         drop(prepared);
         drop(bound_ports_guard);
         drop(validated_compact);
@@ -558,49 +546,6 @@ impl RecordBytecodeLayout {
             reduced.point,
             terminals,
         ))
-    }
-}
-
-// Keep each group's borrowed checks alive through the one batch verification.
-// The verifier prepares the whole port suffix under a single callback.
-fn with_checks(
-    plans: &[Planned],
-    prepared: &[Prepared<'_>],
-    wires: &[&[F128]],
-    visit: &mut CheckVisitor<'_>,
-) -> Result<(), BinaryJoltProverError> {
-    let Some((first, rest)) = plans.split_first() else {
-        return visit(&[]);
-    };
-    let (producer, tail) = prepared.split_first().ok_or_else(malformed)?;
-    let (wire, remaining) = wires.split_first().ok_or_else(malformed)?;
-    if matches!(first.group.family, Family::Port { .. }) {
-        let Prepared::Projection(ports) = producer else {
-            return Err(malformed());
-        };
-        return ports.with_checks(wires, visit);
-    }
-    let mut append = |prefix: &[&dyn HostedMember]| {
-        if prefix.len() != first.range.len() {
-            return Err(malformed());
-        }
-        with_checks(rest, tail, remaining, &mut |suffix| {
-            let mut checks = prefix.to_vec();
-            checks.extend_from_slice(suffix);
-            visit(&checks)
-        })
-    };
-    match producer {
-        Prepared::Integer(_, spec) => {
-            let check = spec
-                .reduction
-                .member(wire.to_vec())
-                .map_err(BinaryJoltVerifierError::from)?;
-            append(&[&check])
-        }
-        Prepared::Projection(projection) => {
-            projection.with_checks(std::slice::from_ref(wire), &mut append)
-        }
     }
 }
 
@@ -623,7 +568,7 @@ impl Shape {
         {
             return Err(shape_error());
         }
-        let groups = Group::for_statement(checked)?;
+        let groups = hosted_groups(checked)?;
         if groups.is_empty() {
             return Ok(());
         }
@@ -652,7 +597,7 @@ impl Shape {
                     shape,
                     log_k,
                     &hosting,
-                    Some(Box::new(descriptor.clone())),
+                    Box::new(descriptor.clone()),
                     plans,
                     #[cfg(any(feature = "cuda", feature = "test-utils"))]
                     None,
@@ -679,7 +624,7 @@ impl Shape {
         {
             return Err(shape_error());
         }
-        let groups = Group::for_statement(checked)?;
+        let groups = hosted_groups(checked)?;
         if groups.is_empty() {
             return Ok(());
         }
@@ -744,7 +689,7 @@ impl Shape {
                     shape,
                     log_k,
                     &hosting,
-                    Some(Box::new(descriptor.clone())),
+                    Box::new(descriptor.clone()),
                     plans,
                     #[cfg(any(feature = "cuda", feature = "test-utils"))]
                     None,
@@ -763,7 +708,6 @@ impl Shape {
         descriptor: &FamilyDescriptor,
         hosting: &Hosting,
         ports: &PortFamilies,
-        links: &PortLinks,
     ) -> Result<Option<BigintBytecodePlans>, ScheduleError> {
         let log_k = descriptor.layout().log_K_bytecode();
         if self.log_t() as usize != descriptor.log_T()
@@ -776,7 +720,7 @@ impl Shape {
         {
             return Err(shape_error());
         }
-        let groups = Group::for_descriptor(descriptor, hosting, ports, links)?;
+        let groups = hosted_groups_for(descriptor, hosting, ports)?;
         if groups.is_empty() {
             return Ok(None);
         }
@@ -880,7 +824,7 @@ impl Shape {
                     shape,
                     log_k,
                     hosting,
-                    Some(Box::new(descriptor.clone())),
+                    Box::new(descriptor.clone()),
                     plans,
                     #[cfg(any(feature = "cuda", feature = "test-utils"))]
                     k2,
@@ -905,12 +849,7 @@ impl Shape {
         checked: &CheckedInputs<'_, S>,
     ) -> Result<(), ScheduleError> {
         let hosting = checked.hosting().map_err(|_| shape_error())?;
-        self.hosted_bytecode_for_descriptor(
-            checked.families(),
-            &hosting,
-            checked.port_families(),
-            checked.port_links(),
-        )
-        .map(|_| ())
+        self.hosted_bytecode_for_descriptor(checked.families(), &hosting, checked.port_families())
+            .map(|_| ())
     }
 }

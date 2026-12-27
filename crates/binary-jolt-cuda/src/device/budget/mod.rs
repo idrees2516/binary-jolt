@@ -7,12 +7,11 @@ mod memory;
 pub(crate) mod mixed;
 mod outer;
 mod reduce;
-#[cfg(all(test, not(feature = "cuda")))]
+#[cfg(test)]
 pub(crate) use self::reduce::placed_reduce_program;
 mod release;
 mod router;
 pub(crate) use router::family_prefix_shares;
-mod rv64i;
 mod trace;
 mod whir;
 
@@ -32,14 +31,14 @@ pub use self::admission::{
     DEVICE_BYTES, FORECAST_PROXY_BYTES,
 };
 pub(crate) use self::continuation::admit_mixed_stream_cut;
+use self::continuation::ContinuationLayouts;
 pub use self::continuation::{
     advice_identity_bytes, advice_slot_bytes, role_external_ingress_bound,
-    scheduled_identity_bytes, snapshot_identity_bytes, snapshot_slot_bytes, ContinuationCapacity,
-    ContinuationCut, ContinuationPlanError, StreamFitReceipt, ADVICE_SLOT_BYTES,
-    MAX_CHECKPOINTS_PER_CUT, MAX_SOURCE_COPY_NODES, RAM25_SNAPSHOT_SLOT_BYTES,
-    SOURCE_EXTENSION_BYTES, WARM_CONTROL_CAP_BYTES, WORKER_AUTH_BYTES, X_WARM_CONTROL_SHARE_BYTES,
+    scheduled_identity_bytes, snapshot_identity_bytes, snapshot_slot_bytes, ContinuationPlanError,
+    StreamFitReceipt, ADVICE_SLOT_BYTES, MAX_CHECKPOINTS_PER_CUT, MAX_SOURCE_COPY_NODES,
+    RAM25_SNAPSHOT_SLOT_BYTES, SOURCE_EXTENSION_BYTES, WARM_CONTROL_CAP_BYTES, WORKER_AUTH_BYTES,
+    X_WARM_CONTROL_SHARE_BYTES,
 };
-use self::continuation::{ContinuationLayouts, StreamGeometry};
 pub use self::mixed::declaration::Cut as MixedCut;
 #[cfg(all(test, feature = "test-utils", not(feature = "cuda")))]
 pub(crate) use self::mixed::declaration::MixedPlan;
@@ -56,9 +55,7 @@ pub(crate) use self::mixed::graph::{
     Node as GraphNode,
 };
 use self::release::StrictReleaseBinding;
-pub use self::release::StrictReleaseCapacities;
-use self::rv64i::ProofBinding;
-pub use self::rv64i::Rv64iPlanError;
+pub use self::release::{Rv64iPlanError, StrictReleaseCapacities};
 pub use self::trace::ExpandRefusal;
 use self::whir::WhirExtents;
 use crate::backend::bitz::BitzLayouts;
@@ -93,7 +90,6 @@ enum Storage {
 /// A chunk proof and the typed tables its driver declares before device setup.
 #[derive(Debug)]
 pub struct Shape {
-    binding: Option<ProofBinding>,
     release: Option<StrictReleaseBinding>,
     storage: Storage,
     log_t: u32,
@@ -115,7 +111,6 @@ pub struct Shape {
     reduce: ReduceLayouts,
     expand: Option<ExpandLayout>,
     routers: RouterLayouts,
-    stream: Option<StreamGeometry>,
     continuation_cuts: Vec<ContinuationLayouts>,
     continuation_auxiliary: Option<(WhirExtents, TableId<[u64; 4]>)>,
     variable_trace_rows: bool,
@@ -125,7 +120,6 @@ pub struct Shape {
 impl Shape {
     pub fn new(log_t: u32, committed_sheets: u32, family_domain_exponents: Vec<u32>) -> Self {
         Self {
-            binding: None,
             release: None,
             storage: Storage::Integrated,
             log_t,
@@ -147,7 +141,6 @@ impl Shape {
             reduce: ReduceLayouts::default(),
             expand: None,
             routers: RouterLayouts::default(),
-            stream: None,
             continuation_cuts: Vec::new(),
             continuation_auxiliary: None,
             variable_trace_rows: false,

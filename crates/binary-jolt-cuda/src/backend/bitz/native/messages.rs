@@ -4,7 +4,8 @@
 use binary_jolt_integer::Modulus;
 use binary_jolt_kernels::round::eq::eq_table;
 pub(super) use binary_jolt_prover::bitz::exponent::Messages as ForestWriter;
-use binary_jolt_transcript::schedule::Output;
+use binary_jolt_prover::bitz::exponent::Stream;
+use binary_jolt_transcript::{event::ClearSends, schedule::Output};
 use binary_jolt_verifier::{
     bitz::{
         exponent::{
@@ -12,7 +13,7 @@ use binary_jolt_verifier::{
             batch::{Batch, BatchLayer, GrindSite, ARITY, ARITY_LOG},
             bind_terminal_partials,
             gkr::{child_point, combine_children},
-            proof::ProofWriter,
+            proof::{ExponentSend, ProofWriter},
             terminal_root, PublicInput,
         },
         generator::RowBases,
@@ -26,7 +27,7 @@ use binary_jolt_verifier::{
     transcript::{absorb, bind_derived_clear_hook, BinaryJoltTranscript, Fields128},
 };
 use jolt_field::F128;
-use jolt_transcript::{FieldTranscript, PrivateChannel, Transcript};
+use jolt_transcript::{ClearDomain, FieldTranscript, PrivateChannel, Transcript};
 
 use crate::backend::bitz::{device_error, BitzError};
 
@@ -215,7 +216,8 @@ pub(super) fn forest_head(
     let batch = Batch::new(&plan.schedule.levels);
     let mut wire = Messages(messages);
     let mut component = ProofWriter::default();
-    let mut writer = ForestWriter::new(&mut component, Some(output));
+    let mut clear = ClearSends;
+    let mut writer = ForestWriter::new(&mut component, Some(output), &mut clear);
 
     bind_terminal_partials(transcript, partials).map_err(device_error)?;
     let root_bits = batch.root_grind_bits::<BinaryJoltTranscript>()?;
@@ -229,8 +231,7 @@ pub(super) fn forest_head(
         .map_err(|_| BitzError::ScheduleReceipt)?;
 
     let roots = wire.values(batch.asserted_root_count())?;
-    writer.fields("bitz.roots", roots);
-    batch.bind_roots(transcript, roots)?;
+    batch.bind_roots(transcript, &writer.send(ExponentSend::Roots, roots))?;
     let slot_bits = batch.slot_grind_bits::<BinaryJoltTranscript>()?;
     let slot_nonce = (slot_bits != 0).then(|| wire.nonce()).transpose()?;
     writer.nonce(slot_bits, slot_nonce)?;
@@ -253,7 +254,7 @@ pub(super) fn forest_head(
     let col_log = usize::from(terminal.left().column_log());
     let col_weights = eq_table(columns.get(..col_log).ok_or(BitzError::Shape)?, None);
     let t_root = terminal_root(&col_weights, partials);
-    let claim = batch.root_claim(&slot_point, roots, t_root)?;
+    let claim = batch.root_claim(&ClearDomain, &slot_point, roots, t_root)?;
     let mut point = columns;
     point.extend(slot_point);
     Ok((component, point, claim))
@@ -275,10 +276,15 @@ pub(super) fn forest_unshared_layer(
         bind_derived_clear_hook(transcript, &claim);
     }
     let mut bound = Vec::with_capacity(parent_vars);
+    let index = layer.index();
     for round in 0..parent_vars {
         let coeffs = wire.values(ARITY)?;
-        writer.fields("bitz.round", coeffs);
-        transcript.append_private(coeffs);
+        let message = ExponentSend::Round {
+            layer: index,
+            round,
+            joint: false,
+        };
+        transcript.append_private(&writer.send(message, coeffs));
         let bits = layer.round_grind_bits::<BinaryJoltTranscript>(round)?;
         let nonce = (bits != 0).then(|| wire.nonce()).transpose()?;
         writer.nonce(bits, nonce)?;
@@ -292,10 +298,10 @@ pub(super) fn forest_unshared_layer(
         );
     }
     let children = wire.values(ARITY)?;
-    writer.fields("bitz.children", children);
+    let sent = writer.send(ExponentSend::Children { layer: index }, children);
     absorb(
         transcript,
-        &Fields128::new(children, ARITY).map_err(device_error)?,
+        &Fields128::new(&sent, ARITY).map_err(device_error)?,
     );
     let child_bits = layer.child_grind_bits::<BinaryJoltTranscript>()?;
     let child_nonce = (child_bits != 0).then(|| wire.nonce()).transpose()?;
@@ -331,20 +337,20 @@ pub(super) fn forest_tail(
     partials: Vec<u128>,
     front: Front,
     mut writer: ProofWriter,
-    output: Option<&mut Output>,
+    (output, sends): Stream<'_>,
 ) -> Result<(ArithmeticProof, BoundLeaves), BitzError> {
     let levels = &plan.schedule.levels;
     let batch = Batch::new(levels);
     let mut wire = Messages(messages);
     let leaves = wire.values(batch.forest_count())?;
-    if let Some(output) = output {
-        output.fields("bitz.leaves", leaves);
-        output.fields("bitz.splits", wire.0);
-    } else {
-        writer.values(leaves);
+    let wired = output.is_some();
+    let mut forest = ForestWriter::new(&mut writer, output, sends);
+    let sent = forest.send(ExponentSend::Leaves, leaves);
+    if wired {
+        let _ = forest.send(ExponentSend::Splits, wire.0);
     }
-    batch.check_leaf_claim(point, leaves, claim)?;
-    batch.bind_leaves(transcript, leaves)?;
+    batch.check_leaf_claim(&mut ClearDomain, point, leaves, claim)?;
+    batch.bind_leaves(transcript, &sent)?;
     let exponent = writer.finish();
     let claims = front
         .modulus

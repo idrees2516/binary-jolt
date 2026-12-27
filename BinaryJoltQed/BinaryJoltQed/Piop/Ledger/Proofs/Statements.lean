@@ -10,6 +10,7 @@ import BinaryJoltQed.Piop.Ledger.Statements
 
 ## Main results
 
+* `Indexed.append`, `indexed_batch` and `indexed_exponent` give distinct phase identifiers.
 * `spartanOuterError_eq`: `SpartanOuterErrorEq`.
 * `basePathError_eq`: `BasePathErrorEq`.
 * `ledger_eq_base` specializes the selected schedule to the base path.
@@ -141,8 +142,10 @@ theorem ramProtectLoss_eq : RamProtectLossEq := by
 
 /-! ### Uniqueness of phase identifiers -/
 
-/-- The identifiers are distinct and all lie in the stated region. -/
-private structure Indexed (phases : List Phase) (region : PhaseId → Prop) : Prop where
+/-- A list of phases has distinct identifiers inside a region. `Indexed phases region` says that
+no two phases share an identifier and that every identifier satisfies `region`. Disjoint regions
+let two such lists be concatenated without collisions. -/
+structure Indexed (phases : List Phase) (region : PhaseId → Prop) : Prop where
   nodup : (phases.map Phase.id).Nodup
   within : ∀ id ∈ phases.map Phase.id, region id
 
@@ -152,8 +155,10 @@ private theorem Indexed.weaken {phases : List Phase} {small large : PhaseId → 
     Indexed phases large :=
   ⟨h.nodup, fun id hmem => hSub id (h.within id hmem)⟩
 
-/-- Phase lists in disjoint regions can be concatenated without collisions. -/
-private theorem Indexed.append {left right : List Phase} {p q : PhaseId → Prop}
+/-- Phase lists in disjoint regions can be concatenated without collisions. The joined list has
+distinct identifiers in the union of the two regions. The premise `disjoint` rules out an
+identifier that lies in both regions. -/
+theorem Indexed.append {left right : List Phase} {p q : PhaseId → Prop}
     (hl : Indexed left p) (hr : Indexed right q) (disjoint : ∀ id, p id → q id → False) :
     Indexed (left ++ right) (fun id => p id ∨ q id) := by
   constructor
@@ -201,8 +206,10 @@ private theorem indexed_rounds (batch : Batch) (layer : ℕ) (name : String) (pr
     obtain ⟨i, _, rfl⟩ := List.mem_map.mp hmem
     exact ⟨rfl, rfl, i, rfl⟩
 
-/-- Draws and rounds have different position constructors, even at the same index. -/
-private theorem indexed_batch (batch : Batch) (layer : ℕ) (draws : List Draw) (name : String)
+/-- The draws and rounds of one batch and layer have distinct identifiers. They lie in the region
+of that batch and layer. Draws and rounds use different position constructors, even at the same
+index. -/
+theorem indexed_batch (batch : Batch) (layer : ℕ) (draws : List Draw) (name : String)
     (prices : List Price) :
     Indexed (drawPhases batch layer draws ++ roundPhases batch layer name prices)
       (fun id => id.batch = batch ∧ id.layer = layer) := by
@@ -233,8 +240,9 @@ private theorem indexed_layers (count : ℕ) (prices : ℕ → List Price) (name
     obtain ⟨layer, _, h⟩ := List.mem_flatMap.mp hmem
     exact ((perLayer layer).within id h).1
 
-/-- At most two initial exponent draws precede the combination at draw index two. -/
-private theorem indexed_exponent (plan : Spec.BitzPlan) :
+/-- The exponent phases of a plan have distinct identifiers. They lie in the two exponent
+batches. At most two initial exponent draws precede the combination at draw index two. -/
+theorem indexed_exponent (plan : Spec.BitzPlan) :
     Indexed (exponentPhases plan)
       (fun id => id.batch = .bitzExponent ∨ id.batch = .bitzExponentLayer) := by
   unfold exponentPhases

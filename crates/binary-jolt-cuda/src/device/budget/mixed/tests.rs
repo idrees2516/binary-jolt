@@ -161,7 +161,7 @@ fn both_suites_match_the_six_streams() {
             );
             // The census records power-of-two class buckets. Check exact capacities
             // separately against the rank spans in the admitted declaration.
-            let spans = SlotSpans::new(&plan.joint.families.records().unwrap());
+            let spans = SlotSpans::new(&plan.joint.families.records().unwrap().reservations());
             let exact = plan.arithmetic.as_ref();
             assert_eq!(spans.log_slots(), exact.map(|l| l.log_slots() as u32));
             assert_eq!(spans.log_bits(), exact.map(|l| l.log_bits() as u32));

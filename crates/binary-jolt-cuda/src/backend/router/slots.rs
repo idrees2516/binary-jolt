@@ -7,15 +7,19 @@ use binary_jolt_kernels::source::layout::TraceLayout;
 use binary_jolt_prover::error::BinaryJoltProverError;
 use binary_jolt_prover::optimized::routers::router_shapes;
 use binary_jolt_prover::plane::{BinaryWitnessView, DigitWord};
-use binary_jolt_prover::prover::{CpuBackend, CpuKernels, ProvingBackend};
+use binary_jolt_prover::prover::{ClearSends, CpuKernels};
 use binary_jolt_prover::recorder::ClaimRecorder;
 use binary_jolt_prover::stages::hosted::device::{
     BridgeGatherSpec, DeviceCompletion, DeviceMemberTerminal, DevicePrefixExit, HostedDeviceSpec,
 };
 use binary_jolt_prover::stages::hosted::HostedProver;
+use binary_jolt_prover::stages::router::slots::check_queued;
 use binary_jolt_prover::state::{Host, ProofScope, PublishHosted, RestoreHosted, TakeHosted};
-use binary_jolt_transcript::schedule::{extract, Channel, ClaimChannels, EndState, Schedule};
-use binary_jolt_verifier::bitz::bridge::slots::GATHER_DEGREES;
+use binary_jolt_transcript::event::{Action, Message};
+use binary_jolt_transcript::schedule::{
+    extract, Channel, ClaimChannels, EndState, FieldSource, Op, Schedule, Values,
+};
+use binary_jolt_verifier::bitz::bridge::slots::{self, SlotsShape, GATHER_DEGREES};
 use binary_jolt_verifier::commitment::BitsCommitmentScheme;
 use binary_jolt_verifier::error::BinaryJoltVerifierError;
 use binary_jolt_verifier::proof::RouterFoldValues;
@@ -25,21 +29,22 @@ use binary_jolt_verifier::stages::router::slots::{
     Output, RouterShortLaneInputClaims, RouterSlotsBatchInputClaims, RouterSlotsBatchSumchecks,
 };
 use binary_jolt_verifier::stages::spartan::lane::Output as Outer;
+use binary_jolt_verifier::stages::wire::Plan;
 use binary_jolt_verifier::statement::{CheckedInputs, FamilyDescriptor};
 use binary_jolt_verifier::transcript::PreparedTranscript;
 use jolt_field::{One, Zero, F128};
 
 use super::schedule::{error, hosted_schedule, HostedWindow};
 use super::{
-    device, finish_and_replay, prover, seed, shape_error, straddle_dimensions_from_ports, values,
-    FieldSource, SLOTS,
+    device, finish_and_replay, mark_skipped, prover, seed, shape_error,
+    straddle_dimensions_from_ports, values, SLOTS,
 };
 use crate::device::schedule::{
     bigint::MixedSlotMember,
     preparation_pool,
     router_slots::{
         validate_gather, FoldProgram, PrefixInput, ResidentGatherPlan, ResidentPrefixTables,
-        RouterSlotsInputs, RouterSlotsProgram, TraceOrigin,
+        RouterSlotsInputs, RouterSlotsProgram, SlotsStep, TraceOrigin,
     },
     ScheduleError, TailMode,
 };
@@ -55,6 +60,88 @@ fn admit_gather<'a>(
 ) -> Result<Option<BridgeGatherSpec<'a>>, ScheduleError> {
     validate_gather(&gather, degrees.len())?;
     Ok((exits && degrees == GATHER_DEGREES && gather.outputs.is_empty()).then_some(gather))
+}
+
+/// The plan's native input cells and each value slot's action on `job`,
+/// once `job` gives the native cells their slots, the `gathers` one α and one
+/// aggregate slot, and the plan's exit and outputs its computed fields at the
+/// same rounds.
+fn translate(
+    plan: &Plan,
+    job: &RouterSlotsProgram,
+    gathers: usize,
+) -> Result<(usize, Vec<Action>), ScheduleError> {
+    if job.plan().prefix_members() != gathers {
+        return Err(shape_error());
+    }
+    slot_actions(plan, job.schedule(), job.plan().steps(), gathers)
+}
+
+fn slot_actions(
+    plan: &Plan,
+    schedule: &Schedule,
+    steps: &[(usize, SlotsStep)],
+    gathers: usize,
+) -> Result<(usize, Vec<Action>), ScheduleError> {
+    let (cells, inputs) = match plan.inputs().events[..] {
+        [(action, cells)] if gathers == 0 => (cells, vec![action; cells]),
+        [(action, cells), (gather, count)] if count == gathers => {
+            (cells, [vec![action; cells], vec![gather]].concat())
+        }
+        _ => return Err(shape_error()),
+    };
+    let range = schedule.batch_claim().ok_or_else(shape_error)?.inputs;
+    let mut slots = vec![Action::Absorb; schedule.slot_counts().0 as usize];
+    let start = range.start as usize;
+    (slots.get_mut(start..start + inputs.len()))
+        .filter(|_| range.len as usize == inputs.len())
+        .ok_or_else(shape_error)?
+        .copy_from_slice(&inputs);
+    let mut planned =
+        (plan.events().filter(|(_, id)| id.message != Message::Input)).flat_map(|(action, id)| {
+            let fields = if id.message == Message::Round {
+                1
+            } else {
+                id.width
+            };
+            std::iter::repeat_n((action, id.message), fields)
+        });
+    let mut next = |message| match planned.next() {
+        Some((action, planned)) if planned == message => Ok(action),
+        _ => Err(shape_error()),
+    };
+    for &(index, step) in steps {
+        let (message, values) = match (step, schedule.ops().get(index)) {
+            (SlotsStep::Round { .. }, _) if next(Message::Round)? == Action::Send => continue,
+            (SlotsStep::Exit { .. }, Some(&Op::Absorb { values, .. })) => (Message::Exit, values),
+            (SlotsStep::Terminal { .. }, Some(&Op::Absorb { values, .. })) => {
+                (Message::Output, values)
+            }
+            _ => return Err(shape_error()),
+        };
+        for slot in values.start..values.start + values.len {
+            *slots.get_mut(slot as usize).ok_or_else(shape_error)? = next(message)?;
+        }
+    }
+    planned
+        .next()
+        .is_none()
+        .then_some((cells, slots))
+        .ok_or_else(shape_error)
+}
+
+/// The values a slot job starts from, with each skipped run derived, and
+/// whether its replay sends a slot.
+fn planned_values<'a>(
+    schedule: &Schedule,
+    claims: &[F128],
+    actions: &'a [Action],
+) -> Result<(Values, impl Fn(FieldSource, u32) -> bool + 'a), ScheduleError> {
+    let mut values = values(schedule, claims)?;
+    mark_skipped(actions, &mut values)?;
+    Ok((values, |_, slot| {
+        actions.get(slot as usize) == Some(&Action::Send)
+    }))
 }
 
 fn has_resident_prefix(members: &[Box<dyn HostedProver>]) -> bool {
@@ -73,7 +160,7 @@ enum SlotsAdmission<'a> {
         members: Vec<MixedSlotMember<'a>>,
         exit_shares: usize,
     },
-    CpuFallback,
+    Unsupported,
 }
 
 fn admit_slots_members<'a>(
@@ -137,7 +224,7 @@ fn admit_slots_members<'a>(
     if gathers.len() == members.len() {
         Ok(SlotsAdmission::HostGathers(gathers))
     } else {
-        Ok(SlotsAdmission::CpuFallback)
+        Ok(SlotsAdmission::Unsupported)
     }
 }
 
@@ -232,16 +319,6 @@ impl SlotsLayout {
         })
     }
 
-    pub(super) fn straddle_load(&self) -> bool {
-        self.straddle_load
-    }
-
-    pub(super) fn prefix_shares(&self) -> usize {
-        self.prefix
-            .as_ref()
-            .map_or(0, |job| job.plan().prefix_shares())
-    }
-
     fn select(
         &self,
         gathers: &[BridgeGatherSpec<'_>],
@@ -322,6 +399,10 @@ impl CudaSession<'_> {
         })
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the CPU fallback takes the session's sink"
+    )]
     pub(crate) fn prove_router_slots<
         S: BitsCommitmentScheme,
         T: PreparedTranscript,
@@ -334,23 +415,15 @@ impl CudaSession<'_> {
         transcript: &mut T,
         outer: &Outer,
         out: &mut WireOutput,
+        _sends: &mut ClearSends,
     ) -> Result<Output, BinaryJoltProverError> {
         let _span = tracing::info_span!("rv64i.router.slots").entered();
         let routers = self.shape.router_layouts_for(checked.families());
-        if routers.slots.is_none()
-            && !self
-                .shape
-                .memory_layouts_for(checked.families())
-                .covers_hosted_ports(checked)
-        {
-            crate::capability::zicclsm_capability(checked.layout().configuration())
-                .map_err(crate::backend::device)?;
-        }
         let duplex = transcript
             .device_duplex()
             .map_err(|error| BinaryJoltProverError::Device(Box::new(error)))?;
         let proof = kernels.session().proof_scope();
-        let refuse_or_fallback =
+        let refuse_if_resident =
             |kernels: &mut CpuKernels<'_, D>,
              members: Option<Vec<Box<dyn HostedProver>>>|
              -> Result<Option<BinaryJoltProverError>, BinaryJoltProverError> {
@@ -376,23 +449,20 @@ impl CudaSession<'_> {
                 Ok(None)
             };
         let (Some(layout), Some(_)) = (routers.slots.as_ref(), duplex) else {
-            if let Some(error) = refuse_or_fallback(kernels, None)? {
+            if let Some(error) = refuse_if_resident(kernels, None)? {
                 return Err(error);
             }
-            self.allow_host(BATCH)?;
-            return CpuBackend
-                .router_slots_stream(checked, kernels, witness, transcript, outer, out);
+            return Err(self.fail_device_stage(BATCH));
         };
         if layout.straddle_load != checked.families().has_straddle_load()
             || !self.admits_router_trace(proof, &layout.origin)?
         {
-            if let Some(error) = refuse_or_fallback(kernels, None)? {
+            if let Some(error) = refuse_if_resident(kernels, None)? {
                 return Err(error);
             }
-            self.allow_host(BATCH)?;
-            return CpuBackend
-                .router_slots_stream(checked, kernels, witness, transcript, outer, out);
+            return Err(self.fail_device_stage(BATCH));
         }
+        check_queued(kernels, &SlotsShape::new(checked)?)?;
         let members = kernels
             .apply_state(TakeHosted(Host::Slots))
             .map_err(prover)?;
@@ -439,7 +509,7 @@ impl CudaSession<'_> {
                             exit_shares,
                         )))
                     }
-                    SlotsAdmission::CpuFallback => Ok(None),
+                    SlotsAdmission::Unsupported => Ok(None),
                 })
         };
         let selected = match selected {
@@ -462,9 +532,7 @@ impl CudaSession<'_> {
                         op: "resident bigint prefix requires device router.slots",
                     }));
                 }
-                self.allow_host(BATCH)?;
-                return CpuBackend
-                    .router_slots_stream(checked, kernels, witness, transcript, outer, out);
+                return Err(self.fail_device_stage(BATCH));
             }
         };
         let straddle_records = checked.families().straddle_records();
@@ -484,12 +552,10 @@ impl CudaSession<'_> {
                 Some((maps, invocation))
             } else {
                 drop(selected);
-                if let Some(error) = refuse_or_fallback(kernels, Some(members))? {
+                if let Some(error) = refuse_if_resident(kernels, Some(members))? {
                     return Err(error);
                 }
-                self.allow_host(BATCH)?;
-                return CpuBackend
-                    .router_slots_stream(checked, kernels, witness, transcript, outer, out);
+                return Err(self.fail_device_stage(BATCH));
             }
         } else {
             None
@@ -544,6 +610,8 @@ impl CudaSession<'_> {
                 claims,
                 points,
             } = verify::from_upstream(checked, outer)?;
+            let (plan, _) = slots::plan(&batch, &SlotsShape::new(checked)?)?;
+            let (cells, actions) = translate(&plan, job, members.len()).map_err(device)?;
             let challenges = batch
                 .draw_challenges(transcript)
                 .map_err(BinaryJoltVerifierError::from)?;
@@ -560,30 +628,19 @@ impl CudaSession<'_> {
                     &mut seed(),
                 )
                 .map_err(BinaryJoltVerifierError::from)?;
-            let claims = head
-                .members
-                .iter()
-                .map(|member| member.input_claim)
-                .chain((!members.is_empty()).then(|| {
-                    members
-                        .iter()
-                        .map(|member| member.input_claim())
-                        .sum::<F128>()
-                }))
+            if head.members.len() != cells {
+                return Err(device(shape_error()));
+            }
+            let gathers = members.iter().map(|member| member.input_claim());
+            let claims = (head.members.iter().map(|member| member.input_claim))
+                .chain((!members.is_empty()).then(|| gathers.sum()))
                 .collect::<Vec<_>>();
             let columns = weights.columns()?;
             let transcript = transcript.integer_prover_transcript();
             let start = EndState::capture(transcript)
                 .map_err(|kind| device(ScheduleError::Op { op_index: 0, kind }))?;
-            let mut values = values(job.schedule(), &claims).map_err(device)?;
-            let inputs = job
-                .schedule()
-                .batch_claim()
-                .ok_or_else(|| device(shape_error()))?
-                .inputs;
-            values
-                .mark_derived(inputs)
-                .map_err(|_| device(shape_error()))?;
+            let (mut values, send) =
+                planned_values(job.schedule(), &claims, &actions).map_err(device)?;
             let call = RouterSlotsInputs {
                 r_1: batch.router_short.r_1(),
                 output_weights: &columns,
@@ -616,15 +673,9 @@ impl CudaSession<'_> {
                     PreparedSlots::Resident(_, prefix) => submit(PrefixInput::Resident(&prefix)),
                 }
             })?;
-            let reduced = finish_and_replay(
-                job.schedule(),
-                transcript,
-                &mut values,
-                &run,
-                out,
-                |source, _| source == FieldSource::Computed,
-            )
-            .map_err(device)?;
+            let reduced =
+                finish_and_replay(job.schedule(), transcript, &mut values, &run, out, send)
+                    .map_err(device)?;
             let terminal = run
                 .records
                 .computed
@@ -781,6 +832,92 @@ mod tests {
             exit_shares: &[],
         };
         assert!(admit_gather(gather, &GATHER_DEGREES, true)?.is_none());
+        Ok(())
+    }
+
+    // keep: (c) the slot route derives the native cell and the gathers'
+    // aggregate slot, writes the exit and the five folds, and refuses a job
+    // whose gathers, exit width or exit round differ from the plan
+    #[cfg(feature = "test-utils")]
+    #[test]
+    fn device_slots_follow_the_plan() -> Result<(), Box<dyn Error>> {
+        use binary_jolt_arith::Configuration;
+        use binary_jolt_prover::test_programs::{program_fixture_under, Program};
+        use binary_jolt_verifier::bitz::bridge::ports::prefix::ExitShape;
+        use binary_jolt_verifier::program::ProgramMode;
+
+        let rv64i = Configuration::RV64I;
+        let (_, pp, witness) =
+            program_fixture_under(Program::CountingLoop, 6, ProgramMode::Committed, rv64i);
+        let (layout, log_t) = (witness.layout(), witness.trace_exponent()?.get());
+        let routes = Arc::new(RouteTensors::lane(layout, false)?);
+        let zeros = |n| vec![F128::zero(); n];
+        let batch = RouterSlotsBatchSumchecks::new(
+            zeros(ROW_VARIABLES),
+            zeros(log_t.into()),
+            routes,
+            layout,
+        )?;
+        let shape = SlotsShape {
+            hash: 2,
+            exit: ExitShape::from(1),
+            ..SlotsShape::default()
+        };
+        let (plan, _) = slots::plan(&batch, &shape)?;
+        let mut device = Shape::new(log_t.into(), 1, Vec::new());
+        let declared =
+            SlotsLayout::declare_with_shares(&mut device, layout, pp.bytecode(), 2, 2, 2, false)?;
+        let job = declared.prefix.as_ref().ok_or("no prefix job")?;
+        let (cells, actions) = translate(&plan, job, 2)?;
+        let inputs = job.schedule().batch_claim().ok_or("no claim")?.inputs;
+        let computed = (job.schedule().ops().iter()).flat_map(|op| match *op {
+            Op::Absorb {
+                values,
+                source: FieldSource::Computed,
+                ..
+            } => values.start..values.start + values.len,
+            _ => 0..0,
+        });
+        let (values, send) = planned_values(job.schedule(), &[F128::zero(); 2], &actions)?;
+        let sent = (0..).zip(&actions).map(|(slot, _)| slot);
+        let sent = sent.filter(|&slot| send(FieldSource::Computed, slot));
+        assert_eq!(cells, 1);
+        assert_eq!(values.derived_ranges(), [inputs]);
+        assert_eq!(inputs.len, 2);
+        let mut computed = computed.collect::<Vec<_>>();
+        computed.sort_unstable();
+        assert_eq!(sent.collect::<Vec<u32>>(), computed);
+        let exit = plan.exit().ok_or("no exit")?.1;
+        assert_eq!(computed.len(), exit + ROUTERS.len());
+        let mut late = job.plan().steps().to_vec();
+        let exit = late
+            .iter()
+            .position(|(_, step)| matches!(step, SlotsStep::Exit { .. }));
+        let exit = exit.ok_or("no exit")?;
+        let round =
+            (late.iter().skip(exit)).position(|(_, step)| matches!(step, SlotsStep::Round { .. }));
+        late[exit..=exit + round.ok_or("no round")?].rotate_right(1);
+        let shape_error = |result| {
+            matches!(
+                result,
+                Err(ScheduleError::Op {
+                    kind: Failure::TableShape,
+                    ..
+                })
+            )
+        };
+        assert!(shape_error(slot_actions(&plan, job.schedule(), &late, 2)));
+        assert!(shape_error(translate(&plan, job, 1)));
+        assert!(shape_error(translate(&plan, &declared.native, 2)));
+        let shape = SlotsShape {
+            exit: ExitShape::from(0),
+            ..shape
+        };
+        assert!(shape_error(translate(
+            &slots::plan(&batch, &shape)?.0,
+            job,
+            2
+        )));
         Ok(())
     }
 

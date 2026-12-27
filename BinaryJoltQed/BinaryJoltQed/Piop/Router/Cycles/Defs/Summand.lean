@@ -369,7 +369,7 @@ def tableAt (admitted : Admitted) {width : ℕ}
 witness table, in wire order. Each value is the multilinear extension of its catalogue table at
 the coordinates of $x$ that its member reads, then $r_3$ (`Exec.routerCyclePoint`). These are the
 honest prover's last message.
-`crates/binary-jolt-verifier/src/stages/router/cycles/mod.rs::RouterCyclesBatchSumchecks::opening_values` -/
+`crates/binary-jolt-verifier/src/stages/router/cycles/shape.rs::CyclesShape::sent` -/
 def openingsAt (admitted : Admitted) (slotPoint : Fin 17 → F128)
     (cyclePoint : Fin admitted.logT → F128) (witness : BitTable admitted) : Values :=
   let table := fieldTable witness

@@ -32,7 +32,7 @@ variable {admitted : Admitted} {O : OracleBundle} {view : TableView admitted O}
 The low eight bits select the column within its sheet. -/
 def committedColumn (view : TableView admitted O) (vertex : Fin (2 ^ columnRounds view)) :
     Fin view.committedColumns :=
-  Fin.cast (by simp [columnRounds, TableView.committedColumns, pow_add]) vertex
+  Fin.cast (by simp [columnRounds, Reduce.Cycles.SizedTable.committedColumns, pow_add]) vertex
 
 /-- A query to the witness table in the bundle of the final cycle reduction. The bundle may
 also contain an auxiliary oracle, so the query must select the witness table. -/

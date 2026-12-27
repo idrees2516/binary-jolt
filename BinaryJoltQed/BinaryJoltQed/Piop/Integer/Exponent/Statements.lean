@@ -38,6 +38,8 @@ an ArkLib security property.
   `FullBitzFrontEvalAgreesIdeal`.
 * The exponent argument: `ExponentFrontPerfectlyComplete`, `ExponentFrontRoundByRoundSound`,
   `ExponentFrontKnowledgeSound`.
+* Over generic split sources: `ExponentFrontCompleteOn`, `ExponentFrontSoundOn`,
+  `SplitExponentFrontPerfectlyComplete`, `SplitExponentFrontRoundByRoundSound`.
 * The whole front: `FullBitzFrontComplete`, `FullBitzFrontRoundByRoundSound`,
   `FullBitzFrontKnowledgeSound`, `IdealFullBitzFrontPerfectlyComplete`,
   `IdealFullBitzFrontRoundByRoundSound`, `IdealFullBitzFrontKnowledgeSound`.
@@ -114,7 +116,7 @@ def CompiledSourceSumEq : Prop :=
 
 /-- The local sum of a pending claim equals the sum on the full payload with its weight
 extended by zero. The payload may have arbitrary padding bits.
-`crates/binary-jolt-verifier/src/bitz/auxiliary/reduce.rs::AuxMember` -/
+`crates/binary-jolt-verifier/src/bitz/auxiliary/reduce.rs::AuxHost` -/
 def AuxiliaryClaimSumEq : Prop :=
   ∀ (inputLogBits : ℕ) (schedule : ExponentSchedule inputLogBits)
     (level : Fin schedule.nonterminalCount) (claim : AuxiliaryClaim schedule level)
@@ -318,6 +320,59 @@ def ExponentFrontKnowledgeSound : Prop :=
         (input.1, sources.bitsOf input.2) ∈ bitQueryLanguage sources.system)
       (fun _ _ output (_ : Unit) => output ∈ exponentClaimsLanguage sources schedule)
       (exponentFrontRoundError schedule sources)
+
+/-! ### The exponent argument over generic split sources -/
+
+/-- **Perfect completeness of the exponent argument on one set of split sources and one
+schedule**: the conclusion of `ExponentFrontPerfectlyComplete` at those sources. -/
+def ExponentFrontCompleteOn (sources : SplitSources)
+    (schedule : ExponentSchedule sources.system.logBits) : Prop :=
+  Choreo.PerfectlyComplete (exponentFront sources schedule) (exponentRelation sources schedule)
+    {output | output.1 ∈ exponentClaimsLanguage sources schedule}
+
+/-- **Round-by-round soundness of the exponent argument on one set of split sources and one
+schedule**, with the Boolean bit query and the exponent claims: the conclusion of
+`ExponentFrontRoundByRoundSound` at those sources. -/
+def ExponentFrontSoundOn (sources : SplitSources)
+    (schedule : ExponentSchedule sources.system.logBits) : Prop :=
+  (Choreo.oracleVerifier (exponentFront sources schedule)).rbrSoundness
+    {input | (input.1, sources.bitsOf input.2) ∈ bitQueryLanguage sources.system}
+    (exponentClaimsLanguage sources schedule)
+    (exponentFrontRoundError schedule sources)
+
+/-- The input language of a leaf mode: the bit query on the Boolean bits, or the first level's
+product and parity checks on the physical entries. -/
+def LeafMode.queryLanguage {sources : SplitSources}
+    (schedule : ExponentSchedule sources.system.logBits) :
+    LeafMode sources → Set (BitQuery sources.system × sources.bundle.Data)
+  | .boolean => {input | (input.1, sources.bitsOf input.2) ∈ bitQueryLanguage sources.system}
+  | .physical read => read.queryLanguage schedule
+
+/-- The output language of a leaf mode: the exponent claims on the Boolean bits, or the claims
+with every class value read through the physical read. -/
+def LeafMode.claimsLanguage {sources : SplitSources}
+    (schedule : ExponentSchedule sources.system.logBits) :
+    LeafMode sources →
+      Set (ExponentClaims sources schedule × (exponentOracles sources schedule).Data)
+  | .boolean => exponentClaimsLanguage sources schedule
+  | .physical read => read.outputLanguage schedule
+
+/-- **Perfect completeness of the exponent argument over any split sources** whose honest class
+values sum to the logical claim (`SplitSources.SplitSumEq`). `ExponentFrontPerfectlyComplete` is
+its M-extension instance, where the identity is `CompiledSourceSumEq`. -/
+def SplitExponentFrontPerfectlyComplete : Prop :=
+  ∀ (sources : SplitSources), sources.SplitSumEq →
+    ∀ schedule : ExponentSchedule sources.system.logBits, ExponentFrontCompleteOn sources schedule
+
+/-- **Round-by-round soundness of the exponent argument over any split sources and leaf mode**
+whose identity holds (`LeafMode.TotalEq`), with the mode's languages and the ledger errors.
+`ExponentFrontRoundByRoundSound` is its M-extension instance in the Boolean mode. -/
+def SplitExponentFrontRoundByRoundSound : Prop :=
+  ∀ (sources : SplitSources) (mode : LeafMode sources), mode.TotalEq →
+    ∀ schedule : ExponentSchedule sources.system.logBits,
+      (Choreo.oracleVerifier (exponentFront sources schedule)).rbrSoundness
+        (mode.queryLanguage schedule) (mode.claimsLanguage schedule)
+        (exponentFrontRoundError schedule sources)
 
 /-- **Round-by-round soundness with the actual advice tensors**. Take arbitrary committed
 data. A false first-level product, parity or combined target then requires a bad challenge to

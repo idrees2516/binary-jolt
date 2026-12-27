@@ -123,7 +123,9 @@ families of ADVICE rows: \\(\sum_{\mathcal F} C_{\mathcal F}(r_3) = \mathsf{Advi
 family without records contributes zero.
 
 The trace side is a degree-2 member of `router.cycles`, which ends at \\(r_3\\) with the prover's
-values \\(W_X(r_3)\\) and \\(C(r_3)\\). The record side is one sum-check over `g` that proves these
+values \\(W_X(r_3)\\) and \\(C(r_3)\\). A port family's flag link sends its count among the batch's
+outputs. For the Xgf128 and Zbc products, and for M when its pointer is placed, the prover sends the
+coverage count right after the batch. The record side is one sum-check over `g` that proves these
 values from the committed pointers. It also runs the mirror test and padding check. When the prover
 commits flags, it must prove operation exclusivity, which requires
 \\(\mathsf{Fl}\_f\\, p_f = 0\\) for the prefix sums \\(p_f = \sum_{f' < f}
@@ -434,19 +436,19 @@ share one prime `q`, one pair of sum-checks over \\(\mathbb F_q\\) and one produ
 modulus or operation would add its equations and residual bound and leave the base protocol
 unchanged.
 
-## Where the results are proved
+## Proof references
 
 Paper §5 ("Precompile Design and Native Binary-Field Precompiles") proves the link, the ports, the
 layout, Zbc, Xgf128 and Xkeccak, §6 ("Integer Arithmetic") proves M and Xbigint, and §7.1
 ("Misaligned memory access") proves Zicclsm. The Lean statements cover configurations up to
-RV64IM_Zicclsm. For Zicclsm they cover a variant that commits the straddle words
-([Formal verification](security/formal-verification.md)).
+RV64IM_Zicclsm ([Formal verification](security/formal-verification.md)).
 
 ## In the code
 
 `binary-jolt-arith` holds the family catalogue, record layouts and capacities, with
 `binary_jolt_arith::FamilyKind` naming each family. The verifier's link, pointer and port checks
-are in `binary_jolt_verifier::stages::link`, and its hosting module places family members in the
-core batches. `binary-jolt-keccak-gkr` implements the Keccak GKR, with
+are in `binary_jolt_verifier::stages::link`. Each core batch's shape lists the family members it
+hosts, and the verifier's hosting module projects them for admission, counting only the straddle
+links of `router.cycles`. `binary-jolt-keccak-gkr` implements the Keccak GKR, with
 `binary_jolt_keccak_gkr::verify` as the verifier entry point, and `binary-jolt-xbigint` lists the
 Xbigint moduli and instruction encodings.

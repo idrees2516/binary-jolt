@@ -57,7 +57,7 @@ BASE_BOUNDARIES = {
 STREAM_BOUNDARIES = {
     "verifier.rs": (
         ("pub(crate) fn verify_stream<", "verification setup"),
-        ("let mut router = commitments::stream::read_body", None),
+        ("let router = commitments::stream::read_execution(checked, body, common", None),
     ),
     "proof/execution_header/stream.rs": (
         ("let mut checked = native.admit_stream(", "integer proof binding"),
@@ -71,10 +71,14 @@ STREAM_BOUNDARIES = {
     "verifier/commitments/stream.rs": (
         ("pub fn read_router<", "verification setup"),
         ("let families = checked.families();", "family setup"),
-        ("let (outer, auxiliary, product) = verify_outer_with_products(", "spartan.outer"),
+        ("let (outer, auxiliary, product, sparse) = outer_stream(", "spartan.outer"),
         ("let (coverage, arithmetic_claims) =", "family setup"),
-        ("let (slots, prefix) = slots::verify_stream(", "router.slots"),
+        ("let (slots, prefix) =", "router.slots"),
+        ("pub(in crate::verifier) fn read_execution<", "verification setup"),
+        # The stages inlined here classify by their own frames.
+        ("read_body(checked, trace, stream, log_rows, geometry, domain)", None),
         ("fn register_integer<", "family setup"),
+        ("fn outer_stream<", "spartan.outer"),
     ),
     "verifier/outer.rs": (
         ("pub fn verify_outer_stream<", "spartan.outer"),
@@ -83,7 +87,7 @@ STREAM_BOUNDARIES = {
         ("pub fn verify_stream<", "router.slots"),
     ),
     "verifier/lanes.rs": (
-        ("fn split<", "router.cycles"),
+        ("pub(crate) fn new(", "router.cycles"),
         ("pub(crate) fn port_prefix<", "memory.bytecode"),
         ("fn cycle_batch<", "router.cycles"),
     ),
@@ -98,7 +102,7 @@ STREAM_BOUNDARIES = {
     ),
     "verifier/openings.rs": (
         ("pub(super) fn verify_stream<", "reduce.cycles"),
-        ("let trace = match closure", "open.columns"),
+        ("let trace = if let Some(deferred)", "open.columns"),
         ("let request = request(", "WHIR opening"),
         ("if let Some(pending) = auxiliary", "auxiliary opening and finish"),
         ("fn request<", "WHIR opening"),

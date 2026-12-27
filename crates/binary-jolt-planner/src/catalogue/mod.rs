@@ -108,6 +108,11 @@ fn run_generators(root: &Path, mode: Mode) -> Generators {
             generators::source(root, mode, FRONTIER, render_frontier()),
         ),
         (
+            "assets.zk_schedule",
+            Stage::Catalogue,
+            generators::zk_schedule(root, mode),
+        ),
+        (
             "assets.planner_vectors",
             Stage::Catalogue,
             generators::planner_vectors(root, mode),

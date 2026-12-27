@@ -53,7 +53,7 @@ theorem ev_congr {m : ℕ} {x : Fin m → F} {f g : ℕ → F} (h : ∀ i < 2 ^ 
 
 /-- A constant table interpolates to its common entry. -/
 theorem ev_const {m : ℕ} (x : Fin m → F) (v : F) : ev x (fun _ => v) = v := by
-  rw [ev, ← Finset.sum_mul, cubeWeight_sum, one_mul]
+  rw [ev, ← Finset.sum_mul, sum_cubeWeight_eq_one, one_mul]
 
 /-- A prefix of an already selected window reads the same original coordinates. -/
 theorem prefix_segment {m a b : ℕ} (x : Fin m → F) (k : ℕ) (h : a ≤ b) :
@@ -109,7 +109,7 @@ theorem ev_padded {m : ℕ} (x : Fin m → F) (f : ℕ → F) (k : ℕ) (hk : k 
   rw [Finset.sum_subset (Finset.range_mono hk) (f := fun i => cubeWeight x i * (f i + 1))
     (by intro i _ hi; rw [hpad i (Nat.le_of_not_gt (mt Finset.mem_range.mpr hi)),
       BF128Ghash.add_self_cancel, mul_zero])]
-  simp only [mul_add, mul_one, Finset.sum_add_distrib, cubeWeight_sum, ev]
+  simp only [mul_add, mul_one, Finset.sum_add_distrib, sum_cubeWeight_eq_one, ev]
   rw [add_left_comm, BF128Ghash.add_self_cancel, add_zero]
 
 /-- Zero high row bits contribute the product of the high zero weights. -/

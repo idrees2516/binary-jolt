@@ -4,6 +4,8 @@ import BinaryJoltQed.Protocol.Constraints.Indices
 /-!
 # Configured whole runs: the committed witness and its placement
 
+This file models epoch 5. `Constraints/Run/Defs/Geometry/Epoch1.lean` models epoch 1.
+
 A configured proof commits one witness of $2^{s}$ sheets, each a table of $T$ rows and 256
 columns. Sheet 0 holds the native trace in its first columns, and the record families fill
 rectangles of the spare columns and of further sheets

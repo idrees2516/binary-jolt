@@ -54,7 +54,7 @@ noncomputable def ExponentSchedule.ofPlan? (plan : Spec.BitzPlan) :
 only the challenges the verifier draws, so an omitted move contributes no entry.
 `crates/binary-jolt-verifier/src/grinding/coverage/bitz.rs::PhaseTable::append_exponent_rows` -/
 noncomputable def exponentChallengeErrors {inputLogBits : ℕ}
-    (schedule : ExponentSchedule inputLogBits) (sources : LeafSources)
+    (schedule : ExponentSchedule inputLogBits) (sources : SplitSources)
     (transcript : OracleTranscript (exponentFrontProtocolSpec schedule sources)) : List ℝ≥0∞ :=
   (Generic.Transcript.challengeEntries transcript).map fun entry =>
     exponentFrontRoundError schedule sources entry.1

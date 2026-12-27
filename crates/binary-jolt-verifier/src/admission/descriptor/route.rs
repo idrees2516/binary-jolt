@@ -1,6 +1,8 @@
-use super::{
-    rows, versions::RecordPolicy, ContinuationScope, DescriptorFields, RegistrationDescriptor,
-};
+#[cfg(any(test, feature = "test-utils"))]
+use super::component_map::{covers, ComponentMapError};
+use super::{rows, ContinuationScope, DescriptorFields, RegistrationDescriptor, ZK_BACKEND};
+#[cfg(any(test, feature = "test-utils"))]
+use binary_jolt_arith::Configuration;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Route {
@@ -28,10 +30,11 @@ impl DescriptorFields {
             return RecordForm::Declared;
         };
         let trace_max = trace_max as u8;
-        let policy = RecordPolicy::Advised { trace_max };
-        if self.record_domains.iter().all(|domain| {
-            rows::record_domain(domain.key, &policy, trace_max).as_ref() == Ok(domain)
-        }) {
+        if self
+            .record_domains
+            .iter()
+            .all(|domain| rows::record_domain(domain.key, trace_max).as_ref() == Ok(domain))
+        {
             RecordForm::Exact
         } else {
             RecordForm::Declared
@@ -39,6 +42,10 @@ impl DescriptorFields {
     }
 
     pub(super) fn classify_route(&self) -> Option<Route> {
+        // Only the experimental policy routes a ZK row, through its schedule.
+        if self.commitment_backend == ZK_BACKEND {
+            return None;
+        }
         match self.continuation_scope {
             ContinuationScope::SingleOnly => Some(Route::Single),
             #[cfg(any(test, feature = "test-utils"))]
@@ -58,6 +65,23 @@ impl DescriptorFields {
                 }
             }
         }
+    }
+
+    /// The Single route of a public single RV64I row of the scheduled ZK set whose trace
+    /// exponents all have a checked schedule row.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub(super) fn scheduled_zk_route(&self) -> Result<Option<Route>, ComponentMapError> {
+        let Ok(set) = u8::try_from(self.parameter_set) else {
+            return Ok(None);
+        };
+        if self.commitment_backend != ZK_BACKEND
+            || self.continuation_scope != ContinuationScope::SingleOnly
+            || self.program_modes != 1
+            || self.configuration != Configuration::RV64I
+        {
+            return Ok(None);
+        }
+        Ok(covers(set, self.hash_suite, self.sizes.trace_bits)?.then_some(Route::Single))
     }
 }
 
@@ -96,6 +120,10 @@ impl RegistrationDescriptor {
     pub fn permits_chunk_roles(&self) -> bool {
         self.fields.permits_chunk_roles()
     }
+
+    pub(crate) fn is_zero_knowledge(&self) -> bool {
+        self.fields.commitment_backend == ZK_BACKEND
+    }
 }
 
 impl DescriptorFields {
@@ -104,7 +132,11 @@ impl DescriptorFields {
             #[cfg(any(test, feature = "test-utils"))]
             ContinuationScope::TestChunks => true,
             ContinuationScope::Advised => true,
-            ContinuationScope::SingleOnly => self.configuration.m() || self.configuration.xbigint(),
+            // The M and Xbigint chunk exception belongs to clear rows only.
+            ContinuationScope::SingleOnly => {
+                self.commitment_backend != ZK_BACKEND
+                    && (self.configuration.m() || self.configuration.xbigint())
+            }
             ContinuationScope::SingleAdvised => false,
         }
     }

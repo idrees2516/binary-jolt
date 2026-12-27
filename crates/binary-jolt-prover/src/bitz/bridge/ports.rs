@@ -86,7 +86,7 @@ impl HashGathers {
                 };
                 // The memory share uses the common slot. Hash deltas follow the bigint deltas.
                 drop(fields.splice(1..1, std::iter::repeat_n(0..0, self.bigint_ported)));
-                let member = BridgeMember::gather(tables, gather.value)
+                let member = BridgeMember::gather(tables, gather.source, gather.value)
                     .map_err(error)?
                     .with_shares(fields);
                 Ok::<Box<dyn HostedProver>, BinaryJoltProverError>(Box::new(member))

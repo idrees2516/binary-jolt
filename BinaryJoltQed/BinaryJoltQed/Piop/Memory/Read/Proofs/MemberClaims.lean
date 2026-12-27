@@ -56,8 +56,10 @@ private theorem productSum_eval {n remaining : ℕ} (fixed : FixedChallenges n r
       Fin.sum_univ_succ (n := terms + 1)]
     simp only [productPolynomial, CMvPolynomial.eval_mul, hEval]
 
-/-- Before the first round each table takes its original values on the Boolean grid. -/
-private theorem initial_factor (config : ReadConfig) (b : BooleanPoint config)
+/-- **Before the first round a table keeps its values on the Boolean grid.** Restrict a table
+with no coordinate fixed. Then evaluate it at the grid point that `b` names, with bits read as
+the field elements zero and one. The result is the table's entry at `b`. -/
+theorem initial_factor (config : ReadConfig) (b : BooleanPoint config)
     (f : BooleanPoint config → F128) :
     (restrictedTable (initialStatement config) f).eval ((![0, 1] : Fin 2 → F128) ∘ b) = f b := by
   have grid : (![0, 1] : Fin 2 → F128) ∘ b = fun i => ((b i : ℕ) : F128) := by
@@ -69,8 +71,10 @@ private theorem initial_factor (config : ReadConfig) (b : BooleanPoint config)
   simp only [initialStatement, Spartan.columnPoint_nil, CompPoly.CMlPolynomialEval.eval_ofFn_boolean,
     Equiv.symm_apply_apply]
 
-/-- With no free coordinates, the column point is the address followed by the cycle point. -/
-private theorem final_point (config : ReadConfig)
+/-- **After the last round the fixed challenges form the round point.** With no coordinate left
+free, the column point of the fixed challenges is the address point $a_{\rm ram}$ followed by
+the cycle point $r_4$ (`pointAddress`, `pointCycle`). -/
+theorem final_point (config : ReadConfig)
     (fixed : FixedChallenges (config.logKRam + config.logT) 0) :
     Spartan.columnPoint fixed.val (Fin.elim0 : Fin 0 → F128) =
       Fin.append (pointAddress (config := config) fixed) (pointCycle (config := config) fixed) := by
@@ -78,8 +82,10 @@ private theorem final_point (config : ReadConfig)
   refine Fin.addCases (fun i => ?_) (fun i => ?_) i <;>
     simp [Spartan.columnPoint, pointAddress, pointCycle]
 
-/-- The last restriction interpolates a table at the full round point. -/
-private theorem terminal_factor (config : ReadConfig)
+/-- **After the last round a restricted table is its extension at the round point.** With
+every coordinate fixed, the restricted table is a constant. It equals the multilinear extension
+of the table at $(a_{\rm ram}, r_4)$ (`cubeValue`). The empty point `x` carries no data. -/
+theorem terminal_factor (config : ReadConfig)
     (fixed : FixedChallenges (config.logKRam + config.logT) 0) (x : Fin 0 → F128)
     (f : BooleanPoint config → F128) :
     (restrictedTable fixed f).eval x =
@@ -186,7 +192,8 @@ theorem empty_member_factors (p : Fin 6 → F128) (r₃ : Fin config.logT → F1
     (τ : Fin config.logKRam → F128) (γ : Fin 3 → F128) (γp : F128) :
     portMemberFactors config hooks bits data p r₃ τ γ γp =
       memberFactors config bits p r₃ τ γ γp := by
-  simp only [portMemberFactors, portRamReadFactors, portOutputFactors, protected_empty, final_empty]
+  simp only [portMemberFactors, portStateMemberFactors, portRamReadFactors, portOutputFactors,
+    protected_empty, final_empty]
   rfl
 
 end Empty

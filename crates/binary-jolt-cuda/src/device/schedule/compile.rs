@@ -2,16 +2,14 @@ use std::iter::once;
 use std::mem::{align_of, offset_of, size_of, take};
 use std::ops::Range;
 
-use binary_jolt_integer::Modulus;
 use binary_jolt_transcript::schedule::{
     Failure, FieldSource, Op, RoundEncoding, RoundForm, Schedule, ValueRange,
 };
 use jolt_field::F128;
-use jolt_transcript::{MAX_CHALLENGE_BYTES, MAX_POW_BITS, RUNTIME_PRIME_WIDE_BYTES};
+use jolt_transcript::MAX_POW_BITS;
 
 use super::{ScheduleError, SchedulePlan, ScheduleStorage};
 use crate::device::{DeviceCopy, PlanError, Shape};
-use crate::prime_word::PrimeConstants;
 
 pub(super) const END_WORDS: usize = 13;
 pub(super) const START: usize = 1;
@@ -30,8 +28,6 @@ pub(super) enum Tag {
     Indices,
     Skip,
     Finish,
-    SqueezeFq,
-    Word,
 }
 
 // ABI shared with cuda/device/schedule.cuh.
@@ -49,7 +45,6 @@ pub(crate) struct Command {
 const _: () = assert!(size_of::<Command>() == 56);
 const _: () = assert!(align_of::<Command>() == 8);
 const _: () = assert!(offset_of!(Command, limit) == 16 && offset_of!(Command, words) == 24);
-const _: () = assert!(RUNTIME_PRIME_WIDE_BYTES == 5 * size_of::<u64>());
 // SAFETY: four u32 words followed by five u64 words, with no implicit padding.
 unsafe impl DeviceCopy for Command {}
 
@@ -81,46 +76,8 @@ impl Slots {
 impl SchedulePlan {
     /// Lowers a validated schedule and declares the command and receipt regions.
     pub fn new(shape: &mut Shape, schedule: Schedule) -> Result<Self, ScheduleError> {
-        Self::lower(schedule, false, false, None, |commands, fields| {
+        Self::lower(schedule, false, |commands, fields| {
             Ok(ScheduleStorage::declare(shape, commands, fields)?)
-        })
-    }
-
-    /// Lowers the runtime-prime part of a BitZ transcript after q has been bound.
-    /// Scalar and vector squeezes use the supplied modulus. Absorbed fields and
-    /// round wires carry canonical residues as little-endian 128-bit words.
-    #[cfg(test)]
-    pub(crate) fn new_fq(
-        shape: &mut Shape,
-        schedule: Schedule,
-        modulus: Modulus,
-    ) -> Result<Self, ScheduleError> {
-        Self::lower(schedule, true, true, Some(modulus), |commands, fields| {
-            Ok(ScheduleStorage::declare(shape, commands, fields)?)
-        })
-    }
-
-    /// Declares command and receipt storage before the transcript selects q.
-    pub(crate) fn declare_fq(shape: &mut Shape, schedule: Schedule) -> Result<Self, ScheduleError> {
-        Self::lower(schedule, true, true, None, |commands, fields| {
-            Ok(ScheduleStorage::declare(shape, commands, fields)?)
-        })
-    }
-
-    /// Binds q and the grind difficulty using the declared schedule storage.
-    pub(crate) fn bind_fq(
-        &self,
-        schedule: Schedule,
-        modulus: Modulus,
-    ) -> Result<Self, ScheduleError> {
-        Self::lower(schedule, true, true, Some(modulus), |commands, fields| {
-            if commands > self.commands.len() || fields > self.data_len {
-                return Err(ScheduleError::ForeignSchedule);
-            }
-            Ok(ScheduleStorage {
-                commands: self.command_id,
-                fields: self.data_id,
-            })
         })
     }
 
@@ -133,7 +90,7 @@ impl SchedulePlan {
         shape: &mut Shape,
         schedule: Schedule,
     ) -> Result<Self, ScheduleError> {
-        Self::lower(schedule, true, false, None, |commands, fields| {
+        Self::lower(schedule, true, |commands, fields| {
             Ok(ScheduleStorage::declare(shape, commands, fields)?)
         })
     }
@@ -142,7 +99,7 @@ impl SchedulePlan {
         storage: ScheduleStorage,
         schedule: Schedule,
     ) -> Result<Self, ScheduleError> {
-        Self::lower(schedule, true, false, None, |_, _| Ok(storage))
+        Self::lower(schedule, true, |_, _| Ok(storage))
     }
 
     /// Canonical SpongePow search limit for nonzero `bits` difficulty bits.
@@ -173,12 +130,10 @@ impl SchedulePlan {
     fn lower(
         schedule: Schedule,
         fuse_grinds: bool,
-        is_fq: bool,
-        fq: Option<Modulus>,
         declare: impl FnOnce(usize, usize) -> Result<ScheduleStorage, ScheduleError>,
     ) -> Result<Self, ScheduleError> {
         for (op_index, &op) in schedule.ops().iter().enumerate() {
-            if let Some(op) = unsupported(op, is_fq) {
+            if let Some(op) = unsupported(op) {
                 return Err(ScheduleError::Unsupported { op_index, op });
             }
         }
@@ -202,7 +157,6 @@ impl SchedulePlan {
         let (mut last_grind, mut last_computed, mut binding) = (None, None, None);
         let mut pending = false;
         let mut challenges = Vec::new();
-        let prime = fq.as_ref().map(PrimeConstants::new);
         for (index, op) in schedule.ops().iter().copied().enumerate() {
             let mut command = Command::default();
             let mut boundary = None;
@@ -230,26 +184,18 @@ impl SchedulePlan {
                     Tag::Absorb
                 }
                 Op::AbsorbRound {
-                    form,
+                    form: RoundForm::Plain { degree },
                     encoding: RoundEncoding::Private,
                     ..
                 } => {
-                    let degree = match form {
-                        RoundForm::Plain { degree } => degree,
-                        RoundForm::EqualityFactored { .. } => 2,
-                    };
                     let width = u32::try_from(degree)
                         .map_err(|_| ScheduleError::at(index, Failure::TableShape))?;
-                    if is_fq && width >= ROUND_WORDS {
-                        return Err(ScheduleError::at(index, Failure::RoundWidth));
-                    }
                     let record_len = width
                         .checked_add(1)
                         .ok_or(ScheduleError::at(index, Failure::TableShape))?;
                     command.a = slots.take(record_len, index)?;
                     command.b = width;
-                    command.limit = u64::from(is_fq);
-                    pending = !is_fq;
+                    pending = true;
                     boundary = Some(Step::Produce {
                         op,
                         draws: challenges.len(),
@@ -277,40 +223,19 @@ impl SchedulePlan {
                 Op::Squeeze { into } => {
                     command.a = FIELDS + into.start;
                     command.b = into.len;
-                    let mut draw_slots = into.len;
-                    if is_fq {
-                        if into.len as usize > MAX_CHALLENGE_BYTES / RUNTIME_PRIME_WIDE_BYTES {
-                            return Err(ScheduleError::at(index, Failure::Challenge));
-                        }
-                        draw_slots = into
-                            .len
-                            .checked_mul(2)
-                            .ok_or(ScheduleError::at(index, Failure::TableShape))?;
-                        if let Some(prime) = prime {
-                            command.limit = prime.neg_q_inv;
-                            command.words = [prime.q.lo, prime.q.hi, prime.r2.lo, prime.r2.hi];
-                        }
-                    }
-                    command.out = slots.take(draw_slots, index)?;
+                    command.out = slots.take(into.len, index)?;
                     if into.len != 0 {
                         challenges
                             .try_reserve(into.len as usize)
                             .map_err(|_| ScheduleError::at(index, Failure::TableShape))?;
-                        let first = command.out + draw_slots - into.len;
-                        challenges.extend(first..command.out + draw_slots);
-                        if !is_fq {
-                            command.limit = u64::from(take(&mut pending));
-                            if command.limit != 0 {
-                                binding = Some(command.out);
-                            }
+                        challenges.extend(command.out..command.out + into.len);
+                        command.limit = u64::from(take(&mut pending));
+                        if command.limit != 0 {
+                            binding = Some(command.out);
                         }
                         mark(&mut written, into.start..into.start + into.len);
                     }
-                    if is_fq {
-                        Tag::SqueezeFq
-                    } else {
-                        Tag::Squeeze
-                    }
+                    Tag::Squeeze
                 }
                 Op::SqueezeIndices { count, bits, into } => {
                     command.a = FIELDS + into;
@@ -324,11 +249,6 @@ impl SchedulePlan {
                     require(&written, &mut required, index, one_slot(from));
                     Tag::Skip
                 }
-                Op::AbsorbWord(word) if is_fq => {
-                    command.words[0] = word;
-                    command.out = slots.take(1, index)?;
-                    Tag::Word
-                }
                 Op::AbsorbRound { .. }
                 | Op::AbsorbWord(_)
                 | Op::AbsorbBytes(_)
@@ -337,7 +257,7 @@ impl SchedulePlan {
                 | Op::Compute { .. } => {
                     return Err(ScheduleError::Unsupported {
                         op_index: index,
-                        op: unsupported(op, is_fq).unwrap_or("AbsorbRound"),
+                        op: unsupported(op).unwrap_or("AbsorbRound"),
                     });
                 }
             };
@@ -404,7 +324,6 @@ impl SchedulePlan {
             round_at,
             challenges,
             schedule,
-            fq,
         })
     }
 }
@@ -424,25 +343,24 @@ impl ScheduleStorage {
     }
 }
 
-fn unsupported(op: Op, fq: bool) -> Option<&'static str> {
+fn unsupported(op: Op) -> Option<&'static str> {
     match op {
-        Op::AbsorbRound { form, encoding, .. } => match form {
-            RoundForm::EqualityFactored { .. } if !fq => Some("EqualityFactored"),
-            _ => match encoding {
-                RoundEncoding::PublicWords { .. } => Some("PublicWords"),
-                RoundEncoding::Private => None,
-            },
-        },
-        Op::AbsorbWord(_) if !fq => Some("AbsorbWord"),
-        Op::SqueezeIndices { .. } if fq => Some("SqueezeIndices in Fq"),
-        Op::RestartClaim { .. } if fq => Some("RestartClaim in Fq"),
+        Op::AbsorbRound {
+            form: RoundForm::EqualityFactored { .. },
+            ..
+        } => Some("EqualityFactored"),
+        Op::AbsorbRound {
+            encoding: RoundEncoding::PublicWords { .. },
+            ..
+        } => Some("PublicWords"),
+        Op::AbsorbWord(_) => Some("AbsorbWord"),
         Op::AbsorbBytes(_) => Some("AbsorbBytes"),
         Op::SqueezeFiltered { .. } => Some("SqueezeFiltered"),
         Op::InitClaim { .. } => Some("InitClaim"),
         Op::Compute { .. } => Some("Compute"),
         Op::Label(_)
-        | Op::AbsorbWord(_)
         | Op::Absorb { .. }
+        | Op::AbsorbRound { .. }
         | Op::AbsorbDigest { .. }
         | Op::Grind { .. }
         | Op::Squeeze { .. }

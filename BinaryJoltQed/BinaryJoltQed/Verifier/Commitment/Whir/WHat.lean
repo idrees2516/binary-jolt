@@ -34,8 +34,6 @@ private theorem toNat_wHat (l : Nat) (z : Transcript.F128) :
     simp only [wHat, coordinate, toBitVec_mul, toBitVec_add, toNat_reduce_clMul, toNat_clMul,
       BitVec.toNat_xor, ih, product]
 
-set_option maxHeartbeats 8000000 in
-set_option maxRecDepth 20000 in
 private theorem normalized_basis : ∀ l : Fin 33,
     coordinate l.val (rawBasis l.val).toBitVec.toNat = 1 := by
   decide +kernel

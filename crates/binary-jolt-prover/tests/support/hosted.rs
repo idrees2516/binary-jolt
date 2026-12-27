@@ -1,9 +1,11 @@
 //! Standalone prover for member and transcript tests.
 
 use super::{device, HostedProver, HostedRecorder, HostedRecording};
-use crate::recorder::ClaimRecorder;
+use crate::recorder::{ClaimRecorder, StepRecorder, Steps};
+use binary_jolt_transcript::event::{Action, Message};
 use binary_jolt_transcript::sumcheck::BINARY_ROUND_ENCODING;
-use binary_jolt_verifier::stages::hosted::{standalone_prelude, HostSchedule};
+use binary_jolt_verifier::stages::engine::standalone_plan;
+use binary_jolt_verifier::stages::hosted::HostSchedule;
 use jolt_field::F128;
 use jolt_sumcheck::{
     prove_batch, BatchPrelude, CompressedSumcheckProof, DegreeSchedule, SequentialRounds,
@@ -11,8 +13,9 @@ use jolt_sumcheck::{
 };
 use jolt_transcript::{FieldTranscript, ProverTranscript};
 
-/// Proves the family members alone under the supplied degree schedule.
-/// Input claims precede the batching coefficients, rounds, and output claims.
+/// Proves the family members alone under the supplied degree schedule, with
+/// the steps of the hosted-only plan: input claims precede the batching
+/// coefficients, rounds, and output claims.
 pub fn prove_standalone<T>(
     members: Vec<Box<dyn HostedProver>>,
     rounds: DegreeSchedule,
@@ -33,20 +36,49 @@ where
         degrees.push(member_degrees);
     }
     let prelude = standalone_batch(&degrees, rounds)?;
-    let hosted = standalone_prelude(
-        members
-            .iter()
-            .map(|member| (member.degrees().len(), member.input_claim())),
-        prelude.degree_schedule(),
+    let schedule = prelude.degree_schedule();
+    let plan = standalone_plan(schedule, &vec![0; members.len()]);
+    let plan = plan.map_err(SumcheckError::backend)?;
+    let claims = members.iter().map(|member| member.input_claim());
+    let claims = claims.collect::<Vec<_>>();
+    device::testing::observe(false, members.iter().map(Box::as_ref));
+    let inner = ClaimRecorder::new(Steps::new(plan.stage(), plan.events()));
+    let mut recorder = HostedRecorder::new(inner, members);
+    (recorder.inner).bind(
+        Message::Input,
+        &claims,
+        true,
+        |_| Action::Absorb,
         transcript,
     )?;
-    run_standalone(
-        prelude,
-        hosted,
-        ClaimRecorder::default(),
-        members,
+    recorder.degrees = schedule.degrees().collect();
+    let total = recorder.degrees.len();
+    for hosted in &mut recorder.hosted {
+        hosted.offset = total - hosted.member.degrees().len();
+        hosted.coefficient = transcript.challenge()?;
+    }
+    let _ = prove_batch(
+        &prelude,
+        &mut [],
+        &mut SequentialRounds,
+        &mut recorder,
         transcript,
-    )
+    )?;
+    // A member's output claims, and so the output widths, exist only once
+    // its rounds finish.
+    recorder.inner.steps().take()?;
+    let outcomes = recorder.outcomes()?;
+    let outputs = outcomes.iter().flat_map(|outcome| &outcome.output_claims);
+    let outputs = outputs.copied().collect::<Vec<_>>();
+    let widths = outcomes.iter().map(|outcome| outcome.output_claims.len());
+    let plan = standalone_plan(schedule, &widths.collect::<Vec<_>>());
+    let plan = plan.map_err(SumcheckError::backend)?;
+    let steps = plan
+        .events()
+        .filter(|(_, id)| id.message == Message::Output);
+    *recorder.inner.steps() = Steps::new(plan.stage(), steps);
+    let (recorded, _) = recorder.finish_hosted(&outputs, transcript)?;
+    Ok((recorded, outcomes))
 }
 
 fn standalone_batch(
@@ -72,31 +104,4 @@ fn standalone_batch(
         Vec::new(),
         rounds.with_round_encoding(BINARY_ROUND_ENCODING),
     )
-}
-
-fn run_standalone<T>(
-    native_prelude: BatchPrelude<F128>,
-    hosted_prelude: BatchPrelude<F128>,
-    inner: ClaimRecorder,
-    members: Vec<Box<dyn HostedProver>>,
-    transcript: &mut T,
-) -> Result<HostedRecording<CompressedSumcheckProof<F128>>, SumcheckError<F128>>
-where
-    T: FieldTranscript<F128> + ProverTranscript,
-{
-    device::testing::observe(false, members.iter().map(Box::as_ref));
-    let mut recorder = HostedRecorder::new(inner, members);
-    recorder.degrees = native_prelude.degree_schedule().degrees().collect();
-    for (hosted, member) in recorder.hosted.iter_mut().zip(hosted_prelude.members) {
-        hosted.offset = member.windows.first().map_or(0, |&(offset, _)| offset);
-        hosted.coefficient = member.coefficient;
-    }
-    let _ = prove_batch(
-        &native_prelude,
-        &mut [],
-        &mut SequentialRounds,
-        &mut recorder,
-        transcript,
-    )?;
-    recorder.finish_hosted(&[], None, transcript)
 }

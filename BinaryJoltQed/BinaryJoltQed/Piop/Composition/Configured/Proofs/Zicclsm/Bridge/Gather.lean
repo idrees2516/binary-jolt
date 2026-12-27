@@ -61,7 +61,7 @@ private theorem unchanged {load store : Bool} (op : CycleValues true load store)
 /-- Changing the RAM read leaves the M gather claim unchanged because the prepared
 composition selects neither RAM source.
 `crates/binary-jolt-verifier/src/bitz/prepared.rs::PreparedInteger::with_arithmetic`,
-`crates/binary-jolt-verifier/src/bitz/bridge/claims.rs::SourceId::native_claim` -/
+`crates/binary-jolt-verifier/src/bitz/bridge/claims.rs::SourceId::native_value` -/
 theorem gather_ram {shape : Spec.Shape} {inst : Spec.Instance shape} {O : OracleBundle}
     (live : LivePlan inst) (view : BridgeView O)
     (placement : PortPlacement (portGeometry inst view.straddleLoad view.straddleStore)

@@ -9,7 +9,6 @@ use binary_jolt_prover::error::BinaryJoltProverError;
 use binary_jolt_prover::prover::backend::{
     AdviceCommitmentState, AdviceReductionRequest, ResidentAdviceCommitment,
 };
-use binary_jolt_prover::prover::{CpuBackend, ProvingBackend};
 use binary_jolt_verifier::advice::{reduction::AdviceReductionProof, AdviceIdentity, AdviceRegion};
 use binary_jolt_verifier::commitment::BitsOpening;
 use binary_jolt_verifier::stages::reduce::cycles::columns::ColumnsClaim;
@@ -17,7 +16,7 @@ use binary_jolt_verifier::transcript::PreparedTranscript;
 use binary_jolt_verifier::whir::wire::{WhirCommitment, WhirOpeningProof};
 
 use crate::backend::{CudaSession, WireOutput};
-use crate::device::advice::{AdviceDeviceError, AdviceLayout, ResidentAdviceReduction};
+use crate::device::advice::{AdviceDeviceError, ResidentAdviceReduction};
 use crate::device::whir::snapshot::FoldedContinuationOracle;
 use crate::device::DeviceTable;
 
@@ -171,18 +170,11 @@ impl CudaSession<'_> {
         transcript: &mut T,
     ) -> Result<(WhirCommitment, AdviceCommitmentState), BinaryJoltProverError> {
         let Some(layout) = self.shape.advice_layout() else {
-            self.allow_host("advice.commit")?;
-            return CpuBackend.commit_advice(region, rows, transcript);
+            return Err(self.fail_device_stage("advice.commit"));
         };
-        let commit = AdviceLayout::commit::<T>;
-        #[cfg(all(test, not(feature = "cuda")))]
-        let commit = if crate::device::emulation::calls().is_some() {
-            AdviceLayout::commit_model::<T>
-        } else {
-            commit
-        };
-        let (commitment, oracle) =
-            commit(layout, &self.context, region, rows, transcript).map_err(device)?;
+        let (commitment, oracle) = layout
+            .commit(&self.context, region, rows, transcript)
+            .map_err(device)?;
         let generation = self.snapshots.allocate_advice_generation();
         let advice = ResidentAdvice {
             region,
@@ -200,13 +192,7 @@ impl CudaSession<'_> {
         transcript: &mut T,
     ) -> Result<(AdviceReductionProof, ColumnsClaim), BinaryJoltProverError> {
         let AdviceCommitmentState::Device(state) = state else {
-            self.allow_host("advice.reduce")?;
-            return CpuBackend.reduce_advice_for_generation(
-                state,
-                expected_generation,
-                request,
-                transcript,
-            );
+            return Err(self.fail_device_stage("advice.reduce"));
         };
         let advice = state
             .downcast_ref::<ResidentAdvice>()
@@ -232,14 +218,7 @@ impl CudaSession<'_> {
         wire: &mut WireOutput,
     ) -> Result<(F128, ColumnsClaim), BinaryJoltProverError> {
         let AdviceCommitmentState::Device(state) = state else {
-            self.allow_host("advice.reduce")?;
-            return CpuBackend.reduce_advice_stream_for_generation(
-                state,
-                expected_generation,
-                request,
-                transcript,
-                wire,
-            );
+            return Err(self.fail_device_stage("advice.reduce"));
         };
         let advice = state
             .downcast_ref::<ResidentAdvice>()
@@ -251,20 +230,6 @@ impl CudaSession<'_> {
             .shape
             .advice_layout()
             .ok_or_else(|| device(AdviceDeviceError::Binding))?;
-        // Emulated launches produce no sumcheck records. Model the reduction
-        // after checking the device oracle and its active generation.
-        #[cfg(all(test, not(feature = "cuda")))]
-        if crate::device::emulation::calls().is_some() && !request.rows.is_empty() {
-            return binary_jolt_prover::stages::memory::advice::prove_stream(
-                &request.region,
-                request.rows,
-                request.address,
-                request.bit,
-                transcript,
-                wire,
-            )
-            .map_err(device);
-        }
         layout
             .reduce(
                 &self.context,
@@ -285,13 +250,7 @@ impl CudaSession<'_> {
         transcript: &mut T,
     ) -> Result<WhirOpeningProof, BinaryJoltProverError> {
         let AdviceCommitmentState::Device(state) = state else {
-            self.allow_host("advice.open")?;
-            return CpuBackend.open_advice_for_generation(
-                state,
-                expected_generation,
-                opening,
-                transcript,
-            );
+            return Err(self.fail_device_stage("advice.open"));
         };
         let advice = state
             .downcast::<ResidentAdvice>()
@@ -311,14 +270,7 @@ impl CudaSession<'_> {
         wire: &mut WireOutput,
     ) -> Result<(), BinaryJoltProverError> {
         let AdviceCommitmentState::Device(state) = state else {
-            self.allow_host("advice.open")?;
-            return CpuBackend.open_advice_stream_for_generation(
-                state,
-                expected_generation,
-                opening,
-                transcript,
-                wire,
-            );
+            return Err(self.fail_device_stage("advice.open"));
         };
         let advice = state
             .downcast::<ResidentAdvice>()

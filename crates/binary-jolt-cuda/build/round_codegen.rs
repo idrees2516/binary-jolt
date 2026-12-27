@@ -391,7 +391,7 @@ pub fn header() -> Result<String, Box<dyn Error>> {
         |ops, v| {
             vec![claim_recipe::residual(
                 v[0][0],
-                [v[1][0], v[1][1], v[1][2]],
+                [ops.mul(v[1][0], v[1][1]), v[1][2]],
                 Some(v[2][0]),
                 |x, y| ops.mul(x, y),
                 |x, y| ops.sub(x, y),

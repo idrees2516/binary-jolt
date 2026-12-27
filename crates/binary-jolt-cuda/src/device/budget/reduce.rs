@@ -15,7 +15,7 @@ use binary_jolt_verifier::bitz::front::advice_claims as front_advice_claims;
 use binary_jolt_verifier::bitz::prepared::PreparedInteger;
 use binary_jolt_verifier::error::BinaryJoltVerifierError;
 use binary_jolt_verifier::grinding::{PhaseTable, VectorProver};
-use binary_jolt_verifier::stages::hosted::HostedEndpoint;
+use binary_jolt_verifier::stages::engine::Endpoint;
 use binary_jolt_verifier::stages::link::binary::gf::{packed_claim, RecordReduction};
 use binary_jolt_verifier::stages::link::binary::shapes as binary_shapes;
 use binary_jolt_verifier::stages::link::keccak::{BoundaryTargets, Routing, SplitTargets};
@@ -31,6 +31,7 @@ use binary_jolt_verifier::stages::router::cycles::straddle::LinkDraws;
 use binary_jolt_verifier::statement::FamilyDescriptor;
 use binary_jolt_verifier::transcript::BinaryJoltTranscript;
 use jolt_field::{One, Zero, F128};
+use jolt_transcript::ClearDomain;
 
 use super::{Refusal, Rv64iPlanError, Shape, REDUCE_CYCLES};
 use crate::backend::ReduceLayouts;
@@ -102,20 +103,18 @@ fn extend_binary(
         let values = vec![F128::zero(); reduction.read_count()];
         binary.extend(
             reduction
-                .claims(&endpoint(cursor, rounds), &values)
+                .claims(&ClearDomain, &endpoint(cursor, rounds), &values)
                 .map_err(BinaryJoltVerifierError::from)?,
         );
         // The packed word opens at the outer product point, independently of Bytecode.
-        binary.push(
-            packed_claim(
-                reduction.shape(),
-                &entry.rects,
-                &endpoint(cursor, rounds),
-                F128::zero(),
-                &records,
-            )
-            .map_err(BinaryJoltVerifierError::from)?,
-        );
+        binary.push(packed_claim(
+            &mut ClearDomain,
+            reduction.shape(),
+            &entry.rects,
+            &endpoint(cursor, rounds),
+            F128::zero(),
+            &records,
+        )?);
     }
     claims.extend_binary(families, binary)?;
     Ok(())
@@ -222,15 +221,13 @@ pub(crate) fn placed_reduce_program(
                 certificate: nonzero_mirror(shape.cycle_layout(), &mut cursor),
             };
             let g_star = cursor.point(shape.record_bits());
-            let endpoints = vec![
-                HostedEndpoint {
-                    point: g_star,
-                    coefficient: F128::one(),
-                    scale: F128::one(),
-                    residual: None,
-                };
-                LINK_MEMBER_COUNT
-            ];
+            let endpoints: Vec<_> = (0..LINK_MEMBER_COUNT)
+                .map(|_| Endpoint {
+                    point: g_star.clone(),
+                    weight: F128::one(),
+                    residual: None::<F128>,
+                })
+                .collect();
             let segments = shape.cycle_segments();
             let reads = shape
                 .link_reads(&draw, &cycle)
@@ -257,11 +254,14 @@ pub(crate) fn placed_reduce_program(
                 }
                 outputs.push(read.constant());
             }
-            early_claims.extend(
-                shape
-                    .finish_link(&link_geom, &cycle, &draw, &endpoints, &outputs)
-                    .map_err(BinaryJoltVerifierError::from)?,
-            );
+            early_claims.extend(shape.finish_link(
+                &link_geom,
+                &cycle,
+                &draw,
+                &endpoints,
+                &outputs,
+                &mut ClearDomain,
+            )?);
             tables.push(
                 link_geom
                     .routing(shape)
@@ -322,8 +322,9 @@ pub(crate) fn placed_reduce_program(
             },
             input_short_flags: has_short.then_some([F128::zero(); 2]),
         };
+        let native = (&native_claims, &outputs[..], &flags[..]);
         let mut routed =
-            routing.finish(&native_claims, &outputs, &flags, &split, &mut transcript)?;
+            routing.finish(&mut ClearDomain, native, (&split, &split), &mut transcript)?;
         routed.prepend_record_claims(early_claims);
         Some(routed)
     } else {

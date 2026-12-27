@@ -80,7 +80,7 @@ theorem planned_membership {layout : MLayout} (admitted : layout.Admitted) (sour
   simp only [plannedSparseEndpoints]
   rw [partition, unpack layout source plannedLeaves,
     unpack layout source (fun op => plannedSparse op ++ plannedSign op),
-    reorder source layout.blocks layout.classBlocks (class_opcodes admitted) plannedLeaves]
+    reorder source layout.blocks layout.classBlocks (class_opcodes admitted.placed) plannedLeaves]
   simp only [List.mem_append, and_or_left, exists_or]
   exact or_congr Iff.rfl or_comm
 
@@ -140,7 +140,8 @@ theorem layout_order {layout : MLayout} (admitted : layout.Admitted) :
     List.mem_append, List.mem_append]
   refine or_congr ?_ Iff.rfl
   rw [unpack layout source plannedLeaves,
-    ← reorder source layout.blocks layout.classBlocks (class_opcodes admitted) plannedLeaves,
+    ← reorder source layout.blocks layout.classBlocks (class_opcodes admitted.placed)
+      plannedLeaves,
     ← original_sources admitted, List.map_filterMap, List.mem_filterMap]
   apply exists_congr
   intro entry

@@ -3,28 +3,27 @@
 //! coefficient; the bit query sends its quadratic without its linear one.
 
 use binary_jolt_integer::{ProofPrime, Residue};
-use jolt_poly::{eval_round_wire, WireFormat};
-use jolt_sumcheck::SingleReduction;
 use jolt_transcript::{FieldTranscript, PrivateChannel};
 
-use super::verify::{difficulty, draw_bits, INNER_DEGREE, OUTER_DEGREE};
+use super::verify::{difficulty, draw_bits, PiopSend, INNER_DEGREE, OUTER_DEGREE};
 use super::wire::SumcheckWire;
 use super::PiopError;
-use crate::{error::BinaryJoltVerifierError, proof::stream::Stream};
+use crate::{domain::PrimeDomain, error::BinaryJoltVerifierError, proof::stream::Stream};
 
 pub(super) enum Rounds<'a, 'wire> {
     Component(&'a SumcheckWire),
     Body(&'a mut Stream<'wire>),
 }
 
-pub(super) fn reduce_stream<'q, T: FieldTranscript<Residue<'q>>>(
+/// The challenges and the final claim of `rounds` rounds from `claim`.
+pub(super) fn reduce_stream<'q, T: FieldTranscript<Residue<'q>>, P: PrimeDomain<'q>>(
     fq: &ProofPrime<'q>,
     mut source: Rounds<'_, '_>,
     transcript: &mut T,
-    mut claim: Residue<'q>,
+    (mut claim, domain): (P::Value, &mut P),
     rounds: usize,
     equality: Option<&[Residue<'q>]>,
-) -> Result<SingleReduction<Residue<'q>>, BinaryJoltVerifierError> {
+) -> Result<(Vec<Residue<'q>>, P::Value), BinaryJoltVerifierError> {
     let (degree, failure) = if equality.is_some() {
         (OUTER_DEGREE, PiopError::OuterSumcheck)
     } else {
@@ -56,22 +55,29 @@ pub(super) fn reduce_stream<'q, T: FieldTranscript<Residue<'q>>>(
                 )
             }
         };
+        domain.receive(PiopSend::Round {
+            inner: equality.is_none(),
+            round: index,
+        });
+        let [low, high] = wire.map(|lane| domain.private(lane));
         transcript.append_private(&wire);
         transcript
             .check_public_grind(bits, nonce)
             .map_err(|_| failure)?;
-        let challenge = transcript.challenge().map_err(|_| failure)?;
-        let format = match equality {
-            Some(point) => WireFormat::EqFactored {
-                tau: *point.get(index).ok_or(failure)?,
-            },
-            None => WireFormat::Compressed,
+        let r = transcript.challenge().map_err(|_| failure)?;
+        // `constant + (high x + linear) x` from the sent `[low, high]`: the
+        // eq-factored cofactor sends its linear term, the compressed round its constant.
+        let (constant, linear) = if let Some(point) = equality {
+            let tau = *point.get(index).ok_or(failure)?;
+            let sum = domain.add(&low, &high);
+            (domain.sub(&claim, &domain.scale(&sum, tau)), low)
+        } else {
+            let linear = domain.sub(&domain.sub(&domain.sub(&claim, &low), &low), &high);
+            (low, linear)
         };
-        claim = eval_round_wire(format, &wire, claim, challenge);
-        challenges.push(challenge);
+        let above = domain.scale(&domain.add(&domain.scale(&high, r), &linear), r);
+        claim = domain.add(&constant, &above);
+        challenges.push(r);
     }
-    Ok(SingleReduction {
-        challenges,
-        output_claim: claim,
-    })
+    Ok((challenges, claim))
 }

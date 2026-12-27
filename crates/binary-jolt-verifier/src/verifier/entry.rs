@@ -1,15 +1,22 @@
 use super::MerkleScratch;
+#[cfg(any(test, feature = "shape-replay"))]
+use crate::advice::ShapeAdvice;
 use crate::{
     advice::{AdviceError, AdvicePolicy, CheckedAdvisedExecution},
     commitment::BitsCommitmentScheme,
+    domain::StageDomain,
     error::BinaryJoltVerifierError,
     preprocessing::VerifierPreprocessing,
-    proof::{admit_request, staged_stream, StreamAdmission},
+    proof::{admit_request, staged_stream, stream::Stream, StreamAdmission},
     snapshot::SnapshotRequest,
     statement::{CheckedInputs, PinnedIntegerRecipe, Statement},
     transcript::{BinaryJoltVerifierTranscript, SessionTranscript},
 };
+#[cfg(any(test, feature = "shape-replay"))]
+use binary_jolt_arith::{family::capacity::Reservations, TraceExponent};
 use core::marker::PhantomData;
+use jolt_field::F128;
+use jolt_transcript::ClearDomain;
 use sealed::{SealedRole, Token, TOKEN};
 
 mod sealed {
@@ -199,11 +206,12 @@ impl<'a, S: BitsCommitmentScheme> VerifyRequest<S, Staged<'a, S>, Single> {
 impl<S: BitsCommitmentScheme> ProofSource<S, Single> for Staged<'_, S> {
     fn run(self, _: Single, _: Token) -> Result<(), BinaryJoltVerifierError> {
         let body = staged_stream(self.context, self.bytes)?;
-        super::verify_body::<S, BinaryJoltVerifierTranscript<'static>>(
+        super::verify_body::<S, BinaryJoltVerifierTranscript<'static>, _>(
             self.context,
             body,
             None,
             &mut MerkleScratch::default(),
+            &mut ClearDomain,
         )
         .map(drop)
     }
@@ -257,6 +265,16 @@ impl<S: BitsCommitmentScheme, A, O: FnOnce()> Encoded<'_, S, A, O> {
         common: Option<&CheckedAdvisedExecution>,
         route: impl FnOnce(A) -> StreamAdmission,
     ) -> Result<(T, VerifiedChunk, Option<u64>), BinaryJoltVerifierError> {
+        self.run_stream_in(policy, common, route, &mut ClearDomain)
+    }
+
+    fn run_stream_in<T: SessionTranscript, D: StageDomain<Value = F128>>(
+        self,
+        policy: AdvicePolicy,
+        common: Option<&CheckedAdvisedExecution>,
+        route: impl FnOnce(A) -> StreamAdmission,
+        domain: &mut D,
+    ) -> Result<(T, VerifiedChunk, Option<u64>), BinaryJoltVerifierError> {
         let (header, checked) = admit_request(
             self.bytes,
             self.preprocessing,
@@ -266,8 +284,13 @@ impl<S: BitsCommitmentScheme, A, O: FnOnce()> Encoded<'_, S, A, O> {
             route(self.admission),
         )?;
         (self.observer)();
-        let (transcript, receipt) =
-            super::verify_stream::<S, T>(&checked, &header, common, &mut MerkleScratch::default())?;
+        let (transcript, receipt) = super::verify_stream_in::<S, T, D>(
+            &checked,
+            &header,
+            common,
+            &mut MerkleScratch::default(),
+            domain,
+        )?;
         let length = header
             .advice()
             .map(|fields| fields.identity.region().byte_length());
@@ -299,16 +322,90 @@ pub fn replay_bytes<T: SessionTranscript, S: BitsCommitmentScheme>(
 }
 
 #[cfg(any(test, feature = "test-utils"))]
-/// Replays chunk verification with the same registration and shared advice checks.
-pub fn replay_chunk_bytes<T: SessionTranscript, S: BitsCommitmentScheme>(
-    request: VerifyRequest<S, Bytes<'_, S>, Chunk<'_>>,
+/// [`replay_bytes`] with `domain` reading the sent elements of the stages that take one.
+pub fn replay_bytes_in<
+    T: SessionTranscript,
+    S: BitsCommitmentScheme,
+    D: StageDomain<Value = F128>,
+>(
+    request: VerifyRequest<S, Bytes<'_, S>, Single>,
+    domain: &mut D,
 ) -> Result<T, BinaryJoltVerifierError> {
-    let (transcript, _, _) =
-        request
-            .source
-            .run_stream::<T>(request.role.policy(), request.role.0, |_| {
-                StreamAdmission::Chunk(None)
-            })?;
+    let (transcript, _, _) = request.source.run_stream_in::<T, D>(
+        request.role.0,
+        None,
+        StreamAdmission::Single,
+        domain,
+    )?;
+    Ok(transcript)
+}
+
+/// The stages of a single proof over `domain`, through the last draw before
+/// the openings, with the stream at the first byte after them. It reads no
+/// opening and accepts nothing by itself.
+pub fn replay_stages_in<'a, T: SessionTranscript, S: BitsCommitmentScheme, D: StageDomain>(
+    request: VerifyRequest<S, Bytes<'a, S>, Single>,
+    domain: &mut D,
+) -> Result<(T, Stream<'a>), BinaryJoltVerifierError> {
+    let source = request.source;
+    let (header, checked) = admit_request(
+        source.bytes,
+        source.preprocessing,
+        source.statement,
+        request.role.0,
+        None,
+        StreamAdmission::Single(source.admission),
+    )?;
+    super::verify_stages_in::<S, T, D>(&checked, header.execution_stream(), domain)
+}
+
+/// The stages of a Single proof that reserves `records` at `log_T` and
+/// `log_K_ram`, advised by `advice` if present, over `domain`, from no proof
+/// byte: every byte the stages read is zero and every challenge comes from a
+/// shape transcript, so the run fixes only what the shape fixes. It accepts
+/// nothing.
+#[cfg(any(test, feature = "shape-replay"))]
+pub fn replay_shape_in<S: BitsCommitmentScheme, D: StageDomain>(
+    preprocessing: &VerifierPreprocessing<S>,
+    statement: &Statement,
+    dimensions: (TraceExponent, u8),
+    records: Reservations,
+    advice: Option<ShapeAdvice>,
+    domain: &mut D,
+) -> Result<(), BinaryJoltVerifierError> {
+    use crate::error::ProofDecodeError;
+    use binary_jolt_transcript::LaneKeccak;
+    use jolt_transcript::ShapeTranscript;
+    let (header, checked) =
+        crate::proof::shape_header(preprocessing, statement, dimensions, records, advice)?;
+    let bound = usize::try_from(header.byte_bound()).map_err(|_| ProofDecodeError::Length)?;
+    let zeros = vec![0; bound];
+    let header = header.with_body(&zeros)?;
+    super::verify_stages_in::<S, ShapeTranscript<LaneKeccak>, D>(
+        &checked,
+        header.execution_stream(),
+        domain,
+    )
+    .map(drop)
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+/// Replays chunk verification with the same registration and shared advice
+/// checks, with `domain` reading the sent elements of the stages that take one.
+pub fn replay_chunk_bytes<
+    T: SessionTranscript,
+    S: BitsCommitmentScheme,
+    D: StageDomain<Value = F128>,
+>(
+    request: VerifyRequest<S, Bytes<'_, S>, Chunk<'_>>,
+    domain: &mut D,
+) -> Result<T, BinaryJoltVerifierError> {
+    let (transcript, _, _) = request.source.run_stream_in::<T, D>(
+        request.role.policy(),
+        request.role.0,
+        |_| StreamAdmission::Chunk(None),
+        domain,
+    )?;
     Ok(transcript)
 }
 

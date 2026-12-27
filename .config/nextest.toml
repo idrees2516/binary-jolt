@@ -23,6 +23,12 @@ slow-timeout = { period = "5m" }
 filter = 'package(binary-jolt-prover) and binary(rest) and (test(/^standard_programs::/) or test(/^real_programs::/))'
 test-group = 'binary-jolt-heavy'
 
+# ZK proofs come from the ZK prover's integration tests and from crates downstream of it; like the
+# whole-program proofs above, they take about 7 GB each.
+[[profile.default.overrides]]
+filter = 'rdeps(binary-jolt-zk-prover) and kind(test)'
+test-group = 'binary-jolt-heavy'
+
 # Concurrent Keccak fixtures can exhaust the GPU's VRAM even at bounded sizes.
 [[profile.default.overrides]]
 filter = 'package(binary-jolt-cuda) and test(/^keccak_gkr::(records|resident|early|split)::/)'

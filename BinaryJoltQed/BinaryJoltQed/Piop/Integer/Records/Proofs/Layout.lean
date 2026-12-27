@@ -59,9 +59,10 @@ private theorem slot_eval {l : MLayout} {s i e : ℕ} {op : MOpcode}
   rw [Finset.sum_comm]
   exact congrArg (_ + ·) (Finset.sum_congr rfl fun t _ => sample_bit _ _ _ _ _)
 
-/-- An admitted layout meets its residual bound. -/
-theorem mLayout_residualBounded : MLayoutResidualBounded := by
-  intro l ha bits e s
+/-- **A placed layout meets its residual bound.** The bound reads only the class of each
+occupied slot, so the bit-exponent check of admission plays no part. -/
+theorem MLayout.Placed.residualBounded {l : MLayout} (ha : l.Placed) : l.ResidualBounded := by
+  intro bits e s
   cases hs : l.slotRecord s with
   | none => simp [MLayout.slotForm, hs, AffineForm.eval]
   | some pair =>
@@ -75,10 +76,17 @@ theorem mLayout_residualBounded : MLayoutResidualBounded := by
       exact (class_residual_lt op _ eqn (List.mem_of_getElem? he)).trans_le
         (pow_le_pow_right₀ (by decide) (class_limits ha hs).2)
 
-/-- The projection inverts the placement. -/
-theorem mLayout_projectBit_logicalVector : MLayoutProjectLogicalVector := by
+/-- An admitted layout meets its residual bound. -/
+theorem mLayout_residualBounded : MLayoutResidualBounded := fun _ ha => ha.placed.residualBounded
+
+/-- **On a placed layout the projection inverts the placement**: logical bit $t$ of an occupied
+slot, read at its position, is bit $t$ of the slot's record. Only the placement is used, not the
+bit-exponent check of admission. -/
+theorem MLayout.Placed.projectBit_logicalVector {l : MLayout} (ha : l.Placed)
+    (live : MOpcode → ℕ → MRecord) {s : ℕ} {op : MOpcode} {i : ℕ} (hs : s < 2 ^ l.logSlots)
+    (hrec : l.slotRecord s = some (op, i)) {t : ℕ} (ht : t < op.integerClass.logicalBits) :
+    l.projectBit (l.logicalVector live) s t = (recordAt l.counts live op i).logicalBit op t := by
   classical
-  intro l ha live s op i hs hrec t ht
   obtain ⟨p, hp, pos⟩ := position_exists ha hs hrec ht
   simp only [MLayout.projectBit, pos, dite_eq_left hp, MLayout.logicalVector]
   apply Bool.eq_iff_iff.mpr
@@ -88,6 +96,10 @@ theorem mLayout_projectBit_logicalVector : MLayoutProjectLogicalVector := by
     obtain ⟨rfl, rfl⟩ := position_injective ha pos pos'
     simpa [MLayout.slotBit, hrec] using bit
   · exact fun h => ⟨s, hs, t, pos, by simpa [MLayout.slotBit, hrec] using h⟩
+
+/-- The projection inverts the placement. -/
+theorem mLayout_projectBit_logicalVector : MLayoutProjectLogicalVector :=
+  fun _ ha live _ _ _ hs hrec _ ht => ha.placed.projectBit_logicalVector live hs hrec ht
 
 /-- A genuine equation reads the views of the slot's live or padding record. -/
 private theorem record_residual {l : MLayout} (ha : l.Admitted) (hb : l.ResidualBounded)
@@ -108,9 +120,9 @@ theorem mLayout_equations_iff_classEquations : MLayoutEquationsIffClassEquations
   intro l ha hb live
   constructor
   · intro equations op i hi eqn mem
-    obtain ⟨s, hs, hrec⟩ := live_slot ha hi
+    obtain ⟨s, hs, hrec⟩ := live_slot ha.placed hi
     obtain ⟨e, he⟩ := List.mem_iff_getElem?.mp mem
-    have lt := (List.getElem?_eq_some_iff.mp he).choose.trans_le (class_limits ha hrec).1
+    have lt := (List.getElem?_eq_some_iff.mp he).choose.trans_le (class_limits ha.placed hrec).1
     have h := (record_residual ha hb live (s := ⟨s, hs⟩) hrec (e := ⟨e, lt⟩) he).mp
       (equations _ _)
     simpa [recordAt, hi] using h
@@ -160,13 +172,13 @@ private theorem interval_constant {n k off : ℕ} (p : Fin n → R) (c : R)
       cubeWeight (subPoint p k (n - k)) (off / 2 ^ k) * c := by
   rw [← Finset.sum_mul]
   congr 1
-  conv_rhs => rw [← one_mul (cubeWeight _ _), ← sum_cubeWeight (subPoint p 0 k), Finset.sum_mul]
+  conv_rhs => rw [← one_mul (cubeWeight _ _), ← sum_cubeWeight_eq_one (subPoint p 0 k), Finset.sum_mul]
   exact Finset.sum_congr rfl fun j hj => aligned_weight p hd hf (Finset.mem_range.mp hj)
 
 /-- Rust's block constants are the system's constants summed over slots. -/
 theorem perClass_formConstantAt : PerClassFormConstantAt := by
   intro l rs hp ha hb prime e d p
-  obtain ⟨_, pack, _⟩ := per_geometry hp ha
+  obtain ⟨_, pack, _⟩ := per_geometry hp ha.placed
   rw [constant_sum, sum_blocks hp ha]
   congr 1
   exact List.map_congr_left fun b h =>
@@ -179,7 +191,7 @@ private theorem column_partition (hp : l.placement = .perClass rs) (ha : l.Admit
       ((rs.filter fun r => decide (r.block = i)).map fun r =>
         ∑ c ∈ Finset.range (2 ^ r.logWidth),
           f (r.firstBit + c) * classBitWeight b.opcode a (r.firstBit + c)).sum := by
-  obtain ⟨n, hn, perm⟩ := rectangle_columns hp ha get
+  obtain ⟨n, hn, perm⟩ := rectangle_columns hp ha.placed get
   rw [pad_columns _ _ _ hn, ← range_sum, ← (perm.map _).sum_eq, span_sum]
 
 /-- A rectangle cell uses the column coordinates, the local row and the fixed high bits. -/
@@ -192,7 +204,7 @@ private theorem cell_weight (hp : l.placement = .perClass rs) (ha : l.Admitted)
       cubeWeight (subPoint q r.logWidth b.logCapacity) j *
       cubeWeight (subPoint q (r.logWidth + b.logCapacity) (l.logBits - (r.logWidth + b.logCapacity)))
         (r.offset / 2 ^ (r.logWidth + b.logCapacity)) := by
-  obtain ⟨_, _, pack, _⟩ := per_geometry hp ha
+  obtain ⟨_, _, pack, _⟩ := per_geometry hp ha.placed
   obtain ⟨mem, key⟩ := List.mem_filter.mp hr
   have size : rectangleLogSize l.blocks r = r.logWidth + b.logCapacity := by
     simp [rectangleLogSize, of_decide_eq_true key, get]
@@ -204,7 +216,8 @@ private theorem cell_weight (hp : l.placement = .perClass rs) (ha : l.Admitted)
   have low : c + 2 ^ r.logWidth * j < 2 ^ (r.logWidth + b.logCapacity) := by
     rw [pow_add]
     exact cell_lt hc hj
-  simp only [columnWeight, rectangle_position hp ha get hj hr hc, Option.map_some, Option.getD_some]
+  simp only [columnWeight, rectangle_position hp ha.placed get hj hr hc, Option.map_some,
+    Option.getD_some]
   rw [Nat.add_assoc, aligned_weight q hd hf low, split_exact _ rfl hc,
     prefix_slice q fit (by omega), prefix_slice q fit (by omega)]
 
@@ -218,7 +231,7 @@ private theorem rectangle_sum (hp : l.placement = .perClass rs) (ha : l.Admitted
         columnWeight l q (b.offset + j) (r.firstBit + c) *
           classBitWeight b.opcode a (r.firstBit + c)) =
       blockWeight p b * rectangleWeight l.blocks p q a r := by
-  obtain ⟨_, pack, _⟩ := per_geometry hp ha
+  obtain ⟨_, pack, _⟩ := per_geometry hp ha.placed
   have mem := List.mem_of_getElem? get
   have key := of_decide_eq_true (List.mem_filter.mp hr).2
   simp only [rectangleWeight, key, get, blockWeight]
@@ -259,7 +272,7 @@ theorem perClass_coefficientAt : PerClassCoefficientAt := by
 /-- On shared rows the class constants are weighted by the masses of their live tiles. -/
 theorem shared_formConstantAt : SharedFormConstantAt := by
   intro l w ts hp ha hb prime e d p
-  obtain ⟨_, _, pack, _⟩ := shared_geometry hp ha
+  obtain ⟨_, _, pack, _⟩ := shared_geometry hp ha.placed
   rw [constant_sum, sum_tiles hp ha, ← group_tiles hp ha p none
     (fun op => (op.integerClass.formConstant e d : ZMod prime))]
   congr 1
@@ -279,7 +292,7 @@ private theorem shared_columns {w : ℕ} {ts : List SharedTile} (hp : l.placemen
     (mem : op ∈ l.blocks.map Block.opcode) (s : ℕ) :
     (∑ t ∈ Finset.range op.integerClass.logicalBits, columnWeight l q s t * classBitWeight op a t) =
       cubeWeight (subPoint q w l.logSlots) s * sharedColumns (l := l) w q a op := by
-  obtain ⟨_, _, _, hw, hn⟩ := shared_geometry hp ha
+  obtain ⟨_, _, _, hw, hn⟩ := shared_geometry hp ha.placed
   let k := Nat.clog 2 op.integerClass.logicalBits
   have hk : k ≤ w := Nat.clog_le_of_le_pow (stride_le hw mem)
   have hwidth : w ≤ l.logBits := by omega
@@ -304,7 +317,7 @@ private theorem tile_pair {w : ℕ} {ts : List SharedTile} (hp : l.placement = .
     (ha : l.Admitted) (p rows : Fin l.logSlots → R) {t : SharedTile} (ht : t ∈ ts) (x : R) :
     (∑ j ∈ Finset.range (2 ^ t.logSize), cubeWeight p (t.offset + j) *
       (cubeWeight rows (t.offset + j) * x)) = sharedTileMass p (some rows) t * x := by
-  obtain ⟨_, _, pack, _⟩ := shared_geometry hp ha
+  obtain ⟨_, _, pack, _⟩ := shared_geometry hp ha.placed
   simp only [sharedTileMass]
   conv_rhs => rw [← sum_cubeWeight_mul, Finset.mul_sum, Finset.sum_mul]
   apply Finset.sum_congr rfl
@@ -318,7 +331,7 @@ private theorem tile_pair {w : ℕ} {ts : List SharedTile} (hp : l.placement = .
 `crates/binary-jolt-verifier/src/bitz/piop/weight/mod.rs::shared_coefficient` -/
 theorem shared_coefficientAt : SharedCoefficientAt := by
   intro l w ts hp ha hb prime p a q
-  obtain ⟨blocks, tiles, _⟩ := shared_geometry hp ha
+  obtain ⟨blocks, tiles, _⟩ := shared_geometry hp ha.placed
   let rows := subPoint q w l.logSlots
   let cols := sharedColumns (l := l) w q (claims a)
   rw [query_sum ha, sum_tiles hp ha]
@@ -326,7 +339,7 @@ theorem shared_coefficientAt : SharedCoefficientAt := by
   · congr 1
     apply List.map_congr_left
     intro t ht
-    simp only [shared_columns hp ha q (claims a) t.opcode (tile_block ha blocks tiles ht)]
+    simp only [shared_columns hp ha q (claims a) t.opcode (tile_block ha.placed blocks tiles ht)]
     exact tile_pair hp ha p rows ht (cols t.opcode)
   · simp only [sharedCoefficientAt, rows, cols, sharedColumns, mul_assoc]
     rfl

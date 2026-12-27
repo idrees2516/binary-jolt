@@ -29,11 +29,12 @@ measured yet. [Atomic, compressed and system instructions](isa.md) gives the des
 
 Binary Jolt proofs are not zero knowledge: their sum-check messages, claimed evaluations, opened
 Merkle leaves and several header fields depend on the execution and the untrusted advice. The
-proposed mode reveals only the public statement and the proof's shape, at an estimated 1.5% to 4%
-more proof bytes. It combines the ZK sum-check and ZK WHIR of Chiesa, Fenzi and Weissenberg, the
-trace-based ZK bit packing of Frigo and shelat and the pads of MORPS, and adds integer pads for
-BitZ's prime-field arithmetic. Characteristic 2 rules out some masks designed for prime fields, so
-the choice of constructions matters. [Zero knowledge](zero-knowledge.md) gives the design.
+proposed mode hides the execution, the live record counts and the advice, while the statement and
+the declared capacities stay public. The prover pads every stage message with a committed one-time
+pad, proves the products of hidden binary-field values in one residual zero-check and opens all
+claims with a hiding WHIR opening. BitZ gets integer pads committed before the prime is drawn and
+its own prime-field residual. The targets are at most 10% more proof bytes and proving time and 20%
+more verification time, and no paired end-to-end ZK measurement at the target size exists yet. [Zero knowledge](zero-knowledge.md) gives the design.
 
 ### More precompiles
 
@@ -75,7 +76,7 @@ so items marked "format change" ship together in a new format version
 | Atomic and CSR instructions through a read-modify-write family | Proposed design | Port extensions, system page | [ISA](isa.md) |
 | ECALL and MRET as native trap rows | Proposed design | Port extensions, system page | [ISA](isa.md) |
 | Compressed instructions on a halfword grid | Proposed design | Format change | [ISA](isa.md) |
-| Zero-knowledge proofs | Sketch | Format change | [Zero knowledge](zero-knowledge.md) |
+| Zero-knowledge proofs | Proposed design | New proof kind and parameter sets in the current epoch | [Zero knowledge](zero-knowledge.md) |
 | A GKR prover and verifier for layered binary circuits | Sketch | None | [Precompiles](precompiles.md) |
 | SHA-256, BLAKE2s and BLAKE2b compressions | Proposed design | Layered-circuit GKR, new add-on bits | [Precompiles](precompiles.md) |
 | SHA-512 and BLAKE3 compressions | Proposed design | SHA-256 and BLAKE2s circuits | [Precompiles](precompiles.md) |

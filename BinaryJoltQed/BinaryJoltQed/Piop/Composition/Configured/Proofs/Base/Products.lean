@@ -86,8 +86,6 @@ private theorem source_width (z load : Bool) (index : Fin 5) (x : Fin 17 → F12
         (memberCatalogueRouter index) x w recs := by
   fin_cases index <;> cases z <;> rfl
 
--- Specializing the five selectors also unfolds both possible Memory openings.
-set_option maxHeartbeats 650000 in
 /-- The five products at the cycle point use precisely the reported native cells. -/
 private theorem router_product (inst : Spec.Instance shape)
     (read : bundle.Data → Witness shape) (input : Cycles.Input admitted) (advice : Bool)

@@ -38,8 +38,6 @@ section
 
 open LeanRV64D
 
-set_option autoImplicit false
-
 /-- The `Fintype` instance uses 181 as an upper bound for the 177 constructors of
 Sail's `Register` enumeration in `LeanRV64D/Defs.lean`. -/
 theorem LeanRV64D.Register.ctorIdx_lt (r : Register) : r.ctorIdx < 181 := by
@@ -143,8 +141,6 @@ end
 section
 
 open LeanRV64D
-
-set_option autoImplicit false
 
 /-- An Option step succeeds exactly when its first part does and the rest succeeds from
 that result. Rewriting with it walks a do-block one line at a time. -/
@@ -309,8 +305,6 @@ section
 
 open LeanRV64D
 
-set_option autoImplicit false
-
 open Sail Sail.ConcurrencyInterfaceV1 Sail.ConcurrencyInterfaceV1.PreSail LeanRV64D LeanRV64D.Functions
 
 /-- Every Sail register has a value in the register map. -/
@@ -427,8 +421,6 @@ section
 
 open Sail Sail.ConcurrencyInterfaceV1 Sail.ConcurrencyInterfaceV1.PreSail LeanRV64D
   LeanRV64D.Functions
-
-set_option autoImplicit false
 
 noncomputable section
 

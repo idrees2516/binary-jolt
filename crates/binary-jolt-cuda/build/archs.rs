@@ -27,20 +27,16 @@ const KNOWN: [(&str, &str, bool); 3] = [
     ),
 ];
 
-pub const DEFAULT_TARGETS: [&str; 3] = [KNOWN[0].1, KNOWN[1].1, KNOWN[2].1];
+pub const DEFAULT_TARGETS: [&str; 1] = [KNOWN[2].1];
 
-const DEFAULT_DRY_RUN_ARCH: &str = "sm_100";
+const DEFAULT_DRY_RUN_ARCH: &str = "sm_120";
 
-/// Parses `BINARY_JOLT_CUDA_ARCHS`. Unset or whitespace-only keeps all three targets
-/// and both Blackwell `clmad` probes.
+/// Parses `BINARY_JOLT_CUDA_ARCHS`. Unset or whitespace-only builds `sm_120` only.
 pub fn select(raw: Option<&str>) -> Result<ArchSelection, String> {
     let Some(trimmed) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
         return Ok(ArchSelection {
             gencode_override: None,
-            probe_arches: KNOWN
-                .iter()
-                .filter_map(|&(arch, _, probe)| probe.then_some(arch))
-                .collect(),
+            probe_arches: vec!["sm_120"],
             dry_run_arch: DEFAULT_DRY_RUN_ARCH,
         });
     };

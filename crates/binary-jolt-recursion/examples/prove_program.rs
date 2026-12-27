@@ -38,11 +38,9 @@ use std::{
 use binary_jolt_arith::{Addon, Configuration, LOG_T_MAX};
 use binary_jolt_recursion::pin_host_allocator;
 use binary_jolt_recursion::{
-    guest::{CensusGuestBuilder, GuestImage},
-    prove_program_with_node_prover,
-    provenance::sha256,
-    verify_root, ChunkSource, CpuNodeProver, HostNode, NodeGuest, NodeImage, NodeProof, NodeProver,
-    NodeResult, PipelineResult, PreparedNode, ProgramRequest, ProofEvent, RecursionPolicy,
+    guest::GuestImage, prove_program_with_node_prover, provenance::sha256, verify_root,
+    ChunkSource, CpuNodeProver, HostNode, NodeImage, NodeProof, NodeProver, NodeResult,
+    PipelineResult, PrebuiltGuest, PreparedNode, ProgramRequest, ProofEvent, RecursionPolicy,
     RootVerification, SerializedNodeProof,
 };
 use binary_jolt_verifier::{
@@ -69,9 +67,12 @@ use tracing::{
 #[derive(Parser)]
 #[command(
     about = "Prove an ELF in continuation chunks, aggregate them by recursion and verify the root",
-    override_usage = "prove_program [OPTIONS] --threads N --expected-words W,... ELF TARGET BUILD_RUNNER LLVM_OBJDUMP"
+    override_usage = "prove_program [OPTIONS] --threads N --node-guest DIR --expected-words W,... ELF"
 )]
 struct Args {
+    /// Directory of prebuilt recursion node guest files written by `prove_block build-node-guest`.
+    #[arg(long, value_name = "DIR")]
+    node_guest: PathBuf,
     /// Rayon workers for proving.
     #[arg(long)]
     threads: NonZeroUsize,
@@ -121,10 +122,6 @@ struct Args {
     #[arg(long)]
     output: Option<PathBuf>,
     elf: PathBuf,
-    /// Cargo target directory for the Node guest build.
-    target: PathBuf,
-    build_runner: PathBuf,
-    llvm_objdump: PathBuf,
 }
 
 fn words_or_file(words: &[u64], file: Option<&PathBuf>) -> PipelineResult<Vec<u8>> {
@@ -317,15 +314,11 @@ fn main() -> PipelineResult<()> {
         log_T: args.log_t,
         ram: Default::default(),
         replay_cuts: None,
+        native_scout: None,
     };
 
     let started = Instant::now();
-    let guests = CensusGuestBuilder {
-        target: args.target.clone(),
-        build_runner: args.build_runner.clone(),
-        llvm_objdump: args.llvm_objdump.clone(),
-    };
-    let mut node_guest = Some(guests.build_capped(args.chunk_cap)?);
+    let node_guest = PrebuiltGuest::load_dir(&args.node_guest, args.chunk_cap)?;
     let guest_seconds = started.elapsed().as_secs_f64();
 
     let loaded = Rc::new(Cell::new(None));
@@ -335,11 +328,7 @@ fn main() -> PipelineResult<()> {
         ChunkSource::Stream(request),
         &admission,
         &node_row,
-        NodeGuest::Build(&mut || {
-            node_guest
-                .take()
-                .ok_or_else(|| "the Node guest was already loaded".into())
-        }),
+        node_guest,
         TimedNodes(Rc::clone(&loaded)),
         |event| {
             let mut observed = observed.borrow_mut();

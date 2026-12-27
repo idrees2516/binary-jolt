@@ -5,7 +5,7 @@ use binary_jolt_verifier::grinding::VectorChallenges;
 impl ProofExecution {
     pub(super) fn register_integer_coverage<T: PreparedTranscript>(
         &self,
-        checked: &CheckedInputs<'_, impl BitsCommitmentProver>,
+        checked: &CheckedInputs<'_, impl BitsCommitmentScheme>,
         family: Option<&FamilyInput<'_>>,
         integer_run: Option<&IntegerRun>,
         (transcript, vectors): (&mut T, &mut impl VectorChallenges<T>),

@@ -105,7 +105,7 @@ theorem sparseInput_of_front : SparseInputOfFront := by
     have valid : c.val < shape.auxiliaryClaims := by
       simp [SparseShape.auxiliaryClaims, found]
     have live : c.val < stage.levels.nonterminalCount := level.isLt
-    simp only [List.getElem?_ofFn, c.isLt, valid, live, ↓reduceDIte, Option.some.injEq] at weight value
+    simp only [List.getElem?_ofFn, valid, live, ↓reduceDIte, Option.some.injEq] at weight value
     dsimp only
     erw [weight]
     exact value.trans ((auxiliary level).trans

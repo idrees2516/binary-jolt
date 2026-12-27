@@ -13,8 +13,8 @@ $2^{64}$ or zero. The ports agree with Rust on a 64-bit host, where `usize` has 
 
 - `MemoryLayout.canonical`: `MemoryLayout::try_new` (`common/src/jolt_device.rs::try_new`) on the
   layout's own sizes, which admission compares with the layout
-  (`check_public_memory_bounds`,
-  `crates/binary-jolt-verifier/src/statement.rs::check_public_memory_bounds`).
+  (`check_device`,
+  `crates/binary-jolt-verifier/src/statement.rs::check_device`).
 - `MemoryLayout.validateIoSegments` and `MemoryLayout.maxRamK`: `validate_io_segments` and
   `max_ram_k` (`jolt_device.rs::max_ram_k`, `jolt_device.rs::validate_io_segments`).
   `compute_max_ram_k` (`crates/jolt-program/src/preprocess/ram.rs::compute_max_ram_k`) only renames

@@ -7,7 +7,7 @@ use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use binary_jolt_arith::{BitsRow, Bytecode};
-use binary_jolt_transcript::schedule::{EndState, Failure, Run, ValueRange, Values};
+use binary_jolt_transcript::schedule::{EndState, Failure, Run, Values};
 use binary_jolt_verifier::stages::memory::bytecode::{
     MemoryBytecodeBatchChallenges, MemoryBytecodeBatchInputClaims, MemoryBytecodeBatchSumchecks,
 };
@@ -18,7 +18,7 @@ use super::super::{PreparedSchedule, Producer, ProducerStep, SchedulePlan, TailM
 use super::host_public::{CompactPublic, COMPACT_THRESHOLD};
 use super::{
     BytecodeCore, BytecodeInputs, BytecodePlan, BytecodeRegions, BytecodeSchedule, Cuda, Geometry,
-    Scalars, ScheduleError, Tagged, INDEX_ROLE, OUTPUTS,
+    Scalars, ScheduleError, Tagged, Translation, INDEX_ROLE, OUTPUTS,
 };
 use crate::device::expand::TraceOrigin;
 use crate::device::{
@@ -175,17 +175,10 @@ impl BytecodeJob {
         self.claims.clone()
     }
 
-    pub(crate) fn for_program(mut self, committed: bool) -> Result<Self, ScheduleError> {
-        if !committed {
-            let slots = self.plan.lowered().slot_counts().0;
-            let len = (OUTPUTS - 1) as u32;
-            self.claims
-                .mark_derived(ValueRange {
-                    start: slots - len,
-                    len,
-                })
-                .map_err(|kind| ScheduleError::at(0, kind))?;
-        }
+    /// Marks as derived the output cells that `translation` skips.
+    pub(crate) fn for_plan(mut self, translation: &Translation) -> Result<Self, ScheduleError> {
+        (translation.derive(self.plan.canonical(), &mut self.claims))
+            .map_err(|kind| ScheduleError::at(0, kind))?;
         Ok(self)
     }
 

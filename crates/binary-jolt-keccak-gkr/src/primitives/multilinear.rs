@@ -31,6 +31,7 @@ pub(crate) fn eq_table_into(r: &[F128], out: &mut [F128]) {
     }
 }
 
+#[cfg(feature = "prover")]
 pub fn poly_eval(a: &[F128], x: F128) -> F128 {
     a.iter().rev().fold(F128::zero(), |acc, &a| acc * x + a)
 }

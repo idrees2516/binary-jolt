@@ -377,16 +377,17 @@ mod tests {
     use binary_jolt_verifier::whir::params::LevelKind;
 
     use super::*;
+    use crate::candidates::Candidates;
     use crate::certificate::{check, check_trace};
     use crate::emit::{parse_manifest, Manifest};
     use crate::levels::level_body;
     use crate::report::openings;
-    use crate::search::{make_row, parameter_sets, trace_parameter_sets};
+    use crate::search::make_row;
 
     fn manifest() -> Manifest {
         parse_manifest(
             include_str!("../../../scripts/binary_jolt_johnson_schedules.json"),
-            &parameter_sets(),
+            &Candidates::legacy(),
         )
         .unwrap()
     }
@@ -395,7 +396,7 @@ mod tests {
     #[test]
     fn family_certification_requires_set_1() {
         let certified = check(&manifest()).unwrap();
-        let sets = trace_parameter_sets();
+        let sets = Candidates::legacy().trace();
         let set2 = openings(&certified, &sets[1..2]).unwrap();
         let err = families_report(&set2).unwrap_err();
         assert!(err.to_string().contains("r1-s1"), "{err}");
@@ -405,13 +406,23 @@ mod tests {
     #[test]
     fn oversized_public_all_position_level_is_rejected() {
         let mut manifest = manifest();
-        let sets = trace_parameter_sets();
+        let sets = Candidates::legacy().trace();
         let t = *TRACE_ROWS.start();
         let id = RowId::Trace { t, set: sets[0] };
         let mut bodies = check_trace(&manifest, id).unwrap().levels;
         let level_count = bodies.len();
         let last = &bodies.last().unwrap().level;
-        let exact = level_body(last.k, last.c, last.d, None, LevelKind::Exact, 0, None).unwrap();
+        let exact = level_body(
+            last.k,
+            last.c,
+            last.d,
+            None,
+            LevelKind::Exact,
+            0,
+            None,
+            None,
+        )
+        .unwrap();
         let expected_leaves = exact.level.n();
         *bodies.last_mut().unwrap() = Arc::new(exact);
 

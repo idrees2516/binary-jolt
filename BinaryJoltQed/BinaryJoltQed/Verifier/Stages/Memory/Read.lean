@@ -17,7 +17,7 @@ $5 + t$ rounds at offset $a - 5$; `ramReadChecking`, the whole $a + t$ rounds; a
 Rust paths are under `crates/binary-jolt-verifier/src/` unless they say otherwise; the stage is
 `stages/memory/read/verify.rs::verify_stream`, with `from_upstream` and
 `RamProtection` in the same file, and it runs the batch driver
-(`crates/binary-jolt-verifier/src/proof.rs::batch_geometry`).
+(`crates/binary-jolt-verifier/src/proof.rs::batch_prelude`).
 See `docs/executable-layer/verifier.md`.
 
 **Message.** `Msg` is the stage's part of the decoded proof: the $a + t$ compressed rounds of
@@ -35,19 +35,19 @@ produces it; this module reads no bytes. The `Output` nonce belongs to the vecto
    (`stages/memory/read/verify.rs::RamProtection::draw`; with no port writer, `RV64I` draws no
    address point `q`);
 4. read no round before the batching draws. Rust reads and checks each round and its nonce only when the round runs
-   (`crates/binary-jolt-verifier/src/sumcheck/stream.rs::Channel::reduce_rounds`,
+   (`crates/binary-jolt-verifier/src/sumcheck/stream.rs::Channel::reduce_rounds_in`,
    `crates/binary-jolt-verifier/src/sumcheck/stream.rs::Channel::reduce_window`), because
-   `crates/binary-jolt-verifier/src/stages/hosted.rs::reduce_stream` passes `begin` no round evidence. The three input
+   the stream evidence of `crates/binary-jolt-verifier/src/stages/engine.rs::verify` admits no round before the draws. The three input
    claims, $\gamma_1 \mathrm{rs1} + \gamma_2 \mathrm{rs2} + \gamma_3 \mathrm{rdPre}$,
    `ram_read_value` and zero, are derived, so the stage absorbs none of them
-   (`crates/binary-jolt-verifier/src/stages/hosted.rs::begin`);
+   (`crates/binary-jolt-verifier/src/stages/engine.rs::verify`);
 5. draw the batching coefficients $\beta_R, \beta_M, \beta_O$;
 6. run the $a + t$ rounds of degree 3 from $\beta_R \mathrm{in}_R + \beta_M \mathrm{ramRead}$
    (`Sumcheck.rounds`), whose challenges are $(a_{\rm ram}, r_4)$;
 7. compare the reduced claim with `expected`; a mismatch is
    `TerminalMismatch { batch: "memory.read" }`
    (`crates/binary-jolt-verifier/src/error.rs::BinaryJoltVerifierError::TerminalMismatch`,
-   from `crates/binary-jolt-verifier/src/stages/hosted.rs::HostedRounds::check_terminal`),
+   from `crates/binary-jolt-verifier/src/stages/engine.rs::verify`),
    here `outputMismatch 4`;
 8. absorb the seven values in wire order.
 
@@ -212,8 +212,7 @@ def outputScale {logT : Nat} (r₄ : Vector F128 logT) : F128 :=
   (List.ofFn fun j : Fin logT => 1 + r₄[j]).prod
 
 /-- The expected final claim $\beta_R s_R \mathrm{out}_R + \beta_M \mathrm{out}_M + \beta_O s_O
-\mathrm{out}_O$ (`check_terminal`,
-`crates/binary-jolt-verifier/src/stages/hosted.rs::HostedRounds::check_terminal`,
+\mathrm{out}_O$ (`crates/binary-jolt-verifier/src/stages/engine.rs::verify`,
 with the scales of `crates/jolt-sumcheck/src/batch.rs::BatchMember::output_scale`). With
 $e = \mathrm{eq}(r_3, r_4)$ the terms are $e (\gamma_1 \mathrm{Rs1Ra} + \gamma_2 \mathrm{Rs2Ra} +
 \gamma_3 \mathrm{RdWa}) \mathrm{RegistersVal}$, $e \cdot \mathrm{RamRa} \cdot \mathrm{RamVal}$ and

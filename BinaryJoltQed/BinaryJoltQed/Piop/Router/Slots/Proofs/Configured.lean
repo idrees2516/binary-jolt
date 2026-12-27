@@ -553,7 +553,7 @@ theorem prefix_output_iff_honest_claims : PrefixOutputIffHonestClaims := by
   have hv : nativeValues routing input.input data x =
       routing.foldsAt data input.input.cyclePoint x ∘ routerAt := by
     exact funext fun i => nativeValues_def routing input.input data x i
-  rw [hv, folds_by_name, head_eq_bits, append_weights weights] <;> rfl
+  rw [hv, folds_by_name, head_eq_bits, append_weights weights]; rfl
 
 open Interaction OracleComp
 

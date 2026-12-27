@@ -3,8 +3,7 @@ use binary_jolt_prover::error::BinaryJoltProverError;
 use binary_jolt_prover::recorder::ClaimRecorder;
 use binary_jolt_prover::stages::hosted::device::{DeviceCompletion, DeviceMemberTerminal};
 use binary_jolt_transcript::schedule::{
-    extract, replay_stream, Channel, ClaimChannels, Failure, Output as WireOutput, Run, Schedule,
-    Values,
+    extract, Channel, ClaimChannels, Failure, Output as WireOutput, Run, Schedule, Values,
 };
 use binary_jolt_transcript::LaneKeccak;
 use binary_jolt_verifier::error::BinaryJoltVerifierError;
@@ -13,15 +12,18 @@ use binary_jolt_verifier::stages::hosted::{boolean_rounds, HostSchedule};
 use binary_jolt_verifier::stages::reduce::cycles::family::FamilyMember;
 use binary_jolt_verifier::stages::reduce::cycles::verify::{Inputs, Output};
 use binary_jolt_verifier::stages::reduce::cycles::{
-    BytecodeReadCycleInputClaims, RamRaProductInputClaims, ReduceCyclesBatchBatchingCoefficients,
-    ReduceCyclesBatchChallenges, ReduceCyclesBatchInputClaims, ReduceCyclesBatchSumchecks,
+    BytecodeReadCycleInputClaims, Projected, RamRaProductInputClaims,
+    ReduceCyclesBatchBatchingCoefficients, ReduceCyclesBatchChallenges,
+    ReduceCyclesBatchInputClaims, ReduceCyclesBatchOutputClaims, ReduceCyclesBatchSumchecks,
 };
+use binary_jolt_verifier::stages::wire::Plan;
 use binary_jolt_verifier::transcript::BinaryJoltTranscript;
 use jolt_field::{Field, Zero, F128};
 use jolt_sumcheck::{BatchMember, BatchPrelude, SumcheckRecorder};
-use jolt_transcript::{protocol_tag, ProverState};
+use jolt_transcript::{protocol_tag, ClearDomain, ProverState};
 
 use super::{device_error, relation_error, Proved};
+use crate::backend::memory::composite::{Receipt, Translated};
 use crate::device::schedule::reduce_family::{
     FamilyCapacity, FamilyDeclaration, DEGREE as FAMILY_DEGREE,
 };
@@ -275,7 +277,7 @@ impl CyclesLayout {
         let (head, _) = inputs
             .batch
             .begin_batch(
-                &inputs.claims,
+                &inputs.claims.concrete(),
                 challenges,
                 &mut ClaimRecorder::default(),
                 &mut scratch_transcript(None),
@@ -286,10 +288,18 @@ impl CyclesLayout {
 }
 
 impl CyclesSchedule {
+    /// The schedule's translation of `plan`.
+    pub(super) fn translate(&self, plan: &Plan) -> Result<Translated, BinaryJoltProverError> {
+        Translated::new(plan.events(), self.composite.lowered()).ok_or_else(relation_error)
+    }
+
+    /// The schedule's values for `head` and the family claim, with the inputs
+    /// that `translated` skips derived.
     pub(super) fn values(
         &self,
         head: &BatchPrelude<F128>,
         family_claim: Option<F128>,
+        translated: &Translated,
     ) -> Result<Values, BinaryJoltProverError> {
         let schedule = self.composite.lowered();
         let batch = schedule.batch_claim().ok_or_else(relation_error)?;
@@ -313,7 +323,23 @@ impl CyclesSchedule {
         values
             .mark_derived(batch.inputs)
             .map_err(|_| relation_error())?;
+        translated.bound(&values)?;
         Ok(values)
+    }
+
+    /// Replays `run` on the host, writing the computed fields `translated`
+    /// selects.
+    pub(super) fn replay(
+        &self,
+        run: Run,
+        (values, translated): (&mut Values, &Translated),
+        transcript: &mut BinaryJoltTranscript,
+        out: &mut WireOutput,
+    ) -> Result<Receipt, BinaryJoltProverError> {
+        if run.records.computed.len() != self.columns {
+            return Err(relation_error());
+        }
+        translated.replay(self.composite.lowered(), (transcript, out), values, run)
     }
 
     #[expect(
@@ -327,40 +353,14 @@ impl CyclesSchedule {
         challenges: &ReduceCyclesBatchChallenges<F128>,
         head: &BatchPrelude<F128>,
         family: Option<&FamilyMember>,
-        mut values: Values,
+        (mut values, translated): (Values, &Translated),
         transcript: &mut BinaryJoltTranscript,
         out: &mut WireOutput,
     ) -> Result<(Proved, Option<DeviceMemberTerminal>), BinaryJoltProverError> {
         let _span = tracing::info_span!("cuda.reduce_cycles.replay").entered();
         let schedule = self.composite.lowered();
         let claim = schedule.batch_claim().ok_or_else(relation_error)?;
-        let columns = &run.records.computed;
-        if columns.len() != self.columns {
-            return Err(relation_error());
-        }
-        let mut outputs = columns.iter().copied();
-        let wire = run
-            .records
-            .rounds
-            .iter()
-            .flat_map(|round| round.compressed.iter().copied())
-            .collect::<Vec<_>>();
-        let reduced = replay_stream(
-            schedule,
-            transcript,
-            &mut values,
-            &run,
-            &wire,
-            |_, _| outputs.next().ok_or(Failure::UnsetValue),
-            out,
-        )
-        .map_err(|error| {
-            device_error(ScheduleError::Op {
-                op_index: error.0.op_index,
-                kind: error.0.kind,
-            })
-        })?
-        .ok_or_else(relation_error)?;
+        let (_, reduced, columns) = self.replay(run, (&mut values, translated), transcript, out)?;
         let coefficient = |index| {
             values
                 .read_field(claim.coefficients.start + index as u32)
@@ -378,10 +378,20 @@ impl CyclesSchedule {
             .batch
             .derive_opening_points(&point, &inputs.points)
             .map_err(BinaryJoltVerifierError::from)?;
-        let output_claims = inputs
-            .batch
-            .expand(columns)
+        let Projected {
+            bytecode_read_cycle,
+            ram_ra_product,
+            bits_reduction,
+            chunk_mirror,
+        } = (inputs.batch)
+            .project(&ClearDomain, columns.clone())
             .map_err(BinaryJoltVerifierError::from)?;
+        let output_claims = ReduceCyclesBatchOutputClaims {
+            bytecode_read_cycle,
+            ram_ra_product,
+            bits_reduction,
+            chunk_mirror,
+        };
         let native = inputs
             .batch
             .expected_final_claim(
@@ -405,7 +415,7 @@ impl CyclesSchedule {
                         None => return Err(relation_error()),
                     }
                 } else {
-                    let value = member.trace_terminal(&point, columns)?;
+                    let value = member.trace_terminal(&point, &columns)?;
                     if coefficient * value != residual {
                         return Err(relation_error());
                     }
@@ -421,7 +431,7 @@ impl CyclesSchedule {
             (None, None) if residual.is_zero() => None,
             _ => return Err(relation_error()),
         };
-        let proof = BitsColumns(run.records.computed);
+        let proof = BitsColumns(columns);
         Ok(((proof, Output { point }), terminal))
     }
 }

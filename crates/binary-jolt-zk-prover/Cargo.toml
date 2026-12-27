@@ -1,0 +1,25 @@
+[package]
+name = "binary-jolt-zk-prover"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Zero-knowledge prover for Binary Jolt"
+
+[lints]
+workspace = true
+
+[dependencies]
+binary-jolt-pcs.workspace = true
+binary-jolt-prover.workspace = true
+binary-jolt-verifier = { workspace = true, features = ["prover"] }
+binary-jolt-zk-common = { path = "../binary-jolt-zk-common" }
+binary-jolt-zk-verifier = { path = "../binary-jolt-zk-verifier" }
+jolt-field = { workspace = true, features = ["binary"] }
+shake = { workspace = true, features = ["zeroize"] }
+thiserror.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+binary-jolt-verifier = { workspace = true, features = ["test-utils"] }
+hex.workspace = true
+sha2.workspace = true

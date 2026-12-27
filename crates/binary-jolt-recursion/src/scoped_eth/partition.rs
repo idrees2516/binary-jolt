@@ -37,10 +37,10 @@ use super::{fixture::node_context, Roles};
 use crate::continuation::Request;
 #[cfg(feature = "scoped-eth")]
 use crate::{
-    guest::{fixture::check_identity, CensusGuestBuilder},
+    block_stream::CHUNK_CAP,
+    guest::{fixture::check_identity, PrebuiltGuest},
     node::HostNode,
     tree::base_shapes,
-    RecursionPolicy,
 };
 
 #[derive(Deserialize)]
@@ -56,10 +56,8 @@ pub(super) struct ProducerInputs<P> {
 
 #[cfg(feature = "scoped-eth")]
 #[derive(Deserialize)]
-pub(super) struct NodeBuildInputs {
-    node_target: PathBuf,
-    node_build_runner: PathBuf,
-    llvm_objdump: PathBuf,
+pub(super) struct NodeGuestInput {
+    node_guest: PathBuf,
 }
 
 pub(super) struct ProvedPartition {
@@ -208,13 +206,9 @@ impl<P> ProducerInputs<P> {
 }
 
 #[cfg(feature = "scoped-eth")]
-impl NodeBuildInputs {
-    pub(super) fn builder(self) -> CensusGuestBuilder {
-        CensusGuestBuilder {
-            target: self.node_target,
-            build_runner: self.node_build_runner,
-            llvm_objdump: self.llvm_objdump,
-        }
+impl NodeGuestInput {
+    pub(super) fn resolve(&self, parent: &Path) -> PathBuf {
+        parent.join(&self.node_guest)
     }
 }
 
@@ -226,18 +220,23 @@ pub(super) struct BuiltNode {
 }
 
 #[cfg(feature = "scoped-eth")]
-pub(super) fn build_node(
+pub(super) fn load_node(
     files: &mut BundleFiles,
-    builder: &mut CensusGuestBuilder,
+    guest_dir: &Path,
     rows: &Roles<RegistrationDescriptor>,
     requests: &[Request<'_>],
 ) -> PipelineResult<BuiltNode> {
     let base_shapes = base_shapes(requests, &rows.base)?;
-    let guest = builder.build_for(RecursionPolicy::Experimental)?;
+    let prebuilt = PrebuiltGuest::load_dir(guest_dir, CHUNK_CAP)?;
     files.put("node/descriptor.bin", &rows.node.encode())?;
-    files.put("node/image.elf", &guest.elf)?;
-    files.put("node/traps.txt", guest.traps.as_bytes())?;
-    let node = HostNode::load(guest, NodeKind::Upper, rows.node.clone(), None)?;
+    files.put("node/image.elf", &prebuilt.image.elf)?;
+    files.put("node/traps.txt", prebuilt.image.traps.as_bytes())?;
+    let node = HostNode::load(
+        prebuilt.image,
+        NodeKind::Upper,
+        rows.node.clone(),
+        Some(&prebuilt.key),
+    )?;
     files.put("node/key.bin", &node.key)?;
     let first = requests.first().ok_or(PinError::Partition)?;
     let context = node_context(first, &rows.base, &node.digest)?;

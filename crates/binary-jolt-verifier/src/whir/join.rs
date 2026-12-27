@@ -6,6 +6,7 @@ use super::{
     field::OpeningElement,
     fold::RoundRecord,
     join_schedule::JoinSchedule,
+    mask::level_claim,
     merkle::{Digest, DigestLanes, Leaves},
     params::{Level, ParameterSet, Queries, Schedule},
     wire::{
@@ -136,10 +137,7 @@ fn validate_entrance(
     {
         validate_nonce(bits, nonce, WhirPhase::Fold, count - 1, j)?;
     }
-    let bits = count
-        .checked_sub(2)
-        .and_then(|i| schedule.levels().get(i))
-        .and_then(|level| level.next_batch_grind_bits);
+    let bits = schedule.batch_grind_bits(count - 1);
     validate_nonce(bits, proof.batch_nonce, WhirPhase::Batch, count - 1, 0)
 }
 
@@ -152,6 +150,7 @@ fn validate_prefix_level(
         .levels()
         .get(i)
         .ok_or(WhirError::JoinFormatMismatch)?;
+    let _claim = level_claim(schedule.masked(), i, proof.mask)?;
     validate_leaf_bounds(level, &proof.leaves, &proof.digests, None)?;
     validate_rounds(level, &proof.rounds)?;
     if proof.round_nonces.len() != level.k {
@@ -169,19 +168,21 @@ fn validate_prefix_level(
     {
         validate_nonce(bits, nonce, WhirPhase::Fold, i, j)?;
     }
-    let bits = i
-        .checked_sub(1)
-        .and_then(|i| schedule.levels().get(i))
-        .and_then(|level| level.next_batch_grind_bits);
-    validate_nonce(bits, proof.batch_nonce, WhirPhase::Batch, i, 0)?;
+    validate_nonce(
+        schedule.batch_grind_bits(i),
+        proof.batch_nonce,
+        WhirPhase::Batch,
+        i,
+        0,
+    )?;
     validate_nonce(level.grind_bits, proof.nonce, WhirPhase::Positions, i, 0)?;
     match &proof.message {
         WhirLevelMessage::Intermediate {
             overflow, values, ..
         } if values.len() == schedule.samples_after(i) => validate_overflow(level, overflow),
-        WhirLevelMessage::Intermediate { .. } | WhirLevelMessage::Final { .. } => {
-            Err(WhirError::JoinFormatMismatch)
-        }
+        WhirLevelMessage::Intermediate { .. }
+        | WhirLevelMessage::Final { .. }
+        | WhirLevelMessage::Base(_) => Err(WhirError::JoinFormatMismatch),
     }
 }
 
@@ -252,6 +253,10 @@ pub(crate) fn validate_opening_shape(
     proof.validate(schedule)?;
     for (level, evidence) in schedule.levels().iter().zip(&proof.levels) {
         validate_leaf_bounds(level, &evidence.leaves, &evidence.digests, None)?;
+        let part = WhirPart::Digests;
+        if schedule.masked() && u32::try_from(evidence.digests.len()).is_err() {
+            return Err(WhirError::LengthOverflow { part });
+        }
     }
     Ok(())
 }

@@ -42,6 +42,7 @@ impl WhirBits {
         }
         let bridge_bits = schedule.parameters().bridge_grind_bits;
         let mut input = proof.stream();
+        state.check_clear_opening(&schedule)?;
         let mut body = OpeningBody::streamed(&schedule, &state, &mut input)?;
         check_site(
             transcript,

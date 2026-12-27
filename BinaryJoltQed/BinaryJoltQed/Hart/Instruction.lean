@@ -190,8 +190,6 @@ open LeanRV64D
 
 open Sail Sail.ConcurrencyInterfaceV1 Sail.ConcurrencyInterfaceV1.PreSail LeanRV64D LeanRV64D.Functions
 
-set_option autoImplicit true
-
 noncomputable section
 
 namespace Natives
@@ -216,8 +214,6 @@ open LeanRV64D
 
 open Sail Sail.ConcurrencyInterfaceV1 Sail.ConcurrencyInterfaceV1.PreSail LeanRV64D LeanRV64D.Functions
 
-set_option autoImplicit true
-
 noncomputable section
 
 namespace Natives
@@ -239,8 +235,6 @@ end
 section
 
 open LeanRV64D
-
-set_option linter.unusedVariables false
 
 open Sail Sail.ConcurrencyInterfaceV1 Sail.ConcurrencyInterfaceV1.PreSail LeanRV64D LeanRV64D.Functions
 
@@ -268,8 +262,6 @@ end
 section
 
 open LeanRV64D
-
-set_option linter.unusedVariables false
 
 open Sail Sail.ConcurrencyInterfaceV1 Sail.ConcurrencyInterfaceV1.PreSail LeanRV64D LeanRV64D.Functions
 

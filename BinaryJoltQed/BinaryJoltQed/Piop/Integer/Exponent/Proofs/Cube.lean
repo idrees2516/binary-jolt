@@ -1,4 +1,5 @@
 import BinaryJoltQed.Piop.Integer.Exponent.Proofs.Model
+import BinaryJoltQed.Piop.Integer.Proofs.Multilinear
 
 /-!
 # Factoring the interpolation weights of a packed Boolean cube
@@ -40,22 +41,6 @@ theorem cubeWeight_split {m r c : ℕ} (x : Fin m → F) (hm : m = r + c)
     simp [Nat.testBit_two_pow_mul_add _ hi, pointSegment, pointAt, k.isLt]
     rfl
 
-/-- A cube of interpolation weights has total mass one. -/
-theorem cubeWeight_sum {m : ℕ} (x : Fin m → F) :
-    (∑ i ∈ Finset.range (2^m), cubeWeight x i) = 1 := by
-  induction m with
-  | zero => simp [cubeWeight]
-  | succ m ih =>
-    rw [pow_succ, sum_blocks]
-    have h (j : ℕ) : (∑ i ∈ Finset.range (2 ^ m), cubeWeight x (i + 2 ^ m * j)) =
-        cubeWeight (pointSegment x m 1) j := by
-      trans ∑ i ∈ Finset.range (2 ^ m),
-        cubeWeight (pointSegment x 0 m) i * cubeWeight (pointSegment x m 1) j
-      · exact Finset.sum_congr rfl fun i hi => cubeWeight_split x rfl i j (Finset.mem_range.mp hi)
-      rw [← Finset.sum_mul, ih, one_mul]
-    simp_rw [h]
-    simp [Finset.sum_range_succ, cubeWeight]
-
 /-- Convert a table on natural indices to an evaluation on its finite domain. -/
 theorem multilinear_range {m : ℕ} (x : Fin m → F) (f : ℕ → F) :
     multilinearAt x (fun i => f i) = ∑ i ∈ Finset.range (2^m), cubeWeight x i * f i := by
@@ -71,6 +56,6 @@ theorem repeat_columns {m r : ℕ} (x : Fin m → F) (hr : r ≤ m) (f : ℕ →
   refine Finset.sum_congr rfl fun i hi => ?_
   have h := Finset.mem_range.mp hi
   simp_rw [cubeWeight_split (r := r) (c := c) x rfl i _ h, Nat.add_mul_mod_self_left,
-    Nat.mod_eq_of_lt h, ← Finset.sum_mul, ← Finset.mul_sum, cubeWeight_sum, mul_one]
+    Nat.mod_eq_of_lt h, ← Finset.sum_mul, ← Finset.mul_sum, sum_cubeWeight_eq_one, mul_one]
 
 end BinaryJoltQed.Piop.Integer.ExponentModel

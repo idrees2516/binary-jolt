@@ -92,7 +92,7 @@ theorem fix_layer (B : OracleBundle) {n : ℕ} (r : Fin n → ConcreteBF128Ghash
   | succ n ih => exact ih (Fin.tail r)
 
 /-- Every layer keeps the full bundle through the weighted loop and selector. -/
-theorem layer_keeps (s : LeafSources) (a : ExponentSchedule s.system.logBits) {prime : ℕ}
+theorem layer_keeps (s : SplitSources) (a : ExponentSchedule s.system.logBits) {prime : ℕ}
     (point : Fin s.system.logBits → ZMod prime) (i : ℕ) (x : LayerState a i) :
     Ensures (exponentLayer s a point i x) (fun _ => True) := by
   unfold exponentLayer
@@ -118,7 +118,7 @@ theorem send_keeps (n : ℕ) (msg : B.Data → Fin n → ConcreteBF128Ghash) (x 
     Ensures (sendFieldValues X B n msg x) (fun _ => True) := by
   cases n <;> exact fun _ _ => ⟨rfl, trivial⟩
 
-variable (s : LeafSources) (a : ExponentSchedule s.system.logBits)
+variable (s : SplitSources) (a : ExponentSchedule s.system.logBits)
 
 /-- The final split check leaves the bundle untouched. -/
 theorem splits_keep (weight target leaf) :

@@ -1,6 +1,7 @@
 import BinaryJoltQed.Piop.Integer.Records.Proofs.Fetch
 import BinaryJoltQed.Piop.Integer.Records.Proofs.Layout.Geometry
 import BinaryJoltQed.Piop.Integer.Records.Proofs.NativeTransfer
+import BinaryJoltQed.Piop.Integer.Records.Proofs.PointerDigits
 import BinaryJoltQed.Piop.Integer.Records.Proofs.VerifiedDigits
 import BinaryJoltQed.Piop.Integer.Records.Statements
 
@@ -16,6 +17,7 @@ The statements are in `Piop/Integer/Records/Statements.lean`.
 
 ## Main results
 
+* `index_lt_counts_of_atRank`: a rank lookup finds only used records.
 * `BridgeSources.prepare_iff` characterizes reuse of the admitted read plan.
 * `bridge_registration_exists` gives the ordered sources and live support.
 * `RecordPlacement.digits_valid` recovers all digits from the certificate and position checks.
@@ -84,10 +86,6 @@ private theorem records_perm (counts : MOpcode → ℕ) :
     simpa [List.map_flatMap, List.map_map, Function.comp_def, tileRecords] using
       congrArg (List.map (Prod.mk op)) (dyadic_ranges (counts op)))
 
-/-- Every M opcode occurs in the catalog. -/
-private theorem opcode_mem (op : MOpcode) : op ∈ MOpcode.all := by
-  rcases op with op | op <;> cases op <;> decide
-
 /-- Each opcode and live local index occurs exactly once in the packed list. -/
 private theorem records_nodup (counts : MOpcode → ℕ) :
     ((canonicalTiles counts).flatMap tileRecords).Nodup := by
@@ -106,7 +104,7 @@ private theorem records_nodup (counts : MOpcode → ℕ) :
 private theorem mem_records (counts : MOpcode → ℕ) (op : MOpcode) (i : ℕ) :
     (op, i) ∈ (canonicalTiles counts).flatMap tileRecords ↔ i < counts op := by
   rw [(records_perm counts).mem_iff]
-  simp [opcode_mem]
+  simp [MOpcode.mem_all]
 
 /-- The length of the packed list is the total live count. -/
 private theorem records_length (counts : MOpcode → ℕ) :
@@ -197,6 +195,12 @@ private theorem record_rank {r i : ℕ} {op : MOpcode} (h : p.atRank r = some (o
   obtain ⟨_, h₂⟩ := List.getElem?_eq_some_iff.mp h
   exact ⟨hi, (records_nodup _).getElem_inj_iff.mp (h₁.trans h₂.symm)⟩
 
+/-- A rank lookup finds only used records. The index of the record it finds lies below the count of
+its opcode. -/
+theorem index_lt_counts_of_atRank {r i : ℕ} {op : MOpcode} (h : p.atRank r = some (op, i)) :
+    i < p.counts op :=
+  (record_rank p h).1
+
 /-- A rank is unused exactly when it lies beyond the live prefix. -/
 private theorem rank_none (r : ℕ) :
     p.atRank r = none ↔ (MOpcode.all.map p.counts).sum ≤ r := by
@@ -275,7 +279,7 @@ theorem bridge_registration_exists : BridgeRegistrationExists := by
     | cons e es =>
       have positive := (fits e (by simp)).1
       have le : placement.capacity e.opcode ≤ (MOpcode.all.map placement.capacity).sum :=
-        List.le_sum_of_mem (List.mem_map.mpr ⟨_, opcode_mem _, rfl⟩)
+        List.le_sum_of_mem (List.mem_map.mpr ⟨_, MOpcode.mem_all _, rfl⟩)
       dsimp only [RecordPlacement.ranks] at empty
       split at empty
       · exact False.elim ((Nat.two_pow_pos _).ne' empty)
@@ -290,7 +294,7 @@ theorem bridge_registration_exists : BridgeRegistrationExists := by
       · exact bound
     have counts (opcode : MOpcode) : placement.counts opcode < 2 ^ 32 := by
       have le : placement.counts opcode ≤ live :=
-        List.le_sum_of_mem (List.mem_map.mpr ⟨_, opcode_mem _, rfl⟩)
+        List.le_sum_of_mem (List.mem_map.mpr ⟨_, MOpcode.mem_all _, rfl⟩)
       exact lt_of_le_of_lt (le.trans (capacity.trans allocation.2.1))
         (Nat.pow_lt_pow_right (by decide) (by omega))
     have packed (slot : ℕ) : slot < live ↔ ∃ tile ∈ canonicalTiles placement.counts,
@@ -314,37 +318,6 @@ theorem bridge_registration_exists : BridgeRegistrationExists := by
     rw [NativeEndpoint.onTiles, (rank_none placement _).mpr out]
 
 /-! ### Pointer digits -/
-
-/-- Balanced chunks cover all the bits when there is at least one chunk. -/
-private theorem balanced_sum (bits chunks : ℕ) (h : 0 < chunks) :
-    (Protocol.Layout.balancedWidths bits chunks).sum = bits := by
-  have partialSum (n : ℕ) :
-      ((List.range n).map fun i => bits / chunks + if i < bits % chunks then 1 else 0).sum =
-        n * (bits / chunks) + min n (bits % chunks) := by
-    induction n with
-    | zero => simp
-    | succ n ih =>
-      rw [List.sum_range_succ, ih, Nat.succ_mul]
-      split <;> omega
-  rw [Protocol.Layout.balancedWidths, partialSum, min_eq_right (Nat.mod_lt _ h).le,
-    Nat.div_add_mod]
-
-/-- Equal little-endian digits characterize numbers in the represented range. -/
-private theorem digits_injective (widths : List ℕ) {x y : ℕ}
-    (hx : x < 2 ^ widths.sum) (hy : y < 2 ^ widths.sum)
-    (digits : ∀ i : Fin widths.length,
-      x / 2 ^ (widths.take i.val).sum % 2 ^ widths[i] =
-      y / 2 ^ (widths.take i.val).sum % 2 ^ widths[i]) : x = y := by
-  induction widths generalizing x y with
-  | nil => simp at hx hy; omega
-  | cons w ws ih =>
-    simp only [List.sum_cons, pow_add] at hx hy
-    have low : x % 2 ^ w = y % 2 ^ w := by simpa using digits ⟨0, by simp⟩
-    have high : x / 2 ^ w = y / 2 ^ w := by
-      apply ih (Nat.div_lt_of_lt_mul hx) (Nat.div_lt_of_lt_mul hy)
-      intro i
-      simpa [pow_add, Nat.div_div_eq_div_mul] using digits ⟨i.val + 1, by simp⟩
-    rw [← Nat.mod_add_div x (2 ^ w), low, high, Nat.mod_add_div]
 
 /-- The affine correction for an omitted zero digit completes the equality indicator. -/
 private theorem digit_indicator {size stored query : ℕ} (hs : stored < size) (hq : query < size)
@@ -392,9 +365,9 @@ private theorem pointer_indicator (chunks : 0 < p.pointerChunks) (w : p.Witness)
   · simp [heq, boolField]
   · have mismatch : ∃ j, digit (p.pointer w op i).val j ≠ digit cycle.val j := by
       by_contra! same
-      have width : p.pointerWidths.sum = p.logT := balanced_sum _ _ chunks
+      have width : p.pointerWidths.sum = p.logT := Protocol.Layout.balancedWidths_sum _ _ chunks
       apply heq
-      apply digits_injective p.pointerWidths _ _ same
+      apply eq_of_mixedRadixDigits_eq p.pointerWidths _ _ same
       · rw [width]; exact (p.pointer w op i).isLt
       · rw [width]; exact cycle.isLt
     obtain ⟨j, hj⟩ := mismatch
@@ -476,7 +449,7 @@ theorem RecordPlacement.digits_valid (allocation : p.AllocationValid)
     (positions : Protocol.PositionSelected (fieldTable (context.trace data))) :
     p.DigitsValid (read data) := by
   have covers : p.pointerWidths.sum = p.logT :=
-    balanced_sum _ _ (positive_chunks p read context same allocation)
+    Protocol.Layout.balancedWidths_sum _ _ (positive_chunks p read context same allocation)
   have selected := p.checked_pointer read context same data covers hot
   have height := context.registration.placement.height.trans (congrArg (Nat.clog 2) same.ranks)
   have live : context.live = (MOpcode.all.map p.counts).sum := by
@@ -621,7 +594,7 @@ private theorem original_reserved (layout : MLayout) (admitted : layout.Admitted
     intro entry he
     obtain ⟨_, _, hm⟩ := List.mem_flatMap.mp he
     obtain ⟨_, _, rfl⟩ := List.mem_map.mp hm
-    have mem := (LayoutProof.class_opcodes admitted b.opcode).mp
+    have mem := (LayoutProof.class_opcodes admitted.placed b.opcode).mp
       (List.mem_map.mpr ⟨b, hb, rfl⟩)
     obtain ⟨other, ho, heq⟩ := List.mem_map.mp mem
     simpa only [heq] using (blocks other ho).1

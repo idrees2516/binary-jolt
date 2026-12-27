@@ -25,6 +25,13 @@ Every specification directly under `specs/` uses a closed status vocabulary:
 
 | Spec | Status | Scope | Supersession |
 |---|---|---|---|
+| [Zero knowledge for Binary Jolt](zk-overview.md) | `proposed` | Entry point for ZK mode, public statement, combined hiding requirement, proof obligations and release gates | |
+| [Zero-knowledge formats and admission in epoch 1](zk-formats.md) | `proposed` | ZK proof and parameter identifiers, admission, sessions, BitZ planning and clear proof compatibility | — |
+| [One-time pads and a residual zero-check for Binary Jolt](zk-pads-and-residual.md) | `proposed` | Stage sends, recorded verifier checks and the linear opening for zero knowledge | — |
+| [Hidden execution shape in zero-knowledge proofs](zk-hidden-shape.md) | `proposed` | Public capacities, private activity, neutral records, halt and advice checks, and pad sizing for a single execution | — |
+| [Zero knowledge for BitZ integer arithmetic](zk-bitz.md) | `proposed` | Integer pads, residual zero-check, committed quotient, exponent circuit and capacity-based admission | — |
+| [Private continuations and a zero-knowledge recursion root](zk-continuations.md) | `proposed` | Flat ZK hand-offs, certified profiles and a later ZK root over private non-ZK children | — |
+| [Hiding commitments and joint openings with ZkWhir](zk-whir.md) | `proposed` | Private trace coordinates, affine WHIR, packing, joint openings and ZK schedule certification | — |
 | [SHA-256 family on the Keccak port-call ABI](sha-256-port-calls.md) | `proposed` | The SHA-256 precompile families: family kinds, instruction encodings, the record with the committed sums in place of Keccak's checkpoint state, the GKR batch and the transcript order | |
 | [BLAKE2s family on the Keccak port-call ABI](blake2s-port-calls.md) | `proposed` | The BLAKE2s precompile families: family kinds, instruction encodings, the record with the G-call sums in place of Keccak's checkpoint state, the 512-word boundary table's GKR batch and the transcript order | |
 | [The BLAKE2b/BLAKE2F family on the port-call ABI](blake2b-port-calls.md) | `current` | The BLAKE family's u64 arm: BLAKE2b and EIP-152's BLAKE2F, the paired-word boundary table, the record and carry-hint netlists over 64-bit words, the 213-byte precompile ABI, the one-cycle port and the 128-byte-block chain | |

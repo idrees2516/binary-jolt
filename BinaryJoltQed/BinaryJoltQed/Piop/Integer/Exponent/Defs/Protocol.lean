@@ -101,7 +101,7 @@ def sendFieldValues (Statement : Type) (bundle : OracleBundle) : (count : ℕ) �
       prover sends values : Fin (count + 1) → ConcreteBF128Ghash := honest tables
       output values, oracles tables
 
-variable (sources : LeafSources) (schedule : ExponentSchedule sources.system.logBits)
+variable (sources : SplitSources) (schedule : ExponentSchedule sources.system.logBits)
 
 /-- The prover commits the partial bits after the query. With one level the original
 bundle passes through unchanged.

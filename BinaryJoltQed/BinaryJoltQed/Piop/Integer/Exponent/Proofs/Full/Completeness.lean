@@ -45,10 +45,10 @@ theorem complete_of_first_draw {C : Type} [SampleableType C] {rest : OracleProto
       (roles := oracleRoles) rfl]
     simp only [rootCost, Finset.sum_const_zero, add_zero, e, le_refl]
 
-variable (s : LeafSources) (a : ExponentSchedule s.system.logBits) (ctx : FullFrontContext s)
+variable (s : SplitSources) (a : ExponentSchedule s.system.logBits) (ctx : FullFrontContext s)
 
 /-- The exponent suffix preserves the carried obligations and establishes all pending claims. -/
-theorem attach_complete (h : ExponentFrontPerfectlyComplete) (stage : ctx.Stage)
+theorem attach_complete (h : ExponentFrontCompleteOn s a) (stage : ctx.Stage)
     (d : s.bundle.Data) (hcarry : (stage, d) ∈ ctx.carried)
     (points : FrontPoints s.system) (hpoints : ((points.query, d), ()) ∈ exponentRelation s a)
     (o) (ho : o ∈ support ((attach s a ctx stage points).jointRunAux () d true)) :
@@ -56,7 +56,7 @@ theorem attach_complete (h : ExponentFrontPerfectlyComplete) (stage : ctx.Stage)
   unfold attach at ho
   rw [jointRunAux_mapStmt, _root_.support_map] at ho
   obtain ⟨u, hu, rfl⟩ := ho
-  obtain ⟨hv, hout⟩ := h s a (points.query, d) () hpoints u hu
+  obtain ⟨hv, hout⟩ := h (points.query, d) () hpoints u hu
   have hdata : configuredData s a a.hasAuxiliary u.2.1.1.2 = d := by
     rw [jointRunAux_claim_eq_evalClaim _ _ _ _ _ hu]
     exact exponent_keeps s a points.query d u.1
@@ -65,7 +65,7 @@ theorem attach_complete (h : ExponentFrontPerfectlyComplete) (stage : ctx.Stage)
   · exact hdata.symm ▸ hcarry
 
 /-- Any successful prime source producing a positive admitted modulus suffices. -/
-theorem accumulate_complete (h : ExponentFrontPerfectlyComplete)
+theorem accumulate_complete (h : ExponentFrontCompleteOn s a)
     (p : OracleProtocolSpec) (choose : OracleScript Unit s.bundle ℕ s.bundle p)
     (good : OracleTranscript p → Prop)
     (hchoose : ∀ d o, o ∈ support ((choose ()).jointRunAux () d true) → good o.1 →
@@ -107,7 +107,7 @@ theorem accumulate_complete (h : ExponentFrontPerfectlyComplete)
 theorem ideal_complete (h : ExponentFrontPerfectlyComplete) :
     IdealFullBitzFrontPerfectlyComplete := by
   intro s a ctx interval hadm x w hx o ho
-  refine accumulate_complete s a ctx h (idealPrimeProtocolSpec interval)
+  refine accumulate_complete s a ctx (h s a) (idealPrimeProtocolSpec interval)
     (chooseIdealPrimeOn s.bundle interval) (fun _ => True) ?_ x w hx o ho trivial
   intro d u hu _
   simp only [chooseIdealPrimeOn, withInputOracles, jointRunAux, mem_support_bind_iff,
@@ -117,7 +117,7 @@ theorem ideal_complete (h : ExponentFrontPerfectlyComplete) :
     prime.property.2.2.trans_le hadm⟩
 
 /-- A fixed prime needs no draw or work budget. -/
-theorem fixed_complete (h : ExponentFrontPerfectlyComplete)
+theorem fixed_complete (h : ExponentFrontCompleteOn s a)
     (q : ℕ) (hq : q.Prime) (hlarge : 2 ^ 64 < q) (hfits : q < 2 ^ 128)
     (hadm : a.AdmitsModulus q) :
     PerfectlyComplete (fullBitzFront s a ctx (.fixed q hq hlarge hfits))
@@ -163,9 +163,15 @@ theorem sampled_success (interval : SamplingInterval) (work : SamplerWork)
       decide_true]
     exact ⟨rfl, rfl, hpos, hhi.trans interval.high_lt, hhi.trans_le hadm⟩
 
-/-- The full Rust front loses only the probability that its sampler aborts. -/
-theorem complete (h : ExponentFrontPerfectlyComplete) : FullBitzFrontComplete := by
-  intro s a ctx source hadm
+/-- The full Rust front loses only the probability that its sampler aborts, on split sources and
+a schedule on which the exponent argument is perfectly complete. -/
+theorem complete_on (h : ExponentFrontCompleteOn s a) (source : PrimeSource)
+    (hadm : a.AdmitsSource source) :
+    (oracleReduction (fullBitzFront s a ctx source)).completeness
+      (.ofStateless ⟨uniformDraw (fullBitzFrontProtocolSpec source s.system a s)⟩)
+      {input | input.1 ∈ FullFrontContext.inputLanguage s ctx}
+      {output | output.1 ∈ FullFrontContext.outputLanguage s a ctx}
+      (primeAbortProbability source) := by
   cases source with
   | fixed q hq hlarge hfits =>
     exact (fixed_complete s a ctx h q hq hlarge hfits hadm).completeness _
@@ -180,5 +186,9 @@ theorem complete (h : ExponentFrontPerfectlyComplete) : FullBitzFrontComplete :=
       (choosePrimeOn s.bundle (.sampled interval work))
       (fun tr => ¬ (drawPrime interval work tr.1).toOption.isNone)
       (sampled_success s a interval work hadm) x w hx o ho hclean
+
+/-- The full Rust front loses only the probability that its sampler aborts. -/
+theorem complete (h : ExponentFrontPerfectlyComplete) : FullBitzFrontComplete :=
+  fun s a ctx source hadm => complete_on s a ctx (h s a) source hadm
 
 end BinaryJoltQed.Piop.Integer.FullFront

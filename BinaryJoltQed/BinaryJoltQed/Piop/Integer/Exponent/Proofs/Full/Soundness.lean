@@ -41,7 +41,7 @@ theorem pull_sound {X Y : Type} {p : OracleProtocolSpec}
       simpa only [hc, true_and] using hF (proj y) hbad a next path hrecv history
     · simp [hc]
 
-variable (s : LeafSources) (a : ExponentSchedule s.system.logBits)
+variable (s : SplitSources) (a : ExponentSchedule s.system.logBits)
     (ctx : FullFrontContext s)
 
 /-- The exponent suffix with the preceding statement made explicit. -/
@@ -56,11 +56,12 @@ def reducedOutput : Set ((ctx.Stage × ExponentClaims s a) × (exponentOracles s
     (y.1.2, y.2) ∈ exponentClaimsLanguage s a}
 
 /-- Soundness of the suffix follows by keeping the previous obligations in the state. -/
-theorem suffix_sound (h : ExponentFrontRoundByRoundSound) :
+theorem suffix_sound (h : ExponentFrontSoundOn s a) :
     (oracleVerifier (suffix s a ctx)).rbrSoundnessUsing (prefixContext s ctx).outputLanguage
       (reducedOutput s a ctx) ⟨uniformDraw (exponentFrontProtocolSpec a s)⟩
       (exponentFrontRoundError a s) := by
-  have hh := h s a
+  have hh := h
+  rw [ExponentFrontSoundOn] at hh
   rw [Choreo.rbrSoundness_iff_uniformDraw] at hh
   erw [OracleVerifier.rbrSoundnessUsing_iff] at hh ⊢
   refine pull_sound (fun y => (y.1.2, y.2)) (fun y => (y.1.1, y.2) ∈ ctx.carried)
@@ -73,7 +74,7 @@ theorem suffix_sound (h : ExponentFrontRoundByRoundSound) :
   exact (exponent_keeps s a query d tr) ▸ ha.2.1
 
 /-- The actual front has the same acceptance event as the composition with the points erased. -/
-theorem accumulate_sound (h : ExponentFrontRoundByRoundSound) (p : OracleProtocolSpec)
+theorem accumulate_sound (h : ExponentFrontSoundOn s a) (p : OracleProtocolSpec)
     (front : OracleScript Unit s.bundle (BitQuery s.system) s.bundle
       (PFunctor.FreeM.append p fun _ => modularFrontProtocolSpec s.system))
     [HasUniformChallenges (PFunctor.FreeM.append p fun _ => modularFrontProtocolSpec s.system)]
@@ -106,17 +107,26 @@ theorem accumulate_sound (h : ExponentFrontRoundByRoundSound) (p : OracleProtoco
   erw [eval_mapStmt]
   exact ha
 
-/-- Soundness with Rust's prime source, followed by the exponent challenges. -/
-theorem sound (h : ExponentFrontRoundByRoundSound) : FullBitzFrontRoundByRoundSound := by
-  intro s a ctx source hlarge
+/-- Soundness with Rust's prime source, followed by the exponent challenges, on split sources
+and a schedule on which the exponent argument is round-by-round sound. -/
+theorem sound_on (h : ExponentFrontSoundOn s a) (source : PrimeSource)
+    (hlarge : ∀ prime hPrime hLarge hFits, source = .fixed prime hPrime hLarge hFits →
+      2 ^ s.system.logBound ≤ prime) :
+    (oracleVerifier (fullBitzFront s a ctx source)).rbrSoundness
+      (FullFrontContext.inputLanguage s ctx) (FullFrontContext.outputLanguage s a ctx)
+      (fullBitzFrontRoundError source s.system a s) := by
   exact accumulate_sound s a ctx h (primeProtocolSpec source)
     (bitzFrontOn s.system s.bundle s.bitsOf source) (bitzFrontRoundError source s.system)
     (frontContext_bitzFront_round_by_round_sound s.system (prefixContext s ctx) source hlarge)
 
+/-- Soundness with Rust's prime source, followed by the exponent challenges. -/
+theorem sound (h : ExponentFrontRoundByRoundSound) : FullBitzFrontRoundByRoundSound :=
+  fun s a ctx source hlarge => sound_on s a ctx (h s a) source hlarge
+
 /-- Soundness with an ideal prime, followed by the exponent challenges. -/
 theorem ideal_sound (h : ExponentFrontRoundByRoundSound) : IdealFullBitzFrontRoundByRoundSound := by
   intro s a ctx interval
-  exact accumulate_sound s a ctx h (idealPrimeProtocolSpec interval)
+  exact accumulate_sound s a ctx (h s a) (idealPrimeProtocolSpec interval)
     (idealBitzFrontOn s.system s.bundle s.bitsOf interval)
     (idealBitzFrontRoundError interval s.system)
     (frontContext_idealBitzFront_round_by_round_sound s.system (prefixContext s ctx) interval)

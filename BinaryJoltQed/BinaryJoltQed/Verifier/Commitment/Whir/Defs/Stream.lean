@@ -106,7 +106,7 @@ def rounds (affine : Bool) (bits : Array Nat) :
 /-- Reads the message after the fold rounds of level `i`. At the last level it holds the final
 values and the overflow. At any other level it holds the next root, the overflow and the next
 level's samples.
-`crates/binary-jolt-verifier/src/whir/verify/body/ordered.rs::Messages::complete` -/
+`crates/binary-jolt-verifier/src/whir/verify/body/ordered.rs::Messages::level` -/
 def message (schedule : Schedule) (i : Nat) (level : Level) : OpeningRead LevelMessage := do
   if i + 1 = schedule.levels.size then
     let values ← wire (Stream.fields (2 ^ schedule.res))
@@ -121,7 +121,7 @@ def message (schedule : Schedule) (i : Nat) (level : Level) : OpeningRead LevelM
 /-- Reads level `i`, whose schedule entry is `level`, with the positions `positions`. A level
 after the first starts with its batch nonce. The rows and siblings come after the hint check.
 `crates/binary-jolt-verifier/src/whir/verify/body/ordered.rs::Messages::enter`,
-`crates/binary-jolt-verifier/src/whir/verify/body/ordered.rs::Messages::complete`,
+`crates/binary-jolt-verifier/src/whir/verify/body/close.rs::Private::complete`,
 `crates/binary-jolt-verifier/src/whir/verify/body/ordered.rs::Messages::hints` -/
 def level (schedule : Schedule) (i : Nat) (level : Level) (positions : Array Nat) :
     OpeningRead LevelProof := do
@@ -161,7 +161,7 @@ def readOpeningStream (parameters : UInt8) (schedule : Schedule)
   pure { parameters, bridgeNonce, levels := levels.toArray, closingRounds, closingNonces }
 
 /-- The kind of a WHIR read from the stream. The fixtures name the same kinds.
-`crates/binary-jolt-verifier/src/whir/verify/body/ordered.rs::Messages::complete` -/
+`crates/binary-jolt-verifier/src/whir/verify/body/ordered.rs::Messages::level` -/
 inductive MessageKind where
   /-- The bridge nonce. -/
   | bridge
@@ -217,7 +217,7 @@ def Message.length (message : Message) : Nat :=
   message.count * message.width + if message.nonce then 8 else 0
 
 /-- The reads of level `i`, whose schedule entry is `level`, with `positions` its positions.
-`crates/binary-jolt-verifier/src/whir/verify/body/ordered.rs::Messages::complete` -/
+`crates/binary-jolt-verifier/src/whir/verify/body/close.rs::Private::complete` -/
 def levelLayout (schedule : Schedule) (i : Nat) (level : Level) (positions : Array Nat) :
     List Message :=
   let batch := if i = 0 then [] else [⟨.batch, i, 0, 0, 0, schedule.batchBits i⟩]

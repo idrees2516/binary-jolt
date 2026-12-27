@@ -3,6 +3,8 @@ import BinaryJoltQed.Constraints.Run.Defs.Extract
 /-!
 # Configured whole runs: the record-aware RAM scan
 
+This file models epoch 5. `Constraints/Run/Defs/Scan/Epoch1.lean` models epoch 1.
+
 The executable scan `Exec.scan` replays the RAM of an RV64I proof word by word: before cycle
 `j + 1`, RAM is RAM before `j` with the native increment XORed into the stored word. The
 configured scan also XORs the update of every straddle record naming `j` (`recordDelta`). It reads

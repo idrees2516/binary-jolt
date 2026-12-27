@@ -3,11 +3,14 @@
 use super::super::bigint_record::BigintRecordReduction;
 use super::super::weights::{weighted_prefix_mass, Omega};
 use super::{failure, prefix_mass, PointerCertificate, PointerRelation};
+use crate::domain::{StageDomain, Sum};
+use crate::error::BinaryJoltVerifierError;
 use crate::points::eq;
 use crate::stages::reduce::cycles::family::TensorClaim;
 use binary_jolt_arith::family::pointer::packed::RecordRects;
 use binary_jolt_arith::family::pointer::Pointer;
-use jolt_field::{One, F128};
+use jolt_field::{One, Zero, F128};
+use jolt_transcript::{ClaimDomain, ClearDomain};
 use jolt_verifier::VerifierError;
 
 impl PointerCertificate {
@@ -35,12 +38,12 @@ impl PointerCertificate {
         })
     }
 
-    fn split_bigint<'a>(
+    fn split_bigint<'a, V>(
         &self,
         point: &[F128],
-        values: &'a [F128],
-    ) -> Result<(&'a [F128], F128), VerifierError> {
-        let (&combined, digits) = values
+        values: &'a [V],
+    ) -> Result<(&'a [V], &'a V), VerifierError> {
+        let (combined, digits) = values
             .split_last()
             .ok_or_else(|| failure("missing bigint terminal"))?;
         if point.len() != self.tau.len() || digits.len() != self.relation.factor.reads().len() {
@@ -49,27 +52,30 @@ impl PointerCertificate {
         Ok((digits, combined))
     }
 
-    /// The membership mask and the digit product are separate multilinear extensions.
-    pub fn bigint_terminal(
+    /// The membership mask and the digit product are separate multilinear extensions:
+    /// `weight·Π_u D_u + eq(τ, point)·(J + c)`.
+    pub fn bigint_terminal<D: StageDomain>(
         &self,
         point: &[F128],
-        values: &[F128],
-        membership: &Omega,
-        bits: &[F128],
-        coverage: F128,
-    ) -> Result<F128, VerifierError> {
+        values: &[D::Value],
+        (membership, bits, coverage): (&Omega, &[F128], F128),
+        domain: &mut D,
+    ) -> Result<Sum<D::Value>, BinaryJoltVerifierError> {
         let (digits, combined) = self.split_bigint(point, values)?;
         let mut weight = coverage * prefix_mass(point, self.live)?;
         for tensor in membership.table_tensors() {
             if tensor.start() != 0 || tensor.low_log() != 0 || tensor.point().len() != point.len() {
-                return Err(failure("expected full-domain bigint membership"));
+                return Err(failure("expected full-domain bigint membership").into());
             }
             let scalar = tensor.membership_factor(bits)?;
             weight += scalar * weighted_prefix_mass(tensor.point(), point, self.live)?;
         }
         let equality = eq(&self.tau, point).map_err(|e| failure(e.to_string()))?;
-        Ok(digits.iter().fold(weight, |product, &d| product * d)
-            + equality * (self.relation.mirror.constant() + combined))
+        let mut sum = Sum::new(domain.constant(F128::zero()));
+        sum.add_chain(domain, digits.iter().cloned(), weight)?;
+        let combined = domain.add(combined, &domain.constant(self.relation.mirror.constant()));
+        sum.add_scaled(domain, &combined, equality);
+        Ok(sum)
     }
 
     /// Convert folded direct, mirror and padding reads to the wire order D then J.
@@ -100,6 +106,21 @@ impl PointerCertificate {
         point: &[F128],
         values: &[F128],
     ) -> Result<Vec<TensorClaim>, VerifierError> {
+        self.bigint_claims_with(&ClearDomain, point, values, |&digit| Ok(digit), false)
+    }
+
+    /// `mirrored` reads a digit as a field element: it weights the combined read's mirror.
+    pub(in crate::bitz::bridge) fn bigint_claims_with<
+        D: ClaimDomain<F128>,
+        E: From<VerifierError>,
+    >(
+        &self,
+        domain: &D,
+        point: &[F128],
+        values: &[D::Value],
+        mirrored: impl Fn(&D::Value) -> Result<F128, E>,
+        fused: bool,
+    ) -> Result<Vec<TensorClaim<D::Value>>, E> {
         let (digits, combined) = self.split_bigint(point, values)?;
         let relation = &self.relation;
         let (padding, mirrors) = relation
@@ -113,14 +134,14 @@ impl PointerCertificate {
             .iter()
             .map(|&w| dead * w)
             .collect::<Vec<_>>();
-        let mut value = combined + dead * padding.constant();
+        let mut value = dead * padding.constant();
         let mut mirrors = mirrors.iter();
-        for (beta, &digit) in relation.mirror.coefficients().iter().zip(digits) {
+        for (beta, digit) in relation.mirror.coefficients().iter().zip(digits) {
             let Some(beta) = beta.mirror else { continue };
             let mirror = mirrors
                 .next()
                 .ok_or_else(|| failure("missing bigint mirror"))?;
-            let factor = beta * digit;
+            let factor = beta * mirrored(digit)?;
             value += factor * mirror.constant();
             let (first, local) = mirror.stored_weights();
             let start = first
@@ -134,25 +155,32 @@ impl PointerCertificate {
             }
         }
         if mirrors.next().is_some() {
-            return Err(failure("extra bigint mirror"));
+            return Err(failure("extra bigint mirror").into());
         }
         let direct = relation
             .factor
             .reads()
             .iter()
             .zip(digits)
-            .map(|(read, &digit)| {
+            .map(|(read, digit)| {
                 let (first, weights) = read.stored_weights();
-                (first, weights, digit + read.constant())
+                (
+                    first,
+                    weights,
+                    domain.add(digit, &domain.constant(read.constant())),
+                )
             });
+        let combined = domain.add(combined, &domain.constant(value));
         self.linear_claims(
             point,
+            fused,
             direct.chain(std::iter::once((
                 relation.indicators.start,
                 weights.as_slice(),
-                value,
+                combined,
             ))),
         )
+        .map_err(E::from)
     }
 }
 
@@ -269,17 +297,16 @@ mod tests {
                         * (bit_factor * eq_index(&tau, i).unwrap() + coverage)
                 })
                 .sum::<F128>();
-            let expected = shape
-                .relation()
-                .masked_terminal(weight, &values[..8])
-                .unwrap()
+            let expected = values[..8].iter().fold(weight, |product, &d| product * d)
                 + certificate.terminal(&rho, &reads).unwrap();
-            assert_eq!(
+            let terminal = |point: &[F128], values: &[F128]| {
+                let weight = (&membership, bits.as_slice(), coverage);
                 certificate
-                    .bigint_terminal(&rho, &values, &membership, &bits, coverage)
-                    .unwrap(),
-                expected
-            );
+                    .bigint_terminal(point, values, weight, &mut ClearDomain)
+                    .unwrap()
+                    .affine
+            };
+            assert_eq!(terminal(&rho, &values), expected);
             for rank in live..capacity {
                 let vertex = (0..rho.len())
                     .map(|bit| F128::from_raw(u128::from((rank >> bit) & 1)))
@@ -292,12 +319,7 @@ mod tests {
                     .map(|r| r.evaluate(&corrupt).unwrap())
                     .collect::<Vec<_>>();
                 let changed = certificate.bigint_outputs(&vertex, &reads).unwrap();
-                assert_ne!(
-                    certificate
-                        .bigint_terminal(&vertex, &changed, &membership, &bits, coverage)
-                        .unwrap(),
-                    F128::zero()
-                );
+                assert_ne!(terminal(&vertex, &changed), F128::zero());
             }
             if capacity == live {
                 *reads.last_mut().unwrap() += F128::one();

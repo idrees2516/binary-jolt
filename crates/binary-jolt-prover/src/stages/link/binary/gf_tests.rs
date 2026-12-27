@@ -8,13 +8,16 @@ use binary_jolt_arith::family::binary::{CarrylessRecord, GfRecord};
 use binary_jolt_arith::family::capacity::RecordType;
 use binary_jolt_arith::family::dyadic_tiles::DyadicTiledTable;
 use binary_jolt_verifier::bitz::bridge::weights::Omega;
+use binary_jolt_verifier::domain::Sum;
+use binary_jolt_verifier::error::BinaryJoltVerifierError;
 use binary_jolt_verifier::points;
-use binary_jolt_verifier::stages::hosted::{verify_standalone, HostSchedule};
+use binary_jolt_verifier::stages::engine::{Hosted, HostedOnly};
+use binary_jolt_verifier::stages::hosted::HostSchedule;
 use binary_jolt_verifier::stages::link::binary::gf::RecordReduction;
 use binary_jolt_verifier::stages::link::pointer::MirrorCoefficients;
 use jolt_field::{One, Zero, F128};
 use jolt_sumcheck::CompressedSumcheckProof;
-use jolt_transcript::{protocol_tag, prover_transcript, FieldTranscript, Keccak};
+use jolt_transcript::{protocol_tag, prover_transcript, ClearDomain, FieldTranscript, Keccak};
 
 pub(super) fn class_allowed(shape: &BinaryRecordShape, cycle: u64, class: u8, mask: u8) -> bool {
     let tiles = |class| DyadicTiledTable::from_counts(&[class], &[1]).unwrap();
@@ -31,6 +34,27 @@ pub(super) fn class_allowed(shape: &BinaryRecordShape, cycle: u64, class: u8, ma
             &tiles(RecordType::CarrylessMultiply(class)),
         )
         .is_ok()
+    }
+}
+
+struct Check<'a>(&'a RecordReduction);
+
+impl Hosted<ClearDomain, F128, Vec<F128>> for Check<'_> {
+    fn degrees(&self) -> &[usize] {
+        self.0.degrees()
+    }
+
+    fn input(&self, &claim: &F128, _: &mut ClearDomain) -> Result<F128, BinaryJoltVerifierError> {
+        Ok(claim)
+    }
+
+    fn terminal(
+        &self,
+        outputs: &Vec<F128>,
+        point: &[F128],
+        domain: &mut ClearDomain,
+    ) -> Result<Option<Sum<F128>>, BinaryJoltVerifierError> {
+        self.0.terminal(outputs, domain, point).map(Some)
     }
 }
 
@@ -75,13 +99,17 @@ impl Fixture {
         )
         .unwrap();
         let outputs = outcomes[0].output_claims.clone();
-        let verify = |outputs| {
-            let check = reduction.member(outputs).unwrap();
-            verify_standalone("gf", &[&check], &schedule, &proof.proof, &mut transcript())
+        let verify = |outputs: Vec<F128>| {
+            let check = Check(&reduction);
+            let member = (&check as _, reduction.input_claim(), outputs.len());
+            let batch = HostedOnly::new("gf", &schedule, vec![member]);
+            batch.verify(&mut transcript(), &proof.proof, outputs)
         };
         let result = verify(outputs.clone());
         if let Ok(endpoints) = &result {
-            let claims = reduction.claims(&endpoints[0].point, &outputs).unwrap();
+            let claims = reduction
+                .claims(&ClearDomain, &endpoints[0].point, &outputs)
+                .unwrap();
             for (read, claim) in reduction.reads().iter().zip(claims) {
                 let group = &table.groups[read.group];
                 let rect = self.descriptor.binary()[0].rects[read.group];

@@ -11,6 +11,7 @@ use crate::stages::hosted::device::{
 use crate::stages::hosted::HostedProver;
 use crate::stages::link::RecordPrepareError;
 use binary_jolt_verifier::stages::link::pointer::MirrorCoefficients;
+use binary_jolt_verifier::stages::memory::bytecode::verify::Member;
 use binary_jolt_verifier::stages::reduce::ports::{
     EndpointField, Functional, PortEndpoint, PortError, PortFamily, PortPoints, PortReads,
 };
@@ -86,6 +87,7 @@ pub(super) struct Carrier {
     pub input: F128,
     pub send: Option<FamilySend>,
     pub family_code: Option<u16>,
+    pub member: Member,
 }
 
 impl ProveRounds<F128> for Carrier {
@@ -128,6 +130,10 @@ impl ProveRounds<F128> for Carrier {
 impl HostedProver for Carrier {
     fn absorbs_input(&self) -> bool {
         false
+    }
+
+    fn bytecode_member(&self) -> Option<Member> {
+        Some(self.member.clone())
     }
 
     fn device_spec(&self) -> Option<HostedDeviceSpec<'_>> {

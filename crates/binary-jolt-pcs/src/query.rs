@@ -274,10 +274,6 @@ impl QueryPlan {
         self.shape.leaf_words * 8
     }
 
-    pub(crate) fn queries(&self) -> usize {
-        self.shape.queries
-    }
-
     pub(crate) fn sibling_flat_indices(&self) -> &[u64] {
         &self.indices[self.shape.queries..]
     }

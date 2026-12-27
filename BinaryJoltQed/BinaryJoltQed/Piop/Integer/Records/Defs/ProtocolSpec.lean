@@ -36,7 +36,7 @@ def sparseDrawProtocolSpec : ℕ → OracleProtocolSpec
 /-- **The shape of the sparse prologue** with a single vector in Rust's draw order when active.
 -- NOTE: Rust squeezes the draws one block at a time
 -- (`crates/binary-jolt-verifier/src/bitz/sparse.rs::SparsePrologue::draw`, then
--- `crates/binary-jolt-verifier/src/bitz/auxiliary/reduce.rs::AuxMember::draw`) with no prover
+-- `crates/binary-jolt-verifier/src/bitz/auxiliary/reduce.rs::AuxDraw::new`) with no prover
 -- message between them, so one uniform vector has the same distribution. -/
 abbrev sparsePrologueProtocolSpec (shape : SparseShape) : OracleProtocolSpec :=
   sparseDrawProtocolSpec shape.drawCount

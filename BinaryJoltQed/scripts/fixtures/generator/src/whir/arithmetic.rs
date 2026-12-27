@@ -5,9 +5,9 @@ use binary_jolt_verifier::{
     whir::{
         bridge::{slice_claims, tau, BridgeWeight},
         challenge::ClaimCoefficients,
-        code::{encode_by_definition, DomainTable},
+        code::{encode_by_definition, Domain, DomainTable},
         error::WhirError,
-        fold::{fold_leaf, position_point, FoldChallenges, RoundRecord},
+        fold::{fold_leaf, FoldChallenges, RoundRecord},
         projection::overflow_correction,
         sample::{sample_coordinates, sample_value, sample_weight},
     },
@@ -54,7 +54,7 @@ fn folds(cases: &mut Vec<Value>, rng: &mut StdRng) {
             }
             let x = 0x8000_0035;
             let input = json!({"x":x,"form":form,"sigma":element(initial),"lanes":fields(&lanes),"rounds":rounds});
-            let leaf = fold_leaf(&mut lanes, &challenges, position_point(x)).unwrap();
+            let leaf = fold_leaf(&mut lanes, &challenges, Domain::Clear.point(x).unwrap()).unwrap();
             cases.push(case(
                 "fold",
                 format!("{form}_{k}"),
@@ -95,7 +95,7 @@ fn folds(cases: &mut Vec<Value>, rng: &mut StdRng) {
 // The small-domain oracle also supplies the position guard from
 // whir/code/tests.rs::final_code_evaluation_literal_and_shape.
 fn code(c: usize, d: usize, xs: &[usize], g: &[F128]) -> Result<Vec<String>, WhirError> {
-    let table = DomainTable::<F128>::new(c, d)?;
+    let table = DomainTable::<F128>::for_domain(Domain::Clear, c, d)?;
     let full = if d <= 8 {
         Some(encode_by_definition(g, c, d, 1)?)
     } else {
@@ -103,7 +103,7 @@ fn code(c: usize, d: usize, xs: &[usize], g: &[F128]) -> Result<Vec<String>, Whi
     };
     xs.iter()
         .map(|&position| {
-            let value = sample_value(position_point(position), g).unwrap();
+            let value = sample_value(Domain::Clear.point(position).unwrap(), g).unwrap();
             if let Some(full) = &full {
                 let expected = full
                     .get(position)
@@ -143,7 +143,7 @@ fn codes(cases: &mut Vec<Value>, rng: &mut StdRng) {
             "overflow",
             format!("{c}_{n}"),
             json!({"c":c,"x":x,"h":fields(&h)}),
-            outcome(overflow_correction(c, &h, x).map(element)),
+            outcome(overflow_correction(1 << c, &h, Domain::Clear, x).map(element)),
         ));
     }
     let literal = [1, 2, 4, 8].map(F128::from_raw);
@@ -227,7 +227,7 @@ fn batches(cases: &mut Vec<Value>, rng: &mut StdRng) {
                 .map(|&z| sample_weight(z, suffix).unwrap())
                 .collect::<Vec<_>>()
         };
-        let qw = weights(&xs.iter().copied().map(position_point).collect::<Vec<_>>());
+        let qw = weights(&xs.iter().copied().map(|x| Domain::Clear.point(x).unwrap()).collect::<Vec<_>>());
         let sw = weights(&zs);
         let weight = weighted(lambda, &qw).1 + weighted(gamma, &sw).1;
         let input = json!({

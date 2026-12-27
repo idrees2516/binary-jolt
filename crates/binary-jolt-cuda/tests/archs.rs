@@ -18,18 +18,26 @@ fn selected(raw: Option<&str>) -> Result<Selected, String> {
 // keep: (a) default and override selection contract for BINARY_JOLT_CUDA_ARCHS
 #[test]
 fn select_defaults_and_subsets() {
-    let all = (
-        vec![
-            "-gencode=arch=compute_89,code=sm_89",
-            "-gencode=arch=compute_100,code=[sm_100,compute_100]",
-            "-gencode=arch=compute_120,code=[sm_120,compute_120]",
-        ],
-        vec!["sm_100", "sm_120"],
-        "sm_100",
+    let default = (
+        vec!["-gencode=arch=compute_120,code=[sm_120,compute_120]"],
+        vec!["sm_120"],
+        "sm_120",
     );
-    assert_eq!(selected(None), Ok(all.clone()));
-    assert_eq!(selected(Some("")), Ok(all.clone()));
-    assert_eq!(selected(Some("  \t ")), Ok(all));
+    assert_eq!(selected(None), Ok(default.clone()));
+    assert_eq!(selected(Some("")), Ok(default.clone()));
+    assert_eq!(selected(Some("  \t ")), Ok(default));
+    assert_eq!(
+        selected(Some("sm_89, sm_100, sm_120")),
+        Ok((
+            vec![
+                "-gencode=arch=compute_89,code=sm_89",
+                "-gencode=arch=compute_100,code=[sm_100,compute_100]",
+                "-gencode=arch=compute_120,code=[sm_120,compute_120]",
+            ],
+            vec!["sm_100", "sm_120"],
+            "sm_100",
+        ))
+    );
     assert_eq!(
         selected(Some("sm_120")),
         Ok((

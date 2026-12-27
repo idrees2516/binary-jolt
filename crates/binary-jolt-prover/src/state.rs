@@ -3,11 +3,11 @@
 
 mod hosted;
 use hosted::HostQueues;
-#[cfg(not(target_os = "zkvm"))]
-pub(crate) use hosted::TakeStraddleFields;
 pub use hosted::{
-    Host, HostMembers, MemberGroup, PublishHosted, RestoreHosted, TakeHosted, TakeHostedOutcomes,
+    device_outcomes, CycleMembers, Host, HostCycles, HostMembers, MemberGroup, PublishHosted,
+    QueuedMembers, RestoreHosted, TakeCycles, TakeHosted, TakeHostedOutcomes,
 };
+pub(crate) use hosted::{GatherSource, PublishGather, TakeGatherPiece};
 mod memory;
 pub use memory::{
     AddressColumn, AddressColumnState, MemoryTraceState, TakeReadChecks, ValGroup, ValueGroupState,

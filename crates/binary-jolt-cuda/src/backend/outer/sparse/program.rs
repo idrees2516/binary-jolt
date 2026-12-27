@@ -1,48 +1,9 @@
 use super::*;
 
-pub(super) struct Program {
-    pub(super) descriptor: [u64; 7],
-    pub(super) metadata: Vec<u64>,
-    pub(super) fields: Vec<F128>,
-}
+pub(super) struct Program;
 
 impl Program {
-    pub(super) fn new(member: &SparseMember) -> Result<Self, BitzError> {
-        let opcode = member.opcode();
-        let width = opcode.width().bits();
-        let mut metadata = Vec::new();
-        let mut fields = Vec::new();
-        match member.kind() {
-            MemberKind::Comparison(relation) => {
-                let mut common = [[F128::default(); 64]; 3];
-                fields.reserve_exact(relation.tau.len() + 3 * 64);
-                fields.extend_from_slice(&relation.tau);
-                // Body and output depend only on the bit, position_zero only on position.
-                let [body, output, position_zero] = &mut common;
-                for (index, value) in body.iter_mut().enumerate() {
-                    let vertex: [F128; 6] =
-                        std::array::from_fn(|bit| F128::from_raw(((index >> bit) & 1) as u128));
-                    let factors = relation
-                        .bind_bits(&vertex, &vertex)
-                        .map_err(|_| BitzError::Shape)?
-                        .factors();
-                    *value = factors.body;
-                    output[index] = factors.output;
-                    position_zero[index] = factors.position_zero;
-                }
-                fields.extend(common.into_iter().flatten());
-            }
-            MemberKind::Decoder(weights) => {
-                (metadata, fields) = Self::decoder(u64::from(width), weights)?;
-            }
-        }
-        Ok(Self {
-            descriptor: descriptor(member.shape())?,
-            metadata,
-            fields,
-        })
-    }
-
+    #[cfg(any(feature = "cuda", all(test, feature = "test-utils")))]
     pub(super) fn decoder(
         width: u64,
         weights: &DecoderWeights,
@@ -76,10 +37,6 @@ impl Program {
         Ok((metadata, fields))
     }
 
-    pub(super) fn lengths(&self) -> [usize; TABLES] {
-        Self::sizes(self.descriptor, self.metadata.len(), self.fields.len())
-    }
-
     pub(super) fn sizes(descriptor: [u64; 7], metadata: usize, fields: usize) -> [usize; TABLES] {
         let [kind, _, log, live, ..] = descriptor;
         let live = live as usize;
@@ -105,32 +62,6 @@ impl Program {
             NODES * live.div_ceil(THREADS),
             NODES,
         ]
-    }
-
-    pub(super) fn inputs(
-        &self,
-        spec: SparseSpec<'_>,
-        resident: bool,
-    ) -> Result<[Vec<F128>; 3], OuterError> {
-        let mut raw = Vec::new();
-        let live = if resident {
-            0
-        } else {
-            spec.member.block().records as usize
-        };
-        let mut records = [Record::default(); 256];
-        for start in (0..live).step_by(records.len()) {
-            let len = records.len().min(live - start);
-            spec.records(start, &mut records[..len])
-                .map_err(|_| OuterError::Relation)?;
-            for &record in &records[..len] {
-                if record.position >= 64 {
-                    return Err(OuterError::Relation);
-                }
-                raw.extend(raw_record(record));
-            }
-        }
-        Ok([pack(&raw), pack(&self.metadata), self.fields.clone()])
     }
 }
 

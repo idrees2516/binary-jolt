@@ -28,12 +28,16 @@ use std::sync::OnceLock;
 mod cut;
 mod frontier;
 mod generate;
+#[cfg(any(test, feature = "fixture-generation"))]
+mod zk;
 pub(crate) use cut::BigintFrontier;
 #[cfg(test)]
 #[path = "tests_policy.rs"]
 mod tests_policy;
 #[cfg(feature = "fixture-generation")]
 pub use generate::{render_frontier, vector_frontiers};
+#[cfg(feature = "fixture-generation")]
+pub use zk::{zk_candidates, Splits, ZkCandidate, ZkInputs};
 
 /// Bytes of one encoded H or Fq element.
 const ELEMENT_BYTES: u64 = 16;
@@ -432,6 +436,16 @@ fn finish_schedule(
     }))
 }
 
+/// The integer PIOP's sent Fq elements: a pair per outer and inner round, `triples` triples
+/// and the bit evaluation `u`.
+fn fq_sends(log_records: u8, log_N: u8, triples: u64) -> Result<u64, PlanError> {
+    let rounds = u64::from(log_records) + u64::from(log_N);
+    triples
+        .checked_mul(3)
+        .and_then(|elements| elements.checked_add(2 * rounds + 1))
+        .ok_or(PlanError::Overflow)
+}
+
 impl ScheduleRequest {
     fn fixed_costs(
         &self,
@@ -442,11 +456,7 @@ impl ScheduleRequest {
             return Err(PlanError::ScheduleGeometry);
         }
         let (m, n) = (u64::from(self.log_records), u64::from(self.log_N));
-        let fq_elements = self
-            .fq_rows
-            .checked_mul(3)
-            .and_then(|rows| rows.checked_add(2 * m + 2 * n + 1))
-            .ok_or(PlanError::Overflow)?;
+        let fq_elements = fq_sends(self.log_records, self.log_N, self.fq_rows)?;
         let fq_work = weigh(pricing.fq, self.fq_multiplications)?
             .checked_add(weigh(pricing.perm, m + n + 3)?)
             .ok_or(PlanError::Overflow)?;
@@ -752,7 +762,7 @@ mod zero_column_tests {
                     // A first row exponent of 8 leaves a terminal table of exponent 9.
                     // Changing the terminal from 8 to 9 removes its column axis and changes P3.
                     let log_N = 10;
-                    let tail = candidates(log_N, r_max, &version)
+                    let tail = candidates(log_N, r_max, &version, false)
                         .unwrap()
                         .into_iter()
                         .find(|tail| tail.rows.exponents().eq([8, r_max]))

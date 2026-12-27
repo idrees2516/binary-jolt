@@ -38,10 +38,10 @@ impl Shared<'_, '_> {
             &mut dyn SharedKeccakDriver,
         ) -> Result<(), BinaryJoltProverError>,
     ) -> Result<(), BinaryJoltProverError> {
-        self.driver.with_deferred_chain(&mut |chain| {
+        self.driver.with_deferred_chain(&mut |chain, sends| {
             chain.prove_ticked_device(
                 (transcript, vectors),
-                wire,
+                (&mut *wire, sends),
                 |shape, inputs, point| {
                     Kernels::seed(self.session, shape, inputs, point, self.receipt)
                 },

@@ -278,12 +278,23 @@ fn indexed_link_matches_column_by_column_assembly() {
             },
             &prefix,
         );
-        for (lift, factors) in monomials.terms {
-            let columns = monomials.factors[factors].iter().copied();
-            reference.term(
-                Coefficient::Link { term: index, lift },
-                &prefix.into_iter().chain(columns).collect::<Vec<_>>(),
-            );
+        for &(lift, address) in &monomials.terms {
+            let products: Vec<Vec<usize>> = match address {
+                AddressTerm::Read(factor) => vec![vec![factor]],
+                AddressTerm::Carry { delta, end } => (monomials.starts.iter())
+                    .filter(|(start, _)| *start < end)
+                    .map(|(start, range)| {
+                        delta.into_iter().chain(range.clone().take(end - start)).collect()
+                    })
+                    .collect(),
+            };
+            for product in products {
+                let columns = product.iter().map(|&factor| monomials.factors[factor]);
+                reference.term(
+                    Coefficient::Link { term: index, lift },
+                    &prefix.into_iter().chain(columns).collect::<Vec<_>>(),
+                );
+            }
         }
     }
     let expected = reference

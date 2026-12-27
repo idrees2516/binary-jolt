@@ -170,8 +170,9 @@ def initialStatement (config : ReadConfig) :
 
 /-- The members' claimed sums: $\gamma_1 \mathrm{rs1} + \gamma_2 \mathrm{rs2} + \gamma_3
 \mathrm{rdPre}$ for the registers, the RAM read value for the RAM read, and zero for the output
-check (`Verifier.Stages.Memory.Read.registersClaim`; the three input claims that
-`crates/binary-jolt-verifier/src/stages/hosted.rs::reduce` absorbs). -/
+check (`Verifier.Stages.Memory.Read.registersClaim`; the three input claims, which
+`crates/binary-jolt-verifier/src/stages/memory/read/verify.rs::Prepared` skips rather than
+absorbs). -/
 def memberTargets (γ : Fin 3 → F128) (rs1Value rs2Value rdPreValue ramReadValue : F128) :
     Fin 3 → F128 :=
   ![γ 0 * rs1Value + γ 1 * rs2Value + γ 2 * rdPreValue, ramReadValue, 0]

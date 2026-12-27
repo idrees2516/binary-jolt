@@ -273,6 +273,6 @@ theorem integerDecoded (fits : inst.witnessGeometry.Fits straddle integer)
       rfl
     change some (⟨r.cycle, r.op, (r.committed.advice.setWidth 64).setWidth (MOp.width r.op)⟩ :
       Constraints.Run.CommittedMRecord) = some r.committed
-    rw [adviceBack] <;> rfl
+    rw [adviceBack]; rfl
 
 end BinaryJoltQed.Spec

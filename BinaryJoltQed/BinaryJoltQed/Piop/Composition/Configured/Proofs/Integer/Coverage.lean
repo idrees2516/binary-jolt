@@ -51,7 +51,6 @@ theorem Facts.membership {live : LivePlan inst} {read : B.Data → Witness s} {v
     (facts : Facts live read v endpoints input opening d) : MembershipHolds v d :=
   facts.covered.2
 
-set_option maxRecDepth 4096 in
 /-- The continuation of `LivePlan.outerWithBridge` proves all the coverage facts
 for each outer output. The memory tail handles address failure. Projecting the
 committed bridge from the registered checks keeps the single certificate charge.

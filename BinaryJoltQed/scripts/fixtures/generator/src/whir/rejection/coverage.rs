@@ -11,7 +11,7 @@ use std::collections::HashSet;
 
 const MERKLE: &str = "whir/merkle.rs::verify_multiproof_in";
 const SCANNER: &str = "whir/wire.rs::WhirOpeningProof::scan_body";
-const HOSTED: &str = "stages/hosted.rs::HostedRounds::check_terminal";
+const HOSTED: &str = "stages/engine.rs::verify";
 const STREAM: &str = "proof/stream.rs::Stream::span";
 
 fn required() -> HashSet<Value> {
@@ -73,7 +73,7 @@ impl Plan<'_> {
         for batch in BATCHES {
             let (symbol, branch) = if batch == "router.slots" {
                 (
-                    "bitz/bridge/slots/stream.rs::verify_inputs",
+                    "bitz/bridge/slots/stream.rs::verify_stream",
                     "coefficient * term != value",
                 )
             } else {

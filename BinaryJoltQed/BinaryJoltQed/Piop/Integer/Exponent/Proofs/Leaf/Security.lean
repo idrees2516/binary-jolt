@@ -53,9 +53,9 @@ theorem send_complete {B : OracleBundle} {X : Type} (n : ℕ)
     obtain rfl := OracleComp.eq_of_mem_support_pure _ ho
     exact ⟨rfl, h, rfl⟩
 
-variable (s : LeafSources) (sch : ExponentSchedule s.system.logBits) {q : ℕ}
+variable (s : SplitSources) (sch : ExponentSchedule s.system.logBits) {q : ℕ}
   (p : Fin s.system.logBits → ZMod q) (v : Fin (2 ^ sch.columnLog sch.terminal) → Word)
-  (a : Option (AdvicePlacement s))
+  (a : LeafMode s)
 
 /-- Opening the leaves, combining the equations and binding the source splits. -/
 noncomputable def leafScript :
@@ -74,7 +74,7 @@ noncomputable def leafScript :
 /-- A successful split with true pieces forces the batched equation. -/
 private theorem split_sound (state : LayerState sch sch.layerCount)
     (d : (exponentOracles s sch).Data) (w : ℕ → ℕ → F) (value : F)
-    (tr : OracleTranscript (splitValuesProtocolSpec sch s)) :
+    (tr : OracleTranscript (splitValuesProtocolSpec sch s)) (total : a.TotalEq) :
     let ev := (bindSplits s sch w (splitTarget s w value) state).eval d tr
     (∀ check ∈ ev.1, check.holds = true) → ev.2 ∈ outputLanguage s sch a →
       weightedTotal sch (entries s sch a d) w = value := by
@@ -93,23 +93,23 @@ private theorem split_sound (state : LayerState sch sch.layerCount)
   let z := boundValues s sch (splitTarget s w value) sent
   have he : ∑ i, z i = splitTarget s w value :=
     of_decide_eq_true (checks _ List.mem_cons_self)
-  exact add_right_cancel ((splits_total s sch a d w z hout).symm.trans he)
+  exact add_right_cancel ((splits_total s sch a d w z total hout).symm.trans he)
 
 /-- Correct batched equations produce honest values for every split, including a single piece. -/
-private theorem split_complete (w : ℕ → ℕ → F) (value : F) :
+private theorem split_complete (sum : s.SplitSumEq) (w : ℕ → ℕ → F) (value : F) :
     PerfectlyComplete (bindSplits s sch w (splitTarget s w value))
-      {input | weightedTotal sch (entries s sch none input.1.2) w = value}
+      {input | weightedTotal sch (entries s sch .boolean input.1.2) w = value}
       {output | output.1 ∈ exponentClaimsLanguage s sch} := by
   unfold bindSplits
   apply PerfectlyComplete.bind (send_complete _ _ (fun d =>
-    weightedTotal sch (entries s sch none d) w = value))
+    weightedTotal sch (entries s sch .boolean d) w = value))
   rintro ⟨sent, d⟩ u ⟨he, hs⟩ obs ho
   let z := honestSplits s sch w (configuredData s sch sch.hasAuxiliary d)
     (auxiliaryData s sch sch.hasAuxiliary d)
-  have htrue : (exponentClaims s sch w z, d) ∈ outputLanguage s sch none :=
+  have htrue : (exponentClaims s sch w z, d) ∈ outputLanguage s sch .boolean :=
     honestSplits_hold s sch d w
-  have ht := splits_total s sch none d w z htrue
-  change weightedTotal sch (entries s sch none d) w = value at he
+  have ht := splits_total s sch .boolean d w z sum htrue
+  change weightedTotal sch (entries s sch .boolean d) w = value at he
   rw [he] at ht
   have hb : boundValues s sch (splitTarget s w value) sent = z := by
     change sent = (fun i : Fin (splitArity sch s) => pointAt z i) at hs
@@ -144,7 +144,7 @@ private theorem vector_ne (state : LayerState sch sch.layerCount) (d : (exponent
 
 /-- Once the leaf check holds, acceptance requires a collision in the linear combination. -/
 noncomputable def leaf_tree (state : LayerState sch sch.layerCount) (d : (exponentOracles s sch).Data)
-    (hfalse : (state, d) ∉ leafLanguage s sch p v a) :
+    (total : a.TotalEq) (hfalse : (state, d) ∉ leafLanguage s sch p v a) :
     RBRSoundnessTree oracleRoles (leafProtocolSpec sch s) False
       (fun tr => (oracleVerifier (leafScript s sch p v)).validAcceptance (state, d) tr
         (outputLanguage s sch a))
@@ -167,22 +167,22 @@ noncomputable def leaf_tree (state : LayerState sch sch.layerCount) (d : (expone
       ⟨leaves, c, tr⟩ (outputLanguage s sch a)).mp ha
     refine ⟨of_decide_eq_true (h.1 _ List.mem_cons_self), ?_⟩
     have he := split_sound s sch a state d (sch.tableWeight p state.point c)
-      (sch.combinedValue state.point c leaves v) tr (fun chk hm =>
+      (sch.combinedValue state.point c leaves v) tr total (fun chk hm =>
         h.1 chk (List.mem_cons_of_mem _ hm)) h.2
     exact (combined_discrepancy sch p t v state.point c leaves).trans
       (by rw [he, BF128Ghash.add_self_cancel])
 
 /-- Each coefficient draw costs one field atom for both logical and physical reads. -/
-theorem leaf_sound :
+theorem leaf_sound (total : a.TotalEq) :
     (oracleVerifier (leafScript s sch p v)).rbrSoundnessUsing (leafLanguage s sch p v a)
       (outputLanguage s sch a) ⟨uniformDraw (leafProtocolSpec sch s)⟩ (leafRoundError sch s) :=
   RBRSoundnessTree.oracleVerifier_rbrSoundnessUsing _ _ _ _ _ fun ⟨state, d⟩ =>
-    leaf_tree s sch p v a state d
+    leaf_tree s sch p v a state d total
 
 /-- The honest leaf opening and parity equations give true claims for every coefficient draw. -/
-theorem leaf_complete :
+theorem leaf_complete (sum : s.SplitSumEq) :
     PerfectlyComplete (leafScript s sch p v)
-      {input | input.1 ∈ leafLanguage s sch p v none}
+      {input | input.1 ∈ leafLanguage s sch p v .boolean}
       {output | output.1 ∈ exponentClaimsLanguage s sch} := by
   rintro ⟨state, d⟩ u ⟨hclaim, hpar⟩ obs ho
   let leaves : Fin sch.slotCount → F :=
@@ -195,10 +195,10 @@ theorem leaf_complete :
   simp only [support_bind, support_simulateQ_liftChalMessage, support_simulateQ_liftChalChallenge,
     support_pure, Set.mem_iUnion, Set.mem_singleton_iff, exists_prop] at ho
   obtain ⟨_, ⟨c, -, tail, htail, rfl⟩, rfl⟩ := ho
-  have hw := combined_honest sch p (entries s sch none d) v state.point c hpar
+  have hw := combined_honest sch p (entries s sch .boolean d) v state.point c hpar
   have hdec : decide (sch.leafClaim state.point leaves = state.claim) = true := decide_eq_true hc
   erw [hdec] at htail
-  exact split_complete s sch (sch.tableWeight p state.point c)
+  exact split_complete s sch sum (sch.tableWeight p state.point c)
     (sch.combinedValue state.point c leaves v) (state, d) u hw tail htail
 
 end BinaryJoltQed.Piop.Integer.ExponentModel

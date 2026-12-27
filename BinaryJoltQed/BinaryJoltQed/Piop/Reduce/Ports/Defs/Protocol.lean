@@ -86,7 +86,7 @@ def updateOutput {geometry : PortGeometry} {Record : Type} (record : Record)
 
 /-- The native targets come first, followed by the record targets and the port targets.
 The host draws one coefficient for each position in this vector.
-`crates/binary-jolt-verifier/src/stages/hosted.rs::reduce` -/
+`crates/binary-jolt-verifier/src/stages/engine.rs::verify` -/
 def batchTargets {shape : Hosted.NativeShape} (nativeTargets : Fin shape.claimCount → F128)
     (claims : List (HostedClaim O)) :
     Fin (shape.claimCount + (claimShapes claims).length) → F128 :=

@@ -108,6 +108,7 @@ impl PhaseCursor {
         self.next += 1;
     }
 
+    #[inline]
     fn draw<T: FieldTranscript<F128>, R, E: From<GrindingError>>(
         &mut self,
         transcript: &mut T,

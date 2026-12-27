@@ -81,12 +81,13 @@ impl<F: JoltField> OutputClaims<F, OpeningId> for BitsReductionOutputClaims<F> {
     }
 }
 
-/// A claimed functional `Σ_c w_c Bits[c](r_3)` with sparse column support.
+/// A claimed functional `Σ_c w_c Bits[c](r_3)` with sparse column support
+/// and a value `V`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
-pub struct BitsColumnClaim<F> {
+pub struct BitsColumnClaim<F, V = F> {
     pub support: Vec<(usize, F)>,
-    pub value: F,
+    pub value: V,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -101,7 +102,11 @@ pub struct BitsReductionChallenges<F> {
     pub inc_link: Option<F>,
     /// `c.Bridge`, drawn only when a BitZ bridge reads columns.
     pub bridge: Option<F>,
-    pub straddle: Option<BitsColumnClaim<F>>,
+    /// The mixed straddle support, with its value when the relation holds the
+    /// column values.
+    pub straddle: Option<BitsColumnClaim<F, Option<F>>>,
+    /// The coefficients that `straddle` mixes the straddle columns with.
+    pub straddle_coefficients: Vec<F>,
 }
 
 impl<F: JoltField> SumcheckChallenges<F, ChallengeId> for BitsReductionChallenges<F> {
@@ -130,6 +135,7 @@ impl<F: JoltField> SumcheckChallenges<F, ChallengeId> for BitsReductionChallenge
             inc_link: values.next(),
             bridge: None,
             straddle: None,
+            straddle_coefficients: Vec::new(),
         })
     }
     #[expect(

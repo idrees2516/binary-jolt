@@ -85,7 +85,7 @@ $\beta_R s_R e (\gamma_1 \mathrm{Rs1Ra} + \gamma_2 \mathrm{Rs2Ra} + \gamma_3 \ma
 \beta_O s_O \mathrm{eq}(\tau, a_{\rm ram}) \widetilde{\mathrm{IoMask}}(a_{\rm ram})
 (\mathrm{RamFinal} + \widetilde{\mathrm{ValIo}}(a_{\rm ram}, p))$, with the placement weights
 $s_R$ and $s_O$. The I/O mask and words are public, so the verifier computes their extensions.
-`crates/binary-jolt-verifier/src/stages/hosted.rs::HostedRounds::check_terminal` -/
+`crates/binary-jolt-verifier/src/stages/engine.rs::verify` -/
 def terminalClaim (config : ReadConfig) (p : Fin 6 → F128) (r₃ : Fin config.logT → F128)
     (τ : Fin config.logKRam → F128) (γ β : Fin 3 → F128) (aRam : Fin config.logKRam → F128)
     (r₄ : Fin config.logT → F128) (values : ReadValues) : F128 :=
@@ -169,9 +169,13 @@ def «protocol» (admitted : Admitted) :
 /-- **The comparison phases** of the families `shapes`, the first at position `offset` in
 comparison order, then the `RegisterRead` phase. In each comparison phase the verifier draws
 $\rho_{0,P}$ and the $\beta_\pi$, and the prover sends the target $z_{0,P}$ at the bit point $p$
-(`target`). The
-`RegisterRead` phase draws $\gamma$. The oracles pass through unchanged.
-`crates/binary-jolt-verifier/src/stages/memory/read/ports.rs::RamReadPorts::draw_comparisons` at `9780f8d31a` -/
+(`target`). The `RegisterRead` phase draws $\gamma$. The oracles pass through unchanged.
+
+Rust has no comparison phase. Epoch 1 has no comparing family
+(`Epoch1.portComparisons_toPortPlan`), so the batch never runs this protocol. It draws
+$\gamma$ together with $\tau$ instead (`OutputDraw`).
+The cited function places only the `RegisterRead` coefficients and the `RamProtect` phase.
+`crates/binary-jolt-verifier/src/grinding.rs::insert_read_phases` -/
 def comparisonPhasesProtocol (oracle : OracleBundle)
     (target : ℕ → (shape : ComparisonShape) → ComparisonDraw shape → (Fin 6 → F128) →
       oracle.Data → F128) (p : Fin 6 → F128) :

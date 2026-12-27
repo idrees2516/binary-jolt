@@ -48,8 +48,6 @@ private theorem scheduled_members (ports : PortSchedule bundle)
   rw [shifted_members ports params preceding same]
   exact transfer _ same
 
--- The prefixed family and the projected claim vector have dependent, definitionally equal indices.
-set_option maxHeartbeats 600000 in
 /-- Transporting the port windows preserves their reports after the initial record member. -/
 theorem live_port_reports {admitted : Verifier.Admitted} {table : TableView admitted bundle}
     (placement : PortPlacement geometry table) (input : PortInput geometry)
@@ -94,8 +92,6 @@ theorem live_pointer_reports (host : BytecodeHost bundle) (output : host.batch.O
   obtain ⟨read, rfl⟩ := List.mem_ofFn.mp member
   exact reads read
 
--- Comparing the input and both hosted reports unfolds the dependent bytecode schedule.
-set_option maxHeartbeats 900000 in
 /-- Pass the address, pointer, bridge column and port openings to the last reduction. -/
 theorem live_bytecode_complete (view : BridgeView bundle)
     (placement : PortPlacement geometry (committedTable view))

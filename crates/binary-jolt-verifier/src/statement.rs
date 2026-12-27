@@ -14,7 +14,7 @@ mod integer;
 mod keccak;
 pub(crate) mod records;
 pub use keccak::KeccakPortFamily;
-use records::{Flags, NativeRecords};
+use records::{Declarations, Flags, NativeRecords};
 mod opening;
 mod ports;
 pub(crate) mod registration;
@@ -64,7 +64,7 @@ use crate::{
     error::BinaryJoltVerifierError,
     grinding::{PhaseTable, PlannedPhase},
     hosting::Hosting,
-    key::FamilyEntry,
+    key::{FamilyEntry, ProgramMetadata},
     preprocessing::VerifierPreprocessing,
     program::ProgramShape,
     stages::link::{binary::descriptor as binary_descriptor, pointer::PointerLayout},
@@ -84,6 +84,95 @@ pub struct Statement {
 }
 
 impl Statement {
+    /// Checks the device, then that the public I/O, the program image and the code lie in
+    /// a RAM of `2^log_K_ram` words, the image above the I/O region.
+    pub fn check_memory(
+        &self,
+        metadata: &ProgramMetadata,
+        log_K_ram: u8,
+    ) -> Result<(), BinaryJoltVerifierError> {
+        self.check_device(metadata.lowest_address, log_K_ram)?;
+        let ram_K = 1_u64 << log_K_ram;
+        let memory = &self.device.memory_layout;
+        let image_floor = memory
+            .remapped_word_address(RAM_START_ADDRESS)
+            .map_err(BinaryJoltVerifierError::PublicIo)?;
+        memory
+            .validate_io_segments()
+            .map_err(BinaryJoltVerifierError::PublicIo)?;
+        let io_end = memory
+            .remapped_word_address(memory.input_start)
+            .and_then(|_| memory.remapped_word_address(memory.output_end))
+            .map_err(BinaryJoltVerifierError::PublicIo)?;
+        if io_end > ram_K {
+            return Err(BinaryJoltVerifierError::IoRangeTooLarge);
+        }
+        let start = metadata.image_start;
+        if start < image_floor {
+            return Err(BinaryJoltVerifierError::ImageInsideIo { index: start });
+        }
+        if u128::from(start) + (1_u128 << metadata.geometry.log_image_words()) > u128::from(ram_K) {
+            return Err(BinaryJoltVerifierError::ImageOutsideRam { index: start });
+        }
+        // RAM protection covers only words inside the domain, so code outside it would be writable.
+        let grid = metadata.grid();
+        let code_end = code_ram_end(memory.get_lowest_address(), &grid);
+        if code_end.is_none_or(|end| end > ram_K) {
+            return Err(BinaryJoltVerifierError::CodeOutsideRam {
+                pc_base: metadata.pc_base,
+                extent: metadata.extent,
+            });
+        }
+        Ok(())
+    }
+
+    /// Checks the device against the program's lowest address: empty advice,
+    /// a canonical layout, the RAM exponent within the layout, and public
+    /// inputs and outputs within their maxima.
+    pub fn check_device(
+        &self,
+        lowest_address: u64,
+        log_K_ram: u8,
+    ) -> Result<(), BinaryJoltVerifierError> {
+        let device = &self.device;
+        if !device.trusted_advice.is_empty() || !device.untrusted_advice.is_empty() {
+            return Err(BinaryJoltVerifierError::AdviceNotEmpty);
+        }
+        let m = &device.memory_layout;
+        let canonical = MemoryLayout::try_new(&MemoryConfig {
+            max_input_size: m.max_input_size,
+            max_trusted_advice_size: m.max_trusted_advice_size,
+            max_untrusted_advice_size: m.max_untrusted_advice_size,
+            max_output_size: m.max_output_size,
+            stack_size: m.stack_size,
+            heap_size: m.heap_size,
+            program_size: Some(m.program_size),
+        })
+        .map_err(BinaryJoltVerifierError::MemoryLayout)?;
+        if canonical != *m {
+            return Err(BinaryJoltVerifierError::NonCanonicalMemoryLayout);
+        }
+        if lowest_address != m.get_lowest_address() {
+            return Err(BinaryJoltVerifierError::LowestAddressMismatch);
+        }
+        let max_ram_K = compute_max_ram_k(m).map_err(BinaryJoltVerifierError::RamBound)?;
+        if u32::from(log_K_ram) > max_ram_K.ilog2() {
+            return Err(BinaryJoltVerifierError::RamTooLarge);
+        }
+        if u64::try_from(device.inputs.len()).map_err(|_| BinaryJoltVerifierError::InputsTooLong)?
+            > m.max_input_size
+        {
+            return Err(BinaryJoltVerifierError::InputsTooLong);
+        }
+        if u64::try_from(device.outputs.len())
+            .map_err(|_| BinaryJoltVerifierError::OutputsTooLong)?
+            > m.max_output_size
+        {
+            return Err(BinaryJoltVerifierError::OutputsTooLong);
+        }
+        Ok(())
+    }
+
     pub(crate) fn role(&self) -> Role {
         self.continuation
             .as_ref()
@@ -172,7 +261,7 @@ const DESCRIPTOR_DOMAIN: &[u8] = b"binary-jolt/family-descriptor/v1";
 /// Per-proof dimensions and validated placement for committed record families.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FamilyDescriptor {
-    declarations: Option<Arc<RecordEntries>>,
+    declarations: Option<Declarations>,
     // Placement precedes binding live counts, including on a cache miss.
     partial_flags: Option<Flags>,
 
@@ -363,7 +452,9 @@ impl FamilyDescriptor {
         )?;
         Ok(Self {
             declarations: None,
-            partial_flags: entries.map(Flags::from_records).filter(Flags::is_partial),
+            partial_flags: entries
+                .map(|entries| entries.flags())
+                .filter(Flags::is_partial),
             families: FamilyEntry::exponent_entries(families)
                 .zip(exponents.iter().copied())
                 .collect(),
@@ -544,51 +635,6 @@ impl<'a, S: BitsCommitmentScheme> CheckedInputs<'a, S> {
         Self::of_header(preprocessing, statement, log_T, log_K_ram, &empty, final_pc)
     }
 
-    pub(crate) fn check_public_memory_bounds(
-        preprocessing: &VerifierPreprocessing<S>,
-        statement: &Statement,
-        log_K_ram: u8,
-    ) -> Result<(), BinaryJoltVerifierError> {
-        let metadata = preprocessing.program().metadata();
-        let device = &statement.device;
-        if !device.trusted_advice.is_empty() || !device.untrusted_advice.is_empty() {
-            return Err(BinaryJoltVerifierError::AdviceNotEmpty);
-        }
-        let m = &device.memory_layout;
-        let canonical = MemoryLayout::try_new(&MemoryConfig {
-            max_input_size: m.max_input_size,
-            max_trusted_advice_size: m.max_trusted_advice_size,
-            max_untrusted_advice_size: m.max_untrusted_advice_size,
-            max_output_size: m.max_output_size,
-            stack_size: m.stack_size,
-            heap_size: m.heap_size,
-            program_size: Some(m.program_size),
-        })
-        .map_err(BinaryJoltVerifierError::MemoryLayout)?;
-        if canonical != *m {
-            return Err(BinaryJoltVerifierError::NonCanonicalMemoryLayout);
-        }
-        if metadata.lowest_address != m.get_lowest_address() {
-            return Err(BinaryJoltVerifierError::LowestAddressMismatch);
-        }
-        let max_ram_K = compute_max_ram_k(m).map_err(BinaryJoltVerifierError::RamBound)?;
-        if u32::from(log_K_ram) > max_ram_K.ilog2() {
-            return Err(BinaryJoltVerifierError::RamTooLarge);
-        }
-        if u64::try_from(device.inputs.len()).map_err(|_| BinaryJoltVerifierError::InputsTooLong)?
-            > m.max_input_size
-        {
-            return Err(BinaryJoltVerifierError::InputsTooLong);
-        }
-        if u64::try_from(device.outputs.len())
-            .map_err(|_| BinaryJoltVerifierError::OutputsTooLong)?
-            > m.max_output_size
-        {
-            return Err(BinaryJoltVerifierError::OutputsTooLong);
-        }
-        Ok(())
-    }
-
     pub(crate) fn check_header(
         preprocessing: &VerifierPreprocessing<S>,
         statement: &Statement,
@@ -677,40 +723,8 @@ impl<'a, S: BitsCommitmentScheme> CheckedInputs<'a, S> {
         final_pc: u64,
     ) -> Result<(), BinaryJoltVerifierError> {
         let metadata = preprocessing.program().metadata();
-        Self::check_public_memory_bounds(preprocessing, statement, log_K_ram)?;
-        let device = &statement.device;
-        let ram_K = 1_u64 << log_K_ram;
-        let image_floor = device
-            .memory_layout
-            .remapped_word_address(RAM_START_ADDRESS)
-            .map_err(BinaryJoltVerifierError::PublicIo)?;
-        let memory = &device.memory_layout;
-        memory
-            .validate_io_segments()
-            .map_err(BinaryJoltVerifierError::PublicIo)?;
-        let io_end = memory
-            .remapped_word_address(memory.input_start)
-            .and_then(|_| memory.remapped_word_address(memory.output_end))
-            .map_err(BinaryJoltVerifierError::PublicIo)?;
-        if io_end > ram_K {
-            return Err(BinaryJoltVerifierError::IoRangeTooLarge);
-        }
-        let start = metadata.image_start;
-        if start < image_floor {
-            return Err(BinaryJoltVerifierError::ImageInsideIo { index: start });
-        }
-        if u128::from(start) + (1_u128 << metadata.geometry.log_image_words()) > u128::from(ram_K) {
-            return Err(BinaryJoltVerifierError::ImageOutsideRam { index: start });
-        }
-        // RAM protection covers only words inside the domain, so code outside it would be writable.
+        statement.check_memory(metadata, log_K_ram)?;
         let grid = metadata.grid();
-        let code_end = code_ram_end(memory.get_lowest_address(), &grid);
-        if code_end.is_none_or(|end| end > ram_K) {
-            return Err(BinaryJoltVerifierError::CodeOutsideRam {
-                pc_base: metadata.pc_base,
-                extent: metadata.extent,
-            });
-        }
         if let Some(block) = &statement.continuation {
             block.check_boundaries(log_T, log_K_ram, metadata.entry_pc, &grid)?;
         }
@@ -945,10 +959,15 @@ impl<'a, S: BitsCommitmentScheme> CheckedInputs<'a, S> {
         self.layout.log_K_ram()
     }
 
-    /// The aligned, in-range successor PC after the last cycle. Batch `memory.bytecode` checks
-    /// that it names a valid bytecode row.
+    /// The header's final PC: the aligned, in-range successor PC after the last cycle, or the
+    /// odd PAD PC of a short continuation chunk, whose successor is the chunk's `pc_out`. Of a
+    /// zero-knowledge row only the prover reads it; its verifier checks the private endpoint.
     pub fn final_pc(&self) -> u64 {
         self.final_pc
+    }
+
+    pub(crate) fn is_zero_knowledge(&self) -> bool {
+        (self.admitted_registration.as_ref()).is_some_and(RegistrationDescriptor::is_zero_knowledge)
     }
 
     /// The family descriptor `commit` binds, with the validated exponents.

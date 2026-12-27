@@ -107,6 +107,31 @@ def boolPoint (n v : Nat) : Array F128 := Array.ofFn (n := n) fun i => if v.test
 /-- The field element of a bit. -/
 def ofBit (b : Bool) : F128 := if b then 1 else 0
 
+/-- The product of `x` and `y`, without the carry-less multiplication when a factor is 0 or 1.
+At the Boolean points of the fixture checks most factors are. -/
+def mulShort (x y : F128) : F128 :=
+  if x = 0 ∨ y = 0 then 0 else if x = 1 then y else if y = 1 then x else x * y
+
+theorem mulShort_eq : mulShort = (· * ·) := by
+  funext x y
+  unfold mulShort
+  split_ifs with h0 h1 h2
+  · rcases h0 with rfl | rfl
+    · rw [zero_mul]
+    · rw [mul_zero]
+  · rw [h1, one_mul]
+  · rw [h2, mul_one]
+  · rfl
+
+/-- Multiplication by `mulShort`, the field's multiplication (`shortMul_eq`). An opening computed
+under this instance is the opening (`rw [shortMul_eq]`), and costs one comparison per product
+with a factor 0 or 1. -/
+@[instance_reducible] def shortMul : Mul F128 := ⟨mulShort⟩
+
+theorem shortMul_eq : shortMul = (inferInstance : Mul F128) := by
+  rw [shortMul, mulShort_eq]
+  rfl
+
 /-- The bytecode row of a PC. -/
 def rowOf (r : Run) (pc : UInt64) : Nat := (pc.toNat - r.adm.program.pcBase.toNat) / 4
 

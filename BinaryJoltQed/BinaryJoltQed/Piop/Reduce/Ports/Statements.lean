@@ -174,7 +174,7 @@ def BatchInputIff : Prop :=
 tail of the host point for its window. Binary cells let the record view read the same bits
 that the tensor claims weight. The cutoff excludes earlier record members. Native values
 and deferred claims have separate checks.
-`crates/binary-jolt-verifier/src/stages/reduce/ports/batch/claims.rs::tensor_claims` -/
+`crates/binary-jolt-verifier/src/stages/reduce/ports/batch/claims.rs::tensor_claims_with` -/
 def PortClaimsHoldIff : Prop :=
   ∀ {O : OracleBundle} {admitted : Verifier.Admitted} {geometry : PortGeometry}
     {view : Cycles.TableView admitted O} (placement : PortPlacement geometry view)
@@ -193,7 +193,7 @@ def PortClaimsHoldIff : Prop :=
 /-- Every reported linear value gives a true tensor claim on the same committed cells.
 Binary cells let the record view read each cell as a bit. The host output language supplies the honest
 values at the common point, including the blocks after any earlier record members.
-`crates/binary-jolt-verifier/src/stages/reduce/ports/batch/claims.rs::tensor_claims` -/
+`crates/binary-jolt-verifier/src/stages/reduce/ports/batch/claims.rs::tensor_claims_with` -/
 def PortClaimsTrue : Prop :=
   ∀ {O : OracleBundle} {admitted : Verifier.Admitted} {geometry : PortGeometry}
     {view : Cycles.TableView admitted O} (placement : PortPlacement geometry view)
@@ -217,7 +217,7 @@ def PortMembersPositiveDegrees : Prop :=
       ∀ round, 0 < member.degrees round
 
 /-- **No port member defers its final claim.**
-`crates/binary-jolt-verifier/src/stages/reduce/ports/batch/carrier.rs::family_checks` -/
+`reduce/ports/batch/carrier.rs::family_checks` -/
 def PortMembersNoDeferral : Prop :=
   ∀ {O : OracleBundle} (geometry : PortGeometry)
     (reads : (family : StraddleFamily) → PointerReads geometry family)
@@ -317,7 +317,7 @@ def LinkTableSumEq : Prop :=
 
 /-- On the same decoded slots, LinkWeights evaluates the router's record weights at the
 link point, and LinkTable sums its record keys with this family's coefficient triple.
-`crates/binary-jolt-verifier/src/stages/router/cycles/straddle.rs::StraddleValues::members` -/
+`crates/binary-jolt-verifier/src/stages/router/cycles/straddle.rs::StraddleValues::pairs` -/
 def RouterSumsEq : Prop :=
   ∀ {O : OracleBundle} (geometry : PortGeometry) (family : StraddleFamily)
     (view : O.Data → PortTables geometry) (data : O.Data) (input : PortInput geometry)
@@ -383,8 +383,7 @@ def LinkTableIdentityIff : Prop :=
 /-- **The link key of a decoded record** is the kind code of its kind, the lift of its relative
 address $8A + o$, and the lift of its value: the load result $R$ for a load (zero for a discard
 kind) and the source word $S$ for a store. Together with `LinkTableIdentityIff`, the record link
-compares exactly the kind, address and value of `Rv64i.StraddleRecord.Agrees`.
-`crates/binary-jolt-verifier/src/stages/reduce/ports/straddle/words.rs::value_form` at `9780f8d31a` -/
+compares exactly the kind, address and value of `Rv64i.StraddleRecord.Agrees`. -/
 def RecordKeyOfDecodes : Prop :=
   ∀ (geometry : PortGeometry) (family : StraddleFamily) (reads : PointerReads geometry family)
     (row : RecordRow family (geometry.shape family)) (record : StraddleRecord)
@@ -432,7 +431,6 @@ def PortWriteSumEq : Prop :=
 /-- The old-word sum is the comparison target and the access sum is the folded read
 endpoint. The position selects the same family in both ordered lists. The three draw
 equalities identify its point, port coefficient and protection fold with the read stage's.
-`crates/binary-jolt-verifier/src/stages/memory/read/ports.rs::RamPortRead` at `9780f8d31a`,
 `crates/binary-jolt-verifier/src/stages/reduce/ports/batch/members.rs::member_target` -/
 def PortReadSumsEq : Prop :=
   ∀ {O : OracleBundle} {admitted : Verifier.Admitted} {geometry : PortGeometry}
@@ -460,7 +458,6 @@ def PortReadSumsEq : Prop :=
 /-- On decoded slots, the two read claims hold exactly when the reported target compares
 the old words and the reported read address evaluates the folded comparison table. The
 comparison uses the same records as the router identity, including discarded loads.
-`crates/binary-jolt-verifier/src/stages/reduce/ports/members.rs::PortFamily::plan_table` at `9780f8d31a`,
 `crates/binary-jolt-verifier/src/stages/reduce/ports/members.rs::PortFamily::plan_access` -/
 def PortReadClaimsIff : Prop :=
   ∀ {O : OracleBundle} (geometry : PortGeometry) (family : StraddleFamily)

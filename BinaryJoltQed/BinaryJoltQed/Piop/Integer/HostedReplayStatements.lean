@@ -24,7 +24,7 @@ open Interactive Hosted Verifier.Transcript
 values and residual.** Replay consumes the coefficients and then the host point. The statement
 also covers a host without members and a member whose window has zero rounds. In the latter
 case the host still checks its contribution with every idle selector.
-`crates/binary-jolt-verifier/src/stages/hosted.rs::HostedRounds::check_terminal` -/
+`crates/binary-jolt-verifier/src/stages/engine.rs::verify` -/
 def HostReplayRefines : Prop :=
   ∀ (oracles : OracleBundle) (shape : NativeShape) (shapes : List MemberShape)
     (native : NativePart oracles shape) (members : HostedMembers oracles shapes)

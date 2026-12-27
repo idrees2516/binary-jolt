@@ -5,9 +5,10 @@
 // takes the members queued for its host, records through a
 // `HostedRecorder` and publishes their outcomes. With no member queued the
 // recorder forwards every call and the transcript is the upstream driver's.
-use crate::recorder::StreamRecorder;
-use hosted::{HostedProver, HostedRecorder};
-use jolt_field::JoltField;
+use crate::recorder::{StepRecorder, StreamRecorder};
+use binary_jolt_transcript::event::Sends;
+use hosted::{HostedOutcome, HostedProver, HostedRecorder};
+use jolt_field::{JoltField, F128};
 use jolt_kernels::{KernelContext, WitnessPlane};
 use jolt_prover::ProverError;
 use jolt_sumcheck::{RecordedSumcheck, RoundScheduler, SumcheckRecorder};
@@ -46,7 +47,7 @@ pub trait StageProver<F: JoltField, B: ?Sized, S>: StageAggregates<F> {
         transcript: &mut T,
     ) -> Result<Proved<F, Self, Rec::Proof>, ProverError<F>>
     where
-        Rec: SumcheckRecorder<F>,
+        Rec: SumcheckRecorder<F> + StepRecorder,
         T: FieldTranscript<F> + ProverTranscript,
     {
         self.prove_with_self_checks(
@@ -77,7 +78,7 @@ pub trait StageProver<F: JoltField, B: ?Sized, S>: StageAggregates<F> {
         self_checks: bool,
     ) -> Result<Proved<F, Self, Rec::Proof>, ProverError<F>>
     where
-        Rec: SumcheckRecorder<F>,
+        Rec: SumcheckRecorder<F> + StepRecorder,
         T: FieldTranscript<F> + ProverTranscript,
     {
         self.prove_with_recorder(
@@ -96,28 +97,28 @@ pub trait StageProver<F: JoltField, B: ?Sized, S>: StageAggregates<F> {
         clippy::too_many_arguments,
         reason = "ordered stage inputs and diagnostic policy"
     )]
-    fn prove_stream<'a, T>(
+    fn prove_stream<'a, T, E: Sends<F128>>(
         &self,
         kernels: &mut KernelContext<'_, F, B, Self::Plane, S>,
         scheduler: &mut dyn RoundScheduler<F>,
         inputs: &Self::InputClaims,
         input_points: &Self::InputPoints,
         challenges: &Self::Challenges,
-        recorder: StreamRecorder<'a>,
+        recorder: StreamRecorder<'a, E>,
         transcript: &mut T,
         self_checks: bool,
     ) -> Result<(Self::OutputClaims, Self::OutputPoints), ProverError<F>>
     where
-        StreamRecorder<'a>: SumcheckRecorder<F>,
+        StreamRecorder<'a, E>: SumcheckRecorder<F>,
         T: FieldTranscript<F> + ProverTranscript,
     {
-        let proved = self.prove_with_recorder(
+        let proved = self.prove_with_self_checks(
             kernels,
             scheduler,
             inputs,
             input_points,
             challenges,
-            |members| HostedRecorder::stream(recorder, members),
+            recorder,
             transcript,
             self_checks,
         )?;
@@ -140,7 +141,7 @@ pub trait StageProver<F: JoltField, B: ?Sized, S>: StageAggregates<F> {
         self_checks: bool,
     ) -> Result<Proved<F, Self, Rec::Proof>, ProverError<F>>
     where
-        Rec: SumcheckRecorder<F>,
+        Rec: SumcheckRecorder<F> + StepRecorder,
         T: FieldTranscript<F> + ProverTranscript;
 }
 
@@ -149,13 +150,17 @@ pub struct Proved<F: JoltField, Batch: StageAggregates<F>, P> {
     pub output_claims: Batch::OutputClaims,
     pub output_points: Batch::OutputPoints,
     pub final_claim: F,
+    /// The hosted members' outcomes in member order, when no host queue takes them.
+    pub outcomes: Vec<HostedOutcome>,
 }
 
 macro_rules! impl_binary_stage_prover {
     (
         label = $label:literal,
         hosting = $hosting:expr,
-        driver = { plane = $plane:ty, $(native_inc = |$inc_claims:ident| $inc:expr,)? },
+        driver = {
+            plane = $plane:ty,
+        },
         batch = $batch:ident,
         label = $generated_label:literal,
         $($members:tt)*
@@ -168,7 +173,6 @@ macro_rules! impl_binary_stage_prover {
                 curate = |__batch, __claims, __points| {
                     ::core::result::Result::Ok(__batch.opening_values(__claims))
                 },
-                $(native_inc = |$inc_claims| $inc,)?
             },
             batch = $batch,
             label = $generated_label,
@@ -181,7 +185,6 @@ macro_rules! impl_binary_stage_prover {
         driver = {
             plane = $plane:ty,
             curate = |$curate_batch:ident, $curate_claims:ident, $curate_points:ident| $curate_body:block,
-            $(native_inc = |$inc_claims:ident| $inc:expr,)?
         },
         batch = $batch:ident,
         label = $generated_label:literal,
@@ -252,7 +255,8 @@ macro_rules! impl_binary_stage_prover {
                 ::jolt_prover::ProverError<::jolt_field::F128>,
             >
             where
-                Rec: ::jolt_sumcheck::SumcheckRecorder<::jolt_field::F128>,
+                Rec: ::jolt_sumcheck::SumcheckRecorder<::jolt_field::F128>
+                    + $crate::recorder::StepRecorder,
                 T: ::jolt_transcript::FieldTranscript<::jolt_field::F128>
                     + ::jolt_transcript::ProverTranscript,
             {
@@ -363,23 +367,23 @@ macro_rules! impl_binary_stage_prover {
                     }
                 }
 
-                let __native_inc = None$(.or_else(|| {
-                    let $inc_claims = &__output_claims;
-                    $inc
-                }))?;
                 let (__recorded, __outcomes) =
-                    recorder.finish_hosted(&__opening_values, __native_inc, transcript)?;
-                if let Some(batch) = $hosting {
+                    recorder.finish_hosted(&__opening_values, transcript)?;
+                let __outcomes = if let Some(batch) = $hosting {
                     kernels.apply_state($crate::state::PublishHosted {
                         batch,
                         outcomes: __outcomes,
                     })?;
-                }
+                    ::std::vec::Vec::new()
+                } else {
+                    __outcomes
+                };
                 ::core::result::Result::Ok($crate::stages::Proved {
                     recorded: __recorded,
                     output_claims: __output_claims,
                     output_points: __output_points,
                     final_claim: __proved.final_claim,
+                    outcomes: __outcomes,
                 })
             }
         }

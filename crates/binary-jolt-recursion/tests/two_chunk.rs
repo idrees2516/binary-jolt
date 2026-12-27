@@ -8,9 +8,9 @@
 use std::{cell::RefCell, env, path::PathBuf, rc::Rc, time::Instant};
 
 use binary_jolt_recursion::{
-    guest::{CensusGuestBuilder, ChunkRequest, GuestImage},
-    prove_program_with_node_prover, ChunkSource, CpuNodeProver, HostNode, NodeGuest, NodeImage,
-    NodeProof, NodeProver, NodeResult, PipelineResult, PreparedNode, ProofEvent, RecursionPolicy,
+    guest::{ChunkRequest, GuestImage},
+    prove_program_with_node_prover, ChunkSource, CpuNodeProver, HostNode, NodeImage, NodeProof,
+    NodeProver, NodeResult, PipelineResult, PrebuiltGuest, PreparedNode, ProofEvent,
     SerializedNodeProof,
 };
 use binary_jolt_verifier::{
@@ -79,28 +79,25 @@ impl NodeProver for Recording {
 
 // keep: (a) one node proves both adjacent base chunks and verifies as the complete root
 // Generate the export with generate-continuation-chunks DIR 2, then run
-// BINARY_JOLT_TWO_CHUNK_EXPORT=DIR LLVM_OBJDUMP=... cargo nextest run --release
+// BINARY_JOLT_TWO_CHUNK_EXPORT=DIR BINARY_JOLT_NODE_GUEST_DIR=GUEST_DIR cargo nextest run --release
 //   -p binary-jolt-recursion --test two_chunk --run-ignored only
 #[test]
-#[ignore = "builds the recursion guest and proves one node on the CPU"]
+#[ignore = "loads a prebuilt recursion guest and proves one node on the CPU"]
 fn two_chunk_export_proves_one_node_to_a_verified_root() {
     let export = PathBuf::from(env::var_os("BINARY_JOLT_TWO_CHUNK_EXPORT").unwrap());
-    let mut guests = CensusGuestBuilder {
-        target: PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("two-chunk-guests"),
-        build_runner: "/usr/bin/env".into(),
-        llvm_objdump: env::var_os("LLVM_OBJDUMP").unwrap().into(),
-    };
+    let guest_dir = PathBuf::from(env::var_os("BINARY_JOLT_NODE_GUEST_DIR").unwrap());
     let rows = Rc::new(RefCell::new(Rows::default()));
     let started = Instant::now();
     let first = ChunkRequest::read_export(&export, 0).unwrap();
     let first = first.parse().unwrap();
+    let guest = PrebuiltGuest::load_dir(&guest_dir, first.chunk_cap).unwrap();
     let row = rows::continuation_advice_benchmark(first.configuration).unwrap();
     let admission = Admission::admit(DescriptorPolicy::experimental(), &row.encode()).unwrap();
     let root = prove_program_with_node_prover(
         ChunkSource::Export(&export),
         &admission,
         &rows::node().unwrap(),
-        NodeGuest::Build(&mut || guests.build_for(RecursionPolicy::Experimental)),
+        guest,
         Recording(Rc::clone(&rows)),
         |event| {
             if let ProofEvent::Node {

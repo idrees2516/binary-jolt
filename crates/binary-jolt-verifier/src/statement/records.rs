@@ -1,15 +1,121 @@
 //! Conversion at the boundary with placement engines that still take domain exponents.
 use super::*;
 use crate::{admission::descriptor::DomainError, bitz::bigint::BigintHeader};
-use binary_jolt_arith::family::capacity::{RecordEntries, RecordEntry, RecordType};
+use binary_jolt_arith::family::capacity::{
+    Declared, RecordEntries, RecordEntry, RecordType, Reservation, Reservations,
+};
 use std::borrow::Cow;
 
 /// The slot projection remains for schedules and pinned images. Only the
-/// original entries distinguish different reservations of the same height.
+/// original declarations distinguish different classes of the same height.
 #[derive(Clone, Copy)]
 pub(crate) struct NativeRecords<'a> {
     pub exponents: &'a [u8],
-    pub entries: Option<&'a RecordEntries>,
+    pub entries: Option<Entries<'a>>,
+}
+
+/// Borrowed declarations, read by admission for their capacities only.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Entries<'a> {
+    Clear(&'a RecordEntries),
+    #[cfg(any(test, feature = "shape-replay"))]
+    Reserved(&'a Reservations),
+}
+
+impl Entries<'_> {
+    pub(crate) fn flags(self) -> Flags {
+        match self {
+            Self::Clear(records) => Flags::from_records(records),
+            #[cfg(any(test, feature = "shape-replay"))]
+            Self::Reserved(records) => Flags::from_records(records),
+        }
+    }
+
+    pub(crate) fn family_capacity(self, family: FamilyKind) -> u64 {
+        match self {
+            Self::Clear(records) => records.family_capacity(family),
+            #[cfg(any(test, feature = "shape-replay"))]
+            Self::Reserved(records) => records.family_capacity(family),
+        }
+    }
+}
+
+/// The declarations bound to a checked context: clear entries with their live
+/// counts, or reservations whose counted classes carry none.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Declarations {
+    Clear(Arc<RecordEntries>),
+    #[cfg(any(test, feature = "shape-replay"))]
+    Reserved(Arc<Reservations>),
+}
+
+impl Declarations {
+    pub(super) fn entries(&self) -> Entries<'_> {
+        match self {
+            Self::Clear(records) => Entries::Clear(records),
+            #[cfg(any(test, feature = "shape-replay"))]
+            Self::Reserved(records) => Entries::Reserved(records),
+        }
+    }
+
+    /// The clear entries. Reservations have no live counts to give.
+    #[cfg_attr(
+        not(any(test, feature = "shape-replay")),
+        expect(
+            clippy::unnecessary_wraps,
+            reason = "only the shape path binds reservations, which have no clear form"
+        )
+    )]
+    pub(crate) fn clear(&self) -> Result<&Arc<RecordEntries>, BinaryJoltVerifierError> {
+        match self {
+            Self::Clear(records) => Ok(records),
+            #[cfg(any(test, feature = "shape-replay"))]
+            Self::Reserved(_) => Err(BinaryJoltVerifierError::HiddenValue {
+                check: "live record counts",
+            }),
+        }
+    }
+}
+
+/// An entry type of the declarations that a header binds.
+pub(crate) trait HeaderEntry: Declared {
+    fn declarations(records: Arc<RecordEntries<Self>>) -> Declarations;
+    /// The view that admission reads, or the refusal, before any port is built, of the
+    /// declarations whose ports read live counts.
+    fn entries(records: &RecordEntries<Self>) -> Result<Entries<'_>, BinaryJoltVerifierError>;
+}
+
+impl HeaderEntry for RecordEntry {
+    fn declarations(records: Arc<RecordEntries>) -> Declarations {
+        Declarations::Clear(records)
+    }
+    fn entries(records: &RecordEntries) -> Result<Entries<'_>, BinaryJoltVerifierError> {
+        Ok(Entries::Clear(records))
+    }
+}
+
+#[cfg(any(test, feature = "shape-replay"))]
+impl HeaderEntry for Reservation {
+    /// A list without counted classes is its own clear form.
+    fn declarations(records: Arc<Reservations>) -> Declarations {
+        let clear = (records.iter()).map(|r| RecordEntry::new(r.ty(), r.capacity(), None));
+        match clear
+            .collect::<Result<Vec<_>, _>>()
+            .and_then(RecordEntries::new)
+        {
+            Ok(clear) => Declarations::Clear(Arc::new(clear)),
+            Err(_) => Declarations::Reserved(records),
+        }
+    }
+    /// Straddle tiles come from live counts.
+    fn entries(records: &Reservations) -> Result<Entries<'_>, BinaryJoltVerifierError> {
+        if records.iter().any(|r| r.ty().straddle_index().is_some()) {
+            return Err(BinaryJoltVerifierError::HiddenValue {
+                check: "straddle live counts",
+            });
+        }
+        Ok(Entries::Reserved(records))
+    }
 }
 
 impl<'a> From<&'a [u8]> for NativeRecords<'a> {
@@ -68,9 +174,12 @@ impl Flags {
         Ok(flags)
     }
 
-    pub(crate) fn from_records<'a>(records: impl IntoIterator<Item = &'a RecordEntry>) -> Self {
+    pub(crate) fn from_records<'a, E: Declared + 'a>(
+        records: impl IntoIterator<Item = &'a E>,
+    ) -> Self {
         let mut flags = Self::default();
-        for entry in records.into_iter().filter(|entry| !entry.ty().is_integer()) {
+        let reservations = records.into_iter().map(|entry| entry.reservation());
+        for entry in reservations.filter(|entry| !entry.ty().is_integer()) {
             if let Some(slot) = flags.0.get_mut(usize::from(entry.ty().id())) {
                 *slot = entry.capacity();
             }
@@ -115,6 +224,7 @@ impl Flags {
         (capacity - 1).bit_width() as u8 + 1
     }
 
+    #[cfg(test)]
     pub(crate) fn entries(
         self,
         counts: &BigintHeader,
@@ -123,37 +233,64 @@ impl Flags {
         self.with_arithmetic(counts, capacities, None)
     }
 
+    /// Each type in ID order with its capacity, integer ones from `capacities`.
+    fn capacities(
+        self,
+        capacities: &BigintHeader,
+    ) -> impl Iterator<Item = Option<(RecordType, u32)>> + '_ {
+        let mut integer = capacities.integer_counts.iter().chain(&capacities.counts);
+        (self.0.into_iter().enumerate()).map(move |(id, native)| {
+            let ty = RecordType::from_id(id as u8)?;
+            let capacity = if ty.is_integer() {
+                (*integer.next()?).try_into().ok()?
+            } else {
+                native
+            };
+            Some((ty, capacity))
+        })
+    }
+
+    /// The capacities alone, for the checks that read no live count.
+    pub(crate) fn reservations(
+        self,
+        capacities: &BigintHeader,
+    ) -> Result<Reservations, ProofDecodeError> {
+        let entries = (self.capacities(capacities))
+            .filter(|class| !matches!(class, Some((_, 0))))
+            .map(|class| class.and_then(|(ty, capacity)| Reservation::new(ty, capacity).ok()));
+        (entries.collect::<Option<Vec<_>>>())
+            .and_then(|entries| Reservations::new(entries).ok())
+            .ok_or_else(|| DomainError::Declarations.into())
+    }
+
     fn with_arithmetic(
         self,
         counts: &BigintHeader,
         capacities: &BigintHeader,
-        original: Option<&RecordEntries>,
+        original: Option<&Declarations>,
     ) -> Result<RecordEntries, ProofDecodeError> {
-        let mut classes = capacities
-            .integer_counts
-            .iter()
-            .chain(&capacities.counts)
-            .zip(counts.integer_counts.iter().chain(&counts.counts));
+        #[cfg(test)]
+        crate::proof::header_probe::record_reconstruction();
+        let clear = original.map(Declarations::clear).transpose();
+        let original = clear.map_err(|_| ProofDecodeError::ProofShape)?;
+        let mut live = counts.integer_counts.iter().chain(&counts.counts);
         let mut entries = Vec::new();
-        for (id, native) in self.0.into_iter().enumerate() {
-            let ty = RecordType::from_id(id as u8).ok_or(DomainError::Declarations)?;
-            let (capacity, live) = if ty.is_integer() {
-                let (&capacity, &live) = classes.next().ok_or(DomainError::Declarations)?;
-                (capacity, Some(live))
+        for class in self.capacities(capacities) {
+            let (ty, capacity) = class.ok_or(DomainError::Declarations)?;
+            let live = if ty.is_integer() {
+                Some(*live.next().ok_or(DomainError::Declarations)?)
             } else {
                 let count = original
                     .and_then(|records| records.get(ty))
                     .and_then(|entry| entry.count());
-                (
-                    u64::from(native),
-                    ty.has_count().then_some(u64::from(count.unwrap_or(native))),
-                )
+                ty.has_count()
+                    .then_some(u64::from(count.unwrap_or(capacity)))
             };
             if capacity != 0 || live.is_some_and(|count| count != 0) {
                 entries.push(
                     RecordEntry::new(
                         ty,
-                        capacity.try_into().map_err(|_| DomainError::Declarations)?,
+                        capacity,
                         live.map(u32::try_from)
                             .transpose()
                             .map_err(|_| DomainError::Declarations)?,
@@ -186,9 +323,9 @@ impl FamilyDescriptor {
         if let Some(flags) = self.partial_flags {
             return Ok(flags);
         }
-        self.declarations.as_deref().map_or_else(
+        self.declarations.as_ref().map_or_else(
             || Flags::from_slots(self.families.iter().copied()),
-            |records| Ok(Flags::from_records(records)),
+            |declarations| Ok(declarations.entries().flags()),
         )
     }
 
@@ -206,23 +343,38 @@ impl FamilyDescriptor {
         })
     }
 
+    /// The bound reservations of a shape header, which carry no live counts.
+    #[cfg(any(test, feature = "shape-replay"))]
+    pub(crate) fn reservations(&self) -> Option<&Reservations> {
+        match self.declarations.as_ref()? {
+            Declarations::Reserved(records) => Some(records),
+            Declarations::Clear(_) => None,
+        }
+    }
+
+    fn clear_declarations(&self) -> Option<&RecordEntries> {
+        let clear = self.declarations.as_ref().map(Declarations::clear);
+        clear.and_then(Result::ok).map(Arc::as_ref)
+    }
+
     fn placed_records(&self) -> Result<RecordEntries, ProofDecodeError> {
         self.flags()?.with_arithmetic(
             &self.live_counts(),
             &self.placed_capacities()?,
-            self.declarations.as_deref(),
+            self.declarations.as_ref(),
         )
     }
 
     /// Keep native capacities and counts when arithmetic placement changes.
+    /// Reservations carry no count to keep, and placement cannot change them.
     pub(crate) fn refresh_records(&mut self) -> Result<(), ProofDecodeError> {
-        if self.declarations.is_some() {
-            self.bind_records(Arc::new(self.placed_records()?));
+        if self.clear_declarations().is_some() {
+            self.bind_records(Declarations::Clear(Arc::new(self.placed_records()?)));
         }
         Ok(())
     }
 
-    fn bind_records(&mut self, records: Arc<RecordEntries>) {
+    fn bind_records(&mut self, records: Declarations) {
         if let Some(registration) = &mut self.registration {
             registration.placement_digest = None;
         }
@@ -230,9 +382,13 @@ impl FamilyDescriptor {
     }
 
     /// Reconstruct a producer declaration when the caller only supplied geometry.
+    /// Reservations without live counts have none.
     pub fn records(&self) -> Result<Cow<'_, RecordEntries>, ProofDecodeError> {
-        if let Some(records) = self.declarations.as_deref() {
-            return Ok(Cow::Borrowed(records));
+        if self.declarations.is_some() {
+            let clear = self
+                .clear_declarations()
+                .ok_or(ProofDecodeError::ProofShape)?;
+            return Ok(Cow::Borrowed(clear));
         }
         self.placed_records().map(Cow::Owned)
     }
@@ -245,8 +401,8 @@ impl<S: BitsCommitmentScheme> CheckedInputs<'_, S> {
         mut self,
         entries: RecordEntries,
     ) -> Result<Self, BinaryJoltVerifierError> {
-        let previous = self.families.declarations.as_deref();
-        if let Some(bound) = previous {
+        if let Some(declarations) = &self.families.declarations {
+            let bound = declarations.clear()?.as_ref();
             if bound == &entries {
                 return Ok(self);
             }
@@ -304,13 +460,14 @@ impl<S: BitsCommitmentScheme> CheckedInputs<'_, S> {
             )?;
             self = self.bind_shape_counts(&live, &capacities)?;
         }
-        self.bind_records(Arc::new(entries))?;
+        self.bind_records(Declarations::Clear(Arc::new(entries)))?;
         Ok(self)
     }
 
+    /// The clear declarations. Reservations without live counts have none.
     pub fn records(&self) -> Result<&RecordEntries, ProofDecodeError> {
-        if let Some(entries) = self.families.declarations.as_deref() {
-            return Ok(entries);
+        if self.families.declarations.is_some() {
+            return (self.families.clear_declarations()).ok_or(ProofDecodeError::ProofShape);
         }
         self.records
             .get_or_init(|| self.families.placed_records())
@@ -334,16 +491,14 @@ impl<S: BitsCommitmentScheme> CheckedInputs<'_, S> {
         &self,
         counts: &BigintHeader,
     ) -> Result<RecordEntries, ProofDecodeError> {
-        self.families.flags()?.with_arithmetic(
-            counts,
-            counts,
-            self.families.declarations.as_deref(),
-        )
+        self.families
+            .flags()?
+            .with_arithmetic(counts, counts, self.families.declarations.as_ref())
     }
 
     pub(crate) fn bind_records(
         &mut self,
-        records: Arc<RecordEntries>,
+        records: Declarations,
     ) -> Result<(), BinaryJoltVerifierError> {
         self.families.bind_records(records);
         if self.families.straddle_records().iter().any(Option::is_some) {

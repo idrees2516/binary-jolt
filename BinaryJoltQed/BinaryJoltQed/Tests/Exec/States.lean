@@ -149,13 +149,154 @@ def changes (ms : Array Snapshot) (logT : Nat) (f : Snapshot → Array Word) :
   | some j₀, some j₁ => if j₀ = j₁ then [at_ j₀] else [at_ j₀, at_ j₁]
   | _, _ => [(1, [0])]
 
-/-- `openStates` at Boolean points gives the bits of the machine's words. -/
+/-! ## Openings with shared tables
+
+`checkOpenings` opens many points that share their bit point or their cycle point. The forms
+below take the fetched rows, the lift tables of the bit point, the `eq` table of the cycle point
+and the per-bit sums of a word table at the cycle point as arguments, computed once per run, bit
+point or cycle point. Each lemma states that the form is the opening of `openStates` at the
+point it is given. -/
+
+section Shared
+
+variable {α : Type}
+
+theorem extract_left (p r : Array α) : (p ++ r).extract 0 p.size = p := by
+  rw [Array.extract_append_left, Array.extract_eq_self_of_le le_rfl]
+
+theorem extract_right (p r : Array α) : (p ++ r).extract p.size (p ++ r).size = r := by
+  rw [Array.size_append, Array.extract_append_right, Array.extract_eq_self_of_le le_rfl]
+
+theorem extract_mid (a p r : Array α) : (a ++ p ++ r).extract a.size (a.size + p.size) = p := by
+  rw [Array.append_assoc, Array.extract_append_right, extract_left]
+
+variable [Add α] [Mul α] [Zero α] [One α] [Inhabited α]
+
+/-- Entry `q` is $\sum_{j:\,\mathrm{masks}_j[q]}\mathrm{eq}(r,j)$, for the $2^m$ bits `q`. -/
+def maskColumns (m : Nat) (masks : Array UInt64) (r : Array α) : Array α :=
+  let eR := eqTable r
+  Array.ofFn (n := 2 ^ m) fun q => mleBool eR fun j => bitOf masks[j]! q.val
+
+/-- `maskOpening` at `p ++ r` from `maskColumns` at `r`: $2^m$ multiplications. -/
+def maskOpeningAt (m : Nat) (cols p : Array α) : α :=
+  let eP := eqTable p
+  sumRange (2 ^ m) fun q => eP[q]! * cols[q]!
+
+theorem maskOpeningAt_eq (m : Nat) (masks : Array UInt64) {p : Array α} (r : Array α)
+    (hp : p.size = m) :
+    maskOpeningAt m (maskColumns m masks r) p = maskOpening m masks (p ++ r) := by
+  subst hp
+  unfold maskOpeningAt maskOpening maskColumns sumRange
+  rw [extract_left, extract_right]
+  dsimp only
+  refine List.foldl_ext _ _ _ fun acc q hq => ?_
+  let c := Array.ofFn (n := 2 ^ p.size) fun q => mleBool (eqTable r) fun j => bitOf masks[j]! q.val
+  have hq : q < c.size := by rw [Array.size_ofFn]; exact List.mem_range.1 hq
+  rw [getElem!_pos c q hq, Array.getElem_ofFn]
+
+/-- The masks of the five word tables of `openStates` with their names. -/
+def wordMasks (inp : Inputs α) (sc : Array Reads × State) :
+    List (String × VirtualPolynomial × Array UInt64) :=
+  [("rs1Value", .rs1Value, sc.1.map (·.rs1)), ("rs2Value", .rs2Value, sc.1.map (·.rs2)),
+    ("rdPreValue", .rdPreValue, sc.1.map (·.rdPre)), ("nextPC", .nextPC, nextPcs inp),
+    ("ramReadValue", .ramReadValue, sc.1.map (·.ramRead))]
+
+/-- A word opening at `p ++ r` from the `maskColumns` of its masks at `r`. -/
+def wordAt (inp : Inputs α) (cols p r : Array α) : Option α :=
+  if p.size + r.size = 6 + inp.logT then some (maskOpeningAt 6 cols p) else none
+
+theorem wordAt_eq {inp : Inputs α} {sc : Array Reads × State} {name : String}
+    {v : VirtualPolynomial} {masks : Array UInt64} (h : (name, v, masks) ∈ wordMasks inp sc)
+    {p : Array α} (r : Array α) (hp : p.size = 6) :
+    wordAt inp (maskColumns 6 masks r) p r = openStates inp sc v (p ++ r) := by
+  have word : wordAt inp (maskColumns 6 masks r) p r =
+      if (p ++ r).size = 6 + inp.logT then some (maskOpening 6 masks (p ++ r)) else none := by
+    rw [wordAt, maskOpeningAt_eq 6 masks r hp, Array.size_append]
+  simp only [wordMasks, List.mem_cons, List.not_mem_nil, Prod.mk.injEq, or_false] at h
+  rcases h with ⟨-, rfl, rfl⟩ | ⟨-, rfl, rfl⟩ | ⟨-, rfl, rfl⟩ | ⟨-, rfl, rfl⟩ |
+    ⟨-, rfl, rfl⟩ <;> exact word
+
+/-- `openRegVal` with the fetched rows, the lift tables of the bit point and the `eq` table of
+the cycle point given. -/
+def regValWith (inp : Inputs α) (rows : Array FetchedRow) (tabs eR u : Array α) : Option α :=
+  if u.size = 5 + 6 + inp.logT then
+    let eA := eqTable (u.extract 0 5)
+    let w (l : Nat) : α :=
+      if rows[l]!.store then 0
+      else liftFast tabs (inp.committed.word l 0) * ((maskRegs rows[l]!.rdWa).map (eA[·]!)).sum
+    some (prefixDot eR w (2 ^ inp.logT) 0 0 0)
+  else none
+
+theorem regValWith_eq (inp : Inputs α) {a p : Array α} (r : Array α) (ha : a.size = 5)
+    (hp : p.size = 6) :
+    regValWith inp (fetchRows inp) (liftTables p) (eqTable r) (a ++ p ++ r) =
+      openRegVal inp (a ++ p ++ r) := by
+  have hm := extract_mid a p r
+  have hr := extract_right (a ++ p) r
+  rw [ha, hp] at hm
+  rw [Array.size_append, ha, hp] at hr
+  rw [regValWith, openRegVal, hm, hr]
+
+/-- `openRamVal` with the fetched rows, the lift tables of the bit point and the `eq` table of
+the cycle point given. -/
+def ramValWith (inp : Inputs α) (rows : Array FetchedRow) (tabs eR u : Array α) : Option α :=
+  let a := inp.widths.logKRam
+  if u.size = a + 6 + inp.logT then
+    let init := mle (u.extract 0 a) (Array.ofFn (n := 2 ^ a) fun k =>
+      liftFast tabs (inp.pub.initialRam.getD k.val 0))
+    let ts := chunkTables u inp.widths.ramChunks 0
+    let w (l : Nat) : α :=
+      if rows[l]!.store then liftFast tabs (inp.committed.word l 0) * cycleClaim inp.committed l ts
+      else 0
+    let s (l : Nat) : α := if rows[l]!.store then liftFast tabs (inp.committed.word l 0) else 0
+    some (prefixDot eR w (2 ^ inp.logT) 0 init 0 + inp.points.γProtect *
+      protectionMask (u.extract 0 a) inp.protectedWords * cycleDot eR s (2 ^ inp.logT) 0 0)
+  else none
+
+theorem ramValWith_eq (inp : Inputs α) {a p : Array α} (r : Array α)
+    (ha : a.size = inp.widths.logKRam) (hp : p.size = 6) :
+    ramValWith inp (fetchRows inp) (liftTables p) (eqTable r) (a ++ p ++ r) =
+      openRamVal inp (a ++ p ++ r) := by
+  have hm := extract_mid a p r
+  have hr := extract_right (a ++ p) r
+  rw [ha, hp] at hm
+  rw [Array.size_append, ha, hp] at hr
+  rw [ramValWith, openRamVal, hm, hr]
+
+/-- `openRamFinal` with the lift tables of the bit point given. -/
+def ramFinalWith (inp : Inputs α) (final : State) (tabs u : Array α) : Option α :=
+  let a := inp.widths.logKRam
+  if u.size = a + 6 then
+    some (mle (u.extract 0 a) (Array.ofFn (n := 2 ^ a) fun k => liftFast tabs final.ram[k.val]!))
+  else none
+
+theorem ramFinalWith_eq (inp : Inputs α) (final : State) {a p : Array α}
+    (ha : a.size = inp.widths.logKRam) (hp : p.size = 6) :
+    ramFinalWith inp final (liftTables p) (a ++ p) = openRamFinal inp final (a ++ p) := by
+  have hr := extract_right a p
+  rw [Array.size_append, ha, hp] at hr
+  rw [ramFinalWith, openRamFinal, hr]
+
+end Shared
+
+/-- The openings under `shortMul` are the openings. -/
+theorem openStates_shortMul (inp : Inputs Verifier.Transcript.F128) (sc : Array Reads × State)
+    (v : VirtualPolynomial) (u : Array Verifier.Transcript.F128) :
+    @openStates _ _ shortMul _ _ _ inp sc v u = openStates inp sc v u := by
+  rw [shortMul_eq]
+
+/-- `openStates` at Boolean points gives the bits of the machine's words. The openings are
+computed under `shortMul` by the forms of the section above, each equal to `openStates` at its
+point (`wordAt_eq`, `regValWith_eq`, `ramValWith_eq`, `ramFinalWith_eq`, `openStates_shortMul`). -/
 def checkOpenings (r : Run) (ms : Array Snapshot) : Except String Unit := do
   let inp := inputs r
   let sc := scan inp
   let a := inp.widths.logKRam
   let logT := r.logT
   let op (v : VirtualPolynomial) (u : Array Verifier.Transcript.F128) := openStates inp sc v u
+  let _ : Mul Verifier.Transcript.F128 := shortMul
+  let rows := fetchRows inp
+  let tabs := Array.ofFn (n := 64) fun i => liftTables (boolPoint 6 i.val)
   let bit (x : Word) (i : Nat) := some (ofBit (x.getLsbD i))
   let reads (m : Snapshot) := [m.regs[m.rs1]!, m.regs[m.rs2]!, m.regs[m.rd]!]
   let differ := (List.range (2 ^ logT)).find? fun j =>
@@ -164,33 +305,34 @@ def checkOpenings (r : Run) (ms : Array Snapshot) : Except String Unit := do
   let cycles : List Nat := ([0, 2 ^ logT - 1] ++ differ.toList ++ access.toList).eraseDups
   for j in cycles do
     let m := ms[j]!
-    let ram := [m.ram[m.access.getD 0]!]
-    for i in bitsOf (reads m ++ [ms[j + 1]!.pc] ++ ram) do
-      let u := boolPoint 6 i ++ boolPoint logT j
-      for (name, v, x) in [("rs1Value", VirtualPolynomial.rs1Value, m.regs[m.rs1]!),
-          ("rs2Value", .rs2Value, m.regs[m.rs2]!), ("rdPreValue", .rdPreValue, m.regs[m.rd]!),
-          ("nextPC", .nextPC, ms[j + 1]!.pc)] do
-        unless op v u = bit x i do
+    let ram := m.ram[m.access.getD 0]!
+    let values : List Word := [m.regs[m.rs1]!, m.regs[m.rs2]!, m.regs[m.rd]!, ms[j + 1]!.pc, ram]
+    let rj := boolPoint logT j
+    let words := (wordMasks inp sc).zip values |>.map fun ((name, _, masks), x) =>
+      (name, maskColumns 6 masks rj, x)
+    for i in bitsOf (reads m ++ [ms[j + 1]!.pc] ++ [ram]) do
+      for (name, cols, x) in words do
+        unless wordAt inp cols (boolPoint 6 i) rj = bit x i do
           throw s!"{r.name}: {name} at bit {i} of cycle {j} differs from the machine's"
-      for x in ram do
-        unless op .ramReadValue u = bit x i do
-          throw s!"{r.name}: ramReadValue at bit {i} of cycle {j} differs from the machine's"
   for (j, bits) in changes ms logT (·.regs) do
+    let eR := eqTable (boolPoint logT j)
     for i in bits do
       for k in List.range 32 do
-        unless op .registersVal (boolPoint 5 k ++ boolPoint 6 i ++ boolPoint logT j) =
-            bit ms[j]!.regs[k]! i do
+        let u := boolPoint 5 k ++ boolPoint 6 i ++ boolPoint logT j
+        unless regValWith inp rows tabs[i]! eR u = bit ms[j]!.regs[k]! i do
           throw s!"{r.name}: registersVal at register {k}, bit {i}, cycle {j} differs"
   for (j, bits) in changes ms logT (·.ram) do
+    let eR := eqTable (boolPoint logT j)
     for i in bits do
       for k in List.range (2 ^ a) do
-        unless op .ramVal (boolPoint a k ++ boolPoint 6 i ++ boolPoint logT j) =
-            bit ms[j]!.ram[k]! i do
+        let u := boolPoint a k ++ boolPoint 6 i ++ boolPoint logT j
+        unless ramValWith inp rows tabs[i]! eR u = bit ms[j]!.ram[k]! i do
           throw s!"{r.name}: ramVal at word {k}, bit {i}, cycle {j} differs"
   let final := ms[2 ^ logT]!
   for i in bitsOf final.ram.toList do
     for k in List.range (2 ^ a) do
-      unless op .ramFinal (boolPoint a k ++ boolPoint 6 i) = bit final.ram[k]! i do
+      unless ramFinalWith inp sc.2 tabs[i]! (boolPoint a k ++ boolPoint 6 i) =
+          bit final.ram[k]! i do
         throw s!"{r.name}: ramFinal at word {k}, bit {i} differs from the machine's"
   let u := boolPoint 6 0 ++ boolPoint logT 0
   unless op .rs1Value (boolPoint logT 0) = none ∧ op .registersVal u = none ∧

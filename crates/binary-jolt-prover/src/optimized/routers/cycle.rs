@@ -208,8 +208,13 @@ impl CycleAdapter for RouterCycleMemoryPrepare {
         (relation.r_1(), relation.x())
     }
 
+    /// Memory sends `Inc(r_bit, r_3)` when it is one of its wire openings,
+    /// which an occupied straddle load selects.
     fn sends_inc(relation: &Self::Relation) -> bool {
-        relation.sends_inc()
+        use binary_jolt_verifier::ids::{CommittedPolynomial, OpeningId, RelationId};
+        use jolt_verifier::stages::relations::ConcreteSumcheck as _;
+        let inc = OpeningId::committed(CommittedPolynomial::Inc, RelationId::RouterCycleMemory);
+        relation.wire_output_openings().contains(&inc)
     }
 
     fn output(

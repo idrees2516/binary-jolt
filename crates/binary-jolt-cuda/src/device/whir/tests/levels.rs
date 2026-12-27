@@ -12,7 +12,7 @@ use binary_jolt_pcs::query::LevelZeroQueryCapacity;
 use binary_jolt_verifier::commitment::{BitsGeometry, StaticGeometry};
 use binary_jolt_verifier::hash_suite::HashSuite;
 use binary_jolt_verifier::transcript::recorded_fixture;
-use binary_jolt_verifier::whir::code::DomainTable;
+use binary_jolt_verifier::whir::code::{Domain, DomainTable};
 use binary_jolt_verifier::whir::join::JoinContext;
 use binary_jolt_verifier::whir::join_schedule::Selection;
 use binary_jolt_verifier::whir::params::{Level, ParameterSet, Schedule, TraceOpening};
@@ -358,7 +358,7 @@ fn trace_arena_keeps_selected_join_prefix() {
     assert!(!kept.keeps(export_level));
     let entrance = &join.trace.levels()[export_level];
     assert_eq!(32 << entrance.c, 4 << 20);
-    let table = DomainTable::new(entrance.c, entrance.d).unwrap();
+    let table = DomainTable::for_domain(Domain::Clear, entrance.c, entrance.d).unwrap();
     let encoder = Encoder::new(&table, entrance.c, entrance.d, 1 << entrance.k).unwrap();
     let layout = OracleLayout::from_encoder(&encoder).unwrap();
     assert_eq!(

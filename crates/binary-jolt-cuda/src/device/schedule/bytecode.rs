@@ -32,17 +32,22 @@ use std::ptr;
 use binary_jolt_arith::SHEET_COLUMNS;
 use binary_jolt_prover::recorder::ClaimRecorder;
 use binary_jolt_prover::stages::hosted::HostedRecorder;
+use binary_jolt_transcript::event::{Action, EventId, Message, Sends};
 use binary_jolt_transcript::schedule::{
-    extract, replay, BatchClaim, Channel, ClaimChannels, Error, ExtractionTranscript, Failure,
-    FieldSource, Mismatch, Op, ReducedClaim, RoundEncoding, RoundForm, Run, Schedule, ValueRange,
-    Values,
+    extract, replay, replay_filtered, BatchClaim, Channel, ClaimChannels, Error,
+    ExtractionTranscript, Failure, FieldSource, Mismatch, Op, Output as WireOutput, ReducedClaim,
+    RoundEncoding, RoundForm, Run, Schedule, ValueRange, Values,
 };
 use binary_jolt_transcript::LaneKeccak;
+use binary_jolt_verifier::commitment::BitsCommitmentScheme;
+use binary_jolt_verifier::error::BinaryJoltVerifierError;
 use binary_jolt_verifier::proof::{BatchProof, BytecodeAddressValues, StaticColumns};
+use binary_jolt_verifier::stages::memory::bytecode::verify::{self, Group, Inputs};
 use binary_jolt_verifier::stages::memory::bytecode::{
     BytecodeReadAddressOutputClaims, MemoryBytecodeBatchChallenges, MemoryBytecodeBatchInputClaims,
     MemoryBytecodeBatchOutputClaims, MemoryBytecodeBatchOutputPoints, MemoryBytecodeBatchSumchecks,
 };
+use binary_jolt_verifier::statement::CheckedInputs;
 use jolt_field::{One, F128};
 use jolt_poly::CompressedPoly;
 use jolt_sumcheck::{round_pow_bits, CompressedSumcheckProof};
@@ -942,6 +947,157 @@ pub fn replay_bytecode(
         wire,
         |slot, _| output_at(plan, outputs, slot).ok_or(Failure::UnsetValue),
     )
+}
+
+/// The plan of batch `memory.bytecode` for the statement's public groups,
+/// which each route translates once into its derived slots and its replay
+/// predicate.
+/// The plan's events and, per computed field, whether the replay writes it.
+pub(crate) struct Translation {
+    events: Vec<(Action, EventId<'static>)>,
+    written: Vec<bool>,
+}
+
+impl Translation {
+    pub(crate) fn new<S: BitsCommitmentScheme>(
+        checked: &CheckedInputs<'_, S>,
+        admitted: &Inputs,
+        challenges: &MemoryBytecodeBatchChallenges<F128>,
+    ) -> Result<Self, BinaryJoltVerifierError> {
+        let groups = Group::for_checked(checked)?;
+        let events = verify::events(checked, admitted, challenges, &groups)?;
+        let written = (events.iter())
+            .filter(|(_, id)| id.message == Message::Output)
+            .flat_map(|(action, id)| std::iter::repeat_n(*action == Action::Send, id.width))
+            .collect();
+        Ok(Self { events, written })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn events(&self) -> &[(Action, EventId<'static>)] {
+        &self.events
+    }
+
+    /// Checks that the plan skips every input slot of `schedule`, which the
+    /// schedule's values derive, and marks as derived each computed slot
+    /// whose cell the plan skips.
+    pub(crate) fn derive(&self, schedule: &Schedule, values: &mut Values) -> Result<(), Failure> {
+        let inputs = schedule.batch_claim().ok_or(Failure::ClaimShape)?.inputs;
+        let skipped = (self.events.iter())
+            .filter(|(_, id)| id.message == Message::Input)
+            .map(|&(action, id)| (action == Action::Skip).then_some(id.width))
+            .sum::<Option<usize>>();
+        let outputs = schedule.computed_slots().collect::<Vec<_>>();
+        if skipped != Some(inputs.len as usize)
+            || values.derived_ranges().first() != Some(&inputs)
+            || outputs.len() != self.written.len()
+        {
+            return Err(Failure::ClaimShape);
+        }
+        let mut ranges: Vec<ValueRange> = Vec::new();
+        for (slot, _) in outputs
+            .into_iter()
+            .zip(&self.written)
+            .filter(|(_, &sent)| !sent)
+        {
+            match ranges.last_mut() {
+                Some(range) if range.start + range.len == slot => range.len += 1,
+                _ => ranges.push(ValueRange {
+                    start: slot,
+                    len: 1,
+                }),
+            }
+        }
+        ranges
+            .into_iter()
+            .try_for_each(|range| values.mark_derived(range))
+    }
+
+    /// Calls `sends` for every event of the plan in transcript order, before
+    /// the host replay writes or binds anything, with the device's round
+    /// fields and its computed fields. Returns the round fields to replay
+    /// and, per computed field, whether the replay writes it. The device
+    /// binds the fields it computed, so a send that returns other fields fails.
+    pub(crate) fn send(
+        &self,
+        sends: &mut dyn Sends<F128>,
+        (mut rounds, mut cells): (&[F128], &[F128]),
+    ) -> Result<(Vec<F128>, Vec<bool>), Failure> {
+        let mut replayed = Vec::with_capacity(rounds.len());
+        for (action, id) in &self.events {
+            let source = match (id.message, action) {
+                (Message::Round, _) => &mut rounds,
+                (Message::Output, _) => &mut cells,
+                (Message::Input | Message::Exit, Action::Skip) => {
+                    sends.skip(id);
+                    continue;
+                }
+                (Message::Input | Message::Exit, Action::Absorb) => {
+                    sends.absorb(id);
+                    continue;
+                }
+                (Message::Input | Message::Exit, Action::Send) => return Err(Failure::ClaimShape),
+            };
+            let (fields, rest) = source
+                .split_at_checked(id.width)
+                .ok_or(Failure::ClaimShape)?;
+            *source = rest;
+            match action {
+                Action::Send if *sends.send(id, fields) == *fields => {
+                    if id.message == Message::Round {
+                        replayed.extend_from_slice(fields);
+                    }
+                }
+                Action::Skip => sends.skip(id),
+                Action::Send | Action::Absorb => return Err(Failure::ClaimShape),
+            }
+        }
+        if !rounds.is_empty() || !cells.is_empty() {
+            return Err(Failure::ClaimShape);
+        }
+        Ok((replayed, self.written.clone()))
+    }
+}
+
+/// Sends a folded run through `sends` on the plan, then replays it on the
+/// recorder's schedule and writes the output cells that the plan sends.
+/// Returns the reduced claim and the sent output fields.
+pub(crate) fn replay_plain(
+    job: &BytecodeJob,
+    translation: &Translation,
+    run: &Run,
+    (transcript, out, sends): (
+        &mut ProverState<LaneKeccak>,
+        &mut WireOutput,
+        &mut dyn Sends<F128>,
+    ),
+) -> Result<(ReducedClaim, Vec<F128>), ScheduleError> {
+    let shape = |kind| ScheduleError::at(0, kind);
+    let rounds = (run.records.rounds.iter())
+        .flat_map(|m| m.compressed.iter().copied())
+        .collect::<Vec<_>>();
+    let computed = &run.records.computed;
+    let (wire, written) = translation
+        .send(sends, (&rounds, computed))
+        .map_err(shape)?;
+    let fields = (computed.iter().zip(&written))
+        .filter_map(|(&field, &sent)| sent.then_some(field))
+        .collect();
+    let mut written = written.into_iter();
+    let reduced = replay_filtered(
+        job.plan().canonical(),
+        transcript,
+        &mut job.values(),
+        run,
+        &wire,
+        |slot, _| output_at(job.plan(), computed, slot).ok_or(Failure::UnsetValue),
+        (out, |source, _| {
+            source == FieldSource::Computed && written.next().unwrap_or(false)
+        }),
+    )
+    .map_err(|Mismatch(error)| ScheduleError::at(error.op_index, error.kind))?
+    .ok_or(shape(Failure::ClaimShape))?;
+    Ok((reduced, fields))
 }
 
 /// The batch wire, output claims and output points of a run whose round

@@ -90,7 +90,7 @@ def frontPoints (system : IntegerSystem) (primeSpec : OracleProtocolSpec)
   let draws := (recordDraws system.logRecords (queryProtocolSpec system) rounds).1
   ⟨query, fun round => decodeWide query.prime (draws round)⟩
 
-variable (sources : LeafSources) (schedule : ExponentSchedule sources.system.logBits)
+variable (sources : SplitSources) (schedule : ExponentSchedule sources.system.logBits)
 
 /-- The original bundle alone for one level, and the original bundle paired with the
 committed payload when there are nonterminal levels. -/
@@ -163,5 +163,45 @@ def FullFrontContext.outputLanguage :
     Set (FullFrontOutput sources schedule context × (exponentOracles sources schedule).Data) :=
   {output | (output.1.previous, configuredData sources schedule schedule.hasAuxiliary output.2)
       ∈ context.carried ∧ (output.1.claims, output.2) ∈ exponentClaimsLanguage sources schedule}
+
+namespace PhysicalRead
+
+open BF128Ghash
+
+variable {sources} (read : PhysicalRead sources)
+
+/-- The pending claims with every class value read through the physical read. The auxiliary
+claims read the committed payload as in `ExponentClaims.Holds`.
+`crates/binary-jolt-verifier/src/bitz/front.rs::advice_claims` -/
+def ClaimsHold (claims : ExponentClaims sources schedule) (data : sources.bundle.Data)
+    (payload : schedule.AuxiliaryPayload) : Prop :=
+  (∀ index, claims.original index = read.value data claims.weight index) ∧
+    ∀ level, (claims.auxiliary level).Holds payload
+
+/-- The exponent output language under the physical read. -/
+def outputLanguage :
+    Set (ExponentClaims sources schedule × (exponentOracles sources schedule).Data) :=
+  {output | read.ClaimsHold schedule output.1
+    (configuredData sources schedule schedule.hasAuxiliary output.2)
+    (auxiliaryData sources schedule schedule.hasAuxiliary output.2)}
+
+/-- The first level checks one product and one parity per column on the physical entries,
+as equations over the binary field. The column coefficients combine the resulting 128-bit
+words modulo the query prime.
+`crates/binary-jolt-verifier/src/bitz/exponent/batch.rs::Batch::combine_opened` -/
+def queryLanguage : Set (BitQuery sources.system × sources.bundle.Data) :=
+  {input | ∃ partials : Fin (2 ^ schedule.columnLog 0) → Word,
+    let query := input.1
+    let rows := 2 ^ schedule.logRows 0
+    query.value = ∑ column : Fin (2 ^ schedule.columnLog 0),
+      schedule.columnCoefficient query.point 0 column * ((partials column).val : ZMod query.prime) ∧
+    ∀ column : Fin (2 ^ schedule.columnLog 0),
+      let entry := fun row => read.entry input.2 (row + rows * column.val)
+      generator ^ (partials column).val =
+        ∏ row ∈ Finset.range rows, (1 + (schedule.rowBase query.point 0 row + 1) * entry row) ∧
+      bitValue ((partials column).val % 2 = 1) =
+        ∑ row ∈ Finset.range rows, schedule.rowParity query.point 0 row * entry row}
+
+end PhysicalRead
 
 end BinaryJoltQed.Piop.Integer

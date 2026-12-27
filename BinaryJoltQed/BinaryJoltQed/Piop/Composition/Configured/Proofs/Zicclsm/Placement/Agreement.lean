@@ -106,7 +106,6 @@ private theorem trace_address (j : Fin (2 ^ admitted.logT)) (p : Fin 6 → F128)
     (Constraints.Run.laneRow native.configuration (trace data) admitted.widths native.pub j)
     (Constraints.Run.laneBase (records data) (trace data) admitted.widths native.pub j) _ 0 small).symm
 
-set_option maxHeartbeats 300000 in
 /-- Choosing the slot and then its cycle isolates the linked fields of a single live row. -/
 private theorem slot_link
     (selected : BytecodeRowSelected admitted.widths (fieldTable (trace data)))

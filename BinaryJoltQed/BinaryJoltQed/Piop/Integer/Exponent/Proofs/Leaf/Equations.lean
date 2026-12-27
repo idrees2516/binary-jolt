@@ -38,8 +38,8 @@ private theorem leaf_constant {r c : ℕ} (rows : Fin r → F) (cols : Fin c →
     rw [Finset.sum_congr rfl (fun i hi =>
       congrArg (cubeWeight rows i * cubeWeight cols j * ·) (hv i (Finset.mem_range.mp hi)
         j (Finset.mem_range.mp hj)))]
-    simp only [mul_add, mul_one, Finset.sum_add_distrib, ← Finset.sum_mul, cubeWeight_sum, one_mul]
-  rw [Finset.sum_congr rfl h, Finset.sum_add_distrib, cubeWeight_sum, add_comm 1,
+    simp only [mul_add, mul_one, Finset.sum_add_distrib, ← Finset.sum_mul, sum_cubeWeight_eq_one, one_mul]
+  rw [Finset.sum_congr rfl h, Finset.sum_add_distrib, sum_cubeWeight_eq_one, add_comm 1,
     add_assoc, BF128Ghash.add_self_cancel, add_zero]
 
 /-- The weighted table sum is the combination of a leaf value and a parity value. -/

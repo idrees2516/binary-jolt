@@ -52,7 +52,7 @@ variable {inputLogBits : ℕ} (schedule : ExponentSchedule inputLogBits) {prime 
   $b < 128$, where $t$ is the table of level $k + 1$;
 * the column $j$ is the column modulo $2^{c_k}$, so the columns repeat;
 * every other row and every unused slot is 1.
-`crates/binary-jolt-verifier/src/bitz/exponent/batch.rs::Batch::leaf_claim` -/
+`crates/binary-jolt-verifier/src/bitz/exponent/batch.rs::Batch::check_leaf_claim` -/
 def leafValue (slot row column : ℕ) : ConcreteBF128Ghash :=
   if slot % 2 = 0 then
     if slot / 2 ≤ schedule.nonterminalCount ∧ row < 2 ^ schedule.logRows (slot / 2) then
@@ -175,7 +175,7 @@ def honestLeafValue (leafPoint : Fin (schedule.parentVars schedule.layerCount) �
 /-- **The leaf claim** from the sent leaf values $v_f$:
 $$1 + \sum_{f < F} \mathrm{eq}(\sigma', f) \, \mathrm{eq}(\rho_{\ge r_f}, 0) \, (v_f + 1),$$
 where the leaf point splits into $\kappa'$ ($C$ coordinates), $\rho$ ($D$) and $\sigma'$ ($s$).
-`crates/binary-jolt-verifier/src/bitz/exponent/batch.rs::Batch::leaf_claim` -/
+`crates/binary-jolt-verifier/src/bitz/exponent/batch.rs::Batch::check_leaf_claim` -/
 def leafClaim (leafPoint : Fin (schedule.parentVars schedule.layerCount) → ConcreteBF128Ghash)
     (leaves : Fin schedule.slotCount → ConcreteBF128Ghash) : ConcreteBF128Ghash :=
   1 + ∑ slot : Fin schedule.slotCount,

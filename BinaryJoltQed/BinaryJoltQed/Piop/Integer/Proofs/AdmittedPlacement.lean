@@ -22,7 +22,7 @@ logical layout check is independent of the choice of physical rectangles.
 
 namespace BinaryJoltQed.Piop.Integer
 
-open Interactive Records
+open Interactive _root_.BinaryJoltQed.Piop.Integer.Records
 open private rank_record rank_none from BinaryJoltQed.Piop.Integer.Records.Proofs.Bridge
 
 /-- The shared layout uses the same tile order as the configured rank decoder.
@@ -41,7 +41,6 @@ private theorem advice_limit (op : MOpcode) (word : BitVec op.width) :
   rw [BitVec.toNat_setWidth]
   exact lt_of_le_of_lt (Nat.mod_le _ _) word.isLt
 
-set_option maxHeartbeats 600000 in
 -- CHECK: crates/binary-jolt-prover/src/bitz/placement.rs::write_blocks takes the selected
 -- rectangles. `selected_packing` and `selected_program` construct both inputs of
 -- `honestPlacement_packedBridge` independently of any reported values.

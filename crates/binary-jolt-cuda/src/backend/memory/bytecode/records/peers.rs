@@ -5,10 +5,7 @@
 use std::mem::size_of;
 
 #[cfg(any(feature = "cuda", feature = "test-utils"))]
-use super::{
-    BinaryJoltVerifierError, CheckVisitor, HostedMember, Ordering, ReceiptError,
-    ResidentProjection, Sources,
-};
+use super::{Ordering, Piece, ReceiptError, ResidentProjection, Sources};
 #[cfg(any(feature = "cuda", feature = "test-utils"))]
 use crate::backend::ResidentReplayKeccak;
 #[cfg(any(feature = "cuda", feature = "test-utils"))]
@@ -42,9 +39,11 @@ use binary_jolt_prover::state::PortReplayState;
 use binary_jolt_prover::state::ProofScope;
 #[cfg(any(feature = "cuda", feature = "test-utils"))]
 use binary_jolt_transcript::schedule::Failure;
+#[cfg(any(feature = "cuda", feature = "test-utils"))]
+use binary_jolt_verifier::error::BinaryJoltVerifierError;
 use binary_jolt_verifier::stages::link::keccak_port::link::EarlyLink;
 #[cfg(any(feature = "cuda", feature = "test-utils"))]
-use binary_jolt_verifier::stages::link::keccak_port::link::{LinkCheck, LinkMember, LinkOutput};
+use binary_jolt_verifier::stages::link::keccak_port::link::{LinkMember, LinkOutput};
 #[cfg(any(feature = "cuda", feature = "test-utils"))]
 use binary_jolt_verifier::stages::memory::read::RamPortPlan;
 #[cfg(any(feature = "cuda", feature = "test-utils"))]
@@ -682,7 +681,7 @@ impl K2Ready {
 struct K2Projection<'a> {
     ready: &'a K2Ready,
     index: usize,
-    members: Vec<(LinkMember, F128)>,
+    members: Vec<(LinkMember, Vec<usize>, F128)>,
     wire: Vec<LinkOutput>,
 }
 
@@ -733,7 +732,12 @@ impl K2Ready {
         {
             return Err(malformed());
         }
-        let members = checks.into_iter().zip(claims).collect();
+        let members = (checks.into_iter().zip(claims))
+            .map(|(member, input)| {
+                let degrees = member.check().degrees();
+                (member, degrees, input)
+            })
+            .collect();
         Ok(Box::new(K2Projection {
             ready: self,
             index,
@@ -753,26 +757,8 @@ impl ResidentProjection for K2Projection<'_> {
         self.ready.batch.project_member(self.index, member, step)
     }
 
-    fn with_checks(
-        &self,
-        wires: &[&[F128]],
-        visit: &mut CheckVisitor<'_>,
-    ) -> Result<(), BinaryJoltProverError> {
-        let [wire] = wires else {
-            return Err(malformed());
-        };
-        let checks = self
-            .members
-            .iter()
-            .map(|(member, input)| {
-                LinkCheck::new(member.clone(), *input, wire, &self.wire)
-                    .map_err(BinaryJoltVerifierError::from)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let refs = checks
-            .iter()
-            .map(|check| check as &dyn HostedMember)
-            .collect::<Vec<_>>();
-        visit(&refs)
+    fn piece(&self) -> Result<Piece<'_>, BinaryJoltProverError> {
+        let early = self.members.iter().map(|(m, d, c)| (m, &d[..], *c));
+        Ok(Piece::Keccak((&self.wire, early.collect())))
     }
 }

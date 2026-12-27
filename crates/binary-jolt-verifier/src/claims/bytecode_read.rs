@@ -198,6 +198,72 @@ pub struct BytecodeReadAddressInputClaims<C> {
     #[opening(RdWa, from = RegistersValReflected)]
     pub rd_write_reflected: Option<C>,
 }
+
+impl<C: Clone> BytecodeReadAddressInputClaims<C> {
+    pub(crate) fn resolve_cell(&self, id: &OpeningId) -> Option<C> {
+        let PolynomialId::Virtual(poly) = id.polynomial else {
+            return None;
+        };
+        match (id.relation, poly) {
+            (RelationId::RouterCycleVariant, VirtualPolynomial::Imm) => Some(self.imm.clone()),
+            (RelationId::RouterCycleVariant, VirtualPolynomial::FallThroughPC) => {
+                Some(self.fall_through_pc.clone())
+            }
+            (RelationId::RouterCycleVariant, VirtualPolynomial::PCPlusImm) => {
+                Some(self.pc_plus_imm.clone())
+            }
+            (RelationId::RouterCycleVariant, VirtualPolynomial::PC) => Some(self.pc.clone()),
+            (RelationId::RouterCycleVariant, VirtualPolynomial::NextPC) => {
+                Some(self.next_pc.clone())
+            }
+            (RelationId::RouterCycleVariant, VirtualPolynomial::Variant) => {
+                Some(self.variant.clone())
+            }
+            (RelationId::RouterCycleShift, VirtualPolynomial::ShiftKind) => {
+                Some(self.shift_kind.clone())
+            }
+            (RelationId::RouterCycleMemory, VirtualPolynomial::AccessKind) => {
+                Some(self.access_kind.clone())
+            }
+            (RelationId::RouterCycleCompare, VirtualPolynomial::KeyKind) => {
+                Some(self.key_kind.clone())
+            }
+            (RelationId::RouterCycleBranch, VirtualPolynomial::Branch) => Some(self.branch.clone()),
+            (RelationId::RegistersReadChecking, VirtualPolynomial::Rs1Ra) => {
+                Some(self.rs1_ra.clone())
+            }
+            (RelationId::RegistersReadChecking, VirtualPolynomial::Rs2Ra) => {
+                Some(self.rs2_ra.clone())
+            }
+            (RelationId::RegistersReadChecking, VirtualPolynomial::RdWa) => {
+                Some(self.rd_wa_read.clone())
+            }
+            (RelationId::RegistersValEvaluation, VirtualPolynomial::RdWa) => {
+                Some(self.rd_wa_write.clone())
+            }
+            (RelationId::RegistersValEvaluation, VirtualPolynomial::Store) => {
+                Some(self.store.clone())
+            }
+            (RelationId::RouterCycleBranch, VirtualPolynomial::Exit) => self.exit.clone(),
+            (RelationId::RouterCycleVariant, VirtualPolynomial::Advice) => self.advice.clone(),
+            (RelationId::RegistersReadReflected, VirtualPolynomial::Tag) => self.pair.clone(),
+            (RelationId::RegistersReadReflected, VirtualPolynomial::Rs1Ra) => {
+                self.rs1_reflected.clone()
+            }
+            (RelationId::RegistersReadReflected, VirtualPolynomial::Rs2Ra) => {
+                self.rs2_reflected.clone()
+            }
+            (RelationId::RegistersReadReflected, VirtualPolynomial::RdWa) => {
+                self.rd_read_reflected.clone()
+            }
+            (RelationId::RegistersValReflected, VirtualPolynomial::RdWa) => {
+                self.rd_write_reflected.clone()
+            }
+            _ => None,
+        }
+    }
+}
+
 /// As opening points, `columns` holds one point, which every column shares; the struct is
 /// generic over its cell, so no separate shared-point type is used.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -389,19 +455,34 @@ impl<F: JoltField> SumcheckChallenges<F, ChallengeId> for BytecodeReadAddressCha
         }
     }
 }
-/// Five address products plus final-PC membership over the public bytecode,
-/// with the configuration's consumer claims.
+/// What the `κ` summand of the address claim checks at the final index.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FinalRow {
+    /// The row is a valid instruction.
+    Valid,
+    /// The row is the halt that the panic bit claims.
+    Halt(bool),
+    /// Nothing: a zero-knowledge row's endpoint lookup checks the row.
+    Lookup,
+}
+
+/// Five address products plus, on a clear row, final-PC membership over the public
+/// bytecode, with the configuration's consumer claims.
 #[derive(Clone)]
 pub struct BytecodeReadAddressSymbolic {
     rounds: usize,
     configuration: Configuration,
-    /// The claimed panic bit when the membership is the halt predicate.
-    pub(crate) halt: Option<bool>,
+    pub(crate) final_row: FinalRow,
     /// Decides which family consumers are present; every family is empty by default.
     pub(crate) occupancy: FamilyOccupancy,
     pub(crate) straddle: bool,
 }
 impl BytecodeReadAddressSymbolic {
+    /// Whether the claim checks the final row, which a zero-knowledge row's lookup checks instead.
+    pub(crate) fn checks_final_row(&self) -> bool {
+        self.final_row != FinalRow::Lookup
+    }
+
     /// Evaluates the terminal formula over either symbolic terms or field values.
     pub(crate) fn output_value<V, E>(
         &self,
@@ -413,26 +494,35 @@ impl BytecodeReadAddressSymbolic {
     where
         V: Add<Output = V> + Mul<Output = V>,
     {
-        let membership = if let Some(panic) = self.halt {
-            HaltSuccessor::columns(self.configuration, panic).try_fold(
-                zero,
-                |sum, (lane, code)| {
-                    let value = column(lane)?;
-                    Ok::<V, E>(
-                        sum + if code == 0 {
-                            value
-                        } else {
-                            value * halt_coefficient(code)
-                        },
-                    )
+        if !self.checks_final_row() {
+            return Ok(address_claim);
+        }
+        let membership = self.membership(zero, |sum, lane, code| {
+            let value = column(lane)?;
+            Ok::<V, E>(
+                sum + if code == 0 {
+                    value
+                } else {
+                    value * halt_coefficient(code)
                 },
-            )?
+            )
+        })?;
+        Ok(address_claim + Self::final_pc_membership(kappa, eq_final, membership))
+    }
+
+    pub(crate) fn membership<V, E>(
+        &self,
+        zero: V,
+        mut add_lane: impl FnMut(V, usize, u8) -> Result<V, E>,
+    ) -> Result<V, E> {
+        if let FinalRow::Halt(panic) = self.final_row {
+            HaltSuccessor::columns(self.configuration, panic)
+                .try_fold(zero, |sum, (lane, code)| add_lane(sum, lane, code))
         } else {
             LaneLayout::new(self.configuration)
                 .variant
-                .try_fold(zero, |sum, lane| Ok::<V, E>(sum + column(lane)?))?
-        };
-        Ok(address_claim + Self::final_pc_membership(kappa, eq_final, membership))
+                .try_fold(zero, |sum, lane| add_lane(sum, lane, 0))
+        }
     }
 
     /// The final-PC membership summand of the address claim, shared with the prover's
@@ -454,7 +544,7 @@ impl SymbolicSumcheck for BytecodeReadAddressSymbolic {
         Self {
             rounds,
             configuration,
-            halt: None,
+            final_row: FinalRow::Valid,
             occupancy: FamilyOccupancy::EMPTY,
             straddle: false,
         }
@@ -561,7 +651,11 @@ impl SymbolicSumcheck for BytecodeReadAddressSymbolic {
                 * derived(DerivedId::BytecodeReadAddress(
                     BytecodeAddressDerived::FinalPc,
                 ))
-            + challenge(ChallengeId::BytecodeReadAddress(BytecodeChallenge::Kappa))
+            + if self.checks_final_row() {
+                challenge(ChallengeId::BytecodeReadAddress(BytecodeChallenge::Kappa))
+            } else {
+                Expr::zero()
+            }
             + BytecodeConsumer::present(self.configuration, self.occupancy)
                 .into_iter()
                 .filter_map(|(coefficient, claim)| {
@@ -627,7 +721,7 @@ pub struct BytecodeReadCycleInputClaims<C> {
 #[derive(Clone, Debug, PartialEq, Eq, OutputClaims, Serialize, Deserialize)]
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 #[protocol(ids = crate::ids)]
-#[claims(crate = "jolt_protocol_traits::claims")]
+#[claims(crate = "jolt_protocol_traits::claims", map_cells)]
 #[relation(BytecodeReadCycle)]
 pub struct BytecodeReadCycleOutputClaims<C> {
     #[opening(BytecodeRaChunk)]

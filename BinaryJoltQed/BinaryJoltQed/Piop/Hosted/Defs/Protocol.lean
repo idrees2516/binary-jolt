@@ -58,9 +58,8 @@ and each member (native first, then members in order), with the batch's oracles 
    $s = e$; with one, the residual $s - e$ becomes an output claim of the host.
 The output is the point, the coefficients, the reported values and the residual, with the oracles
 unchanged.
-`crates/binary-jolt-verifier/src/stages/hosted.rs::reduce`,
-`crates/binary-jolt-verifier/src/stages/hosted.rs::HostedRounds::check_terminal`,
-`crates/binary-jolt-verifier/src/stages/hosted.rs::append_outputs` -/
+`crates/binary-jolt-verifier/src/stages/engine.rs::verify`,
+`crates/binary-jolt-verifier/src/stages/mod.rs::append_output_values` -/
 def hostProtocol (native : NativePart O shape) (members : HostedMembers O shapes) :
     Choreo.OracleScript (Fin (shape.claimCount + shapes.length) → F128) O
       (HostOutput shape shapes) O (hostProtocolSpec shape shapes) Unit Unit :=
@@ -247,7 +246,7 @@ value. The shape check rejects a prefix without members. Rust also absorbs the p
 memory value and deltas after $c_{\mathrm{native}}$ when ports are present. This definition leaves
 them out because they are data of the router batch, not of the prefix. Under mask 3 they carry
 no claim that the prefix checks.
-`crates/binary-jolt-verifier/src/sumcheck/stream.rs::Channel::reduce_prefix`,
+`crates/binary-jolt-verifier/src/sumcheck/stream.rs::Channel::reduce_prefix_in`,
 `crates/binary-jolt-verifier/src/bitz/bridge/slots/stream.rs::verify_stream` -/
 def prefixProtocol (native : NativePart O shape) (members : HostedMembers O shapes) (exit : ℕ) :
     Choreo.OracleScript (Fin (shape.claimCount + shapes.length) → F128) O

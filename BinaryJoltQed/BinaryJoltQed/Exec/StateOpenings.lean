@@ -183,6 +183,7 @@ theorem mleAt_prefix {A logT : ℕ} (ht : 2 ^ logT < USize.size) (x : Fin A → 
   simp only [zero_add]
   rw [hV j, eqTable_getElem ht r j]
 
+omit [CharP F 2] [Inhabited F] in
 /-- The extension of a three-part table plus a product term
 $\gamma\,M(a)\,S(j)\,I(q,j)$, part by part: the extension of the table plus $\gamma$ times the
 extension of $M$ times the cycle sum of $S$ against the bit extension of $I$. -/

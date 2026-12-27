@@ -1,6 +1,6 @@
 //! With the `cuda` feature: finds the CUDA toolkit, requires release 13.3 or newer,
-//! compiles `clmad` probes for sm_100 and sm_120, compiles CUDA sources for sm_89,
-//! sm_100, and sm_120 (plus compute_100 and compute_120 PTX) into a static library,
+//! compiles a `clmad` probe and CUDA sources for `sm_120` (plus `compute_120` PTX) by default,
+//! or the targets named in `BINARY_JOLT_CUDA_ARCHS`, into a static library,
 //! and links it and the static CUDA runtime.
 //! Default builds generate round and record headers without a CUDA toolkit.
 //! `test-utils` also compiles host C++ implementations of the numerical kernels.
@@ -57,7 +57,7 @@ const CACHE_OVERRIDES: [&str; 9] = [
 ];
 
 /// Default nvcc targets when `BINARY_JOLT_CUDA_ARCHS` is unset or empty.
-const TARGETS: [&str; 3] = DEFAULT_TARGETS;
+const TARGETS: [&str; 1] = DEFAULT_TARGETS;
 
 const PROBE: &str = r#"#include <cstdint>
 extern "C" __global__ void clmad_probe(uint64_t* out, uint64_t a, uint64_t b) {
@@ -171,16 +171,6 @@ impl Compilation {
             .into_iter()
             .map(OsString::from)
             .collect();
-        if env::var_os("CARGO_FEATURE_TEST_UTILS").is_some() {
-            match key {
-                "bitz_tree" => arguments.push("-DBJC_BITZ_TREE_TEST".into()),
-                "whir_grind" => arguments.push("-DBINARY_JOLT_WHIR_GRIND_TRACE".into()),
-                "keccak_gkr" | "device_ram" | "device_trace_expand" => {
-                    arguments.push("-DBJK_TEST_UTILS".into());
-                }
-                _ => {}
-            }
-        }
         // The sparse comparison and decoder chain products of unit factors.
         // ptxas 13.4 truncates those products on sm_120 (NVIDIA bug 7129386).
         if key == "bitz_sparse" {
@@ -653,7 +643,6 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("cargo:rerun-if-changed=../binary-jolt-verifier/src/bitz/sparse.rs");
     println!("cargo:rerun-if-changed=../binary-jolt-verifier/src/bitz/sparse/decoder.rs");
     println!("cargo:rerun-if-changed=cuda");
-    println!("cargo:rerun-if-changed=tests/probes/cuda/probes.cu");
     println!("cargo:rerun-if-env-changed=BINARY_JOLT_CUDA_ARCHS");
     println!("cargo:rerun-if-env-changed=CUDA_HOME");
     println!("cargo:rerun-if-env-changed=CUDA_PATH");
@@ -833,34 +822,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     let lib = root.join("lib64");
     let mut objects = Vec::new();
     let mut compilations = Vec::new();
-    let mut preload = String::new();
-    for &(source, path) in SOURCES {
-        let object = out.join(format!("{source}.o"));
-        compilations.push((source, PathBuf::from(path), object.clone()));
-        objects.push(object);
-        writeln!(preload, "extern \"C\" int binary_jolt_preload_{source}();")?;
-    }
-    for &(source, path) in DEVICE_SOURCES {
-        if source == "prime_test" && env::var_os("CARGO_FEATURE_TEST_UTILS").is_none() {
-            continue;
-        }
+    for &(source, path) in SOURCES.iter().chain(DEVICE_SOURCES) {
         let object = out.join(format!("{source}.o"));
         compilations.push((source, PathBuf::from(path), object.clone()));
         objects.push(object);
     }
-    preload.push_str("extern \"C\" int binary_jolt_preload_kernels() {\n  int status;\n");
-    for &(source, _) in SOURCES {
-        writeln!(
-            preload,
-            "  if ((status = binary_jolt_preload_{source}()) != 0) return status;"
-        )?;
-    }
-    preload.push_str("  return 0;\n}\n");
-    let path = out.join("preload.cu");
-    fs::write(&path, preload)?;
-    let object = out.join("preload.o");
-    compilations.push(("preload", path, object.clone()));
-    objects.push(object);
     let num_jobs = env::var("NUM_JOBS").ok();
     let fallback = thread::available_parallelism().map_or(1, usize::from);
     let targets = archs.targets(&TARGETS);

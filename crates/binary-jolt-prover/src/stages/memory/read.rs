@@ -1,6 +1,7 @@
 //! Local prover driver and kernel registry for batch `memory.read`.
 use crate::prover::backend::{CpuKernels, MemoryReadInputs};
-use crate::recorder::{ClaimRecorder, StreamRecorder};
+use crate::recorder::{ClaimRecorder, StepRecorder, Steps, StreamRecorder};
+use binary_jolt_transcript::event::Sends;
 use binary_jolt_transcript::schedule::Output as Wire;
 use binary_jolt_verifier::grinding::{VectorChallenges, VectorProver};
 
@@ -9,7 +10,6 @@ use binary_jolt_verifier::grinding::{VectorChallenges, VectorProver};
 pub(crate) mod ports;
 
 use crate::backend::{delegate_kernels, BinaryJoltBackend};
-use crate::commitment::BitsCommitmentProver;
 use crate::error::BinaryJoltProverError;
 use crate::optimized::memory::RegistersReadCheckingPrepare;
 use crate::optimized::ram::RamReadCheckingPrepare;
@@ -19,10 +19,12 @@ use crate::stages::StageProver;
 use crate::state::BinaryProofState;
 use binary_jolt_kernels::memory::ReadCycles;
 use binary_jolt_kernels::BinaryJoltKernelError;
+use binary_jolt_verifier::commitment::BitsCommitmentScheme;
 
 use binary_jolt_verifier::proof::{BatchProof, ReadCheckingValues};
+use binary_jolt_verifier::stages::engine::Instance;
 use binary_jolt_verifier::stages::memory::read::verify::{
-    finish_read, from_upstream, Output, RamProtection,
+    finish_read, from_upstream, Output, Prepared, RamProtection, ReadClaims, ReadInputs,
 };
 use binary_jolt_verifier::stages::memory::read::{
     ports::RamMemoryRead,
@@ -43,7 +45,7 @@ use jolt_kernels::{
     ApplyState, KernelError, KernelSlots, PrepareKernelWithPlane, ProverInputs, SumcheckKernel,
 };
 use jolt_sumcheck::{SequentialRounds, SumcheckRecorder};
-use jolt_transcript::{FieldTranscript, ProverTranscript};
+use jolt_transcript::{ClearDomain, FieldTranscript, ProverTranscript};
 
 pub use binary_jolt_verifier::stages::memory::read::MemoryReadBatchSumchecks;
 #[derive(KernelSlots)]
@@ -71,11 +73,11 @@ impl<D: DigitWord> Default for MemoryReadBatchKernels<F128, D> {
         }
     }
 }
-binary_jolt_verifier::memory_read_batch_sumchecks_members!(impl_binary_stage_prover label="memory.read", hosting=None, driver={plane = BinaryJoltPlane, curate = |_batch, claims, _points| { Ok(claims.native_values()) },},);
+binary_jolt_verifier::memory_read_batch_sumchecks_members!(impl_binary_stage_prover label="memory.read", hosting=None, driver={plane = BinaryJoltPlane, curate = |_batch, claims, _points| { Ok(ReadClaims::from(claims.clone()).cells()) },},);
 
 /// Proves read and public output checks from batches `router.slots` and `router.cycles` at their low-variable-first points.
 /// Uses the verifier's conversion and shares the checked public I/O allocation.
-pub fn prove<D: DigitWord, S: BitsCommitmentProver, T: FieldTranscript<F128> + ProverTranscript>(
+pub fn prove<D: DigitWord, S: BitsCommitmentScheme, T: FieldTranscript<F128> + ProverTranscript>(
     checked: &CheckedInputs<'_, S>,
     kernels: &mut KernelContext<
         '_,
@@ -112,7 +114,7 @@ pub struct ProvedRead {
 /// Proves the read batch with the bridge’s virtual word weights and target.
 pub fn prove_with_ports<
     D: DigitWord,
-    S: BitsCommitmentProver,
+    S: BitsCommitmentScheme,
     T: FieldTranscript<F128> + ProverTranscript,
     V: VectorChallenges<T>,
 >(
@@ -139,12 +141,8 @@ pub fn prove_with_ports<
         memory,
         router_cycles,
     )?;
-    let (rounds, output, relation) =
-        prepared.run(kernels, transcript, ClaimRecorder::derived_inputs())?;
-    let ram = &output.claims.ram_read_checking;
-    for value in ram.port_ra.iter().chain(&ram.port_wa) {
-        transcript.append(value);
-    }
+    let recorder = ClaimRecorder::new(prepared.steps()?);
+    let (rounds, output, relation) = prepared.run(kernels, transcript, recorder)?;
     let values = output.claims.clone().into_wire();
     Ok(ProvedRead {
         proof: BatchProof { rounds, values },
@@ -155,13 +153,15 @@ pub fn prove_with_ports<
 
 pub fn prove_stream<
     D: DigitWord,
-    S: BitsCommitmentProver,
+    S: BitsCommitmentScheme,
     T: FieldTranscript<F128> + ProverTranscript,
+    E: Sends<F128>,
 >(
     checked: &CheckedInputs<'_, S>,
     kernels: &mut CpuKernels<'_, D>,
     (transcript, vectors, wire): (&mut T, &mut VectorProver, &mut Wire),
     inputs: MemoryReadInputs<'_>,
+    sends: &mut E,
 ) -> Result<Output, BinaryJoltProverError> {
     kernels.session().ensure_native("memory.read")?;
     let prepared = {
@@ -177,23 +177,34 @@ pub fn prove_stream<
             inputs.router_cycles,
         )?
     };
-    let recorder = StreamRecorder::new(wire, "memory.read").derived_inputs();
+    let mut steps = prepared.steps()?;
+    let recorder = StreamRecorder::new(wire, &mut steps, sends);
     let (_, output, _) = prepared.run(kernels, transcript, recorder)?;
-    let ram = &output.claims.ram_read_checking;
-    for (label, values) in [
-        ("memory.read.ra", &ram.port_ra),
-        ("memory.read.wa", &ram.port_wa),
-    ] {
-        for value in values {
-            wire.append(label, "output", &value.to_raw().to_le_bytes());
-            transcript.append(value);
-        }
-    }
     Ok(output)
 }
 
+/// The batch's steps, read from the verifier's plan.
+pub fn steps(
+    batch: &MemoryReadBatchSumchecks<F128>,
+    claims: &MemoryReadBatchInputClaims<F128>,
+    points: &MemoryReadBatchInputPoints<F128>,
+    challenges: &MemoryReadBatchChallenges<F128>,
+) -> Result<Steps, BinaryJoltProverError> {
+    let declared = Prepared::new(batch, points, challenges, ReadInputs::installed(batch, claims));
+    let instance = Instance::<_, ClearDomain>::new(&declared)?;
+    Ok(Steps::new("memory.read", instance.plan().events()))
+}
+
 impl PreparedMemoryRead {
-    fn run<D: DigitWord, T: FieldTranscript<F128> + ProverTranscript, R: SumcheckRecorder<F128>>(
+    pub fn steps(&self) -> Result<Steps, BinaryJoltProverError> {
+        steps(&self.batch, &self.claims, &self.points, &self.challenges)
+    }
+
+    fn run<
+        D: DigitWord,
+        T: FieldTranscript<F128> + ProverTranscript,
+        R: SumcheckRecorder<F128> + StepRecorder,
+    >(
         self,
         kernels: &mut CpuKernels<'_, D>,
         transcript: &mut T,
@@ -224,7 +235,7 @@ impl PreparedMemoryRead {
         kernels.apply_state(BatchCycles(None));
         let proved = proved?;
         let relation = batch.ram_read_checking;
-        let output = protection.output(&relation, proved.output_claims, proved.output_points)?;
+        let output = protection.output(&relation, proved.output_claims.into(), proved.output_points)?;
         Ok((proved.recorded.proof, output, relation))
     }
 }
@@ -239,7 +250,7 @@ pub struct PreparedMemoryRead {
 }
 
 /// Performs the prelude in the same transcript order as the CPU driver.
-pub fn prepare_memory_read<S: BitsCommitmentProver, T: FieldTranscript<F128>>(
+pub fn prepare_memory_read<S: BitsCommitmentScheme, T: FieldTranscript<F128>>(
     checked: &CheckedInputs<'_, S>,
     transcript: &mut T,
     vectors: &mut impl VectorChallenges<T>,
@@ -251,7 +262,7 @@ pub fn prepare_memory_read<S: BitsCommitmentProver, T: FieldTranscript<F128>>(
     let mut inputs = from_upstream(checked, transcript, vectors, router_slots, router_cycles)?;
     let (challenges, protection) = finish_read::<{ cfg!(not(target_os = "zkvm")) }, _>(
         checked,
-        &mut inputs,
+        &mut inputs.batch,
         memory,
         transcript,
         vectors,

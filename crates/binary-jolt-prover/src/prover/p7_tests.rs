@@ -26,7 +26,7 @@ use forged::{assert_semantic_batch_rejection, ForgedBackend};
 use super::admission::WitnessAdmission;
 use super::admit;
 use super::execution::bridged::prove_integer_checked;
-use super::{prove_admitted_in, CpuBackend, ProverPreprocessing, SourcePreparation};
+use super::{prove_admitted_in, ClearSends, CpuBackend, ProverPreprocessing, SourcePreparation};
 use crate::backend::BinaryJoltBackend;
 use crate::bitz::bridge::native::NativeColumns;
 use crate::bitz::placement::write_retained;
@@ -264,14 +264,14 @@ fn rejects_committed_edit(
     } else {
         ForgedBackend::reduce_cycles()
     };
-    let _ = prove_integer_checked::<_, BinaryJoltTranscript, _>(
+    let _ = prove_integer_checked::<_, BinaryJoltTranscript, _, _>(
         &prepared.preprocessing,
         checked,
         &prepared.witness,
         admission.trace(&prepared.witness).unwrap(),
         Some((family, Some(&malformed))),
         &BinaryJoltBackend::optimized(),
-        &forged,
+        (&forged, &mut ClearSends),
         &params,
         |_| {},
     )

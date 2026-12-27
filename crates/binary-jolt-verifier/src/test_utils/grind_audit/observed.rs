@@ -9,7 +9,7 @@ use crate::{
     verifier::verify_stream,
     whir::merkle::MerkleScratch,
 };
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 #[derive(Default)]
 struct Observed {
@@ -38,9 +38,19 @@ impl Observed {
 
 thread_local! {
     static MEMORY: RefCell<Option<Observed>> = const { RefCell::new(None) };
+    static ROUNDS_END: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
-/// The endpoint span runs from the first hosted output through the last port output.
+/// Notes the stream position after the latest engine batch's rounds.
+pub(crate) fn record_rounds_end(position: usize) {
+    ROUNDS_END.set(Some(position));
+}
+
+pub(crate) fn rounds_end() -> Option<usize> {
+    ROUNDS_END.take()
+}
+
+/// The endpoint span runs from the end of the Bytecode rounds through the last port output.
 pub(crate) fn record_memory(start: Option<usize>, end: usize) {
     MEMORY.with_borrow_mut(|slot| {
         if let (Some(observed), Some(start)) = (slot.as_mut(), start) {

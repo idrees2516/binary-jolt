@@ -48,8 +48,6 @@ use publish::publish;
 mod experimental;
 #[cfg(feature = "scoped-eth")]
 pub use experimental::{census, profile, prove, prove_from, verify, verify_with_pin};
-#[cfg(feature = "node-row-profile")]
-pub use experimental::{profile_leaves, profile_node, LeafProfile};
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 struct Partition {

@@ -11,6 +11,11 @@ import BinaryJoltQed.Protocol.Constraints.RowEncoding
 
 One-hot pointers and parity coverage give a live record for every active row. The class
 equations then force the destination word of that row.
+
+## Main results
+
+* `recordBit_eq_sourceBit`: each native source bit is the same in the virtual and class-local
+  records.
 -/
 
 noncomputable section
@@ -428,8 +433,12 @@ private lemma position_eq {slot : Fin (2 ^ view.logRecords)} {cycle : Fin (2 ^ v
 private lemma recover_bit {v : F128} (h : IsBit v) : boolField (decide (v = 1)) = v := by
   rcases h with rfl | rfl <;> simp [boolField]
 
-/-- Each native source is the same in the virtual and class-local records. -/
-private lemma source_eq (witness : ArithmeticWitness view) (hot : view.pointer.OneHot view.live data)
+/-- Each native source is the same in the virtual and class-local records. Take a slot that
+the placement assigns to the record `i` of opcode `op`. Then the record bit read at that slot is
+the source bit of the witness record. The premises `hot` and `positions` select one cycle for the
+slot. The premise `allowed` restricts the claim to native sources. -/
+theorem recordBit_eq_sourceBit (witness : ArithmeticWitness view)
+    (hot : view.pointer.OneHot view.live data)
     (positions : PositionSelected (fieldTable (view.trace data)))
     {slot : Fin (2 ^ view.logRecords)} {op : MOpcode} {i : ℕ}
     (placed : view.registration.placement.recordAt slot = some (op, i))
@@ -484,7 +493,7 @@ lemma endpoint_iff (witness : ArithmeticWitness view)
       by_cases hop : op = e.opcode
       · subst op
         have hi := inCensus he
-        simp [source_eq witness hot positions he e.source allowed, g, hi]
+        simp [recordBit_eq_sourceBit witness hot positions he e.source allowed, g, hi]
       · simp [hop]
   simp only [local_sum]
   rw [Finset.sum_comm]

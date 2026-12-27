@@ -1,6 +1,6 @@
 use std::{
     sync::{mpsc::sync_channel, Barrier},
-    thread::{self, ScopedJoinHandle},
+    thread,
 };
 use tracing::field::Empty;
 
@@ -43,86 +43,6 @@ pub fn run<T: Send, R: Send, E: From<&'static str> + Send>(
     })
 }
 
-/// Warm-runner variant of [`run`] that latches the teardown watchdog, records
-/// producer panics on the request fault flag, and disposes panic payloads safely.
-pub fn run_warm<T: Send, R: Send, E: From<&'static str> + Send>(
-    produce: impl FnOnce(&mut dyn FnMut(T) -> Result<(), E>) -> Result<R, E> + Send,
-    mut consume: impl FnMut(T) -> Result<(), E>,
-) -> Result<R, E> {
-    thread::scope(|scope| {
-        let (send, receive) = sync_channel(0);
-        let worker = tracing::info_span!("continuation.block.handoff_spawn").in_scope(|| {
-            scope.spawn(move || {
-                produce(&mut |item| {
-                    send.send(item)
-                        .map_err(|_| E::from("proof consumer stopped"))
-                })
-            })
-        });
-        struct ProducerJoinGuard<'s, R, E> {
-            worker: Option<ScopedJoinHandle<'s, Result<R, E>>>,
-        }
-        impl<R, E> Drop for ProducerJoinGuard<'_, R, E> {
-            fn drop(&mut self) {
-                if let Some(worker) = self.worker.take() {
-                    crate::prover::latch_warm_teardown(true);
-                    if let Err(payload) = worker.join() {
-                        crate::prover::record_warm_teardown_fault(|| {
-                            "trace producer panicked".to_owned()
-                        });
-                        crate::prover::dispose_panic_payload(payload);
-                    }
-                }
-            }
-        }
-        let mut worker_guard = ProducerJoinGuard {
-            worker: Some(worker),
-        };
-        let consumed = (move || {
-            for chunk in 0_usize.. {
-                let wait =
-                    tracing::info_span!("continuation.block.witness_wait", chunk = Empty).entered();
-                let Ok(item) = receive.recv() else {
-                    break;
-                };
-                let _ = wait.record("chunk", chunk);
-                drop(wait);
-                consume(item)?;
-            }
-            Ok::<(), E>(())
-        })();
-        if consumed.is_err() {
-            crate::prover::latch_warm_teardown(true);
-        }
-        let join_latch = consumed
-            .is_ok()
-            .then(crate::prover::latch_warm_teardown_join)
-            .flatten();
-        let produced = tracing::info_span!("continuation.block.handoff_join").in_scope(|| {
-            worker_guard.worker.take().map_or_else(
-                || Ok(Err(E::from("trace producer missing"))),
-                ScopedJoinHandle::join,
-            )
-        });
-        let produced = match produced {
-            Ok(result) => {
-                if let Some(latch) = join_latch {
-                    latch.release();
-                }
-                result
-            }
-            Err(payload) => {
-                crate::prover::latch_warm_teardown(true);
-                crate::prover::record_warm_teardown_fault(|| "trace producer panicked".to_owned());
-                crate::prover::dispose_panic_payload(payload);
-                Err(E::from("trace producer panicked"))
-            }
-        };
-        consumed?;
-        produced
-    })
-}
-
 /// Wait for leaf destruction queued by completed CPU proof work. Call from the
 /// benchmark thread, outside Rayon, after all synchronous proof work has joined.
 pub fn retire_cpu() -> Result<(), &'static str> {
@@ -146,7 +66,7 @@ pub fn retire_cpu() -> Result<(), &'static str> {
 #[cfg(test)]
 #[expect(clippy::unwrap_used, reason = "the test requires a successful handoff")]
 mod tests {
-    use super::{retire_cpu, run, run_warm};
+    use super::{retire_cpu, run};
     use std::{
         panic::catch_unwind,
         sync::{
@@ -245,40 +165,5 @@ mod tests {
             )
         });
         assert!(result.is_err());
-    }
-
-    // keep: (b) consumer unwind safely disposes a panicking producer payload without aborting.
-    #[test]
-    #[expect(
-        clippy::panic,
-        reason = "simulates concurrent consumer and producer panics with panicking drop"
-    )]
-    fn consumer_unwind_disposes_panicking_producer_payload() {
-        use std::panic::panic_any;
-
-        struct BombPayload;
-        impl Drop for BombPayload {
-            fn drop(&mut self) {
-                panic!("producer payload drop panic");
-            }
-        }
-
-        let result = catch_unwind(|| {
-            run_warm::<_, _, &str>(
-                |publish| {
-                    publish(())?;
-                    if publish(()).is_err() {
-                        panic_any(BombPayload);
-                    }
-                    Ok(())
-                },
-                |()| panic!("outer consumer panic"),
-            )
-        });
-        let payload = result.unwrap_err();
-        assert_eq!(
-            payload.downcast_ref::<&'static str>().copied(),
-            Some("outer consumer panic")
-        );
     }
 }

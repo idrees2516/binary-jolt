@@ -5,19 +5,23 @@
 use std::collections::HashMap;
 use std::fmt::Write;
 
+use binary_jolt_verifier::whir::lanes::private_carry;
 use binary_jolt_verifier::whir::params::LevelKind;
 use binary_jolt_verifier::whir::params::ParameterSet;
 use num::bigint::BigInt;
 use num::{BigRational, Integer, Signed};
 use thiserror::Error;
 
-use crate::certificate::Certified;
+use crate::certificate::{Certified, CertifiedZk};
 use crate::compose::{
-    compose, execution_rows, milli_log2, scaled_six, Bound, COMMITTED_KAPPA_MILLI, COMPOSE_HEADER,
-    PUBLIC_KAPPA_MILLI,
+    compose, execution_rows, milli_log2, public_floor, public_front_ends, scaled_six, Bound,
+    COMMITTED_KAPPA_MILLI, COMPOSE_HEADER, PUBLIC_KAPPA_MILLI,
 };
+use crate::cost::Wire;
 use crate::exact::{Bytes, Dyadic};
 use crate::join::{committed_openings, Choice, Opening, SliceJoin};
+use crate::levels::{base_forbidden, Level};
+use crate::phases::entry_phases;
 use crate::row::{Row, RowId};
 
 /// `x` rounded half to even at `places` decimals.
@@ -39,11 +43,15 @@ fn fixed(x: &BigRational, places: u32) -> String {
 
 /// `x` rounded half to even to an integer, with thousands separators.
 fn show(x: &BigRational) -> String {
-    let digits = fixed(x, 0);
+    group_digits(&fixed(x, 0), ',')
+}
+
+/// `digits` with `separator` between groups of three from the right.
+pub(crate) fn group_digits(digits: &str, separator: char) -> String {
     let mut out = String::new();
     for (i, c) in digits.chars().enumerate() {
         if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(',');
+            out.push(separator);
         }
         out.push(c);
     }
@@ -62,20 +70,21 @@ fn initial(kind: LevelKind) -> char {
     kind.name().chars().next().unwrap_or('?')
 }
 
-#[expect(
-    clippy::expect_used,
-    reason = "only check builds a Certified, with one row per id of jobs, which covers every t in TRACE_EXPONENTS and every ParameterSet"
-)]
-fn trace_row(certified: &Certified, t: u32, set: ParameterSet) -> &Row {
+fn trace_row(certified: &Certified, t: u32, set: ParameterSet) -> Result<&Row, ReportError> {
     certified
         .traces()
         .iter()
         .find(|r| r.id == RowId::Trace { t, set })
-        .expect("a certified manifest has every trace row")
+        .ok_or_else(|| {
+            ReportError(format!(
+                "no certified row for {} at log T = {t}",
+                set.name()
+            ))
+        })
 }
 
 /// The Johnson trace, static and snapshot size tables.
-pub fn table(certified: &Certified, sets: &[ParameterSet]) -> String {
+pub fn table(certified: &Certified, sets: &[ParameterSet]) -> Result<String, ReportError> {
     let mut out = String::new();
     let _ = writeln!(
         out,
@@ -84,7 +93,7 @@ pub fn table(certified: &Certified, sets: &[ParameterSet]) -> String {
     let _ = writeln!(out, "|:--|--:|--:|:--|:--|");
     for &set in sets {
         for t in [16, 20, 22, 24, 26, 28, 30, 32] {
-            let b = trace_row(certified, t, set);
+            let b = trace_row(certified, t, set)?;
             let folds: Vec<String> = b.levels.iter().map(|v| v.level.k.to_string()).collect();
             let desc: Vec<String> = b
                 .levels
@@ -148,7 +157,108 @@ pub fn table(certified: &Certified, sets: &[ParameterSet]) -> String {
             levels(row)
         );
     }
-    out
+    Ok(out)
+}
+
+/// The certified private (zero-knowledge) trace rows of `zk`, priced next to the certified
+/// default-set row of `clear` at the same size, and their grinding sites level by level.
+pub fn private_report(zk: &CertifiedZk, clear: &Certified) -> Result<String, ReportError> {
+    let (mut rows, mut sites) = (String::new(), String::new());
+    let _ = writeln!(
+        rows,
+        "| log T | carried | k | K | E | p | r | A0 | Q clear → ZK | clear bytes | clear bytes, fixed wire | ZK bytes | increase | κ_avg clear → ZK | hiding bits |\n|--:|--:|:--|:--|:--|:--|:--|:--|:--|--:|--:|--:|--:|--:|--:|"
+    );
+    let _ = writeln!(
+        sites,
+        "| log T | carried | entry bits | fold bits | position bits | far threshold | base bits | base witness (m, D, B) | base X |\n|--:|--:|:--|:--|:--|:--|--:|:--|--:|"
+    );
+    let milli = |m: u64| format!("{}.{:03}", m / 1000, m % 1000);
+    for (private, bounds) in zk.rows() {
+        let RowId::Private { t, carry } = private.id else {
+            unreachable!("a certified private row")
+        };
+        let clear = trace_row(clear, t, ParameterSet::default())?;
+        let (_, clear_milli) = public_floor(clear, &public_front_ends(t));
+        let clear_fixed = bytes(clear.bytes_on(Wire::Fixed));
+        let each = |row: &Row, f: &dyn Fn(usize, &Level) -> String| {
+            let values: Vec<String> = row
+                .levels
+                .iter()
+                .enumerate()
+                .map(|(i, b)| f(i, &b.level))
+                .collect();
+            values.join(",")
+        };
+        let lanes = |v: &Level| {
+            v.lanes
+                .clone()
+                .unwrap_or_else(|| unreachable!("a private level"))
+        };
+        let _ = writeln!(
+            rows,
+            "| {t} | {carry} | {} | {} | {} | {} | {} | {} | {} → {} | {} | {} | {} | {} | {} → {} | {} |",
+            each(private, &|_, v| v.k.to_string()),
+            each(private, &|_, v| v.big_k().to_string()),
+            each(private, &|_, v| v.extra().to_string()),
+            each(private, &|_, v| lanes(v).p.to_string()),
+            each(private, &|_, v| lanes(v).r.to_string()),
+            each(private, &|_, v| v.a0.unwrap_or(0).to_string()),
+            each(clear, &|_, v| v.q.to_string()),
+            each(private, &|_, v| v.q.to_string()),
+            show(&bytes(clear.bytes)),
+            show(&clear_fixed),
+            show(&bytes(private.bytes)),
+            show(&(bytes(private.bytes) - &clear_fixed)),
+            milli(clear_milli),
+            milli(bounds.kappa_milli),
+            bounds.hiding_bits,
+        );
+        let entry = |i: usize, v: &Level| {
+            let previous = i.checked_sub(1).map(|p| private.levels[p].level.q);
+            let (phases, _) = entry_phases(v, i, previous, private.id);
+            phases.iter().map(|p| p.bits).sum::<u32>().to_string()
+        };
+        let folds = |_, v: &Level| {
+            let mut runs: Vec<(u32, usize)> = Vec::new();
+            for &g in &v.gf {
+                match runs.last_mut() {
+                    Some((bits, count)) if *bits == g => *count += 1,
+                    _ => runs.push((g, 1)),
+                }
+            }
+            let runs: Vec<String> = runs.iter().map(|(g, n)| format!("{g}^{n}")).collect();
+            runs.join(" ")
+        };
+        let last = &private.levels[private.levels.len() - 1].level;
+        let (base_bits, (m, big_d, b)) = lanes(last).base.unwrap_or_else(|| unreachable!());
+        let _ = writeln!(
+            sites,
+            "| {t} | {carry} | {} | {} | {} | {} | {base_bits} | ({m}, {big_d}, {b}) | {} |",
+            each(private, &entry),
+            each(private, &folds).replace(',', " / "),
+            each(private, &|_, v| v.gq.to_string()),
+            each(private, &|_, v| v.far_agreement().unwrap_or(0).to_string()),
+            base_forbidden(last.k, last.length(), last.d),
+        );
+    }
+    let carry = |t| private_carry(t, 0).ok_or_else(|| ReportError::new("private carry"));
+    let (base, slope) = (carry(0)?, carry(1)? - carry(0)?);
+    Ok(format!(
+        "{rows}\nOpening bytes: clear rows on the clear wire (expected LEB128 nonces, count words, \
+         paths rounded per level) and on the fixed wire of private rows (8-byte nonces, inferred \
+         counts, path bytes rounded up to 2^-128 per level). The private root takes every width 3 <= k_0 <= 5. \
+         κ_avg composes with the clear public front ends. The \
+         hiding bits cover only the unopened-leaf term of the per-query account \
+         Adv(Q) <= Q / 2^128; the root and duplex terms are added when the full account is \
+         certified (milestone M8). Prover time is unavailable. \
+         Besides its shape cells, each carry takes {base} + {slope} log T fields: the pads of the \
+         public RV64I front at the largest admitted bytecode and RAM exponents, an allowance of \
+         70 residual cells and the 129 bridge fields.\n\n{sites}\n\
+         Entry bits sum each level's entry sites. At a private level 0 these are the \
+         padding runs with positive draw counts, the equation weights, the packing draws delta and eta, and the entry \
+         gamma_0, epsilon; the packing message adds 129 fields to the bytes. \
+         The base charge is 1 + 2L residual units, as at an ordinary level; X bounds |U_star| >= (q - 1)(q - 1 - X).\n"
+    ))
 }
 
 /// A report request that fails validation or violates a soundness floor.
@@ -201,10 +311,17 @@ pub fn openings<'a>(
     {
         return Err(ReportError(format!("parameter set {} repeats", set.name())));
     }
+    let tails = certified.candidates().trace();
+    if let Some(set) = sets.iter().find(|set| !tails.contains(set)) {
+        return Err(ReportError(format!(
+            "parameter set {} is not a trace candidate",
+            set.name()
+        )));
+    }
     Ok(Openings {
         certified,
         sets: sets.to_vec(),
-        list: committed_openings(certified.traces(), certified.statics(), sets),
+        list: committed_openings(certified.traces(), certified.statics(), sets, &tails),
     })
 }
 
@@ -334,14 +451,16 @@ pub fn compose_report(openings: &Openings) -> Result<String, ReportError> {
 #[expect(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use crate::certificate::check;
-    use crate::emit::parse_manifest;
-    use crate::search::{parameter_sets, trace_parameter_sets};
+    use crate::candidates::Candidates;
+    use crate::certificate::{check, check_zk};
+    use crate::emit::{parse_manifest, ManifestError};
+    use crate::search::jobs;
+    use serde_json::Value;
 
     fn certified() -> Certified {
         let manifest = parse_manifest(
             include_str!("../../../scripts/binary_jolt_johnson_schedules.json"),
-            &parameter_sets(),
+            &Candidates::legacy(),
         )
         .unwrap();
         check(&manifest).unwrap()
@@ -351,8 +470,8 @@ mod tests {
     #[test]
     fn one_set_composes_alone() {
         let certified = certified();
-        let sets = trace_parameter_sets();
-        let openings = openings(&certified, &sets[5..6]).unwrap();
+        let sets = Candidates::legacy().trace();
+        let openings = openings(&certified, &sets[5..]).unwrap();
         assert_eq!(
             compose_report(&openings).unwrap(),
             format!(
@@ -365,12 +484,71 @@ mod tests {
     #[test]
     fn openings_need_nonempty_distinct_sets() {
         let certified = certified();
-        let sets = trace_parameter_sets();
+        let sets = Candidates::legacy().trace();
         let err = openings(&certified, &[]).err().unwrap();
         assert_eq!(err.to_string(), "report: no parameter set");
         let err = openings(&certified, &[sets[1], sets[0], sets[1]])
             .err()
             .unwrap();
         assert_eq!(err.to_string(), "report: parameter set r2-s1 repeats");
+    }
+
+    const ZK_MANIFEST: &str = include_str!("../data/zk-johnson-schedules.json");
+
+    // keep: (d) the checked-in zero-knowledge manifest replays its certificate and its table
+    #[test]
+    fn the_zk_manifest_certifies_and_renders_its_table() {
+        let zk = check_zk(&parse_manifest(ZK_MANIFEST, &Candidates::zk()).unwrap()).unwrap();
+        assert_eq!(
+            private_report(&zk, &certified()).unwrap(),
+            include_str!("../data/zk-johnson-schedules.md")
+        );
+    }
+
+    // keep: (e) no zero-knowledge row, section or certificate mode enters a clear one, nor the reverse
+    #[test]
+    fn zk_and_clear_rows_stay_apart() {
+        let clear = include_str!("../../../scripts/binary_jolt_johnson_schedules.json");
+        let private = |id: &RowId| matches!(id, RowId::Private { .. });
+        assert!(!jobs(&Candidates::legacy()).iter().any(private));
+        assert!(jobs(&Candidates::zk()).iter().all(private));
+        assert!(parse_manifest(ZK_MANIFEST, &Candidates::legacy()).is_err());
+        assert!(parse_manifest(clear, &Candidates::zk()).is_err());
+        let mut zk: Value = serde_json::from_str(ZK_MANIFEST).unwrap();
+        let mut traces: Value = serde_json::from_str(clear).unwrap();
+        let (row, trace) = (zk["private"][0].clone(), traces["traces"][0].clone());
+        traces["traces"].as_array_mut().unwrap().push(row);
+        zk["private"].as_array_mut().unwrap().push(trace);
+        assert!(parse_manifest(&traces.to_string(), &Candidates::legacy()).is_err());
+        assert!(parse_manifest(&zk.to_string(), &Candidates::zk()).is_err());
+        let zk = parse_manifest(ZK_MANIFEST, &Candidates::zk()).unwrap();
+        let mode = |err: Option<ManifestError>| err.unwrap().to_string();
+        assert_eq!(
+            mode(check(&zk).err()),
+            "manifest: a zero-knowledge manifest; certify it with `check_zk`"
+        );
+        let refusal = |edit: &dyn Fn(&mut Value)| {
+            let mut manifest: Value = serde_json::from_str(clear).unwrap();
+            edit(&mut manifest["traces"][0]);
+            mode(parse_manifest(&manifest.to_string(), &Candidates::legacy()).err())
+        };
+        let kindless = |row: &mut Value| row["levels"][0] = serde_json::json!({"base": null});
+        assert_eq!(refusal(&kindless), "manifest: missing kind");
+        let unclosed = |row: &mut Value| {
+            row["levels"][0]["base"] = Value::Null;
+            let _ = row.as_object_mut().unwrap().remove("closing_g");
+        };
+        assert_eq!(refusal(&unclosed), "manifest: missing closing_g");
+        let clear = parse_manifest(clear, &Candidates::legacy()).unwrap();
+        assert_eq!(
+            mode(check_zk(&clear).err()),
+            "manifest: a clear manifest; certify it with `check`"
+        );
+        let mut foreign: Value = serde_json::from_str(ZK_MANIFEST).unwrap();
+        foreign["traces"] = Value::Array(Vec::new());
+        assert!(parse_manifest(&foreign.to_string(), &Candidates::zk()).is_err());
+        let mut misplaced: Value = serde_json::from_str(ZK_MANIFEST).unwrap();
+        misplaced["private"][0]["levels"][0]["base"] = serde_json::json!([0, 0, 0, 0]);
+        assert!(parse_manifest(&misplaced.to_string(), &Candidates::zk()).is_err());
     }
 }

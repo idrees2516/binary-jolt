@@ -3,10 +3,13 @@ use crate::continuation::port_events;
 use crate::stages::link::ports::engine::PortFamilyEngine;
 use binary_jolt_isa::PortWords;
 use binary_jolt_kernels::memory::ports::RamPortAccess;
+use binary_jolt_verifier::domain::Sum;
+use binary_jolt_verifier::stages::engine::{Hosted, HostedOnly, Member};
 use binary_jolt_verifier::stages::reduce::cycles::{
     BitsReduction, BitsReductionChallenges, BitsReductionOutputClaims,
 };
 use common::jolt_device::{MemoryConfig, MemoryLayout};
+use jolt_transcript::ClearDomain;
 
 // keep: (e) each crossing count and each live field is bound independently of the other family's claims
 #[test]
@@ -26,7 +29,7 @@ fn changed_crossing_records_and_counts_fail() {
                     .unwrap();
                 assert_ne!(sums[index], targets[index], "{relation:?}");
                 assert!(
-                    matches!(&verdict, Err(VerifierError::StageClaimSumcheckFailed { stage, .. }) if stage == "reduce.ports"),
+                    matches!(&verdict, Err(BinaryJoltVerifierError::Verifier(VerifierError::StageClaimSumcheckFailed { stage, .. })) if stage == "reduce.ports"),
                     "{verdict:?}"
                 );
             } else {
@@ -191,6 +194,7 @@ fn straddle_link_sources() {
     use binary_jolt_verifier::stages::router::cycles::straddle::{
         StraddleFamilyValues, StraddleValues,
     };
+    use jolt_transcript::ClearDomain;
 
     let [code, address] = [7, 11].map(F128::from_raw);
     for occupied in [[false, false], [true, false], [false, true], [true, true]] {
@@ -209,10 +213,9 @@ fn straddle_link_sources() {
                 })
             }),
         };
-        let point = vec![F128::zero(); CYCLE_BITS];
-        let members = values.members(&draws, CYCLE_BITS).unwrap();
+        let terminal = |pairs: &Vec<(F128, F128)>| pairs.iter().map(|(x, y)| *x * *y).sum::<F128>();
+        let members = values.pairs(&ClearDomain, &draws).unwrap();
         let mut members = members.iter().enumerate();
-        let mut shared = values.cells;
         for (slot, kind) in Family::ALL.into_iter().enumerate() {
             let Some(bound) = values.bound(kind) else {
                 continue;
@@ -220,19 +223,12 @@ fn straddle_link_sources() {
             assert_eq!(bound.count, F128::zero());
             let (index, member) = members.next().unwrap();
             let [k, a] = draws.links[slot].as_ref().unwrap().alpha;
-            let mut expected = shared.take().into_iter().flatten().collect::<Vec<_>>();
-            expected.push(bound.weights);
-            assert_eq!(member.output_claims(), expected);
-            assert_eq!(member.input_claim(), bound.link);
-            let terminal = member.expected_final_claim(&point).unwrap();
-            assert_eq!(terminal, bound.weights * (k * code + a * address));
+            let value = terminal(member);
+            assert_eq!(value, bound.weights * (k * code + a * address));
             let mut changed = draws.clone();
             changed.links[slot].as_mut().unwrap().alpha[1] += F128::one();
-            let altered = values.members(&changed, CYCLE_BITS).unwrap();
-            assert_eq!(
-                altered[index].expected_final_claim(&point).unwrap() + terminal,
-                bound.weights * address
-            );
+            let altered = values.pairs(&ClearDomain, &changed).unwrap();
+            assert_eq!(terminal(&altered[index]) + value, bound.weights * address);
         }
         assert!(members.next().is_none());
     }
@@ -286,26 +282,33 @@ struct AddressReduction {
     columns: BitsReductionOutputClaims<F128>,
 }
 
-impl HostedMember for AddressReduction {
-    fn degrees(&self) -> &[usize] {
-        &[2, 2]
-    }
-
-    fn input_claim(&self) -> F128 {
-        self.challenges.straddle.as_ref().unwrap().value
-    }
-
-    fn output_claims(&self) -> &[F128] {
-        &self.columns.columns
-    }
-
-    fn expected_final_claim(&self, point: &[F128]) -> Result<F128, VerifierError> {
+impl AddressReduction {
+    fn terminal(&self, point: &[F128]) -> Result<F128, VerifierError> {
         use jolt_verifier::stages::relations::ConcreteSumcheck;
 
         let inputs = self.bits.input_points();
         let outputs = self.bits.derive_opening_points(point, &inputs)?;
         self.bits
             .expected_output(&inputs, &self.columns, &outputs, &self.challenges)
+    }
+}
+
+impl Hosted<ClearDomain, F128, Vec<F128>> for AddressReduction {
+    fn degrees(&self) -> &[usize] {
+        &[2, 2]
+    }
+
+    fn input(&self, &claim: &F128, _: &mut ClearDomain) -> Result<F128, BinaryJoltVerifierError> {
+        Ok(claim)
+    }
+
+    fn terminal(
+        &self,
+        _: &Vec<F128>,
+        point: &[F128],
+        _: &mut ClearDomain,
+    ) -> Result<Option<Sum<F128>>, BinaryJoltVerifierError> {
+        Ok(Some(Sum::new(AddressReduction::terminal(self, point)?)))
     }
 }
 
@@ -398,7 +401,7 @@ fn wrong_shared_address_coefficient_fails() {
         BitsReductionChallenges::from_transcript_values([zero; 5].into_iter()).unwrap();
     challenges.straddle = Some(BitsColumnClaim {
         support,
-        value: gamma * target,
+        value: Some(gamma * target),
     });
     let mut check = AddressReduction {
         bits,
@@ -406,12 +409,13 @@ fn wrong_shared_address_coefficient_fails() {
         columns: BitsReductionOutputClaims { columns },
     };
     let verify = |check: &AddressReduction| {
-        verify_standalone(
-            "reduce.cycles",
-            &[check],
-            &schedule,
-            &proof.proof,
+        let claim = check.challenges.straddle.as_ref().unwrap().value.unwrap();
+        let outputs = check.columns.columns.clone();
+        let member = (check as Member<_>, claim, outputs.len());
+        HostedOnly::new("reduce.cycles", &schedule, vec![member]).verify(
             &mut transcript(),
+            &proof.proof,
+            outputs,
         )
     };
     assert_eq!(verify(&check).unwrap().len(), 1);
@@ -419,10 +423,10 @@ fn wrong_shared_address_coefficient_fails() {
         *weight *= F128::from_raw(2);
     }
     assert_ne!(
-        check.expected_final_claim(&outcomes[0].point).unwrap(),
+        AddressReduction::terminal(&check, &outcomes[0].point).unwrap(),
         outcomes[0].final_claim
     );
     assert!(
-        matches!(verify(&check), Err(VerifierError::StageClaimSumcheckFailed { stage, .. }) if stage == "reduce.cycles")
+        matches!(verify(&check), Err(BinaryJoltVerifierError::Verifier(VerifierError::StageClaimSumcheckFailed { stage, .. })) if stage == "reduce.cycles")
     );
 }

@@ -17,7 +17,7 @@ Each member gives its relation, its rounds, the first batch round that binds its
 offset), its degree cap, its input and output claim expressions and its opening aliases. The
 round counts and degrees are the formulas of the Rust symbolic relations, cited on each member
 below (paths under `crates/binary-jolt-verifier/src/`). `place` builds a batch from its members
-the way Rust's `geometry_for` does (`proof.rs::batch_geometry`): the batch runs for the largest
+the way Rust's `geometry_for` does (`proof.rs::batch_prelude`): the batch runs for the largest
 member round count, its degree cap is the largest member degree, and a member binds the last
 `rounds` batch variables (`DimensionedRelation::point_offset`, `proof.rs::point_offset`) except
 `ramOutputCheck`, which binds the first $a$ (`RamOutputCheck::point_offset`,
@@ -121,7 +121,7 @@ def MemberSpec.place (batchRounds : Nat) (s : MemberSpec) : Member where
   aliases := s.aliases
 
 /-- The batch `name` with members `specs`, placed as Rust's `geometry_for` places them
-(`crates/binary-jolt-verifier/src/proof.rs::batch_geometry`). -/
+(`crates/binary-jolt-verifier/src/proof.rs::batch_prelude`). -/
 def place (name : String) (specs : List MemberSpec) : Batch where
   name := name
   rounds := maxRounds specs

@@ -5,15 +5,15 @@ use super::failure;
 use super::records::RecordShape;
 use super::weights::{Omega, WORD_BITS};
 use crate::bitz::bigint::{pointer::BigintPointer, BigintClassPlacement};
+use crate::domain::{clear_ref, StageDomain, Sum};
 use crate::error::{BinaryJoltVerifierError, ProofDecodeError};
 use crate::grinding::{GroupKind, PhaseDraws, PhaseGroups};
-use crate::stages::hosted::HostedMember;
 use crate::stages::link::pointer::MirrorCoefficients;
 use crate::stages::reduce::cycles::family::TensorClaim;
 use binary_jolt_arith::family::capacity::check_capacity;
 use binary_jolt_arith::family::pointer::Pointer;
 use jolt_field::F128;
-use jolt_transcript::FieldTranscript;
+use jolt_transcript::{ClaimDomain, FieldTranscript};
 use jolt_verifier::VerifierError;
 
 /// An affine read of the raw indicator columns in their committed order.
@@ -33,14 +33,15 @@ impl BigintPointerRead<'_> {
     }
 }
 
-pub struct BigintRecordReduction {
+pub struct BigintRecordReduction<V = F128> {
+    class: usize,
     shape: RecordShape,
     pointer: BigintPointer,
     degrees: Vec<usize>,
     certificate: PointerCertificate,
     membership: Omega,
     beta_coverage: F128,
-    input: F128,
+    input: V,
     r_bit: [F128; WORD_BITS],
 }
 
@@ -75,11 +76,6 @@ impl BigintRecordReduction {
                 .collect(),
             pointer.log_t() as usize,
         )
-    }
-
-    /// The device projection uses this name for the folded claim count.
-    pub fn planned_read_count(placement: &BigintClassPlacement) -> usize {
-        Self::planned_claim_count(placement)
     }
 
     pub fn planned_degrees(placement: &BigintClassPlacement) -> Result<Vec<usize>, VerifierError> {
@@ -126,15 +122,15 @@ impl BigintRecordReduction {
     }
 
     /// The caller binds the cycle outputs and draws the coefficients of `input` first.
-    pub fn prepare<T: FieldTranscript<F128>>(
+    pub fn prepare<T: FieldTranscript<F128>, V>(
         placement: &BigintClassPlacement,
         membership: Omega,
         beta_coverage: F128,
-        input: F128,
+        input: V,
         r_bit: &[F128],
         r_3: &[F128],
         draws: &mut PhaseDraws<'_, T>,
-    ) -> Result<Self, BinaryJoltVerifierError> {
+    ) -> Result<BigintRecordReduction<V>, BinaryJoltVerifierError> {
         let pointer = placement
             .pointer()
             .ok_or_else(|| failure("missing bigint pointer placement"))?;
@@ -163,7 +159,8 @@ impl BigintRecordReduction {
             &coefficients,
         )?;
         let degrees = vec![shape.relation().masked_degree(); shape.log_records()];
-        Ok(Self {
+        Ok(BigintRecordReduction {
+            class: placement.ordinal(),
             shape,
             pointer: pointer.clone(),
             certificate,
@@ -181,7 +178,9 @@ impl BigintRecordReduction {
             .map(BigintPointer::pointer)
             .ok_or_else(|| failure("missing bigint pointer placement"))
     }
+}
 
+impl<V: Clone> BigintRecordReduction<V> {
     pub fn shape(&self) -> &RecordShape {
         &self.shape
     }
@@ -206,16 +205,21 @@ impl BigintRecordReduction {
         self.certificate.tau()
     }
 
-    pub fn input_claim(&self) -> F128 {
-        self.input
+    pub fn input_claim(&self) -> V {
+        self.input.clone()
     }
 
     pub fn degrees(&self) -> &[usize] {
         &self.degrees
     }
 
+    /// The ordinal of the class this reduction checks.
+    pub fn class(&self) -> usize {
+        self.class
+    }
+
     pub fn read_count(&self) -> usize {
-        Self::claim_count_for(self.pointer.pointer())
+        BigintRecordReduction::claim_count_for(self.pointer.pointer())
     }
 
     /// Direct, mirrored and padding reads for the certificate's internal products.
@@ -273,64 +277,45 @@ impl BigintRecordReduction {
         self.terminal_outputs(point, &folded)
     }
 
-    pub fn member(&self, values: Vec<F128>) -> Result<BigintRecordCheck<'_>, VerifierError> {
+    /// `weight·Π_u D_u + eq(τ, point)·(c + J)` over the sent digits `D_u` and combined read `J`.
+    pub fn terminal<D: StageDomain<Value = V>>(
+        &self,
+        values: &[V],
+        domain: &mut D,
+        point: &[F128],
+    ) -> Result<Sum<V>, BinaryJoltVerifierError> {
         if values.len() != self.read_count() {
-            return Err(failure("bigint record output count"));
+            return Err(failure("bigint record output count").into());
         }
-        Ok(BigintRecordCheck {
-            reduction: self,
-            values,
-        })
+        let weight = (&self.membership, self.r_bit.as_slice(), self.beta_coverage);
+        self.certificate
+            .bigint_terminal(point, values, weight, domain)
     }
 
+    /// The combined read's opening weights carry each mirrored digit, so those digits cross in
+    /// the clear until the split reads of S4 replace that read.
+    pub(crate) fn verifier_claims<D: ClaimDomain<F128, Value = V>>(
+        &self,
+        domain: &D,
+        point: &[F128],
+        values: &[V],
+    ) -> Result<Vec<TensorClaim<V>>, BinaryJoltVerifierError>
+    where
+        V: 'static,
+    {
+        let mirrored = |digit: &V| clear_ref(digit, "Xbigint mirror weights").copied();
+        self.certificate
+            .bigint_claims_with(domain, point, values, mirrored, true)
+    }
+}
+
+impl BigintRecordReduction {
     pub fn claims(
         &self,
         point: &[F128],
         values: &[F128],
     ) -> Result<Vec<TensorClaim>, VerifierError> {
         self.certificate.bigint_claims(point, values)
-    }
-
-    pub(crate) fn verifier_claims(
-        &self,
-        point: &[F128],
-        values: &[F128],
-    ) -> Result<Vec<TensorClaim>, VerifierError> {
-        self.claims(point, values)
-    }
-}
-
-pub struct BigintRecordCheck<'a> {
-    reduction: &'a BigintRecordReduction,
-    values: Vec<F128>,
-}
-
-impl HostedMember for BigintRecordCheck<'_> {
-    fn absorbs_input(&self) -> bool {
-        false
-    }
-
-    fn degrees(&self) -> &[usize] {
-        self.reduction.degrees()
-    }
-
-    fn input_claim(&self) -> F128 {
-        self.reduction.input_claim()
-    }
-
-    fn output_claims(&self) -> &[F128] {
-        &self.values
-    }
-
-    fn expected_final_claim(&self, point: &[F128]) -> Result<F128, VerifierError> {
-        let reduction = self.reduction;
-        reduction.certificate.bigint_terminal(
-            point,
-            &self.values,
-            &reduction.membership,
-            &reduction.r_bit,
-            reduction.beta_coverage,
-        )
     }
 }
 
@@ -343,6 +328,7 @@ mod tests {
     use crate::transcript::recorded_fixture;
     use binary_jolt_arith::{family::segments::Placement, Layout};
     use jolt_field::{One, Zero};
+    use jolt_transcript::ClearDomain;
 
     // keep: (e) A singleton opens every digit and binds the coverage contribution.
     #[test]
@@ -409,18 +395,18 @@ mod tests {
         };
         let reduction = prepare(input);
         let values = reduction.outputs_from_indicators(&[], &raw).unwrap();
-        let member = reduction.member(values.clone()).unwrap();
-        assert_eq!(member.degrees(), &[] as &[usize]);
+        let terminal = |reduction: &BigintRecordReduction, values: &[F128]| {
+            reduction
+                .terminal(values, &mut ClearDomain, &[])
+                .map(|sum| sum.affine)
+        };
+        assert_eq!(reduction.degrees(), &[] as &[usize]);
         assert_eq!(
-            member.expected_final_claim(&[]).unwrap(),
-            member.input_claim()
+            terminal(&reduction, &values).unwrap(),
+            reduction.input_claim()
         );
         let wrong = prepare(input + F128::one());
-        let wrong_member = wrong.member(values.clone()).unwrap();
-        assert_ne!(
-            wrong_member.expected_final_claim(&[]).unwrap(),
-            wrong_member.input_claim()
-        );
+        assert_ne!(terminal(&wrong, &values).unwrap(), wrong.input_claim());
         let claims = reduction.claims(&[], &values).unwrap();
         assert_eq!(
             claims.len(),
@@ -434,9 +420,7 @@ mod tests {
                 .sum::<F128>();
             assert_eq!(claim.value, opened);
         }
-        assert!(reduction.member(raw).is_err());
-        assert!(reduction
-            .member(vec![F128::one(); values.len() + 1])
-            .is_err());
+        assert!(terminal(&reduction, &raw).is_err());
+        assert!(terminal(&reduction, &vec![F128::one(); values.len() + 1]).is_err());
     }
 }

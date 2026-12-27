@@ -1,7 +1,6 @@
 use std::mem;
 use std::ptr;
 
-use binary_jolt_prover::prover::record_warm_teardown_fault;
 use binary_jolt_transcript::schedule::Op;
 
 use super::{Span, Step};
@@ -16,19 +15,15 @@ pub mod receipts;
 
 struct Event {
     handle: Handle,
-    strict_teardown: bool,
 }
 
 impl Event {
-    fn new(strict_teardown: bool) -> Result<Self, Status> {
+    fn new() -> Result<Self, Status> {
         let mut handle = ptr::null_mut();
         // SAFETY: the schedule has selected the stream's device and provided writable storage.
         let status = unsafe { cuda_event_create_with_flags(&raw mut handle, 0) };
         if status == SUCCESS {
-            Ok(Self {
-                handle,
-                strict_teardown,
-            })
+            Ok(Self { handle })
         } else {
             Err(status)
         }
@@ -39,28 +34,21 @@ impl Event {
         unsafe { cuda_event_record_with_flags(self.handle, stream, EVENT_RECORD_EXTERNAL) }
     }
 
-    fn destroy_handle(handle: Handle, strict_teardown: bool) -> Status {
+    fn destroy_handle(handle: Handle) -> Status {
         // SAFETY: the event belongs to this guard; CUDA defers reclamation if it is still in use.
-        let status = unsafe { cuda_event_destroy(handle) };
-        if strict_teardown && status != SUCCESS {
-            record_warm_teardown_fault(|| {
-                format!("CUDA timing event destroy failed: status {status}")
-            });
-        }
-        status
+        unsafe { cuda_event_destroy(handle) }
     }
 
     fn close(self) -> Status {
         let handle = self.handle;
-        let strict_teardown = self.strict_teardown;
         mem::forget(self);
-        Self::destroy_handle(handle, strict_teardown)
+        Self::destroy_handle(handle)
     }
 }
 
 impl Drop for Event {
     fn drop(&mut self) {
-        let _ = Self::destroy_handle(self.handle, self.strict_teardown);
+        let _ = Self::destroy_handle(self.handle);
     }
 }
 
@@ -70,10 +58,10 @@ pub(super) struct EventPair {
 }
 
 impl EventPair {
-    pub(super) fn new(strict_teardown: bool) -> Result<Self, Status> {
+    pub(super) fn new() -> Result<Self, Status> {
         Ok(Self {
-            start: Event::new(strict_teardown)?,
-            end: Event::new(strict_teardown)?,
+            start: Event::new()?,
+            end: Event::new()?,
         })
     }
 
@@ -142,7 +130,7 @@ pub(super) struct RouterTimings {
 }
 
 impl RouterTimings {
-    pub(super) fn new(spans: &[Span], strict_teardown: bool) -> Result<Self, Status> {
+    pub(super) fn new(spans: &[Span]) -> Result<Self, Status> {
         let mut round = 0;
         let steps = spans
             .iter()
@@ -153,21 +141,15 @@ impl RouterTimings {
                 } => {
                     let index = round;
                     round += 1;
-                    Ok(("round", index, EventPair::new(strict_teardown)?))
+                    Ok(("round", index, EventPair::new()?))
                 }
-                Step::Produce { .. } => {
-                    Ok(("terminal", span.ops.start, EventPair::new(strict_teardown)?))
-                }
-                Step::Interpret(_) => Ok((
-                    "interpret",
-                    span.ops.start,
-                    EventPair::new(strict_teardown)?,
-                )),
-                Step::Grind(_) => Ok(("grind", span.ops.start, EventPair::new(strict_teardown)?)),
+                Step::Produce { .. } => Ok(("terminal", span.ops.start, EventPair::new()?)),
+                Step::Interpret(_) => Ok(("interpret", span.ops.start, EventPair::new()?)),
+                Step::Grind(_) => Ok(("grind", span.ops.start, EventPair::new()?)),
             })
             .collect::<Result<_, Status>>()?;
         Ok(Self {
-            graph: EventPair::new(strict_teardown)?,
+            graph: EventPair::new()?,
             steps,
         })
     }
@@ -219,54 +201,5 @@ impl RouterTimings {
             )?;
         }
         Ok(())
-    }
-}
-
-#[cfg(all(test, not(feature = "cuda")))]
-mod tests {
-    use std::sync::Arc;
-
-    use binary_jolt_prover::prover::{WarmFaultScope, WarmRequestFault};
-
-    use super::{Event, EventPair};
-    use crate::device::ffi::emulation;
-
-    struct EmulationGuard;
-
-    impl Drop for EmulationGuard {
-        fn drop(&mut self) {
-            emulation::disable();
-        }
-    }
-
-    // keep: (b) failed timing event destroy latches warm fault only when strict policy is active.
-    #[test]
-    #[expect(clippy::unwrap_used, reason = "emulated event creation must succeed")]
-    fn event_destroy_failure_latches_warm_fault() {
-        let _guard = EmulationGuard;
-        let cold_fault = Arc::new(WarmRequestFault::default());
-        let _cold_scope = WarmFaultScope::enter(Arc::clone(&cold_fault));
-        emulation::enable();
-        let cold_pair = EventPair::new(false).unwrap();
-        emulation::disable();
-        drop(cold_pair);
-        assert!(!cold_fault.is_faulted());
-
-        let fault = Arc::new(WarmRequestFault::default());
-        let _scope = WarmFaultScope::enter(Arc::clone(&fault));
-        emulation::enable();
-        let single = Event::new(true).unwrap();
-        emulation::disable();
-        drop(single);
-        assert!(fault.is_faulted());
-        assert!(fault.take_error().is_some());
-
-        let close_fault = Arc::new(WarmRequestFault::default());
-        let _close_scope = WarmFaultScope::enter(Arc::clone(&close_fault));
-        emulation::enable();
-        let pair = EventPair::new(true).unwrap();
-        emulation::disable();
-        assert!(pair.close().is_err());
-        assert!(close_fault.is_faulted());
     }
 }

@@ -187,7 +187,7 @@ private theorem address_value (p : Fin (2 ^ s.layout.logBits)) :
       · simp [hi, hv, bitValue]
       · intro j _ hj
         have hn : s.layout.bitPosition slot j ≠ some p.val :=
-          fun hjp => hj (position_injective _ s.admitted hjp hi).2
+          fun hjp => hj (position_injective _ s.placed hjp hi).2
         simp [hn]
     · intro t _ ht
       obtain ⟨i, hi, _⟩ := hex
@@ -195,7 +195,7 @@ private theorem address_value (p : Fin (2 ^ s.layout.logBits)) :
       · rfl
       · refine Finset.sum_eq_zero fun j _ => ?_
         have hn : s.layout.bitPosition t j ≠ some p.val :=
-          fun hjp => ht (position_injective _ s.admitted hjp hi).1
+          fun hjp => ht (position_injective _ s.placed hjp hi).1
         simp [hn]
   · rw [decide_eq_false he]
     simp only [bitValue, Bool.false_eq_true, ↓reduceIte, mul_zero]

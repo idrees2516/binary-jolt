@@ -84,7 +84,7 @@ private theorem vectors_draws {ε : Type} {ns : List ℕ} {xs : Fin (ns.foldr Na
     change draws = List.ofFn (Fin.append (fun i : Fin n => v[i]) rest) ++ unused
     rw [List.ofFn_fin_append, ofFn_getElem_eq_toList, List.append_assoc, ← ih hr]
     simp only [drawF, FS.runReplay] at hv
-    split_ifs at hv <;> cases hv
+    split_ifs at hv; cases hv
     simp
 
 /-- Grouped draws consume exactly the coordinates of the joint challenge.
@@ -118,7 +118,7 @@ theorem empty_coverage_replay_refines : EmptyCoverageReplayRefines := by
     simp only [replayEmptyCoverage, hcount, ite_false, failWith, FS.runReplay_bind, FS.runReplay] at h
     cases h
   have hcs : cs = tail := by
-    simp only [replayEmptyCoverage, hcount, ite_true, pure, FS.runReplay_bind, FS.runReplay,
+    simp only [replayEmptyCoverage, hcount, ite_true, pure, FS.runReplay,
       Except.ok.injEq, Prod.mk.injEq] at h
     exact h.2
   refine ⟨hcs, ?_, rfl⟩
@@ -134,7 +134,7 @@ theorem empty_preparation_replay_refines : EmptyPreparationReplayRefines := by
   case neg => simp only [replayEmptyPreparation, hok, ite_false, FS.runReplay_bind, failWith,
     FS.runReplay] at h; cases h
   have hcs : cs = tail := by
-    simp only [replayEmptyPreparation, hok, ite_true, pure, FS.runReplay_bind, FS.runReplay,
+    simp only [replayEmptyPreparation, hok, ite_true, pure, FS.runReplay,
       Except.ok.injEq, Prod.mk.injEq] at h
     exact h.2
   refine ⟨hcs, ?_, rfl⟩
@@ -302,7 +302,7 @@ private theorem eval_result {α β : Type} {p : α × β} {b : β} (h : p.2 = b)
 /-- The common cycle point determines the terminal and the oracle projection. -/
 theorem cycle_replay_refines : CycleReplayRefines := by
   intro O Statement adm batch lead serialize stmt msg cs tail weights point output data h
-  simp only [replayCycles, FS.runReplay_bind, replay_absorb] at h
+  simp only [replayCycles, FS.runReplay_bind] at h
   split at h
   case h_2 => cases h
   rename_i w afterWeights hw
@@ -365,10 +365,10 @@ private theorem replay_of_mapError {α : Type} {p : FS String α} {out : α}
   | absorb _ _ ih => exact ih h
   | draw _ _ ih =>
     simp only [FS.mapError, FS.runReplay] at h ⊢
-    split_ifs at h ⊢ <;> first | exact ih _ h | cases h
+    split_ifs at h ⊢; exact ih _ h
   | grind _ _ _ ih =>
     simp only [FS.mapError, FS.runReplay] at h ⊢
-    split_ifs at h ⊢ <;> first | exact ih h | cases h
+    split_ifs at h ⊢; exact ih h
 
 /-- The link phase prepends its challenges and supplies the linked statement to the core.
 `crates/binary-jolt-verifier/src/verifier/lanes.rs::RouterSession::cycle_batch` -/
@@ -429,7 +429,7 @@ theorem empty_bytecode_replay_refines : EmptyBytecodeReplayRefines := by
   case neg =>
     simp only [replayEmptyBytecode, hhalt, failWith] at h
     cases h
-  simp only [replayEmptyBytecode, hhalt, ite_true, FS.runReplay_bind, absorbMsg, FS.runReplay] at h
+  simp only [replayEmptyBytecode, hhalt, ite_true, FS.runReplay_bind] at h
   split at h
   case h_2 => cases h
   rename_i γ afterCoeff hcoeff
@@ -497,11 +497,10 @@ private theorem slots_fix (routing : Slots.NativeRouting ⟨admitted.logT⟩ (bi
     rfl
 
 -- Reducing the fixed 17-round transcript requires more elaboration than a symbolic length.
-set_option maxHeartbeats 500000 in
 /-- Without gathers the two lanes and the single batching draw precede the slot rounds. -/
 theorem slots_replay_refines : SlotsReplayRefines := by
   intro adm routing input msg cs tail sampled output data h
-  simp only [replaySlots, FS.runReplay_bind, absorbMsg, FS.runReplay] at h
+  simp only [replaySlots, FS.runReplay_bind] at h
   split at h
   case h_2 => cases h
   rename_i a afterA ha
@@ -700,7 +699,7 @@ private theorem read_point {n : ℕ} (pt : Fin n → F128) :
   simp [pointOfChallenges, List.getD, i.isLt]
 
 /-- Hosting checks the same final value or passes on the same deferred residual as replay.
-`crates/binary-jolt-verifier/src/stages/hosted.rs::begin` -/
+`crates/binary-jolt-verifier/src/stages/engine.rs::verify` -/
 private theorem replay_host {shape : NativeShape} {shapes : List MemberShape}
     (native : NativePart O shape) (members : HostedMembers O shapes)
     (claims : Fin (shape.claimCount + shapes.length) → F128) (msg : HostMessages shape shapes)
@@ -709,7 +708,7 @@ private theorem replay_host {shape : NativeShape} {shapes : List MemberShape}
     let result := (hostProtocol native members claims).eval data (hostTranscript msg out)
     draws = List.ofFn out.2.1 ++ List.ofFn out.1 ++ unused ∧
       (∀ check ∈ result.1, check.holds = true) ∧ result.2 = (out, data) := by
-  simp only [replayHost, FS.runReplay_bind, replay_absorb] at h
+  simp only [replayHost, FS.runReplay_bind] at h
   split at h
   case h_2 => cases h
   rename_i w afterWeights hw

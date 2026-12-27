@@ -100,7 +100,7 @@ private theorem extend_nonzero {m k : ℕ} (a : Fin (2 ^ m) → F) (h : m ≤ k)
   have he := congrFun hz (finFunctionFinEquiv.symm j)
   simpa [extend, j, Nat.mod_eq_of_lt i.isLt, pointAt] using he
 
-variable (s : LeafSources) (a : ExponentSchedule s.system.logBits) {q : ℕ}
+variable (s : SplitSources) (a : ExponentSchedule s.system.logBits) {q : ℕ}
     (p : Fin s.system.logBits → ZMod q) (l : ℕ)
     (v : (exponentOracles s a).Data → Fin (2 ^ a.maxColumnLog) → F)
 

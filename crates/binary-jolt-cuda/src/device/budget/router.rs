@@ -2,6 +2,7 @@ use std::mem::size_of;
 
 use binary_jolt_arith::{Bytecode, Layout};
 use binary_jolt_transcript::schedule::Failure;
+use binary_jolt_verifier::bitz::bridge::slots::SlotsShape;
 use binary_jolt_verifier::statement::FamilyDescriptor;
 use jolt_field::F128;
 
@@ -16,15 +17,10 @@ use crate::device::schedule::ScheduleError;
 
 const MAX_DENSE_BRIDGE_PROJECTION_BYTES: usize = 256 << 20;
 
-/// Derives the verifier-owned port-prefix exit share count (`c_mem` + one
-/// delta per ported Xbigint class and occupied Keccak partition) from `families`.
+/// The exit fields after `c_native` of the slot shape's exit (`c_mem`, then
+/// one delta per ported Xbigint class and Keccak partition).
 pub(crate) fn family_prefix_shares(families: &FamilyDescriptor) -> usize {
-    let providers = families
-        .bigint_placement()
-        .map_or(0, |placement| placement.ported().count())
-        + families.keccak_ports().len();
-    let has_straddles = families.straddle_records().iter().any(Option::is_some);
-    usize::from(providers > 0 || has_straddles) + providers
+    SlotsShape::exit(families).width() - 1
 }
 
 impl Shape {

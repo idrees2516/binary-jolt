@@ -1,3 +1,4 @@
+#[cfg(all(test, feature = "test-utils"))]
 use binary_jolt_integer::Modulus;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -15,11 +16,13 @@ impl PrimeWord {
         }
     }
 
+    #[cfg(all(test, feature = "test-utils"))]
     pub(crate) const fn value(self) -> u128 {
         self.lo as u128 | ((self.hi as u128) << 64)
     }
 }
 
+#[cfg(all(test, feature = "test-utils"))]
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
 pub(crate) struct PrimeConstants {
@@ -29,6 +32,7 @@ pub(crate) struct PrimeConstants {
     pub neg_q_inv: u64,
 }
 
+#[cfg(all(test, feature = "test-utils"))]
 impl PrimeConstants {
     pub(crate) fn new(modulus: &Modulus) -> Self {
         modulus.with_proof_prime(|fq| {
@@ -44,15 +48,6 @@ impl PrimeConstants {
                 neg_q_inv: inverse.wrapping_neg(),
             }
         })
-    }
-
-    #[cfg(feature = "cuda")]
-    pub(crate) fn valid(&self) -> bool {
-        self.q.hi != 0
-            && self.q.lo & 1 == 1
-            && self.q.lo.wrapping_mul(self.neg_q_inv) == u64::MAX
-            && self.r.value() < self.q.value()
-            && self.r2.value() < self.q.value()
     }
 }
 

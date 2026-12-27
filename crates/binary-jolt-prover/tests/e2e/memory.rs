@@ -29,7 +29,7 @@ use binary_jolt_prover::{
 };
 use binary_jolt_verifier::{
     grinding::VectorProver,
-    stages::memory::read::verify as read_verify,
+    stages::memory::read::{ports::RamMemoryRead, verify as read_verify},
     statement::{CheckedInputs, Statement},
 };
 use jolt_field::F128;
@@ -230,8 +230,8 @@ fn read_members_prepared_apart_keep_their_own_cycle_rounds() {
     let (mut inputs, mut transcript, mut vectors) = upstream_inputs(&checked, &reference);
     let (challenges, _) = read_verify::finish_read::<true, _>(
         &checked,
-        &mut inputs,
-        None,
+        &mut inputs.batch,
+        None::<RamMemoryRead<F128>>,
         &mut transcript,
         &mut vectors,
     )

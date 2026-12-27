@@ -82,7 +82,7 @@ variable (placement : RecordPlacement) {bundle : OracleBundle}
   (same : placement.SameCommitment read context) (data : bundle.Data)
 
 include same in
--- CHECK: crates/binary-jolt-verifier/src/bitz/bridge/claims.rs::SourceId::native_claim
+-- CHECK: crates/binary-jolt-verifier/src/bitz/bridge/claims.rs::SourceId::native_value
 -- reads the register operands and the sum of the old destination and the increment.
 /-- Every native endpoint reads the same Boolean trace as the sparse decoder.
 The two excluded sources serve membership and have no sparse endpoint. -/

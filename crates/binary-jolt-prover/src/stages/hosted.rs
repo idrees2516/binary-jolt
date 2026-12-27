@@ -13,10 +13,15 @@
 //! were absorbed when they were registered, and after their last round the
 //! recorder sends the native running claim `c_native`.
 
-use crate::recorder::StreamRecorder;
+use crate::recorder::StepRecorder;
 use binary_jolt_kernels::link::{PendingFolds, SharedFolds};
+use binary_jolt_transcript::event::{Action, Message};
 use binary_jolt_transcript::sumcheck::BINARY_ROUND_ENCODING;
+use binary_jolt_verifier::bitz::bridge::claims::SourceId;
+use binary_jolt_verifier::stages::engine::Mode;
 use binary_jolt_verifier::stages::hosted::{boolean_rounds, HostSchedule, PrefixExit};
+use binary_jolt_verifier::stages::memory::bytecode::verify::Member;
+use binary_jolt_verifier::verifier::OuterMember;
 use jolt_field::{One, Zero, F128};
 use jolt_poly::UnivariatePoly;
 use jolt_sumcheck::{
@@ -46,7 +51,7 @@ pub trait SharedFold: Sync {
 }
 
 /// A hosted member's prover over its own tail window. Its descriptor and
-/// output claims are what the verifier's `HostedMember` reads.
+/// output claims are what the verifier's engine member (`Hosted`) reads.
 pub trait HostedProver: ProveRounds<F128> + Send + Sync {
     #[cfg(any(test, feature = "test-utils"))]
     fn cpu_kind(&self) -> Option<&'static str> {
@@ -58,6 +63,14 @@ pub trait HostedProver: ProveRounds<F128> + Send + Sync {
         None
     }
 
+    /// The `spartan.outer` member this is, for the check against the statement.
+    fn outer_member(&self) -> Option<OuterMember> {
+        None
+    }
+    /// The `memory.bytecode` member this is, for the check against the statement.
+    fn bytecode_member(&self) -> Option<Member> {
+        None
+    }
     /// Product rows and their independent F2 point before the outer batch binds.
     fn outer_product(&self) -> Option<OuterProduct<'_>> {
         None
@@ -102,19 +115,18 @@ pub trait HostedProver: ProveRounds<F128> + Send + Sync {
     }
     /// The output claims at the member's endpoint, read after its final bind.
     fn output_claims(&self) -> Result<Vec<F128>, SumcheckError<F128>>;
-    fn append_output_claims(
-        &self,
-        wire: &[F128],
-        _native_inc: Option<F128>,
-        outputs: &mut Vec<F128>,
-    ) -> Result<(), SumcheckError<F128>> {
-        outputs.extend_from_slice(wire);
-        Ok(())
-    }
     /// Whether the member takes the batch's first rounds and leaves at the
     /// sent `c_native` (the verifier's [`PrefixExit`]). A batch's members are
     /// all prefix-exit members or none is.
     fn exits(&self) -> bool {
+        false
+    }
+    /// A `router.slots` gather's source, which identifies it in the shape.
+    fn gather_source(&self) -> Option<SourceId> {
+        None
+    }
+    /// Whether this is the `reduce.cycles` family member, which the shape declares.
+    fn reduces_family(&self) -> bool {
         false
     }
     /// The member's unweighted share of the fields a prefix-exit batch sends
@@ -207,28 +219,11 @@ impl Hosted {
     }
 }
 
-enum HostedMessage {
-    Input(usize, F128),
-    Exit(F128),
-}
-
-impl<'a> HostedRecorder<StreamRecorder<'a>> {
-    pub fn stream(recorder: StreamRecorder<'a>, members: Vec<Box<dyn HostedProver>>) -> Self {
-        let mut hosted = Self::new(recorder, members);
-        hosted.on_message = |recorder, message| match message {
-            HostedMessage::Input(index, value) => recorder.send_input(index, value),
-            HostedMessage::Exit(value) => recorder.send_exit(value),
-        };
-        hosted
-    }
-}
-
 /// Records a native batch with its hosted members. The driver calls
 /// [`Self::schedule`] after the native batching coefficients and
 /// [`Self::finish_hosted`] in place of `finish`.
 pub struct HostedRecorder<R> {
     inner: R,
-    on_message: fn(&mut R, HostedMessage),
     hosted: Vec<Hosted>,
     /// The [`SerialGroups`] of `hosted`, fixed for the batch.
     serial: Option<SerialGroups>,
@@ -240,11 +235,14 @@ pub struct HostedRecorder<R> {
     native_offset: usize,
     head_scale: F128,
     round: usize,
-    /// Whether the members are prefix-exit members.
-    prefix: bool,
+    /// The batch's mode, when its public shape fixes the members: an
+    /// ordinary mode then hosts none.
+    mode: Option<Mode>,
     /// The prefix-exit round, fixed by [`Self::schedule`].
     exit: Option<usize>,
     exit_claim: Option<F128>,
+    /// Each member's output width, when the batch's shape fixes them.
+    widths: Option<Vec<usize>>,
     /// The [`exit_fields`] sent after `c_native`.
     #[cfg(not(target_os = "zkvm"))]
     exit_fields: Vec<F128>,
@@ -252,7 +250,6 @@ pub struct HostedRecorder<R> {
 
 impl<R> HostedRecorder<R> {
     pub fn new(inner: R, members: Vec<Box<dyn HostedProver>>) -> Self {
-        let prefix = members.iter().any(|member| member.exits());
         let hosted: Vec<_> = members
             .into_iter()
             .map(|member| Hosted {
@@ -267,7 +264,6 @@ impl<R> HostedRecorder<R> {
             .collect();
         Self {
             inner,
-            on_message: |_, _| {},
             serial: SerialGroups::of(&hosted),
             prepared: (0..hosted.len()).map(|_| Ok(None)).collect(),
             messages: Vec::with_capacity(hosted.len()),
@@ -277,16 +273,29 @@ impl<R> HostedRecorder<R> {
             native_offset: 0,
             head_scale: F128::one(),
             round: 0,
-            prefix,
+            mode: None,
             exit: None,
             exit_claim: None,
+            widths: None,
             #[cfg(not(target_os = "zkvm"))]
             exit_fields: Vec::new(),
         }
     }
+
+    /// Refuses outcomes whose output widths are not `widths`, in member order.
+    pub fn with_widths(self, widths: Vec<usize>) -> Self {
+        let widths = Some(widths);
+        Self { widths, ..self }
+    }
+
+    /// Hosts exactly the gathers of `mode`, which the batch's shape gives.
+    pub fn with_mode(self, mode: Mode) -> Self {
+        let mode = Some(mode);
+        Self { mode, ..self }
+    }
 }
 
-impl<R: SumcheckRecorder<F128>> HostedRecorder<R> {
+impl<R: SumcheckRecorder<F128> + StepRecorder> HostedRecorder<R> {
     /// Fixes the enlarged window around the native batch and draws the hosted
     /// batching coefficients, which follow the native ones.
     pub fn schedule<T: FieldTranscript<F128>>(
@@ -294,6 +303,30 @@ impl<R: SumcheckRecorder<F128>> HostedRecorder<R> {
         native: &BatchPrelude<F128>,
         transcript: &mut T,
     ) -> Result<(), SumcheckError<F128>> {
+        fn gather(hosted: &Hosted) -> Option<&[usize]> {
+            hosted.member.exits().then(|| hosted.member.degrees())
+        }
+        let fits = match self.mode {
+            None => self.hosted.iter().all(|hosted| gather(hosted).is_none()),
+            Some(Mode::Ordinary) => self.hosted.is_empty(),
+            Some(Mode::Prefix {
+                members, degrees, ..
+            }) => {
+                self.hosted.len() == members
+                    && self
+                        .hosted
+                        .iter()
+                        .all(|hosted| gather(hosted) == Some(degrees))
+            }
+        };
+        if !fits {
+            return Err(SumcheckError::backend(
+                VerifierError::StageClaimSumcheckFailed {
+                    stage: "prefix-exit".to_owned(),
+                    reason: "the members are not the gathers of the batch's mode".to_owned(),
+                },
+            ));
+        }
         if self.hosted.is_empty() {
             return Ok(());
         }
@@ -310,15 +343,7 @@ impl<R: SumcheckRecorder<F128>> HostedRecorder<R> {
             .iter()
             .map(|hosted| hosted.member.degrees())
             .collect::<Vec<_>>();
-        if self.prefix {
-            if !self.hosted.iter().all(|hosted| hosted.member.exits()) {
-                return Err(SumcheckError::backend(
-                    VerifierError::StageClaimSumcheckFailed {
-                        stage: "prefix-exit".to_owned(),
-                        reason: "a prefix-exit batch hosts no tail member".to_owned(),
-                    },
-                ));
-            }
+        if matches!(self.mode, Some(Mode::Prefix { .. })) {
             let schedule = PrefixExit::new(native.max_num_vars, native.max_degree, &degrees)
                 .map_err(SumcheckError::backend)?;
             // A single trace claim can span several sources. Scaling those
@@ -366,33 +391,46 @@ impl<R: SumcheckRecorder<F128>> HostedRecorder<R> {
 
     /// Absorbs the hosted output claims after the native ones.
     pub fn finish_hosted<T>(
-        self,
+        mut self,
         outputs: &[F128],
-        native_inc: Option<F128>,
         transcript: &mut T,
     ) -> Result<HostedRecording<R::Proof>, SumcheckError<F128>>
     where
         T: FieldTranscript<F128> + ProverTranscript,
     {
+        self.inner.steps().take()?;
         if self.hosted.is_empty() {
             return Ok((self.inner.finish(outputs, transcript)?, Vec::new()));
         }
+        let outcomes = self.outcomes()?;
+        let widths = outcomes.iter().map(|outcome| outcome.output_claims.len());
+        if self
+            .widths
+            .as_ref()
+            .is_some_and(|w| !widths.eq(w.iter().copied()))
+        {
+            return Err(missing_completion("hosted output widths"));
+        }
+        let hosted = outcomes.iter().flat_map(|outcome| &outcome.output_claims);
+        let all = outputs.iter().chain(hosted).copied().collect::<Vec<_>>();
+        Ok((self.inner.finish(&all, transcript)?, outcomes))
+    }
+
+    /// Finishes each hosted member's rounds and takes its output claims, which
+    /// a member computes once.
+    fn outcomes(&mut self) -> Result<Vec<HostedOutcome>, SumcheckError<F128>> {
         if self.round != self.degrees.len() {
             return Err(SumcheckError::WrongNumberOfRounds {
                 expected: self.degrees.len(),
                 got: self.round,
             });
         }
-        let mut all = outputs.to_vec();
         let mut outcomes = Vec::with_capacity(self.hosted.len());
-        for mut hosted in self.hosted {
+        for mut hosted in std::mem::take(&mut self.hosted) {
             if let Some(bind) = hosted.bind {
                 hosted.member.finish_rounds(bind)?;
             }
             let output_claims = hosted.member.output_claims()?;
-            hosted
-                .member
-                .append_output_claims(&output_claims, native_inc, &mut all)?;
             outcomes.push(HostedOutcome {
                 member: hosted.member,
                 point: hosted.point,
@@ -405,7 +443,7 @@ impl<R: SumcheckRecorder<F128>> HostedRecorder<R> {
                 exit_fields: self.exit_fields.clone(),
             });
         }
-        Ok((self.inner.finish(&all, transcript)?, outcomes))
+        Ok(outcomes)
     }
 
     fn add_hosted(&mut self, combined: &mut Vec<F128>) -> Result<(), SumcheckError<F128>> {
@@ -520,24 +558,34 @@ pub fn exit_fields<'a>(shares: impl IntoIterator<Item = (F128, &'a Vec<F128>)>) 
     fields
 }
 
-impl<R: SumcheckRecorder<F128>> SumcheckRecorder<F128> for HostedRecorder<R> {
+impl<R: SumcheckRecorder<F128> + StepRecorder> SumcheckRecorder<F128> for HostedRecorder<R> {
     type Proof = R::Proof;
 
     fn absorb_input_claims<T: Transcript>(&mut self, claims: &[F128], transcript: &mut T) {
-        self.inner.absorb_input_claims(claims, transcript);
-        // Prefix members use the previously bound source endpoints.
-        if !self.prefix {
-            for (i, hosted) in self.hosted.iter().enumerate() {
-                if hosted.member.absorbs_input() {
-                    let claim = hosted.member.input_claim();
-                    (self.on_message)(
-                        &mut self.inner,
-                        HostedMessage::Input(claims.len() + i, claim),
-                    );
-                    transcript.append(&claim);
+        // Prefix members use the previously bound source endpoints. The steps
+        // of `CyclesShape::plan` override these actions: they send
+        // only inputs that a member absorbs and skip only those it does not.
+        let prefix = matches!(self.mode, Some(Mode::Prefix { .. }));
+        let (values, actions): (Vec<_>, Vec<_>) = (self.hosted.iter())
+            .map(|hosted| {
+                if prefix || !hosted.member.absorbs_input() {
+                    (F128::zero(), Action::Skip)
+                } else {
+                    (hosted.claim, Action::Absorb)
                 }
-            }
-        }
+            })
+            .unzip();
+        let inner = &mut self.inner;
+        let native = inner.bind(
+            Message::Input,
+            claims,
+            false,
+            |_| Action::Absorb,
+            transcript,
+        );
+        let hosted = |()| inner.bind(Message::Input, &values, true, |i| actions[i], transcript);
+        let result = native.and_then(hosted);
+        self.inner.steps().keep(result);
     }
 
     fn absorb_round<T>(
@@ -562,6 +610,7 @@ impl<R: SumcheckRecorder<F128>> SumcheckRecorder<F128> for HostedRecorder<R> {
     where
         T: FieldTranscript<F128> + ProverTranscript,
     {
+        self.inner.steps().take()?;
         if self.hosted.is_empty() {
             return self
                 .inner
@@ -573,23 +622,25 @@ impl<R: SumcheckRecorder<F128>> SumcheckRecorder<F128> for HostedRecorder<R> {
         }
         let challenge = self.record(native.coefficients(), encoding, transcript)?;
         if self.exit == Some(self.round) {
-            // `c_native`, absorbed before the next round.
+            // `c_native` and the weighted shares, one vector absorbed before
+            // the next round. A failed share leaves no exit on the wire.
             let exit_claim = native.evaluate(challenge);
-            (self.on_message)(&mut self.inner, HostedMessage::Exit(exit_claim));
-            transcript.append(&exit_claim);
             self.exit_claim = Some(exit_claim);
             #[cfg(not(target_os = "zkvm"))]
-            {
+            let fields = {
                 let shares = (self.hosted.iter())
                     .map(|hosted| hosted.member.exit_share(&hosted.point))
                     .collect::<Result<Vec<_>, _>>()?;
                 let weights = (self.hosted.iter()).map(|hosted| hosted.coefficient * hosted.scale);
                 self.exit_fields = exit_fields(weights.zip(&shares));
-                for field in &self.exit_fields {
-                    (self.on_message)(&mut self.inner, HostedMessage::Exit(*field));
-                    transcript.append(field);
-                }
-            }
+                let mut fields = Vec::with_capacity(1 + self.exit_fields.len());
+                fields.push(exit_claim);
+                fields.extend_from_slice(&self.exit_fields);
+                fields
+            };
+            #[cfg(target_os = "zkvm")]
+            let fields = [exit_claim];
+            (self.inner).bind(Message::Exit, &fields, true, |_| Action::Send, transcript)?;
         }
         Ok(challenge)
     }
@@ -602,7 +653,7 @@ impl<R: SumcheckRecorder<F128>> SumcheckRecorder<F128> for HostedRecorder<R> {
     where
         T: FieldTranscript<F128> + ProverTranscript,
     {
-        self.finish_hosted(outputs, None, transcript)
+        self.finish_hosted(outputs, transcript)
             .map(|(recorded, _)| recorded)
     }
 }

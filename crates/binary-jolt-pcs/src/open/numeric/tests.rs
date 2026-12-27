@@ -8,7 +8,7 @@ use crate::measure::Event;
 use crate::open::closing::TailExport;
 use crate::{bridge::FoldedBridge, ntt::Encoder};
 use binary_jolt_verifier::commitment::BitsGeometry;
-use binary_jolt_verifier::whir::code::DomainTable;
+use binary_jolt_verifier::whir::code::{Domain, DomainTable};
 use binary_jolt_verifier::whir::error::{WhirError, WhirPart};
 use binary_jolt_verifier::whir::params::Schedule;
 use jolt_field::{Zero, F128};
@@ -18,7 +18,7 @@ use jolt_field::{Zero, F128};
 fn host_numeric_rejects_mismatched_level_plans_before_folding() {
     let schedule = Schedule::new(BitsGeometry { log_rows: 16 }).unwrap();
     let first = &schedule.levels()[0];
-    let table = DomainTable::new(first.c, first.d).unwrap();
+    let table = DomainTable::for_domain(Domain::Clear, first.c, first.d).unwrap();
     let initial = LevelFold::new(&table, &schedule, 0, 0).unwrap();
     let other = Schedule::new(BitsGeometry { log_rows: 7 }).unwrap();
     let len = initial.input_len();
@@ -57,7 +57,7 @@ fn host_numeric_rejects_mismatched_level_plans_before_folding() {
 // keep: (e) host opening rejects malformed encoding requests before effects
 #[test]
 fn host_numeric_rejects_wrong_encode_message_before_effects() {
-    let table = DomainTable::new(2, 3).unwrap();
+    let table = DomainTable::for_domain(Domain::Clear, 2, 3).unwrap();
     let snapshot = |values: &Vec<F128>| (values.clone(), values.as_ptr(), values.capacity());
     for actual in [0, 4, 7, 9, 16] {
         let mut numeric = HostNumeric::new(FoldedBridge {
@@ -103,7 +103,7 @@ fn host_numeric_rejects_wrong_encode_message_before_effects() {
 fn host_numeric_rejects_wrong_level_arrays_before_response() {
     let schedule = Schedule::new(BitsGeometry { log_rows: 7 }).unwrap();
     let level = &schedule.levels()[0];
-    let table = DomainTable::new(level.c, level.d).unwrap();
+    let table = DomainTable::for_domain(Domain::Clear, level.c, level.d).unwrap();
     for (message_len, weight_len, part, actual) in [
         (127, 128, WhirPart::FinalValues, 127),
         (129, 128, WhirPart::FinalValues, 129),
@@ -165,7 +165,7 @@ fn host_numeric_preserves_constant_multilinears_at_certified_level_ends() {
         let index = schedule.levels().len() - 1;
         let level = &schedule.levels()[index];
         let first = &schedule.levels()[0];
-        let table = DomainTable::new(first.c, first.d).unwrap();
+        let table = DomainTable::for_domain(Domain::Clear, first.c, first.d).unwrap();
         let constant = F128::from_raw((1 << 127) | 7);
         let mut numeric = HostNumeric::new(FoldedBridge {
             message: vec![constant; 2 * len],

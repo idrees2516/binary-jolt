@@ -33,7 +33,7 @@ theorem sum_blocks {rs : List Rectangle} (hp : l.placement = .perClass rs)
     (ha : l.Admitted) (f : ℕ → MOpcode → R) :
     slotSum l f = (l.blocks.map fun b =>
       ∑ j ∈ Finset.range (2 ^ b.logCapacity), f (b.offset + j) b.opcode).sum := by
-  obtain ⟨_, pack, _⟩ := per_geometry hp ha
+  obtain ⟨_, pack, _⟩ := per_geometry hp ha.placed
   unfold slotSum
   rw [pack.sum]
   · congr 1
@@ -42,7 +42,7 @@ theorem sum_blocks {rs : List Rectangle} (hp : l.placement = .perClass rs)
     obtain ⟨i, get⟩ := List.mem_iff_getElem?.mp hb
     apply Finset.sum_congr rfl
     intro j hj
-    rw [slot_block hp ha get (Finset.mem_range.mp hj)]
+    rw [slot_block hp ha.placed get (Finset.mem_range.mp hj)]
     rfl
   · intro s hs
     have miss := List.find?_eq_none.mp (no_match pack hs)
@@ -56,7 +56,7 @@ theorem sum_tiles {w : ℕ} {ts : List SharedTile} (hp : l.placement = .shared w
     (ha : l.Admitted) (f : ℕ → MOpcode → R) :
     slotSum l f = (ts.map fun t =>
       ∑ j ∈ Finset.range (2 ^ t.logSize), f (t.offset + j) t.opcode).sum := by
-  obtain ⟨_, _, pack, _⟩ := shared_geometry hp ha
+  obtain ⟨_, _, pack, _⟩ := shared_geometry hp ha.placed
   unfold slotSum
   rw [pack.sum]
   · congr 1
@@ -64,7 +64,7 @@ theorem sum_tiles {w : ℕ} {ts : List SharedTile} (hp : l.placement = .shared w
     intro t ht
     apply Finset.sum_congr rfl
     intro j hj
-    rw [slot_tile hp ha ht (Finset.mem_range.mp hj)]
+    rw [slot_tile hp ha.placed ht (Finset.mem_range.mp hj)]
     rfl
   · intro s hs
     simp only [MLayout.slotRecord, hp, no_match pack hs, Option.map_none, Option.getD_none]
@@ -91,9 +91,10 @@ theorem group_tiles {w : ℕ} {ts : List SharedTile} (hp : l.placement = .shared
     (f : MOpcode → R) :
     (ts.map fun t => sharedTileMass p q t * f t.opcode).sum =
       (l.blocks.map fun b => sharedMass ts p q b.opcode * f b.opcode).sum := by
-  obtain ⟨hb, ht, rest⟩ := shared_geometry hp ha
+  obtain ⟨hb, ht, rest⟩ := shared_geometry hp ha.placed
   have nd : (l.blocks.map Block.opcode).Nodup := hb ▸ class_keys _
-  have mem : ∀ t ∈ ts, t.opcode ∈ l.blocks.map Block.opcode := fun _ => tile_block ha hb ht
+  have mem : ∀ t ∈ ts, t.opcode ∈ l.blocks.map Block.opcode :=
+    fun _ => tile_block ha.placed hb ht
   clear hp ht rest
   induction ts with
   | nil => simp [sharedMass]
@@ -154,7 +155,7 @@ private theorem project_coeff (ha : l.Admitted) {op : MOpcode} {i s : ℕ}
   rw [Finset.sum_comm]
   apply Finset.sum_congr rfl
   intro t ht
-  obtain ⟨p, hp, pos⟩ := position_exists ha hs hrec (Finset.mem_range.mp ht)
+  obtain ⟨p, hp, pos⟩ := position_exists ha.placed hs hrec (Finset.mem_range.mp ht)
   rw [Finset.sum_eq_single (⟨p, hp⟩ : Fin (2 ^ l.logBits))]
   · simp [columnWeight, pos]
   · intro b _ ne
@@ -219,7 +220,7 @@ theorem query_sum (ha : l.Admitted) (hb : l.ResidualBounded) (prime : ℕ)
   | none => simp [MLayout.toIntegerSystem, MLayout.slotForm, hrec]
   | some pair =>
     obtain ⟨op, i⟩ := pair
-    have he := (class_limits ha hrec).1
+    have he := (class_limits ha.placed hrec).1
     simp only [Option.map_some, Option.getD_some]
     congr 1
     change (∑ e : Fin l.equationCount, ∑ d, a ((l.toIntegerSystem hb).claimIndex e d) *

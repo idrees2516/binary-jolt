@@ -15,7 +15,7 @@ class ProofTestResultsTests(unittest.TestCase):
             if xml is not None:
                 report.write_text(xml, encoding="utf-8")
             summary = io.StringIO()
-            return report_results(report, expected, summary), summary.getvalue()
+            return report_results(report, expected, summary)[0], summary.getvalue()
 
     # keep: (b) a partial nextest run reports failed and unstarted tests individually.
     def test_partial_report_distinguishes_failure_from_not_run(self):

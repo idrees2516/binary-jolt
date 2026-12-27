@@ -18,6 +18,15 @@ pub(crate) trait Openings {
     fn record(&self, points: &Self::Points, dump: &mut Recorder);
 }
 
+impl<C: Openings> Openings for Option<C> {
+    type Points = C::Points;
+    fn record(&self, points: &C::Points, dump: &mut Recorder) {
+        if let Some(values) = self {
+            values.record(points, dump);
+        }
+    }
+}
+
 impl Recorder {
     pub(crate) fn openings<C: Openings>(&mut self, values: &C, points: &C::Points) {
         values.record(points, self);
@@ -47,7 +56,7 @@ impl Recorder {
         }
     }
 
-    pub(crate) fn read_points(&mut self, output: &ReadOutput, address: &[F128]) {
+    pub(crate) fn read_points(&mut self, output: &ReadOutput<impl Sized>, address: &[F128]) {
         self.fields("a_ram", address);
         for (name, point) in [
             ("a_reg", output.a_reg(Configuration::RV64I)),
@@ -165,40 +174,32 @@ batch!(
     }
 );
 
-batch!(
-    MemoryReadBatchOutputClaims,
-    MemoryReadBatchOutputPoints,
-    |self, p, d| {
-        cells!(
-            d,
-            self,
-            p,
-            registers_read_checking,
-            rs1_ra,
-            rs2_ra,
-            rd_wa,
-            registers_val
-        );
-        cells!(d, self, p, ram_read_checking, ram_ra, ram_val);
-        if let Some((value, point)) = self
-            .ram_output_check
-            .as_ref()
-            .zip(p.ram_output_check.as_ref())
-        {
-            d.member(value, [&point.ram_final]);
-        }
+batch!(ReadClaims, MemoryReadBatchOutputPoints, |self, p, d| {
+    cells!(
+        d,
+        self,
+        p,
+        registers_read_checking,
+        rs1_ra,
+        rs2_ra,
+        rd_wa,
+        registers_val
+    );
+    cells!(d, self, p, ram_read_checking, ram_ra, ram_val);
+    if let Some((value, point)) = self
+        .ram_output_check
+        .as_ref()
+        .zip(p.ram_output_check.as_ref())
+    {
+        d.member(value, [&point.ram_final]);
     }
-);
+});
 
-batch!(
-    MemoryValueBatchOutputClaims,
-    MemoryValueBatchOutputPoints,
-    |self, p, d| {
-        cells!(d, self, p, registers_val_evaluation, rd_wa, store, inc);
-        cells!(d, self, p, ram_val_evaluation, ram_ra, store, inc);
-        d.fields("r_5", &p.registers_val_evaluation.store);
-    }
-);
+batch!(ValueClaims, MemoryValueBatchOutputPoints, |self, p, d| {
+    cells!(d, self, p, registers_val_evaluation, rd_wa, store, inc);
+    cells!(d, self, p, ram_val_evaluation, ram_ra, store, inc);
+    d.fields("r_5", &p.registers_val_evaluation.store);
+});
 
 batch!(
     MemoryBytecodeBatchOutputClaims,
@@ -210,22 +211,18 @@ batch!(
     }
 );
 
-batch!(
-    ReduceCyclesBatchOutputClaims,
-    ReduceCyclesBatchOutputPoints,
-    |self, p, d| {
-        d.member(&self.bytecode_read_cycle, &p.bytecode_read_cycle.chunks);
-        d.member(&self.ram_ra_product, &p.ram_ra_product.chunks);
-        if let Some(point) = p.bits_reduction.columns.first() {
-            d.member(&self.bits_reduction, std::iter::repeat(point));
-            d.fields("r_6", point);
-        }
-        d.member(
-            &self.chunk_mirror,
-            p.chunk_mirror.chunks.iter().chain(&p.chunk_mirror.flips),
-        );
+batch!(Projected, ReduceCyclesBatchOutputPoints, |self, p, d| {
+    d.member(&self.bytecode_read_cycle, &p.bytecode_read_cycle.chunks);
+    d.member(&self.ram_ra_product, &p.ram_ra_product.chunks);
+    if let Some(point) = p.bits_reduction.columns.first() {
+        d.member(&self.bits_reduction, std::iter::repeat(point));
+        d.fields("r_6", point);
     }
-);
+    d.member(
+        &self.chunk_mirror,
+        p.chunk_mirror.chunks.iter().chain(&p.chunk_mirror.flips),
+    );
+});
 
 impl Recorder {
     pub(crate) fn ram_val(&mut self, c: &RamValEvaluationChallenges<F128>) {

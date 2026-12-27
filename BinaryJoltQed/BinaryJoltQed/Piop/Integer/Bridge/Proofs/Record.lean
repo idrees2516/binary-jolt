@@ -1,4 +1,5 @@
 import BinaryJoltQed.Piop.Integer.Bridge.Proofs.Cube
+import BinaryJoltQed.Piop.Integer.Bridge.Statements
 
 /-!
 # Evaluation and degree of the record member
@@ -15,29 +16,33 @@ open MvPolynomial Hosted Verifier.Transcript Interactive
 
 variable {n : ℕ}
 
-/-- Evaluating the live mask gives exactly the mass of the live prefix. -/
-private lemma eval_liveMask (p : Fin n → F128) (live : ℕ) :
+/-- **The live mask evaluates to the live mass**: at any point $p$, the mask's value is the sum of
+$\mathrm{eq}(p, i)$ over the live records $i$. -/
+lemma eval_liveMask (p : Fin n → F128) (live : ℕ) :
     eval p (liveMask n live) = liveMass p live := by
   simp only [liveMask, map_sum, eval_cubeWeightPolynomial, liveMass]
 
-/-- At a Boolean vertex the live mask is the live-record indicator. -/
-private lemma liveMask_vertex (i : Fin (2 ^ n)) {live : ℕ} (h : live ≤ 2 ^ n) :
+/-- **At a Boolean vertex the live mask is the live-record indicator.** The premise
+`live ≤ 2 ^ n` keeps every live record inside the cube. -/
+lemma liveMask_vertex (i : Fin (2 ^ n)) {live : ℕ} (h : live ≤ 2 ^ n) :
     eval (bitVertex i) (liveMask n live) = if i.val < live then 1 else 0 := by
   rw [eval_liveMask, liveMass_eq_sum _ h]
   have hvertex := eval_tableExtension_vertex (fun j : Fin (2 ^ n) =>
     if j.val < live then 1 else 0) i
   simpa only [eval_tableExtension, multilinearAt, mul_ite, mul_one, mul_zero] using hvertex
 
-/-- Each basis polynomial in the live mask has individual degree one or less. -/
-private lemma degreeOf_liveMask {live : ℕ} (h : live ≤ 2 ^ n) (i : Fin n) :
+/-- **The live mask has degree at most one in each variable.** The premise `live ≤ 2 ^ n` keeps
+every basis polynomial an equality polynomial of a vertex. -/
+lemma degreeOf_liveMask {live : ℕ} (h : live ≤ 2 ^ n) (i : Fin n) :
     (liveMask n live).degreeOf i ≤ 1 := by
   refine (degreeOf_sum_le i _ _).trans (Finset.sup_le fun j hj => ?_)
   have hindex : j < 2 ^ n := (Finset.mem_range.mp hj).trans_le h
   rw [cubeWeightPolynomial_eq (n := n) ⟨j, hindex⟩]
   exact eqPolynomial_degreeOf _ _
 
-/-- Interpolating equality weights in the second argument gives the equality kernel. -/
-private lemma eval_equality_table (x y : Fin n → F128) :
+/-- **Interpolating equality weights gives the equality kernel**: the multilinear extension of
+$i \mapsto \mathrm{eq}(x, i)$, evaluated at $y$, is $\mathrm{eq}(x, y)$. -/
+lemma eval_equality_table (x y : Fin n → F128) :
     eval y (tableExtension (fun i => cubeWeight x i)) = Records.pointEq x y := by
   rw [tableExtension_eq_MLE, Records.pointEq, ← eqTilde_eq_prod x y, eqTilde]
   apply congrArg (eval y)
@@ -66,11 +71,11 @@ private lemma direct_read (mirror : Fin certificate.mirrorCount → F128)
   have hne : certificate.digit u ≠ Fin.last certificate.mirrorCount := by
     intro heq
     have h := congrArg Fin.val heq
-    simp only [PointerCertificateView.digit, Fin.val_castAdd, Fin.val_last,
+    simp only [PointerCertificateView.digit_eq, Fin.val_castAdd, Fin.val_last,
       PointerCertificateView.mirrorCount] at h
     omega
-  simp only [PointerCertificateView.readTable, PointerCertificateView.readConstant,
-    PointerCertificateView.readWeight, PointerCertificateView.valueWeight, ite_eq_right hne]
+  simp only [PointerCertificateView.readTable_eq, PointerCertificateView.readConstant_eq,
+    PointerCertificateView.readWeight_eq, PointerCertificateView.valueWeight_eq, ite_eq_right hne]
 
 /-- On certified records only the weighted digit product contributes to the sum. -/
 private lemma record_vertex (certified : PointerCertified certificate data cycles)
@@ -80,8 +85,8 @@ private lemma record_vertex (certified : PointerCertified certificate data cycle
         coverageCoefficient draws * (if i.val < view.live then 1 else 0)) *
         digitProduct certificate data cycles i := by
   have hres := certified (mirrorCoefficients draws) i
-  unfold pointerResidual PointerCertificateView.residual at hres
-  simp only [recordSummand, PointerCertificateView.residual, map_add, map_mul, map_prod,
+  unfold pointerResidual at hres
+  simp only [recordSummand, PointerCertificateView.residual_eq, map_add, map_mul, map_prod,
     map_one, map_sum, aeval_X, aeval_C, algebraMap_eq, eval_C, eval_X, Option.elim,
     eval_tableExtension_vertex, liveMask_vertex _ view.live_le] at hres ⊢
   rw [hres, mul_zero, add_zero]
@@ -108,7 +113,7 @@ private lemma residual_degree (mirror : Fin certificate.mirrorCount → F128)
     (g : Option (Fin certificate.readCount) → MvPolynomial (Fin view.logRecords) F128)
     (i : Fin view.logRecords) (hg : ∀ j, (g j).degreeOf i ≤ 1) :
     (aeval g (certificate.residual cycles mirror)).degreeOf i ≤ 2 := by
-  simp only [PointerCertificateView.residual, map_add, map_mul, map_one, map_sum,
+  simp only [PointerCertificateView.residual_eq, map_add, map_mul, map_one, map_sum,
     aeval_C, algebraMap_eq, aeval_X]
   refine (degreeOf_add_le i _ _).trans (max_le ?_ ?_)
   · exact (degreeOf_mul_le i _ _).trans (Nat.add_le_add

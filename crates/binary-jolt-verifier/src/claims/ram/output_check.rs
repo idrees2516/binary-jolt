@@ -28,7 +28,7 @@ impl<F: JoltField> InputClaims<F, OpeningId> for RamOutputCheckInputClaims<F> {
 #[derive(Clone, Debug, PartialEq, Eq, OutputClaims, Serialize, Deserialize)]
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 #[protocol(ids = crate::ids)]
-#[claims(crate = "jolt_protocol_traits::claims")]
+#[claims(crate = "jolt_protocol_traits::claims", map_cells)]
 #[relation(RamOutputCheck)]
 pub struct RamOutputCheckOutputClaims<C> {
     #[opening(RamFinal)]

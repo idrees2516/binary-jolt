@@ -143,11 +143,11 @@ private theorem record_sum (draws : Fin (pointerDrawCount view cert) → F128) :
     have separate : cert.digit digit ≠ Fin.last cert.mirrorCount := by
       intro same
       have index := congrArg Fin.val same
-      simp only [PointerCertificateView.digit, Fin.val_castAdd, Fin.val_last,
+      simp only [PointerCertificateView.digit_eq, Fin.val_castAdd, Fin.val_last,
         PointerCertificateView.mirrorCount] at index
       omega
-    simp only [PointerCertificateView.readTable, PointerCertificateView.readConstant,
-      PointerCertificateView.readWeight, PointerCertificateView.valueWeight, ite_eq_right separate]
+    simp only [PointerCertificateView.readTable_eq, PointerCertificateView.readConstant_eq,
+      PointerCertificateView.readWeight_eq, PointerCertificateView.valueWeight_eq, ite_eq_right separate]
   rw [cubeSum_slots]
   simp only [recordSummand, map_add, map_mul, map_prod, eval_C, eval_table,
     eval_live _ view.live_le, eval_residual, direct, add_mul, Finset.sum_add_distrib]

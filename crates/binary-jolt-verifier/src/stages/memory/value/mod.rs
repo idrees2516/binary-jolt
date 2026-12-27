@@ -5,7 +5,7 @@ pub mod verify;
 
 use crate::commitment::BitsCommitmentScheme;
 use crate::points::{self, PointsError, WordLift};
-use crate::proof::batch_geometry;
+use crate::proof::batch_prelude;
 use crate::proof::{LinkPresence, ValEvaluationValues, ValuePortValues};
 use crate::public::ram_init;
 use crate::statement::{CheckedInputs, LOG_T_MAX};
@@ -13,7 +13,7 @@ use binary_jolt_arith::Layout;
 use jolt_field::{JoltField, Zero, F128};
 use jolt_transcript::FieldTranscript;
 use jolt_verifier::{
-    stages::relations::{absorbed_opening_values, ConcreteSumcheck, SumcheckBatch},
+    stages::relations::{ConcreteSumcheck, SumcheckBatch},
     VerifierError,
 };
 pub use val_evaluation::{
@@ -201,20 +201,7 @@ impl ValEvaluationValues {
         }
     }
 }
-impl<F: JoltField> MemoryValueBatchOutputClaims<F> {
-    /// The batch's absorbed output values without `WA_P`, which closes the
-    /// RAM member's canonical order and follows the hosted outputs.
-    pub fn native_values(&self) -> Vec<F> {
-        let ram = &self.ram_val_evaluation;
-        let mut values =
-            absorbed_opening_values::<F, RegistersValEvaluation<F>>(&self.registers_val_evaluation);
-        values.extend(absorbed_opening_values::<F, RamValEvaluation<F>>(
-            &RamValEvaluationOutputClaims::native(ram.ram_ra, ram.store, ram.inc),
-        ));
-        values
-    }
-}
-impl MemoryValueBatchOutputClaims<F128> {
+impl ValueClaims {
     pub fn into_wire(self) -> ValEvaluationValues {
         ValEvaluationValues {
             rd_wa: self.registers_val_evaluation.rd_wa,
@@ -231,7 +218,7 @@ impl MemoryValueBatchOutputClaims<F128> {
     }
 }
 
-pub use verify::Output;
+pub use verify::{Output, ValueClaims};
 
 impl MemoryValueBatchSumchecks<F128> {
     /// Constructs geometry instances with bounded address/bit points and no witness or public-memory table.
@@ -259,4 +246,4 @@ impl MemoryValueBatchSumchecks<F128> {
         })
     }
 }
-memory_value_batch_sumchecks_members!(batch_geometry);
+memory_value_batch_sumchecks_members!(batch_prelude);

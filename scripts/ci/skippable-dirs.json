@@ -27,7 +27,11 @@
       "crates/binary-jolt-secp256k1",
       "crates/binary-jolt-trace",
       "crates/binary-jolt-transcript",
-      "crates/binary-jolt-verifier"
+      "crates/binary-jolt-verifier",
+      "crates/binary-jolt-zk-common",
+      "crates/binary-jolt-zk-prover",
+      "crates/binary-jolt-zk-tests",
+      "crates/binary-jolt-zk-verifier"
     ],
     "keep": []
   },

@@ -119,7 +119,7 @@ private theorem Geometry.rowAt_iff_columnAt (g : Geometry) (c : Nat) (i : Fin 64
   | flag bit =>
     have hc : bit ≤ c ∧ c < bit + 1 ↔ bit = c := by omega
     by_cases h : bit = c <;> by_cases hrow : i = 0 <;>
-      simp [Geometry.rowAt, Geometry.bounds, Geometry.columnAt, hc, h, hrow, eq_comm] <;> omega
+      simp [Geometry.rowAt, Geometry.bounds, Geometry.columnAt, h, hrow, eq_comm]; omega
   | window b first limit =>
     have hlimit := limit.isLt
     by_cases hc : 64 * b + first ≤ c ∧ c < 64 * b + limit.val <;>

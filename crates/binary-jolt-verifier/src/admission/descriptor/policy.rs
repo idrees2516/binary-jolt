@@ -129,9 +129,13 @@ impl DescriptorPolicy {
         // noncanonical flags and trailing bytes before the original bytes are hashed.
         let fields = DescriptorFields::decode(bytes).map_err(AdmissionError::DescriptorBytes)?;
         RegistrationDescriptor::check_parameters(&fields)?;
-        let route = fields
-            .classify_route()
-            .ok_or(AdmissionError::RouteUndefined)?;
+        let route = fields.classify_route();
+        #[cfg(any(test, feature = "test-utils"))]
+        let route = match route {
+            None if *self == Self::experimental() => fields.scheduled_zk_route()?,
+            route => route,
+        };
+        let route = route.ok_or(AdmissionError::RouteUndefined)?;
         if self.catalogue == CataloguePolicy::RequireCoverage
             && !SOUNDNESS_CERTIFICATE.covers(&fields, route)
         {

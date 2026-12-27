@@ -4,7 +4,7 @@ use binary_jolt_arith::{
     keccak::KeccakPartition,
     Mode,
 };
-use binary_jolt_cuda::{device::ExpandCapacity, CudaBackend, MemoryWork, Shape};
+use binary_jolt_cuda::{device::ExpandCapacity, CudaBackend, GpuError, MemoryWork, Shape};
 use binary_jolt_isa::PortCall;
 use binary_jolt_prover::{
     continuation::capacity::CapacityPolicy, error::BinaryJoltProverError,
@@ -51,6 +51,21 @@ impl GpuNodeProver {
             arena: None,
             idle: None,
         }
+    }
+
+    fn finish_backends(&mut self) -> Result<(), GpuError> {
+        let mut first_error = None;
+        if let Some(arena) = self.arena.take() {
+            if let Err(error) = arena.backend.finish_idle() {
+                let _ = first_error.get_or_insert(error);
+            }
+        }
+        if let Some(backend) = self.idle.take() {
+            if let Err(error) = backend.finish_idle() {
+                let _ = first_error.get_or_insert(error);
+            }
+        }
+        first_error.map_or(Ok(()), Err)
     }
 }
 
@@ -104,8 +119,7 @@ impl NodeProver for GpuNodeProver {
         key: Option<&[u8]>,
     ) -> PipelineResult<NodeImage<HostNode>> {
         // Release any arena from an earlier run before a new base stream allocates on the card.
-        self.arena = None;
-        self.idle = None;
+        self.finish_backends()?;
         HostNode::load(image, kind, row, key)
     }
 
@@ -249,6 +263,11 @@ impl NodeProver for GpuNodeProver {
         if self.ordinal == ordinal && self.arena.is_none() {
             self.idle = Some(backend);
         }
+    }
+
+    fn finish(mut self) -> PipelineResult<()> {
+        self.finish_backends()?;
+        Ok(())
     }
 }
 

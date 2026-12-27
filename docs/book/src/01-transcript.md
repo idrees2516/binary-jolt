@@ -16,13 +16,18 @@ matches spongefish's `DuplexSponge<KeccakF1600, 200, 128>` byte for byte, but no
 stock Keccak suite, whose rate is 136 bytes.
 
 Two properties follow from this design. The state after a run of absorbs depends only on the
-concatenation of the absorbed bytes, so how a value splits into messages does not matter. Also,
-only the permutation writes the capacity, so an adversary who controls every absorbed byte still
-never touches it.
+concatenation of the absorbed bytes. Splitting a value into messages therefore keeps the sponge
+state, but it changes the recorded sequence of messages, which the protocol fixes: a batch binds
+each claim as its own message and each round as one vector, and each binding between batches has
+its own framing ([Batch declarations](05-layout.md#batch-declarations)). The verifier reads and
+validates a batch's whole input or output message before it binds any of it. Also, only the
+permutation writes the capacity, and an adversary who controls every absorbed byte therefore never
+touches it.
 
-The proof carries no separate byte string of prover messages for the sponge to parse. The verifier
-reads each message from the proof stream at the point where it absorbs it, and the proof is exactly
-the sequence of absorbed messages, with nonces and Merkle paths in between.
+The proof carries no separate byte string of prover messages for the sponge to parse. The proof is
+exactly the sequence of absorbed messages, with nonces and Merkle paths in between. Reading a
+message and absorbing it need not coincide: a batch reads its outputs, checks its terminal equation
+or derives a deferred residual, and only then binds them.
 
 ## Positional messages
 

@@ -160,7 +160,7 @@ structure BridgeSources (endpoints : List NativeEndpoint) (count : ℕ) where
 
 /-- The native table of one source. Scalar sources are constant in the bit coordinates.
 The zero indicator of each position digit is one plus the seven stored indicators.
-`crates/binary-jolt-verifier/src/bitz/bridge/claims.rs::SourceId::native_claim`,
+`crates/binary-jolt-verifier/src/bitz/bridge/claims.rs::SourceId::native_value`,
 `crates/binary-jolt-verifier/src/bitz/bridge/claims.rs::indicator_one_hot` -/
 def RecordPlacement.sourceBit (placement : RecordPlacement) (witness : placement.Witness)
     (source : BridgeSource) (bit : Fin 64) (cycle : Fin (2 ^ placement.logT)) : SparseField :=
@@ -194,10 +194,10 @@ def RecordPlacement.pointerIndicator (placement : RecordPlacement) (witness : pl
     if digit = 0 then 1 + ∑ index ∈ Finset.range (size - 1), stored (index + 1)
     else stored digit
 
--- CHECK: crates/binary-jolt-verifier/src/bitz/bridge/claims.rs::SourceId::native_claim
+-- CHECK: crates/binary-jolt-verifier/src/bitz/bridge/claims.rs::SourceId::native_value
 -- uses the same three native flag columns as the integer argument.
 /-- The router source of a native M claim. The three flags reuse native trace columns.
-`crates/binary-jolt-verifier/src/bitz/bridge/claims.rs::SourceId::native_claim` -/
+`crates/binary-jolt-verifier/src/bitz/bridge/claims.rs::SourceId::native_value` -/
 def BridgeSource.sourceId : BridgeSource → Bridge.SourceId
   | .rs1 => .rs1
   | .rs2 => .rs2

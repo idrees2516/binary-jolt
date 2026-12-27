@@ -498,7 +498,7 @@ const STEPS: [Step; 4] = [
         family: Family::Eq,
         point: Point::BytecodeAddress,
         sites: &[
-            "stages/memory/bytecode/verify.rs::Inputs::reduce_stream",
+            "stages/memory/bytecode/verify.rs::verify",
             "public/bytecode.rs::packed_columns",
             "public/bytecode.rs::packed_bytecode_columns",
         ],

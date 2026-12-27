@@ -33,7 +33,7 @@ abbrev openingsProtocolSpec (Openings : Type) : OracleProtocolSpec :=
 
 /-- The messages and challenges of the straddle link over $t$ = `logT` cycle variables: $t$
 Sum-check rounds of degree two (`quadraticCodec`), then the values its final check reads.
-`crates/binary-jolt-verifier/src/stages/router/cycles/straddle.rs::StraddleCycleMember` -/
+`crates/binary-jolt-verifier/src/stages/router/cycles/shape.rs::CycleMember` -/
 abbrev straddleLinkProtocolSpec (logT : ℕ) (family : Family) : OracleProtocolSpec :=
   FreeM.append (quadraticCodec.sumcheckProtocolSpec logT) fun _ =>
     openingsProtocolSpec (LinkWire family)
@@ -98,13 +98,12 @@ abbrev challengeProtocolSpec (Challenge : Type) : OracleProtocolSpec :=
 /-- The verifier draws all occupied families' coefficients and points in one vector.
 The prover then sends one target per occupied family, loads first.
 `crates/binary-jolt-verifier/src/stages/router/cycles/straddle.rs::StraddleDraws::push_groups`,
-`crates/binary-jolt-verifier/src/proof/router_cycle/stream.rs::CycleInputs::read` -/
+`crates/binary-jolt-verifier/src/verifier/lanes.rs::Cycles::inputs` -/
 abbrev linkDrawProtocolSpec (config : PortConfig) : OracleProtocolSpec :=
   OracleProtocolSpec.challenge (LinkVector config) (openingsProtocolSpec (config.Port → F128))
 
 /-- A comparison draws one vector $(\rho,\beta)$ and receives the prover's target before the
-next family draws.
-`crates/binary-jolt-verifier/src/stages/memory/read/ports.rs::RamReadPorts::draw_comparisons` at `9780f8d31a` -/
+next family draws. -/
 abbrev comparisonProtocolSpec (recordBits : ℕ) : OracleProtocolSpec :=
   FreeM.append (challengeProtocolSpec (ComparisonVector recordBits)) fun _ =>
     openingsProtocolSpec F128

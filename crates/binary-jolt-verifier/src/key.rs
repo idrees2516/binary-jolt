@@ -13,12 +13,11 @@ use crate::hash_suite::{HashSuite, SuiteHasher};
 use crate::program::ProgramMode;
 use crate::{
     commitment::{BitsCommitmentScheme, ByteSink, StaticGeometry, StaticWire},
-    continuation::Continuation,
     transcript::BinaryJoltVerifierTranscript,
 };
 use binary_jolt_arith::{
     bytecode::ApertureError,
-    family::capacity::{RecordEntries, RecordEntry},
+    family::capacity::{Declared, RecordEntries},
     Bytecode, Configuration, FamilyKind, FamilySpec, Grid,
 };
 
@@ -75,12 +74,13 @@ mod trace_bound_tests {
 }
 
 impl FamilyEntry {
-    pub fn admits_record(self, entry: RecordEntry) -> bool {
+    pub fn admits_record(self, entry: impl Declared) -> bool {
+        let entry = entry.reservation();
         self.kind == entry.ty().family().code()
             && (entry.capacity() - 1).bit_width() <= u32::from(self.n_max)
     }
 
-    pub(crate) fn admit_records(keys: &[Self], records: &RecordEntries) -> bool {
+    pub(crate) fn admit_records<E: Declared>(keys: &[Self], records: &RecordEntries<E>) -> bool {
         records
             .iter()
             .all(|&entry| keys.iter().any(|key| key.admits_record(entry)))
@@ -232,7 +232,6 @@ impl ProgramMetadata {
         }
         if let Some(index) = self.pad_index {
             if !configuration.ap()
-                || !Continuation::supports_configuration(configuration)
                 || index != self.extent
                 || index
                     .checked_add(1)

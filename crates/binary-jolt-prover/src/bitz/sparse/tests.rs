@@ -18,17 +18,21 @@ use binary_jolt_verifier::bitz::piop::IntegerLayout;
 use binary_jolt_verifier::bitz::plan::{
     plan, BitzVersion, IntegerClass, IntegerShape, Levels, Placement,
 };
-use binary_jolt_verifier::bitz::sparse::{EndpointValues, SparseGeometry, SparsePrologue};
+use binary_jolt_verifier::bitz::sparse::{
+    EndpointValues, SparseError, SparseGeometry, SparseHost, SparsePrologue,
+};
 use binary_jolt_verifier::points::equality_table;
-use binary_jolt_verifier::stages::hosted::{verify_standalone, HostSchedule, HostedMember};
+use binary_jolt_verifier::stages::engine::{HostedOnly, Member};
+use binary_jolt_verifier::stages::hosted::HostSchedule;
 use jolt_field::{One, Zero, F128};
 use jolt_poly::CompressedPoly;
 use jolt_sumcheck::CompressedSumcheckProof;
 use jolt_transcript::{
-    protocol_tag, prover_transcript, verifier_transcript, FieldTranscript, Keccak,
+    protocol_tag, prover_transcript, verifier_transcript, ClearDomain, FieldTranscript, Keccak,
     ProverTranscript, ScriptedTranscript, Transcript, TranscriptEvent, VerifierTranscript,
 };
 use std::error::Error;
+use std::mem::discriminant;
 use std::sync::Arc;
 
 use super::{members, prologue, RecordSource};
@@ -274,6 +278,7 @@ fn prove_sparse<T: FieldTranscript<F128> + ProverTranscript>(
     let registered = prologue.register(
         outcomes.iter().map(|outcome| outcome.point.as_slice()),
         &endpoints,
+        &ClearDomain,
     )?;
     Ok((
         SparseRecording {
@@ -299,17 +304,37 @@ fn verify_sparse<T: FieldTranscript<F128>>(
         proof.prologue_nonce,
         transcript,
     )?;
-    let checks = prologue.checks(&proof.endpoints)?;
-    let members = checks
-        .iter()
-        .map(|check| check as &dyn HostedMember)
+    let shapes = (prologue.members().iter()).map(|member| discriminant(member.endpoint_shape()));
+    if !shapes.eq(proof.endpoints.iter().map(discriminant)) {
+        return Err(SparseError::Shape.into());
+    }
+    let hosts = (prologue.members().iter().enumerate())
+        .map(|(index, member)| SparseHost { member, index })
         .collect::<Vec<_>>();
+    let members = hosts
+        .iter()
+        .zip(&proof.endpoints)
+        .map(|(host, values)| {
+            (
+                host as Member<_>,
+                host.member.input_claim(),
+                values.values().len(),
+            )
+        })
+        .collect();
     let schedule =
         HostSchedule::standalone(&geometry.degrees().collect::<Vec<_>>())?.into_schedule();
-    let outcomes = verify_standalone("sparse", &members, &schedule, &proof.rounds, transcript)?;
+    let fields = proof
+        .endpoints
+        .iter()
+        .flat_map(|values| values.values().to_vec())
+        .collect();
+    let endpoints =
+        HostedOnly::new("sparse", &schedule, members).verify(transcript, &proof.rounds, fields)?;
     Ok(prologue.register(
-        outcomes.iter().map(|outcome| outcome.point.as_slice()),
+        endpoints.iter().map(|endpoint| endpoint.point.as_slice()),
         &proof.endpoints,
+        &ClearDomain,
     )?)
 }
 
@@ -534,15 +559,23 @@ fn malformed_sparse_endpoint_and_round_shapes_are_rejected() {
     bind_inputs(&decoder, &mut prover);
     let (proof, _) = prove_sparse(&layout, &decoder, &witness, &mut prover).unwrap();
     let narg = prover.narg_string().to_vec();
-    let rejected = |changed: &SparseRecording| {
+    let error = |changed: &SparseRecording| {
         let mut verifier =
             ScriptedTranscript::<_, F128>::new(verifier_transcript::<Keccak>(&tag, b"", &narg));
         bind_inputs(&decoder, &mut verifier);
-        assert!(verify_sparse(&layout, &decoder, changed, &mut verifier).is_err());
+        verify_sparse(&layout, &decoder, changed, &mut verifier).err()
+    };
+    let rejected = |changed: &SparseRecording| assert!(error(changed).is_some());
+    let shape = |changed: &SparseRecording| {
+        let error = error(changed).unwrap();
+        assert!(
+            matches!(error.downcast_ref(), Some(SparseError::Shape)),
+            "{error}"
+        );
     };
     let mut changed = proof.clone();
     let _ = changed.endpoints.pop();
-    rejected(&changed);
+    shape(&changed);
     let mut changed = proof.clone();
     let comparison = changed
         .endpoints
@@ -550,7 +583,7 @@ fn malformed_sparse_endpoint_and_round_shapes_are_rejected() {
         .find(|values| matches!(values, EndpointValues::Comparison(_)))
         .unwrap();
     *comparison = EndpointValues::Decoder([F128::zero(); 3]);
-    rejected(&changed);
+    shape(&changed);
     let mut changed = proof.clone();
     let rounds = &mut changed.rounds;
     let _ = rounds.round_polynomials.pop();

@@ -27,6 +27,7 @@ use std::{
 struct CountingShards(AtomicUsize);
 
 impl ProvingBackend for CountingShards {
+    type Sink = ClearSends;
     type Oracle<S: BitsCommitmentProver> = S::DispatchState;
     type Resident = ();
 
@@ -46,9 +47,10 @@ impl ProvingBackend for CountingShards {
         events: &RamPortEvents,
         channels: (&mut T, &mut VectorProver),
         wire: &mut Output,
+        sends: &mut Self::Sink,
     ) -> Result<(KeccakNativeProof, RoutedClaims), KeccakProverError> {
         let _ = self.0.fetch_add(1, Ordering::Relaxed);
-        prove_link_shards_stream(partitions, events, channels, wire)
+        prove_link_shards_stream(partitions, events, channels, (wire, sends))
     }
 }
 
@@ -76,6 +78,7 @@ fn overridden_port_shards_run_once_and_keep_the_cpu_proof_bytes() {
 struct ResidentHashPreparation(AtomicBool);
 
 impl ProvingBackend for ResidentHashPreparation {
+    type Sink = ClearSends;
     type Oracle<S: BitsCommitmentProver> = S::DispatchState;
     type Resident = ();
 

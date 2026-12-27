@@ -93,7 +93,7 @@ abbrev LinkVector (config : PortConfig) :=
 
 /-- The public inputs of the router's straddle links. Each target still requires a
 record-side check after the router verifies the cycle side.
-`crates/binary-jolt-verifier/src/stages/router/cycles/straddle.rs::StraddleValues::members` -/
+`crates/binary-jolt-verifier/src/stages/router/cycles/straddle.rs::StraddleValues::pairs` -/
 structure LinkInput (config : PortConfig) where
   /-- The bit point from the slot router. -/
   bitPoint : Fin 6 → F128
@@ -103,7 +103,7 @@ structure LinkInput (config : PortConfig) where
   targets : config.Port → F128
 
 /-- The cycle router appends its final point, link openings and native read claim to the inputs.
-`crates/binary-jolt-verifier/src/stages/router/cycles/straddle.rs::StraddleValues::members` -/
+`crates/binary-jolt-verifier/src/stages/router/cycles/straddle.rs::StraddleValues::pairs` -/
 structure RouterClaims (config : PortConfig) extends LinkInput config where
   /-- The cycle router's final point. -/
   cycle : FixedPoint config.logT 0
@@ -117,8 +117,7 @@ coefficient of the single port. -/
 abbrev ComparisonVector (recordBits : ℕ) := (Fin (recordBits + 1) → F128) × F128
 
 /-- The draws and targets already absorbed when the verifier has finished `count` comparisons.
-The next family cannot change an earlier target.
-`crates/binary-jolt-verifier/src/stages/memory/read/ports.rs::RamReadPorts::draw_comparisons` at `9780f8d31a` -/
+The next family cannot change an earlier target. -/
 structure ComparisonPrefix (config : PortConfig) (count : ℕ) where
   /-- The claims from the cycle router. -/
   router : RouterClaims config
@@ -302,7 +301,7 @@ def ValueInput.valueMember (input : ValueInput config) (coefficients : Fin 2 →
 
 /-- The value member appends its final cycle point and openings. The earlier reports remain
 available for the record reduction.
-`crates/binary-jolt-verifier/src/stages/memory/value/verify.rs::verify_with_advice` -/
+`crates/binary-jolt-verifier/src/stages/memory/value/verify.rs::verify_stream` -/
 structure ValueOutput (config : PortConfig) where
   /-- The public record before the value fold. -/
   input : ValueInput config

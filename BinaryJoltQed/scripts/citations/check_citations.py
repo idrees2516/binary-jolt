@@ -64,9 +64,14 @@ The worst case is quadratic in the citations of one block (a block of n anchors 
 ambiguous citations makes about n^2 anchor comparisons), plus one pass over the repository's
 directories per directory mention.
 
-usage: python3 BinaryJoltQed/scripts/citations/check_citations.py [--list] [--require-lines] [--report-json PATH]
+usage: python3 BinaryJoltQed/scripts/citations/check_citations.py [--list] [--require-lines]
+           [--line-items] [--report-json PATH]
        python3 BinaryJoltQed/scripts/citations/check_citations.py --self-test
 Run from the repository root. --list prints every citation with its resolved file and item.
+--line-items also fails on a line list followed by an item name, as in `lanes.rs:120` (`verify`)
+or `lanes.rs:120`, `verify`, when the name resolves to exactly one item of the cited file and a
+range lies outside that item's lines; a name that resolves to no item or to several is not
+checked. It is off by default until every citation in the library passes it.
 --report-json writes structured failure records and counts to PATH alongside normal output.
 --self-test runs the cases of BinaryJoltQed/scripts/citations/cases.list against a synthetic file
 table, and the item helper on a synthetic Rust file (ITEM_SAMPLE).
@@ -119,6 +124,9 @@ MALFORMED_NO_LINES = re.compile(r':\w|::')
 # Text right after an item path that shows a mistyped one, such as `decode.rs::a:3` or
 # `decode.rs::a::`.
 MALFORMED_ITEM = re.compile(r':')
+# A Rust item named right after a line list, as in `lanes.rs:120` (`verify`) or `lanes.rs:120`,
+# `verify`: the lines should lie inside that item.
+NAMED_AFTER = re.compile(rf'`?(?:\s*\(`|,\s+`)((?:{IDENT}::)*{IDENT})`')
 PIN_START = re.compile(r'`\s+at\s+`')
 PIN_HASH = re.compile(r'([0-9a-f]{7,40})`')
 FIXTURES = 'bjq-fixtures/'
@@ -295,10 +303,12 @@ def text_blocks(text, rows):
 
 
 class Checker:
-    def __init__(self, rust, allowed=frozenset(), require_lines=False, fixtures=None, upstream=None):
+    def __init__(self, rust, allowed=frozenset(), require_lines=False, fixtures=None, upstream=None,
+                 line_items=False):
         """`rust` maps each tracked Rust path to its line count, or to None to count on use.
         `fixtures` maps each Rust path of the fixture checkout, without its `bjq-fixtures/`
-        prefix, to its line count or None, and is None when no checkout was found."""
+        prefix, to its line count or None, and is None when no checkout was found. With
+        `line_items`, a line list followed by an item name must lie inside that item."""
         self.upstream = upstream or {}
         self.upstream_root = None
         self.upstream_commit = None
@@ -317,6 +327,10 @@ class Checker:
         self.external = []
         self.listed = []
         self.pending = []
+        self.line_items = line_items
+        # Line citations followed by an item name, as (citing file, line, shown, path, item,
+        # line list), checked against the item's span once the items are parsed.
+        self.named = []
         self.counts = {'item': 0, 'lines': 0, 'file': 0}
         # Each resolved line-only citation as (citing file, start offset, end offset, kind,
         # shown path, line list, resolved path), for citations/convert.py.
@@ -504,6 +518,7 @@ class Checker:
                                          m.group(1), last))
                     self.counts['lines'] += 1
                     self.check_lines(name, line_no, m.group(0), last, m.group(1))
+                    self.note_named(block, m.end(), name, line_no, m.group(0), last, m.group(1))
                 continue
             path, spec, shown = m.group(1), m.group(2), m.group(0)
             item = m.group(3) if kind == 'cite' else None
@@ -564,6 +579,8 @@ class Checker:
             if spec:
                 self.counts['lines'] += 1
                 self.check_lines(name, line_no, shown, full, spec)
+                if kind == 'cite':
+                    self.note_named(block, m.end(), name, line_no, shown, full, spec)
             else:
                 self.counts['file'] += 1
                 if self.require_lines and (name, full) not in self.allowed:
@@ -571,6 +588,33 @@ class Checker:
                         name, line_no, 'no_lines', shown, full, '',
                         f'no lines, and {name} {full} is not in {ALLOWLIST}',
                     )
+
+    def note_named(self, block, end, name, line_no, shown, full, spec):
+        named = NAMED_AFTER.match(block, end) if self.line_items else None
+        if named and not full.startswith(FIXTURES) and full not in self.upstream:
+            self.named.append((name, line_no, shown, full, named[1], spec))
+
+    def cited_files(self):
+        """The Rust files whose items the pending and named citations need."""
+        return [entry[3] for entry in self.pending] + [entry[3] for entry in self.named]
+
+    def check_named(self, items):
+        """Fail a line list that lies outside the one item that the name after it resolves to.
+        A name that resolves to no item or to several is not checked."""
+        for file_name, line_no, shown, full, item, spec in self.named:
+            table = items.get(full)
+            found = find_item(table, item) if isinstance(table, list) else []
+            if len(found) != 1:
+                continue
+            qualified, kind, first, last = found[0]
+            outside = [f'{a}-{b}' for a, b in ranges(spec) if a < first or b > last]
+            if outside:
+                self.record_failure(
+                    file_name, line_no, 'line_outside_item', shown, full, item,
+                    f'lines {", ".join(outside)} outside {full}::{qualified} '
+                    f'({kind}, lines {first}-{last})',
+                )
+        self.named = []
 
     def resolve_items(self, items):
         """Check the item citations against `items`, {path: [(qualified name, kind, first
@@ -602,6 +646,7 @@ class Checker:
                 self.listed.append(f'{site}  {escape_line_breaks(shown)}  -> {full}::{qualified} '
                                    f'({kind}, lines {a}-{b})')
         self.pending = []
+        self.check_named(items)
 
 
 def read_allowlist(text):
@@ -757,9 +802,9 @@ def self_test():
         label, name, expect = [part.strip() for part in title.split('|')]
         checker = Checker(dict(rust), frozenset(allowed), require_lines=True,
                           fixtures=None if 'no fixture checkout' in label else dict(fixtures),
-                          upstream=dict(upstream))
+                          upstream=dict(upstream), line_items=True)
         checker.scan(name, body)
-        checker.resolve_items({path: items.get(path, []) for _, _, _, path, _ in checker.pending})
+        checker.resolve_items({path: items.get(path, []) for path in checker.cited_files()})
         if expect.startswith('pass'):
             ok = not checker.failures and len(checker.listed) == int(expect.split()[1])
         elif expect == 'external':
@@ -781,7 +826,7 @@ def self_test():
     return 1 if bad or not cases else 0
 
 
-def scan_repository(require_lines):
+def scan_repository(require_lines, line_items=False):
     """A checker that has scanned every file of the repository and resolved its items."""
     with open(ALLOWLIST, encoding='utf-8') as handle:
         allowed = read_allowlist(handle.read())
@@ -814,7 +859,7 @@ def scan_repository(require_lines):
                              check=True).stdout
         fixtures = {f: None for f in out.split('\n') if f.endswith('.rs')}
     checker = Checker(rust, allowed, require_lines=require_lines, fixtures=fixtures,
-                      upstream=upstream_rust)
+                      upstream=upstream_rust, line_items=line_items)
     checker.fixtures_root = root
     checker.upstream_root = upstream_path
     checker.upstream_commit = upstream_commit
@@ -823,7 +868,7 @@ def scan_repository(require_lines):
     for name in scanned_files():
         with open(name, encoding='utf-8', newline='\n') as handle:
             checker.scan(name, handle.read())
-    checker.resolve_items(checker.load_items([p for _, _, _, p, _ in checker.pending]))
+    checker.resolve_items(checker.load_items(checker.cited_files()))
     return checker
 
 
@@ -831,6 +876,7 @@ def parse_args(argv):
     self_test_mode = False
     list_mode = False
     require_lines = False
+    line_items = False
     report_json = None
     i = 0
     while i < len(argv):
@@ -841,6 +887,8 @@ def parse_args(argv):
             list_mode = True
         elif arg == '--require-lines':
             require_lines = True
+        elif arg == '--line-items':
+            line_items = True
         elif arg == '--report-json':
             if i + 1 >= len(argv) or not argv[i + 1] or argv[i + 1].startswith('-'):
                 raise CheckerError('--report-json requires a file path')
@@ -849,15 +897,15 @@ def parse_args(argv):
         else:
             raise CheckerError(f'unknown argument: {arg}')
         i += 1
-    return self_test_mode, list_mode, require_lines, report_json
+    return self_test_mode, list_mode, require_lines, line_items, report_json
 
 
 def main(argv=None):
     args = sys.argv[1:] if argv is None else argv
-    self_test_mode, list_mode, require_lines, report_json = parse_args(args)
+    self_test_mode, list_mode, require_lines, line_items, report_json = parse_args(args)
     if self_test_mode:
         return self_test()
-    checker = scan_repository(require_lines)
+    checker = scan_repository(require_lines, line_items)
     if report_json is not None:
         payload = {
             'schema_version': 1,

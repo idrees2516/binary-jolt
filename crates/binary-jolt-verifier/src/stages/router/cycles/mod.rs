@@ -1,20 +1,24 @@
 //! Batch `router.cycles` binds all five router cycle relations at one cycle point.
-//! Coverage needs no member: `verify::check_advice_coverage` checks it at `r_3`.
+//! Coverage needs no member: `ports::check_port_advice_coverage` checks it at `r_3`.
 
 pub mod ports;
 pub mod router_cycle;
+#[cfg(any(test, feature = "test-utils"))]
+mod alone;
 pub mod straddle;
 pub mod verify;
+pub(crate) use shape::{claims, native_inputs, native_terms, openings};
+pub use shape::{output_claims, read_links, read_straddle, Cells, CycleMember, CyclesShape, GatherReads};
 pub use verify::Output;
+#[cfg(any(test, feature = "test-utils"))]
+pub use alone::{sent_outputs, verify_alone};
 
 use crate::points::PointsError;
 use crate::proof::LinkPresence;
 use crate::statement::{FamilyDescriptor, LOG_T_MAX};
 use binary_jolt_arith::Layout;
 use jolt_field::{JoltField, Zero, F128};
-use jolt_protocol_traits::claims::OutputClaims;
 use jolt_transcript::FieldTranscript;
-use jolt_transcript::Transcript;
 use jolt_verifier::stages::relations::{ConcreteSumcheck, SumcheckBatch};
 use jolt_verifier::VerifierError;
 pub use router_cycle::{
@@ -31,8 +35,7 @@ use std::sync::Arc;
 #[sumcheck_batch(
     round_encoding = "scheduled_width",
     no_draw_challenges,
-    no_opening_values,
-    no_output_shape
+    no_opening_values
 )]
 pub struct RouterCyclesBatchSumchecks<F: JoltField> {
     pub variant: RouterCycleVariant<F>,
@@ -42,77 +45,27 @@ pub struct RouterCyclesBatchSumchecks<F: JoltField> {
     pub branch: RouterCycleBranch<F>,
 }
 
-macro_rules! append_member_openings {
-    ($out:expr, $field:ty, $relation:ident, $claims:expr) => {{
-        let aliases = $relation::<$field>::aliased_output_openings();
-        $out.extend(
-            $claims
-                .canonical_order()
-                .into_iter()
-                .zip($claims.opening_values())
-                .filter_map(|(id, value)| {
-                    (!aliases.iter().any(|(alias, _)| *alias == id)).then_some(value)
-                }),
-        );
-    }};
-}
-
-impl RouterCyclesBatchSumchecks<F128> {
-    /// Absorbs the batch's output claims by the canonical rule.
-    pub fn append_output_claims<T: Transcript>(
-        &self,
-        transcript: &mut T,
-        claims: &RouterCyclesBatchOutputClaims<F128>,
-    ) {
-        crate::stages::append_output_values(transcript, &self.opening_values(claims));
-    }
-}
-
 impl<F: JoltField> RouterCyclesBatchSumchecks<F> {
-    pub fn opening_values(&self, claims: &RouterCyclesBatchOutputClaims<F>) -> Vec<F> {
-        let mut out = Vec::new();
-        Self::append_routers(claims, &mut out);
-        out
-    }
-
-    fn append_routers(claims: &RouterCyclesBatchOutputClaims<F>, out: &mut Vec<F>) {
-        append_member_openings!(out, F, RouterCycleVariant, claims.variant);
-        append_member_openings!(out, F, RouterCycleShift, claims.shift);
-        append_member_openings!(out, F, RouterCycleMemory, claims.memory);
-        append_member_openings!(out, F, RouterCycleCompare, claims.compare);
-        append_member_openings!(out, F, RouterCycleBranch, claims.branch);
-    }
-
-    pub fn output_claim_count(&self) -> usize {
-        self.variant.wire_output_openings().len()
-            + self.shift.wire_output_openings().len()
-            + self.memory.wire_output_openings().len()
-            + self.compare.wire_output_openings().len()
-            + self.branch.wire_output_openings().len()
-    }
-
-    pub fn validate_output_claims(
-        &self,
-        claims: &RouterCyclesBatchOutputClaims<F>,
-    ) -> Result<(), VerifierError> {
-        use jolt_verifier::stages::relations::validate_member_output_shape;
-        validate_member_output_shape(&self.variant, &claims.variant)?;
-        validate_member_output_shape(&self.shift, &claims.shift)?;
-        validate_member_output_shape(&self.memory, &claims.memory)?;
-        validate_member_output_shape(&self.compare, &claims.compare)?;
-        validate_member_output_shape(&self.branch, &claims.branch)?;
-        Ok(())
-    }
-
     /// Checks the low-variable-first short slots `x`, returning `PointsError` for an invalid width.
     /// This constructor does not bound `r_1`; `verify::from_upstream` checks its trace width and `for_geometry` checks the supplied trace exponent.
     pub fn new(layout: &Layout, r_1: Vec<F>, x: Vec<F>) -> Result<Self, PointsError> {
+        Self::with_load(layout, r_1, x, false)
+    }
+
+    fn with_load(
+        layout: &Layout,
+        r_1: Vec<F>,
+        x: Vec<F>,
+        straddle_load: bool,
+    ) -> Result<Self, PointsError> {
         let r_1 = Arc::new(r_1);
         let x = Arc::new(x);
+        let memory =
+            RouterCycleMemory::new_shared(layout, Arc::clone(&r_1), Arc::clone(&x), straddle_load)?;
         Ok(Self {
             variant: RouterCycleVariant::new_shared(layout, Arc::clone(&r_1), Arc::clone(&x))?,
             shift: RouterCycleShift::new_shared(layout, Arc::clone(&r_1), Arc::clone(&x))?,
-            memory: RouterCycleMemory::new_shared(layout, Arc::clone(&r_1), Arc::clone(&x))?,
+            memory,
             compare: RouterCycleCompare::new_shared(layout, Arc::clone(&r_1), Arc::clone(&x))?,
             branch: RouterCycleBranch::new_shared(layout, r_1, x)?,
         })
@@ -123,13 +76,10 @@ impl<F: JoltField> RouterCyclesBatchSumchecks<F> {
         x: Vec<F>,
         descriptor: &FamilyDescriptor,
     ) -> Result<Self, PointsError> {
-        let mut batch = Self::new(layout, r_1, x)?;
         let presence = LinkPresence::of_families(descriptor);
+        let mut batch = Self::with_load(layout, r_1, x, presence.zicclsm)?;
         if presence.straddle.contains(&true) {
             batch.variant.set_straddle_presence(presence.straddle)?;
-        }
-        if presence.zicclsm {
-            batch.memory.set_straddle_load();
         }
         if presence.advice() {
             batch.variant.set_advice();
@@ -160,8 +110,10 @@ impl<F: JoltField> RouterCyclesBatchSumchecks<F> {
     }
 }
 
-use crate::proof::batch_geometry;
-router_cycles_batch_sumchecks_members!(batch_geometry);
+use crate::proof::native_geometry;
+router_cycles_batch_sumchecks_members!(native_geometry);
+// After the listing macro, which `shape` invokes.
+mod shape;
 
 impl RouterCyclesBatchSumchecks<F128> {
     /// Constructs bounded zero short and cycle points solely to read the canonical router member geometry.

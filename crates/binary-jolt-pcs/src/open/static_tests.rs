@@ -19,7 +19,7 @@ use binary_jolt_verifier::points::eq_index;
 use binary_jolt_verifier::transcript::PreparedTranscript;
 use binary_jolt_verifier::whir::bridge::{slice_claims, BridgeWeight};
 use binary_jolt_verifier::whir::challenge::draw_positions;
-use binary_jolt_verifier::whir::code::DomainTable;
+use binary_jolt_verifier::whir::code::{Domain, DomainTable};
 use binary_jolt_verifier::whir::error::{WhirError, WhirPhase};
 use binary_jolt_verifier::whir::params::{Queries, Schedule, TERMINAL_CLOSING_BITS};
 use binary_jolt_verifier::whir::wire::{
@@ -400,9 +400,9 @@ fn two_face_claims_and_reset() {
                     weighted.map(|(lane, &v)| v * eq_e(low, lane)).sum()
                 })
                 .collect();
-            let table = DomainTable::new(first.c, first.d).unwrap();
+            let table = DomainTable::for_domain(Domain::Clear, first.c, first.d).unwrap();
             let next = &schedule.levels()[1];
-            let successor = DomainTable::new(next.c, next.d).unwrap();
+            let successor = DomainTable::for_domain(Domain::Clear, next.c, next.d).unwrap();
             let positions = fixture.positions();
             assert!(positions.iter().any(|&x| x >= 1 << next.d));
             let mut saw_bad_dimension = false;

@@ -2,6 +2,7 @@
 
 use crate::prime_word::PrimeWord;
 use binary_jolt_arith::integer::{IntegerClass, LinearForm, MOpcode, SliceRead};
+#[cfg(all(test, feature = "test-utils"))]
 use binary_jolt_integer::{ProofPrime, Residue};
 use binary_jolt_verifier::bitz::piop::{slot_form, ClassKind, InField, IntegerLayout, Side};
 use std::ops::Range;
@@ -10,13 +11,11 @@ use thiserror::Error;
 use super::layout::CompactLayout;
 
 mod folded;
-pub(crate) use folded::{FoldedRecordLayout, FoldedRecords, RecordError};
+pub(crate) use folded::{FoldedRecordLayout, RecordError};
 
 #[path = "bigint.rs"]
 mod bigint;
 pub(crate) use bigint::BigintPayloadLayout;
-#[cfg(all(test, feature = "test-utils"))]
-pub use bigint::PackedBigintClassInput;
 
 pub(crate) const CLASS_WORDS: usize = 10;
 pub(crate) const EQUATION_WORDS: usize = 15;
@@ -32,9 +31,6 @@ pub(crate) use metadata::{RecordMetadata, RecordTables};
 mod binding;
 pub(crate) use binding::{PayloadWriter, ScatterReceipt};
 
-#[cfg(all(test, feature = "cuda", feature = "test-utils"))]
-pub(crate) use binding::FixtureLayout;
-
 pub(super) const fn bank_used(rounds: usize, bank: usize) -> bool {
     rounds >= 2 - bank
 }
@@ -45,6 +41,7 @@ pub enum CompactError {
     Shape,
     #[error("the trace domain must be a power of two addressable by u32 cycle pointers")]
     TraceDomain,
+    #[cfg(all(test, feature = "test-utils"))]
     #[error("cycle pointer {pointer} is outside trace domain {trace_rows}")]
     Pointer { pointer: u32, trace_rows: u64 },
     #[error("a compact allocation size exceeds the supported address space")]
@@ -61,6 +58,7 @@ pub enum CompactError {
     Identity,
     #[error("the compact record layout or modulus differs")]
     Binding,
+    #[cfg(all(test, feature = "test-utils"))]
     #[error("this stage does not support compact bigint records")]
     Bigint,
 }
@@ -101,6 +99,7 @@ pub(crate) struct PayloadLayout {
 }
 
 impl PayloadLayout {
+    #[cfg(all(test, feature = "test-utils"))]
     fn new(layout: &IntegerLayout) -> Result<Self, CompactError> {
         if layout.is_bigint() {
             return Err(CompactError::Bigint);
@@ -231,7 +230,7 @@ struct Prepared<P> {
     initial_words: usize,
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "test-utils"))]
 impl Prepared<Vec<u8>> {
     fn new(
         fq: &ProofPrime<'_>,
@@ -246,6 +245,7 @@ impl Prepared<Vec<u8>> {
 }
 
 impl<P> Prepared<P> {
+    #[cfg(all(test, feature = "test-utils"))]
     fn with_payload(
         fq: &ProofPrime<'_>,
         layout: &IntegerLayout,
@@ -380,8 +380,9 @@ impl<P> Prepared<P> {
             let start = self.terms.len() / TERM_WORDS;
             let constant = if side == Side::Output {
                 match coefficients {
+                    #[cfg(all(test, feature = "test-utils"))]
                     Coefficients::Host(fq) => self.residue_form(fq, class, form)?,
-                    Coefficients::Device(recipes) => {
+                    Coefficients::Device(recipes, _) => {
                         self.recipe_form(recipes, form, false, |slice| Self::slice(class, slice))?
                     }
                 }
@@ -473,6 +474,7 @@ impl<P> Prepared<P> {
         Ok(PrimeWord::new(constant as u128))
     }
 
+    #[cfg(all(test, feature = "test-utils"))]
     fn residue_form(
         &mut self,
         fq: &ProofPrime<'_>,
@@ -488,12 +490,13 @@ impl<P> Prepared<P> {
         Ok(Self::montgomery(fq, lowered.constant))
     }
 
+    #[cfg(all(test, feature = "test-utils"))]
     fn montgomery<'q>(fq: &ProofPrime<'q>, value: Residue<'q>) -> PrimeWord {
         PrimeWord::new(fq.to_canonical(fq.mul(value, fq.radix())))
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "test-utils"))]
 #[path = "records_tests.rs"]
 mod tests;
 

@@ -1,14 +1,12 @@
 #include <cooperative_groups.h>
 #include <cstddef>
 
-#include "prime/prime.cuh"
 #include "sponge.cu"
 #include "whir/grind.cuh"
 
 namespace bjg {
 
-enum Op : uint32_t { Label, Absorb, Round, Digest, Grind, Squeeze, Indices, Skip, Finish,
-                     SqueezeFq, Word };
+enum Op : uint32_t { Label, Absorb, Round, Digest, Grind, Squeeze, Indices, Skip, Finish };
 enum Failure : uint64_t { Nonce = 1, RoundWidth = 3 };
 
 // These layouts match the Rust launch arguments.
@@ -52,35 +50,12 @@ __device__ void init_sponge(Sponge& sponge, const F128* data) {
   __syncthreads();
 }
 
-__device__ void squeeze_fq(const Command& op, F128* data, Sponge& sponge) {
-  if (op.b == 0) return;
-  bjc::PrimeConstants prime{{op.words[0], op.words[1]}, {}, {op.words[2], op.words[3]}, op.limit};
-  const bool writer = threadIdx.x == 0;
-  if (writer) prime.r = bjc::prime_decode(prime.r2, prime);
-  for (uint64_t i = 0; i < op.b; ++i) {
-    const F128 low = sponge_squeeze(sponge, 2);
-    const F128 high = sponge_squeeze(sponge, 2);
-    const F128 head = sponge_squeeze(sponge, 1);
-    if (writer) {
-      const bjc::PrimeWide wide{{low.lo, low.hi}, {high.lo, high.hi}, head.lo};
-      const auto canonical = bjc::prime_challenge(wide, prime);
-      const auto montgomery = bjc::prime_encode(canonical, prime);
-      data[op.a + i] = data[op.out + i] = {canonical.lo, canonical.hi};
-      data[op.out + op.b + i] = {montgomery.lo, montgomery.hi};
-    }
-  }
-}
-
 __device__ void execute_op(const Command& op, uint32_t index, F128* data, Sponge& sponge,
                            const F128* round, uint32_t native_width) {
   const unsigned t = threadIdx.x;
   switch (op.tag) {
     case Label:
       if (t < 32) sponge_absorb(sponge, op.words, 4);
-      break;
-    case Word:
-      if (t < 32) sponge_absorb(sponge, op.words, 1);
-      if (t == 0) data[op.out] = {op.words[0], 0};
       break;
     case Absorb: {
       const F128* message = data + op.a;
@@ -106,10 +81,6 @@ __device__ void execute_op(const Command& op, uint32_t index, F128* data, Sponge
       break;
     }
     case Round:
-      if (op.limit != 0 && native_width != op.b) {
-        if (t == 0) data[0] = {uint64_t(index) + 1, RoundWidth};
-        break;
-      }
       if (t == 0) {
         for (uint32_t i = op.b; i < native_width; ++i) {
           const F128 coefficient = round[i];
@@ -136,9 +107,6 @@ __device__ void execute_op(const Command& op, uint32_t index, F128* data, Sponge
           if (t == 0) data[op.a + i] = data[op.out + i] = r;
         }
       }
-      break;
-    case SqueezeFq:
-      if (t < 32) squeeze_fq(op, data, sponge);
       break;
     case Indices:
       if (t < 32) {

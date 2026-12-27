@@ -3,14 +3,15 @@
 
 use std::fmt::{Display, Formatter, Result as FmtResult};
 
+use binary_jolt_verifier::whir::lanes::single_shape_bits;
 use binary_jolt_verifier::whir::params::{LevelKind, CLOSING_BITS, TERMINAL_CLOSING_BITS};
 
 use crate::bounds::{sample_batching_units, separation_error};
-use crate::cost::{nonce_bytes, Seconds, MAX_BITS};
+use crate::cost::{Seconds, Wire, MAX_BITS};
 use crate::exact::{bits_for, Bytes, Dyadic};
-use crate::levels::{fold_rows, Body, Level};
+use crate::levels::{base_row, fold_rows, Body, Level};
 use crate::prover_time::{commit_ps, grind_ps, level_ps};
-use crate::row::{Role, Row};
+use crate::row::{Role, Row, RowId};
 
 /// `s`: univariate out-of-domain samples after each later Johnson root.
 pub const OOD_SAMPLES: u32 = 2;
@@ -24,6 +25,19 @@ pub const SAMPLED_SNAPSHOT_FROM: u32 = 12;
 pub const COMMIT_SAMPLE_ERROR_BITS: u64 = 176;
 /// Degree of the packing discrepancy in `alpha`.
 pub const BRIDGE: u64 = 127;
+/// Fields of the private packing message: `U_0, ..., U_127` and `A`.
+pub const PACKING_FIELDS: u64 = 129;
+/// Units of `1/q` charged at each packing draw (`delta`, `eta`): the whole proposed loss
+/// `2/q` of the packing reduction at each, since S3 does not split it between the draws.
+const PACKING_UNITS: u64 = 2;
+/// The degree a private entry charges for its nonzero mask coefficient `epsilon`: one
+/// root among `q - 1` values, at most `2/q`.
+const MASK_UNITS: u64 = 2;
+/// The bytecode exponent `n_bc = log_K_bytecode` at which the private trace rows price the
+/// shape stream: every admitted `1 <= n_bc <= MAX_LOG_K_BYTECODE` fills the same shape cells
+/// with the same padding sites, and `n_bc = 1` leaves the longest padding-bit run. This
+/// covers the stream only; `private_carry` prices the pads at the bytecode maximum.
+pub(crate) const PRICED_BYTECODE_EXPONENT: usize = 1;
 
 /// The challenge a phase draws.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,6 +55,17 @@ pub enum Site {
     SnapshotBridges,
     /// `request batching lambda` (an exact snapshot level 0).
     RequestBatching,
+    /// The point `z` of a private level 0's padding run in whole cells (`false`) or in
+    /// the bits of one cell (`true`).
+    Padding(bool),
+    /// One weight per checked equation, drawn once.
+    EquationBatching,
+    /// `delta_k` of the packing reduction.
+    PackingDelta,
+    /// `eta` of the packing reduction.
+    PackingEta,
+    /// `gamma_0, epsilon` (a private level 0).
+    Entry,
     Ood(usize),
     /// `lambda_i, gamma_i` (a later Johnson level).
     BatchingSampled(usize),
@@ -48,6 +73,8 @@ pub enum Site {
     Batching(usize),
     Fold(usize, usize),
     Positions(usize),
+    /// The affine base pair `(a_star, b_star)` of a last private level.
+    Base(usize),
     Closing(usize),
     /// `joint bridges, lambda_S` of a committed-mode opening.
     JointBridges,
@@ -73,11 +100,17 @@ impl Display for Site {
             }
             Site::SnapshotBridges => write!(f, "bridges alpha_out, alpha_in"),
             Site::RequestBatching => write!(f, "request batching lambda"),
+            Site::Padding(bits) => write!(f, "padding {}", if *bits { "bits" } else { "cells" }),
+            Site::EquationBatching => write!(f, "equation batching"),
+            Site::PackingDelta => write!(f, "packing delta"),
+            Site::PackingEta => write!(f, "packing eta"),
+            Site::Entry => write!(f, "entry gamma_0, epsilon"),
             Site::Ood(i) => write!(f, "ood L{i}"),
             Site::BatchingSampled(i) => write!(f, "lambda_{i}, gamma_{i}"),
             Site::Batching(i) => write!(f, "lambda_{i}"),
             Site::Fold(i, j) => write!(f, "fold L{i} r{j}"),
             Site::Positions(i) => write!(f, "positions L{i}"),
+            Site::Base(i) => write!(f, "base L{i}"),
             Site::Closing(j) => write!(f, "closing r{j}"),
             Site::JointBridges => write!(f, "joint bridges, lambda_S"),
             Site::OodJoinRoot => write!(f, "ood join root"),
@@ -129,9 +162,9 @@ pub fn entry_phases(
     level: &Level,
     index: usize,
     previous_q: Option<u64>,
-    role: Role,
-    mu: u32,
+    id: RowId,
 ) -> (Vec<Phase>, u32) {
+    let role = id.role();
     let ell = level.entry_list();
     let mut out = Vec::new();
     if index == 0 {
@@ -154,8 +187,12 @@ pub fn entry_phases(
             out.push(Phase::new(
                 Site::CommitSamples,
                 0,
-                separation_error(ell, mu, samples),
+                separation_error(ell, level.prefix(), samples),
             ));
+        }
+        if let RowId::Private { t, .. } = id {
+            out.extend(private_entry(level, t, ell, samples));
+            return (out, samples);
         }
         let (units, site) = match (role, level.kind) {
             // Trace bridge: the candidate p* that matches both commit samples fails through
@@ -190,7 +227,7 @@ pub fn entry_phases(
         out.push(Phase::new(
             Site::Ood(index),
             0,
-            separation_error(ell, level.k + level.c, samples),
+            separation_error(ell, level.prefix(), samples),
         ));
     }
     let nu = previous_q.expect("a later level has a previous level");
@@ -206,10 +243,58 @@ pub fn entry_phases(
     (out, samples)
 }
 
+/// A private level 0 after its commit samples (S3, Opening event order): the padding runs
+/// with positive draw counts, the equation weights, the two packing draws and the entry.
+/// The packing claim replaces the bridge, so the entry charges only the mask coefficient
+/// besides the samples, through the same formula as a sampled bridge.
+#[expect(
+    clippy::expect_used,
+    reason = "a private row has t <= LOG_T_MAX, so its shape bits fit u64"
+)]
+fn private_entry(level: &Level, t: u32, ell: u64, samples: u32) -> Vec<Phase> {
+    let units = |x: u64| Dyadic::units(x);
+    let bits = single_shape_bits(t, PRICED_BYTECODE_EXPONENT).expect("t <= LOG_T_MAX");
+    let padding = padding_draws(t, level.k + level.c, bits)
+        .into_iter()
+        .filter(|&(_, h)| h > 0)
+        .map(|(bits, h)| Phase::ground(Site::Padding(bits), units(u64::from(h))));
+    padding
+        .chain([
+            Phase::ground(Site::EquationBatching, units(1)),
+            Phase::ground(Site::PackingDelta, units(PACKING_UNITS)),
+            Phase::ground(Site::PackingEta, units(PACKING_UNITS)),
+            Phase::ground(
+                Site::Entry,
+                units(sample_batching_units(MASK_UNITS, u64::from(samples), ell)),
+            ),
+        ])
+        .collect()
+}
+
+/// `ceil(log2 m)` draws of each nonempty padding run of a one-sheet private trace of
+/// `2^t` cycles at a level 0 of `mu` variables (S3, Physical padding): the whole cells
+/// `[C, 2^mu)` after the clear prefix of `C = 2^(t + 1)` cells, then the unused high bits
+/// of the stream's last cell for `stream_bits = W + J_bits`. A run of one takes no draw:
+/// its equation keeps weight one and has no site.
+pub(crate) fn padding_draws(t: u32, mu: u32, stream_bits: u64) -> Vec<(bool, u32)> {
+    let cells = (1_u64 << mu).saturating_sub(1_u64 << (t + 1));
+    let bits = (128 - stream_bits % 128) % 128;
+    [(false, cells), (true, bits)]
+        .into_iter()
+        .filter(|&(_, m)| m > 0)
+        .map(|(unit, m)| (unit, (m - 1).bit_width()))
+        .collect()
+}
+
 /// Grinding seconds and opening bytes of entry phases, or `None` when a site exceeds
 /// `MAX_BITS` or a sample phase would need grinding. Level-0 samples belong to the
-/// commitment and are not opening bytes.
-pub fn entry_cost(phases: &[Phase], samples: u32, index: usize) -> Option<(Seconds, Bytes)> {
+/// commitment and are not opening bytes; a private level 0 sends its packing message.
+pub fn entry_cost(
+    phases: &[Phase],
+    samples: u32,
+    index: usize,
+    wire: Wire,
+) -> Option<(Seconds, Bytes)> {
     let unit = Dyadic::units(1u32);
     if phases
         .iter()
@@ -218,12 +303,12 @@ pub fn entry_cost(phases: &[Phase], samples: u32, index: usize) -> Option<(Secon
         return None;
     }
     let seconds = phases.iter().map(|p| Seconds::grinding(p.bits)).sum();
-    let answers = if index > 0 {
-        16 * u64::from(samples)
-    } else {
-        0
+    let answers = match (index, wire) {
+        (0, Wire::Clear) => 0,
+        (0, Wire::Fixed) => 16 * PACKING_FIELDS,
+        _ => 16 * u64::from(samples),
     };
-    let bytes = phases.iter().map(|p| nonce_bytes(p.bits)).sum::<Bytes>() + Bytes::whole(answers);
+    let bytes = phases.iter().map(|p| wire.nonce(p.bits)).sum::<Bytes>() + Bytes::whole(answers);
     Some((seconds, bytes))
 }
 
@@ -237,13 +322,13 @@ pub fn closing_bits(res: u32) -> Vec<u32> {
 /// The closing sites and the bytes and seconds of an opening that do not depend on its
 /// level choices: roots, round polynomials, final message, count words and closing.
 #[expect(clippy::expect_used, reason = "a geometry has a level")]
-pub fn fixed_part(mu: u32, geometry: &[(u32, u32, u32)]) -> (Vec<u32>, Seconds, Bytes) {
+pub fn fixed_part(mu: u32, geometry: &[(u32, u32, u32)], wire: Wire) -> (Vec<u32>, Seconds, Bytes) {
     let res = geometry.last().expect("a schedule has a level").1;
     let levels = geometry.len() as u64;
     let closing = closing_bits(res);
     let seconds = closing.iter().map(|&g| Seconds::grinding(g)).sum();
-    let size = 32 * u64::from(mu) + 32 * (levels - 1) + 16 * (1_u64 << res) + 8 * levels;
-    let bytes = Bytes::whole(size) + closing.iter().map(|&g| nonce_bytes(g)).sum::<Bytes>();
+    let size = 32 * u64::from(mu) + 32 * (levels - 1) + 16 * (1_u64 << res) + wire.count() * levels;
+    let bytes = Bytes::whole(size) + closing.iter().map(|&g| wire.nonce(g)).sum::<Bytes>();
     (closing, seconds, bytes)
 }
 
@@ -252,8 +337,9 @@ pub fn fixed_part(mu: u32, geometry: &[(u32, u32, u32)]) -> (Vec<u32>, Seconds, 
 pub struct Evaluation {
     pub seconds: Seconds,
     pub bytes: Bytes,
-    /// Modelled prover picoseconds (`prover_time`).
-    pub ps: u128,
+    /// Modelled prover picoseconds (`prover_time`), unavailable on a private row until
+    /// the model prices its lanes.
+    pub ps: Option<u128>,
     pub closing: Vec<u32>,
     pub commit_sample_bytes: u64,
 }
@@ -278,21 +364,22 @@ pub fn body_ps(body: &Body, index: usize, entry: &[Phase], role: Role, mu: u32) 
 
 /// Exact opening bytes, seconds, modelled picoseconds and closing sites of a full
 /// schedule, or `None` when an entry phase is infeasible.
-pub fn evaluate(mu: u32, levels: &[&Body], role: Role) -> Option<Evaluation> {
+pub fn evaluate(mu: u32, levels: &[&Body], id: RowId) -> Option<Evaluation> {
     let geometry: Vec<_> = levels
         .iter()
         .map(|v| (v.level.k, v.level.c, v.level.d))
         .collect();
-    let (closing, mut seconds, mut bytes) = fixed_part(mu, &geometry);
+    let wire = levels.first()?.level.wire();
+    let (closing, mut seconds, mut bytes) = fixed_part(mu, &geometry, wire);
     let mut ps: u128 = closing.iter().map(|&g| grind_ps(g)).sum();
     let mut samples0 = 0;
     for (i, v) in levels.iter().enumerate() {
         let previous_q = i.checked_sub(1).map(|p| levels[p].level.q);
-        let (entry, samples) = entry_phases(&v.level, i, previous_q, role, mu);
-        let (es, eb) = entry_cost(&entry, samples, i)?;
+        let (entry, samples) = entry_phases(&v.level, i, previous_q, id);
+        let (es, eb) = entry_cost(&entry, samples, i, wire)?;
         seconds += es + v.seconds;
         bytes += eb + v.bytes;
-        ps += body_ps(v, i, &entry, role, mu);
+        ps += body_ps(v, i, &entry, id.role(), mu);
         if i == 0 {
             samples0 = samples;
         }
@@ -300,7 +387,7 @@ pub fn evaluate(mu: u32, levels: &[&Body], role: Role) -> Option<Evaluation> {
     Some(Evaluation {
         seconds,
         bytes,
-        ps,
+        ps: (wire == Wire::Clear).then_some(ps),
         closing,
         commit_sample_bytes: 16 * u64::from(samples0),
     })
@@ -310,9 +397,29 @@ pub fn evaluate(mu: u32, levels: &[&Body], role: Role) -> Option<Evaluation> {
 /// or `None` when they do not reproduce its recorded fold bits.
 pub fn fold_phase_errors(level: &Level) -> Option<Vec<(Dyadic, u32)>> {
     let witnesses = (level.kind == LevelKind::Johnson).then_some(level.mca.as_slice());
-    let rows = fold_rows(level.k, level.c, level.d, level.a0, level.kind, witnesses)?;
+    let rows = fold_rows(
+        level.k,
+        level.length(),
+        level.d,
+        level.a0,
+        level.kind,
+        witnesses,
+    )?;
     let bits: Vec<u32> = rows.iter().map(|r| r.bits).collect();
     (bits == level.gf).then(|| rows.into_iter().map(|r| (r.error, r.bits)).collect())
+}
+
+/// The base phase of a last private level from its recorded witness.
+#[expect(
+    clippy::expect_used,
+    reason = "a last private level records A0 and a base witness that rebuild"
+)]
+fn base_phase(level: &Level, index: usize) -> Option<Phase> {
+    let (bits, witness) = level.lanes.as_ref()?.base?;
+    let a0 = level.a0.expect("a private level is Johnson");
+    let row = base_row(level.k, level.length(), level.d, a0, Some(witness))
+        .expect("a recorded base witness rebuilds");
+    Some(Phase::new(Site::Base(index), bits, row.error))
 }
 
 /// The positions phase error `(agree / n)^Q` of a sampled level at `q` queries.
@@ -340,14 +447,12 @@ impl Row {
         reason = "rebuilt levels reproduce their fold bits"
     )]
     pub(crate) fn level_phases(&self, start: usize, stop: usize, sampled_last: bool) -> Vec<Phase> {
-        let (role, mu) = (self.role(), self.mu());
         let entry = |i: usize| {
             entry_phases(
                 &self.levels[i].level,
                 i,
                 Some(self.levels[i - 1].level.q),
-                role,
-                mu,
+                self.id,
             )
             .0
         };
@@ -368,6 +473,9 @@ impl Row {
                     .enumerate()
                     .map(|(j, (error, bits))| Phase::new(Site::Fold(i, j), bits, error)),
             );
+            if let Some(base) = base_phase(v, i) {
+                ph.push(base);
+            }
             if i + 1 < stop || sampled_last {
                 if i + 1 < self.levels.len() {
                     ph.extend(
@@ -394,7 +502,7 @@ impl Row {
     /// side of the two-recursion committed opening: one joint phase draws the trace
     /// bridge, the static bridges and `lambda_S`; its error is the larger side's.
     pub(crate) fn opening_phases(&self, joint: bool) -> Vec<Phase> {
-        let (entry, _) = entry_phases(&self.levels[0].level, 0, None, self.role(), self.mu());
+        let (entry, _) = entry_phases(&self.levels[0].level, 0, None, self.id);
         let mut ph = Vec::new();
         for p in entry {
             if p.site == Site::CommitSamples {
@@ -436,7 +544,7 @@ impl Row {
     }
 
     pub(crate) fn commit_phases(&self) -> Vec<Phase> {
-        let (entry, _) = entry_phases(&self.levels[0].level, 0, None, self.role(), self.mu());
+        let (entry, _) = entry_phases(&self.levels[0].level, 0, None, self.id);
         entry
             .into_iter()
             .filter(|p| p.site == Site::CommitSamples)
@@ -457,13 +565,40 @@ impl Row {
     /// Opening bytes without nonces: rounds, roots, final message, queries, OOD answers.
     #[expect(clippy::expect_used, reason = "a row's bytes include its nonces")]
     pub(crate) fn structure_bytes(&self) -> Bytes {
+        let wire = self.levels[0].level.wire();
         let nonces: Bytes = self
             .opening_phases(false)
             .iter()
-            .map(|p| nonce_bytes(p.bits))
+            .map(|p| wire.nonce(p.bits))
             .sum();
         self.bytes
             .checked_sub(nonces)
             .expect("nonces are part of the bytes")
+    }
+
+    /// The opening bytes on `wire`: the row's nonces, count words and paths repriced.
+    #[expect(
+        clippy::expect_used,
+        reason = "a row's bytes include its own wire's parts"
+    )]
+    pub(crate) fn bytes_on(&self, wire: Wire) -> Bytes {
+        let own = self.levels[0].level.wire();
+        let phases = self.opening_phases(false);
+        let mut bytes = self.bytes;
+        let mut swap = |from: Bytes, to: Bytes| {
+            bytes = (bytes + to).checked_sub(from).expect("part of the bytes");
+        };
+        for p in &phases {
+            swap(own.nonce(p.bits), wire.nonce(p.bits));
+        }
+        for body in &self.levels {
+            let (v, count) = (&body.level, |w: Wire| Bytes::whole(w.count()));
+            swap(
+                own.path(v.d, v.k, v.q, v.all),
+                wire.path(v.d, v.k, v.q, v.all),
+            );
+            swap(count(own), count(wire));
+        }
+        bytes
     }
 }

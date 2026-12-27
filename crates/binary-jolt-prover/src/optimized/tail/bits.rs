@@ -79,10 +79,13 @@ impl<D: DigitWord>
                     claim,
                 )
             });
-        let straddle = c
-            .straddle
-            .as_ref()
-            .map(|claim| (claim.support.clone(), F128::one(), claim.value));
+        let straddle = (c.straddle.as_ref())
+            .map(|claim| {
+                let value = (claim.value)
+                    .ok_or_else(|| KernelError::geometry("straddle columns have no value"))?;
+                Ok::<_, KernelError<F128>>((claim.support.clone(), F128::one(), value))
+            })
+            .transpose()?;
         let folded = inc_link
             .into_iter()
             .chain(bridge)

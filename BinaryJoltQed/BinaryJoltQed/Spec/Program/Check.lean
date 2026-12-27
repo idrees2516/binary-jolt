@@ -81,9 +81,9 @@ local instance (f g h : Fin (2 ^ 5) → Bool) :
     · rintro ⟨x, y, z, hx, hy, hz⟩
       exact ⟨⟨x, by simp [hx], hx⟩, ⟨y, by simp [hy], hy⟩, ⟨z, by simp [hz], hz⟩⟩)
 
-set_option synthInstance.maxSize 512 in
 local instance (la : Word) : Decidable (Protocol.Configured.RowsEncoded cfg la pub) :=
-  decidable_of_iff _ (encoded_iff cfg la pub).symm
+  decidable_of_decidable_of_iff (encoded_iff cfg la pub).symm (dp := instDecidableAnd
+    (dq := instDecidableAnd (dq := instDecidableAnd (dq := instDecidableAnd))))
 
 local instance : Decidable pub.PcRangeFits := decidable_of_iff _ (range_iff pub).symm
 
@@ -92,7 +92,7 @@ the source witnesses, which we recover from the listing.
 `crates/binary-jolt-verifier/src/program.rs::image_bounds`,
 `crates/binary-jolt-arith/src/codec.rs::Codec::encode` -/
 def Fields (r : Raw) : Prop :=
-  (1 ≤ r.logKBytecode ∧ r.logKBytecode ≤ 24) ∧ r.entryPc.toNat % 4 = 0 ∧
+  (1 ≤ r.logKBytecode ∧ r.logKBytecode ≤ 28) ∧ r.entryPc.toNat % 4 = 0 ∧
   r.rows.Sized r.logKBytecode ∧ ImageOk r.lowestAddress r.image ∧ r.pub.PcRangeFits ∧
   Protocol.Configured.RowsEncoded cfg r.lowestAddress.toBitVec r.pub ∧
   r.pub.valid ⟨0, Nat.two_pow_pos _⟩ = true
@@ -148,23 +148,16 @@ def check (r : Raw) (text : Listing) (ram : Bytes) : Bool :=
 def checkDigest {c : Configuration} (p : ConfiguredProgram c) (text : Listing) : Bool :=
   decide (p.digest.toArray = (sha3Digest256 (p.publicPreimage (source text))).data)
 
-/-- The epoch-1 inner preimage for the four masks in scope. The configured domain
-differs from the one in the current `ConfiguredProgram.programPreimage`.
+/-- The epoch-1 inner preimage for the four masks in scope: the model's inner preimage of the
+listed source, with the domain tags of Rust.
 `crates/binary-jolt-verifier/src/program.rs::program_digest` -/
 def epochOneInner {c : Configuration} (p : ConfiguredProgram c) (text : Listing) : ByteArray :=
-  let rows := (List.range p.extent).filterMap (p.digestRow (source text))
-  let domain := if c = Configuration.rv64i then "binary-jolt-program-v1"
-    else if c.xgf128 then "binary-jolt-program-v1-pair" else "binary-jolt-program-v1-configured"
-  let code := rows.foldl (· ++ ·) (domain.toUTF8 ++ Transcript.le64 rows.length.toUInt64)
-  p.image.foldl (fun bytes entry =>
-    bytes ++ Transcript.le64 (p.lowestAddress + 8 * entry.1) ++ Transcript.le64 entry.2)
-    (code ++ Transcript.le64 p.image.size.toUInt64)
+  p.programPreimage (source text)
 
 /-- Bind the epoch-1 text and image to the metadata and enabled families for masks 0–3.
 `crates/binary-jolt-verifier/src/program.rs::PublicProgram::new` -/
 def epochOnePublic {c : Configuration} (p : ConfiguredProgram c) (text : Listing) : ByteArray :=
-  ProgramDigest.publicPreimage c (epochOneInner p text) p.pcBase p.logKBytecode p.extent
-    p.lowestAddress p.imageStart p.logImageWords p.entryPc
+  p.publicPreimage (source text)
 
 /-- Compare the digest on the epoch-1 wire with the recomputed digest. -/
 def checkEpochOneDigest {c : Configuration} (p : ConfiguredProgram c) (text : Listing) : Bool :=
@@ -195,12 +188,10 @@ private def fenceBytes (addr : ℕ) : Option (BitVec 8) :=
   else none
 
 -- keep: (c) FENCE and LUI x0, 0 lower to the same row. Only FENCE matches these bytes.
-set_option maxHeartbeats 4000000 in
 example : check .rv64i fence [(0x80000000, .fence)] fenceBytes = true ∧
     check .rv64i fence [(0x80000000, .lui 0 0)] fenceBytes = false := by decide +kernel
 
 -- keep: (e) A missing instruction, repeated PC or zero image word violates preprocessing.
-set_option maxHeartbeats 4000000 in
 example : checkTable .rv64i fence [] = false ∧
     checkTable .rv64i fence [(0x80000000, .fence), (0x80000000, .fence)] = false ∧
     checkTable .rv64i { fence with image := #[(0, 0)] } [(0x80000000, .fence)] = false := by

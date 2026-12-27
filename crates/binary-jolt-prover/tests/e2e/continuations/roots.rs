@@ -6,6 +6,7 @@ use binary_jolt_verifier::{
     transcript::RecordedTranscript,
     verifier::replay_chunk_bytes,
 };
+use jolt_transcript::ClearDomain;
 
 use super::*;
 use crate::bitz::support as bitz;
@@ -37,7 +38,8 @@ fn no_rate_block_ends_more_than_three_merkle_roots() {
             let block = chunk.statement.continuation.as_ref().unwrap();
             let request =
                 VerifyRequest::chunk_bytes(v, &chunk.statement, &chunk.proof, Chunk::default());
-            let replay = || replay_chunk_bytes::<RecordedTranscript, _>(request);
+            let replay =
+                || replay_chunk_bytes::<RecordedTranscript, _, _>(request, &mut ClearDomain);
             let role = format!("{:?}", block.role());
             sessions.push((role, Recorded::record(replay).unwrap()));
             if let Some(snapshot) = block.snapshot_out() {

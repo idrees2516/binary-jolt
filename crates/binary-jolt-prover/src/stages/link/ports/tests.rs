@@ -3,16 +3,20 @@ use crate::prover::backend::HostedDeviceSpec;
 use crate::stages::hosted::{prove_standalone, HostedOutcome};
 use binary_jolt_arith::Layout;
 use binary_jolt_isa::{BigintFlavour, KeccakCall, PortCall};
+use binary_jolt_verifier::domain::Sum;
+use binary_jolt_verifier::error::BinaryJoltVerifierError;
 use binary_jolt_verifier::points::{eq, eq_index, lift};
-use binary_jolt_verifier::stages::hosted::{verify_standalone, HostSchedule, HostedMember};
+use binary_jolt_verifier::stages::engine::{Hosted, HostedOnly};
+use binary_jolt_verifier::stages::hosted::HostSchedule;
 use binary_jolt_verifier::stages::link::record::RecordRelation;
 use binary_jolt_verifier::stages::memory::read::ports::RamPortFields;
 use binary_jolt_verifier::stages::reduce::ports::{
-    FamilyLowering, Functional, PointerSegment, PointerSegments, PortCheck, PortReads,
+    port_terminal, FamilyLowering, Functional, PointerSegment, PointerSegments, PortReads,
     PortSegments, PushedWeight, Selector, TileTable, WordSegment,
 };
 use binary_jolt_verifier::transcript::recorded_fixture;
 use jolt_field::One;
+use jolt_transcript::ClearDomain;
 use jolt_verifier::VerifierError;
 
 mod honest;
@@ -284,7 +288,7 @@ fn prove_and_verify(
     members: &[PortMember],
     provers: Vec<PortProver>,
     targets: &[F128],
-) -> (Vec<HostedOutcome>, Result<(), VerifierError>) {
+) -> (Vec<HostedOutcome>, Result<(), BinaryJoltVerifierError>) {
     assert!(provers.iter().all(|prover| match prover.device_spec() {
         Some(HostedDeviceSpec::Port(spec)) => {
             spec.kernel
@@ -304,7 +308,7 @@ fn standalone<'a, W: PushedWeight + 'a>(
     seed: &[u8],
     provers: Vec<PortProver>,
     inputs: Vec<(&'a PortMember, F128, W)>,
-) -> (Vec<HostedOutcome>, Result<(), VerifierError>) {
+) -> (Vec<HostedOutcome>, Result<(), BinaryJoltVerifierError>) {
     let degrees: Vec<_> = inputs.iter().map(|(m, _, _)| m.check().degrees()).collect();
     let widths: Vec<_> = degrees.iter().map(Vec::as_slice).collect();
     let schedule = HostSchedule::standalone(&widths).unwrap().into_schedule();
@@ -315,30 +319,48 @@ fn standalone<'a, W: PushedWeight + 'a>(
     let mut prover = recorded_fixture(seed);
     let (proof, outcomes) = prove_standalone(provers, schedule.clone(), &mut prover).unwrap();
     assert_eq!(inputs.len(), outcomes.len());
-    let checks: Vec<_> = inputs
-        .into_iter()
-        .zip(&outcomes)
-        .map(|((m, target, pushed), end)| {
-            PortCheck::new(m, target, &end.output_claims, Box::new(pushed)).unwrap()
-        })
+    let checks: Vec<_> = (inputs.into_iter().zip(degrees))
+        .map(|((member, target, pushed), degrees)| (Check(member, degrees, pushed), target))
         .collect();
-    let hosted: Vec<_> = checks.iter().map(|c| c as &dyn HostedMember).collect();
-    let mut verifier = recorded_fixture(seed);
-    let verdict = verify_standalone(
-        "reduce.ports",
-        &hosted,
-        &schedule,
-        &proof.proof,
-        &mut verifier,
-    );
+    let supplied = checks
+        .iter()
+        .zip(&outcomes)
+        .map(|((c, t), end)| (c as _, *t, end.output_claims.len()));
+    let fields = outcomes
+        .iter()
+        .flat_map(|end| end.output_claims.iter().copied())
+        .collect();
+    let batch = HostedOnly::new("reduce.ports", &schedule, supplied.collect());
+    let verdict = batch.verify(&mut recorded_fixture(seed), &proof.proof, fields);
     let verdict = verdict.map(|verified| {
         assert_eq!(verified.len(), outcomes.len());
         for (checked, end) in verified.iter().zip(&outcomes) {
             assert_eq!(checked.point, end.point);
-            assert_eq!(checked.coefficient, end.coefficient);
-            assert_eq!(checked.scale, end.scale);
+            assert_eq!(checked.weight, end.coefficient * end.scale);
         }
     });
-    drop(checks);
     (outcomes, verdict)
+}
+
+/// A port member checked from its decoded opened reads.
+struct Check<'a, W>(&'a PortMember, Vec<usize>, W);
+
+impl<W: PushedWeight> Hosted<ClearDomain, F128, Vec<F128>> for Check<'_, W> {
+    fn degrees(&self) -> &[usize] {
+        &self.1
+    }
+
+    fn input(&self, claim: &F128, _: &mut ClearDomain) -> Result<F128, BinaryJoltVerifierError> {
+        Ok(*claim)
+    }
+
+    fn terminal(
+        &self,
+        outputs: &Vec<F128>,
+        point: &[F128],
+        _: &mut ClearDomain,
+    ) -> Result<Option<Sum<F128>>, BinaryJoltVerifierError> {
+        let claim = port_terminal(self.0, outputs, &self.2, point).map_err(VerifierError::from)?;
+        Ok(Some(Sum::new(claim)))
+    }
 }

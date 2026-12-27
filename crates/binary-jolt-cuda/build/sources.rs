@@ -31,7 +31,6 @@ pub(super) const SOURCES: &[(&str, &str)] = &[
 
 // The schedule runtime loads its kernels on demand.
 pub(super) const DEVICE_SOURCES: &[(&str, &str)] = &[
-    ("prime_test", "cuda/prime/test.cu"),
     ("device_eq", "cuda/device/eq.cu"),
     ("device_expand", "cuda/device/expand.cu"),
     ("device_ingress_expand", "cuda/device/ingress_expand.cu"),
@@ -50,7 +49,6 @@ pub(super) const DEVICE_SOURCES: &[(&str, &str)] = &[
     ),
     ("device_reduce_family", "cuda/device/reduce_family.cu"),
     ("device_reduce_natives", "cuda/device/reduce_natives.cu"),
-    ("device_probes", "tests/probes/cuda/probes.cu"),
     ("device_ram", "cuda/device/ram.cu"),
     ("device_bigint_ports", "cuda/device/bigint_ports.cu"),
     (

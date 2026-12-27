@@ -268,6 +268,7 @@ mod tests {
         let cells = COMMITTED_JOHNSON.len() * 32 * 28;
         assert_eq!(records, cells);
         assert!(joins > 0);
+        assert!(absent > 0, "the table carries absent markers");
         assert!(CommittedRecord::lookup(BitsGeometry { log_rows: 22 }, 30, set(1)).is_err());
         assert!(CommittedRecord::lookup(BitsGeometry { log_rows: 33 }, 21, set(1)).is_err());
     }

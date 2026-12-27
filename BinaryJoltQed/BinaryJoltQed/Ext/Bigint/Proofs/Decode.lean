@@ -1,5 +1,5 @@
 import BinaryJoltQed.Ext.Encoding
-import BinaryJoltQed.Ext.Bigint.Defs
+import BinaryJoltQed.Ext.Bigint.Index
 
 /-!
 # The Xbigint decoder and moduli
@@ -9,21 +9,6 @@ import BinaryJoltQed.Ext.Bigint.Defs
 -/
 
 namespace BinaryJoltQed.Ext.Bigint
-
-/-- The position of a modulus in `crates/binary-jolt-xbigint/src/lib.rs::MODULI`. -/
-def Modulus.slot : Modulus → ℕ
-  | .secp256k1Base => 0
-  | .secp256k1Scalar => 1
-  | .p256Base => 2
-  | .p256Scalar => 3
-  | .bn254Base => 4
-
-/-- The index of an instruction, as in
-`crates/binary-jolt-xbigint/src/lib.rs::BigintFlavour::index`: twice the slot of the modulus, plus
-one for `INVMOD`. -/
-def Call.index : Call → ℕ
-  | .mulmod m => 2 * m.slot
-  | .invmod m => 2 * m.slot + 1
 
 /-- `Modulus.all` lists the moduli by slot. -/
 theorem getElem?_all (m : Modulus) : Modulus.all[m.slot]? = some m := by

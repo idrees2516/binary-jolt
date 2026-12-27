@@ -43,7 +43,7 @@ def payloadSize : ℕ :=
   if levels.nonterminalCount = 0 then 0 else 2 ^ levels.payloadVariables
 
 /-- All committed bits, with no condition on the unused tail.
-`crates/binary-jolt-verifier/src/bitz/auxiliary/reduce.rs::AuxMember` -/
+`crates/binary-jolt-verifier/src/bitz/auxiliary/reduce.rs::AuxHost` -/
 abbrev Payload := Fin levels.payloadSize → Bool
 
 /-- A bit of the commitment. Positions outside the physical domain have no value
@@ -86,7 +86,7 @@ def tableProjection :
 
 /-- The low seven coordinates index the partials. All remaining coordinates,
 including the eighth column coordinate, enter their evaluation.
-`crates/binary-jolt-verifier/src/bitz/auxiliary/reduce.rs::AuxDraw::terminal` -/
+`crates/binary-jolt-verifier/src/bitz/auxiliary/reduce.rs::AuxDraw::terminal_in` -/
 def openingPartials (payload : levels.Payload) (point : Fin levels.payloadVariables → F128)
     (low : Fin 128) : F128 :=
   multilinearAt (Records.subPoint point 7 (levels.payloadVariables - 7)) fun high =>

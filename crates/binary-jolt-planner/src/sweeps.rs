@@ -15,14 +15,12 @@ use num::{BigUint, One};
 use rayon::prelude::*;
 use serde_json::{json, Value};
 
-use crate::certificate::{check_static, check_trace};
 use crate::compose::{
     committed_extremes, image_bounds, public_extremes, security_level, trunc3_log2, Bound,
 };
-use crate::cost::STATIC_ROW_EXPONENTS;
 use crate::exact::{Dyadic, FIELD_BITS};
 use crate::join::committed_openings;
-use crate::{parameter_sets, parse_manifest, trace_parameter_sets, RowId};
+use crate::{check, parse_manifest, Candidates, RowId};
 
 type Result<T> = StdResult<T, Box<dyn Error>>;
 
@@ -37,7 +35,11 @@ pub fn compute(root: &Path, name: &str) -> Result<Value> {
     }
     match name {
         "bitz" => bitz(&request.stdout),
-        "public" | "transcript" => transcript(root, &request.stdout, name == "transcript"),
+        "public" | "transcript" => transcript(
+            &fs::read_to_string(root.join("scripts/binary_jolt_johnson_schedules.json"))?,
+            &request.stdout,
+            name == "transcript",
+        ),
         _ => Err(format!("unknown sweep {name}").into()),
     }
 }
@@ -155,7 +157,9 @@ fn row(t: u32, set: u8, bound: &Bound, v: u64) -> StdResult<Value, &'static str>
     )
 }
 
-fn transcript(root: &Path, input: &[u8], committed: bool) -> Result<Value> {
+/// The public or committed transcript sweep over the clear manifest `text`, which must
+/// certify in full before selection reads it.
+fn transcript(text: &str, input: &[u8], committed: bool) -> Result<Value> {
     let layouts: Vec<Vec<(usize, usize, Runs, Runs)>> = serde_json::from_slice(input)?;
     if layouts.len() != usize::from(LOG_T_MAX) {
         return Err("incomplete transcript layout domain".into());
@@ -169,22 +173,12 @@ fn transcript(root: &Path, input: &[u8], committed: bool) -> Result<Value> {
                 .collect::<Vec<_>>()
         })
         .collect();
-    let manifest = parse_manifest(
-        &fs::read_to_string(root.join("scripts/binary_jolt_johnson_schedules.json"))?,
-        &parameter_sets(),
-    )?;
-    let traces = manifest
-        .traces
-        .par_iter()
-        .map(|r| check_trace(&manifest, r.id))
-        .collect::<StdResult<Vec<_>, _>>()?;
-    let sets = trace_parameter_sets();
+    let certified = check(&parse_manifest(text, &Candidates::legacy())?)?;
+    let traces = certified.traces();
+    let sets = certified.candidates().trace();
     let mut bounds: BTreeMap<_, Vec<_>> = BTreeMap::new();
     if committed {
-        let statics = STATIC_ROW_EXPONENTS
-            .map(|b| check_static(&manifest, b))
-            .collect::<StdResult<Vec<_>, _>>()?;
-        for opening in committed_openings(&traces, &statics, &sets) {
+        for opening in committed_openings(traces, certified.statics(), &sets, &sets) {
             let entries = bounds.entry((opening.set.id(), opening.t)).or_default();
             assert_eq!(entries.len() + 2, opening.b_s as usize);
             entries.push((opening.commit, opening.bound));
@@ -232,4 +226,25 @@ fn transcript(root: &Path, input: &[u8], committed: bool) -> Result<Value> {
     Ok(
         json!({"public": public, "committed": phases.chunks(usize::from(LOG_T_MAX)).collect::<Vec<_>>() }),
     )
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used, reason = "tests")]
+mod tests {
+    use super::*;
+    use crate::ManifestError;
+
+    // keep: (b) the sweep certifies the whole candidate grid, so a missing row is an error
+    #[test]
+    fn a_missing_trace_row_is_an_error() {
+        let text = include_str!("../../../scripts/binary_jolt_johnson_schedules.json");
+        let mut manifest: Value = serde_json::from_str(text).unwrap();
+        let traces = manifest["traces"].as_array_mut().unwrap();
+        let before = traces.len();
+        traces.retain(|row| (row["set_id"].as_u64(), row["t"].as_u64()) != (Some(1), Some(32)));
+        assert_eq!(traces.len() + 1, before);
+        let layouts = serde_json::to_vec(&vec![Vec::<()>::new(); usize::from(LOG_T_MAX)]).unwrap();
+        let err = transcript(&manifest.to_string(), &layouts, true).unwrap_err();
+        assert!(err.downcast_ref::<ManifestError>().is_some(), "{err}");
+    }
 }

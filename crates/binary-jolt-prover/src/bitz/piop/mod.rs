@@ -26,8 +26,9 @@ use binary_jolt_kernels::fold::DenseFoldError;
 use binary_jolt_kernels::packed::PackedError;
 use binary_jolt_transcript::schedule::Output;
 use binary_jolt_verifier::bitz::piop::{
-    batched_claim, block_weights, draw_bits, IntegerLayout, LayoutError, LogicalBitQuery,
-    OuterChallenges, PiopError, PiopProof, SumcheckWire, INNER_DEGREE, OUTER_DEGREE,
+    batched_claim, block_weights, draw_bits, require_lease, IntegerLayout, LayoutError,
+    LogicalBitQuery, OuterChallenges, PiopError, PiopProof, SumcheckWire, INNER_DEGREE,
+    OUTER_DEGREE,
 };
 use binary_jolt_verifier::transcript::{absorb, Integers128};
 use jolt_poly::{Point, UnivariatePoly};
@@ -35,7 +36,7 @@ use jolt_sumcheck::{
     prove_single_with, PaddingError, ProveRounds, ProverRoundChannel, SingleFormat, SingleInstance,
     SingleReduction, SumcheckError,
 };
-use jolt_transcript::{FieldTranscript, PrivateChannel, ProverTranscript};
+use jolt_transcript::{ClearDomain, FieldTranscript, PrivateChannel, ProverTranscript};
 use thiserror::Error;
 
 use crate::bitz::witness::PackedLogical;
@@ -297,6 +298,7 @@ where
     T: FieldTranscript<Residue<'q>> + ProverTranscript,
     E: From<ProverError>,
 {
+    require_lease(fq).map_err(ProverError::from)?;
     let claim_count = 3 * layout.equation_slots();
     let zerocheck_span =
         tracing::info_span!("bitz.zerocheck", variables = layout.log_slots()).entered();
@@ -332,12 +334,13 @@ where
         .challenge_vector(claim_count)
         .map_err(|_| ProverError::Transcript)?;
     let input_claim = batched_claim(
-        fq,
+        (fq, &ClearDomain),
         layout,
         &block_weights(fq, layout, &rho),
         &lambdas,
         &claims,
-    );
+    )
+    .map_err(ProverError::from)?;
     let InnerResult { wire: inner, query } = inner(&rho, &lambdas, input_claim, &mut transcript)?;
     let value_wire = fq.to_canonical(query.value);
     if !backend_absorbs_terminals {

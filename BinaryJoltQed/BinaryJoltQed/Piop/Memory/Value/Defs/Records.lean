@@ -42,18 +42,22 @@ namespace BinaryJoltQed.Piop.Memory.Value
 open Interactive
 open BinaryJoltQed.Protocol BinaryJoltQed.Verifier BinaryJoltQed.Verifier.Transcript
 
--- CHECK: Rust's continuation boundaries (`with_snapshots`, the register boundaries of
--- `with_boundaries`) and advised RAM (`with_advice_eval`) are not modeled: the configuration
--- describes a single proof of a public program, where both are absent. Rust's reflected register
+-- CHECK: Rust's continuation boundaries (`with_snapshots`, and the two register coefficients
+-- `val_coefficient` and `final_coefficient` that the register value evaluation draws after the
+-- RAM coefficients when a continuation sets the final register state `r_out`,
+-- `crates/binary-jolt-verifier/src/stages/memory/value/val_evaluation.rs:112-127`) and advised RAM
+-- (`with_advice_eval`) are not modeled: the configuration describes a single proof of a public
+-- program, where both are absent. Rust's reflected register
 -- write (`with_pair_writes`) needs the Xgf128 pair family, which neither RV64I nor mask 3
--- configures (`docs/executable-layer/mask3-events.md`).
+-- configures. The epoch-1 scope excludes Xgf128 (`docs/arklib-model/epoch1-events.md`,
+-- section "Keccak and big-integer steps").
 /-- **The configuration of the value evaluation**: the public data it reads and its oracle bundle.
 * `logT`, `widths`, `pub` and `protectedWords` are the public data: the trace length exponent,
   the chunk widths of the native layout, the public program and RAM rows, and the protected word
   intervals.
 * `Oracle` is the committed data, and `trace` reads the 256 native trace columns of the base
   sheet from it. Under mask 3 the bundle is the configured table with its family sheets, and
-  possibly an auxiliary table (`docs/executable-layer/mask3-events.md`).
+  possibly an auxiliary table (`docs/arklib-model/epoch1-events.md`, section "Trace opening").
 * `portCount` is the number of occupied port write tables, and `portWrite P` reads the table
   $\mathrm{WA}_P[k, b, j]$ over RAM word $k$, bit $b$ and cycle $j$ from the bundle. A port write
   at cycle $j$ adds $\mathrm{WA}_P[k, \cdot, j]$ to RAM word $k$.

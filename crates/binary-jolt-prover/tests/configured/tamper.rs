@@ -14,6 +14,7 @@ use binary_jolt_prover::commitment::transparent::TransparentBits;
 use binary_jolt_prover::prover::{prove_with_transcript, ProverPreprocessing};
 use binary_jolt_verifier::admission::descriptor::envelope::REGISTERED_PREFIX_BYTES;
 use binary_jolt_verifier::error::BinaryJoltVerifierError;
+use jolt_transcript::ClearDomain;
 
 use crate::wire;
 use binary_jolt_transcript::schedule::Item;
@@ -72,7 +73,7 @@ fn every_configured_wire_and_static_value_is_bound() {
     let checked = inspect_checked(&proof, preprocessing.verifier(), &statement).unwrap();
     let router = read_router::<_, BinaryJoltTranscript>(&checked, &header, None, &[])
         .unwrap()
-        .read_cycles(&checked)
+        .read_cycles(&checked, &mut ClearDomain)
         .unwrap()
         .values;
     assert!(router.exit.is_none());
@@ -199,7 +200,7 @@ fn empty_integer_execution_keeps_coverage_and_binds_opcode_populations() {
     let checked = inspect_checked(&proof, key, &statement).unwrap();
     let values = read_router::<_, BinaryJoltTranscript>(&checked, &header, None, &[])
         .unwrap()
-        .read_cycles(&checked)
+        .read_cycles(&checked, &mut ClearDomain)
         .unwrap()
         .values;
     assert!(values.exit.is_none());

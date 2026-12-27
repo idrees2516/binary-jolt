@@ -228,7 +228,7 @@ fn pair_preparations_reject_mismatched_points_and_consumed_tables() {
         witness.bytecode().log_K(),
         relation.public_points().clone(),
         preprocessing.program().metadata().entry_pc,
-        witness.bytecode().pc_at_index(hole).unwrap(),
+        Some(witness.bytecode().pc_at_index(hole).unwrap()),
         witness.bytecode().configuration(),
         witness.bytecode().extent(),
     )

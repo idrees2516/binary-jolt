@@ -460,7 +460,7 @@ pub fn port_prefix_exit_fields<'a>(
         .map(|(alpha, gather)| {
             let mut tables = GatherTables::new();
             let fields = port_tables(gather, &classes, events, trace, &mut tables)?;
-            let mut member = BridgeMember::gather(tables, gather.value)
+            let mut member = BridgeMember::gather(tables, gather.source, gather.value)
                 .map_err(error)?
                 .with_shares(fields);
             let mut claim = member.input_claim();

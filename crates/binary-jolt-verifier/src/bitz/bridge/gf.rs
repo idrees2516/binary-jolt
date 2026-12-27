@@ -4,11 +4,12 @@ use super::claims::{MixedClaim, SourceGather, SourceId};
 use super::classes::binary_membership;
 use super::failure;
 use super::weights::{Omega, OmegaTensor};
+use crate::domain::StageDomain;
 use crate::points::eq_index;
 use binary_jolt_arith::family::capacity::{RecordEntries, RecordType};
 use binary_jolt_arith::FamilyKind;
 use jolt_field::F128;
-use jolt_transcript::FieldTranscript;
+use jolt_transcript::{ClearDomain, FieldTranscript};
 use jolt_verifier::VerifierError;
 
 /// Wire order, independent of which instruction classes are live.
@@ -87,19 +88,20 @@ pub fn register(
     tau: &[F128],
     transcript: &mut impl FieldTranscript<F128>,
 ) -> Result<Vec<SourceGather>, VerifierError> {
-    register_with(family, records, rho, values, tau, || {
+    register_with(&ClearDomain, family, records, rho, values, tau, || {
         super::draw(transcript)
     })
 }
 
-pub(super) fn register_with(
+pub(super) fn register_with<D: StageDomain>(
+    domain: &D,
     family: FamilyKind,
     records: &RecordEntries,
     rho: &[F128],
-    values: [F128; 3],
+    values: [D::Value; 3],
     tau: &[F128],
     coefficient: impl FnMut() -> Result<F128, VerifierError>,
-) -> Result<Vec<SourceGather>, VerifierError> {
+) -> Result<Vec<SourceGather<D::Value>>, VerifierError> {
     if rho.len() != tau.len() {
         return Err(failure("binary membership and product domains differ"));
     }
@@ -141,11 +143,11 @@ pub(super) fn register_with(
         .into_iter()
         .chain(membership.map(|claim| MixedClaim {
             trace: vec![(claim.source, claim.omega)],
-            trace_value: claim.value,
+            trace_value: domain.constant(claim.value),
             committed: Vec::new(),
         }))
         .collect();
-    let (gathers, _) = MixedClaim::register_with(claims, rho.len(), coefficient)?;
+    let (gathers, _) = MixedClaim::register_with(domain, claims, rho.len(), coefficient)?;
     Ok(gathers)
 }
 

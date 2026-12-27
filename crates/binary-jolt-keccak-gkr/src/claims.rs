@@ -1,19 +1,21 @@
 use crate::{
-    keccak::{LANE_VARS, WORD_VARS},
-    primitives::multilinear::{dot, eq_table},
-    Challenger, OutputClaim, F128,
+    keccak::{LANES, LANE_VARS, WORD_VARS},
+    primitives::multilinear::eq_table,
+    transcript::combine,
+    Challenger, F128,
 };
 use jolt_field::{Field, One};
+use jolt_transcript::ClaimDomain;
 use std::sync::LazyLock;
 
 /// An evaluation of a committed binary state table.
 #[must_use = "authenticate every opening against the commitment before accepting"]
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Opening {
+pub struct Opening<V = F128> {
     /// LSB-first coordinates: instance, slot (lane then segment), bit within a word.
     pub point: Vec<F128>,
     /// Claimed multilinear evaluation at `point`.
-    pub value: F128,
+    pub value: V,
 }
 
 /// The commitment obligations left by a successful reduction.
@@ -26,17 +28,17 @@ pub struct Opening {
 /// connect the supplied output lane evaluations to that table.
 #[must_use = "authenticate every opening against the commitment before accepting"]
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Claims {
+pub struct Claims<V = F128> {
     /// Middle-state contribution; absent for the single segment at depth 24.
-    pub middle: Option<Opening>,
+    pub middle: Option<Opening<V>>,
     /// Input-state contribution after batching all 64 bit slices.
-    pub inputs: Opening,
+    pub inputs: Opening<V>,
     /// Output-state claim, with coordinates instance, five lane bits, six word bits.
     /// Authenticate against the caller's committed output-state bit table.
-    pub output: Opening,
+    pub output: Opening<V>,
 }
 
-impl Claims {
+impl<V> Claims<V> {
     /// The five LSB-first lane challenges in the output-state opening.
     #[must_use]
     pub fn lane_point(&self) -> &[F128] {
@@ -62,29 +64,47 @@ static WORD_TAIL: LazyLock<([F128; WORD_VARS], F128)> = LazyLock::new(|| {
     )
 });
 
-pub(crate) fn word_claim(mut point: Vec<F128>, value: F128) -> Opening {
+pub(crate) fn word_claim<D: ClaimDomain<F128>>(
+    domain: &D,
+    mut point: Vec<F128>,
+    value: &D::Value,
+) -> Opening<D::Value> {
     point.extend(WORD_TAIL.0);
     Opening {
         point,
-        value: WORD_TAIL.1 * value,
+        value: domain.scale(value, WORD_TAIL.1),
     }
 }
 
-pub(crate) fn output_claim(statement: &OutputClaim, lane: &[F128]) -> Opening {
-    word_claim(
-        [statement.instance.as_slice(), lane].concat(),
-        dot(&eq_table(lane)[..crate::keccak::LANES], &statement.lanes),
-    )
+/// The output-state opening at `instance` and `lane` of the output lanes `lanes`.
+pub(crate) fn output_claim<D: ClaimDomain<F128>>(
+    domain: &D,
+    instance: &[F128],
+    lane: &[F128],
+    lanes: &[D::Value; LANES],
+) -> Opening<D::Value> {
+    let value = combine(domain, eq_table(lane).into_iter().take(LANES), lanes);
+    word_claim(domain, [instance, lane].concat(), &value)
 }
 
 // The caller must have observed all 64 slices before entering this function.
-pub(crate) fn slice_claim(ch: &mut dyn Challenger, point: Vec<F128>, slices: &[F128]) -> Opening {
+pub(crate) fn slice_claim<D: ClaimDomain<F128>>(
+    ch: &mut dyn Challenger,
+    domain: &D,
+    point: Vec<F128>,
+    slices: &[D::Value],
+) -> Opening<D::Value> {
     let rho: Vec<_> = (0..WORD_VARS).map(|_| ch.sample()).collect();
-    slice_at(point, slices, &rho)
+    slice_at(domain, point, slices, &rho)
 }
 
-pub(crate) fn slice_at(mut point: Vec<F128>, slices: &[F128], rho: &[F128]) -> Opening {
-    let value = dot(&eq_table(rho), slices);
+pub(crate) fn slice_at<D: ClaimDomain<F128>>(
+    domain: &D,
+    mut point: Vec<F128>,
+    slices: &[D::Value],
+    rho: &[F128],
+) -> Opening<D::Value> {
+    let value = combine(domain, eq_table(rho), slices);
     point.extend(rho);
     Opening { point, value }
 }

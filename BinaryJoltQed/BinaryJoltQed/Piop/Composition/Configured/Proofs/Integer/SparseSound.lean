@@ -21,7 +21,6 @@ open private bridge_tiles original_table from
   BinaryJoltQed.Piop.Composition.Configured.Proofs.Base.Completion
 open private counts_eq from BinaryJoltQed.Piop.Composition.Configured.Proofs.Base.PackingRows
 open private record_rank from BinaryJoltQed.Piop.Integer.Records.Proofs.Bridge
-open private MachineProofs.source_eq from BinaryJoltQed.Piop.Integer.Bridge.Proofs.Bridge.Machine
 open private MachineProofs.native_record MachineProofs.native_record_eq MachineProofs.packed_native
   from BinaryJoltQed.Piop.Integer.Bridge.Proofs.CommittedFront
 open private LivePlan.members_represent from
@@ -79,7 +78,7 @@ private theorem source (matched : live.Matches read view) (d : B.Data)
   have eq : w.live d op i = plan.recordsOf (read d) op i :=
     native.trans (transfer.trans (MachineProofs.packed_native live.front.packing (read d) op i
       (bound.trans_eq (live.front.packing.live op))).symm)
-  rw [MachineProofs.source_eq w hot positions lookup src allowed bit, eq]
+  rw [MachineProofs.recordBit_eq_sourceBit w hot positions lookup src allowed bit, eq]
 
 private theorem endpoints (matched : live.Matches read view) (d : B.Data)
     (split : live.front.stage.Split)
@@ -117,7 +116,10 @@ private theorem endpoints (matched : live.Matches read view) (d : B.Data)
   exact (source live reg d split facts.pointers (selected_chunks _ _ facts.hot).1
     facts.selected facts.membership rank active claim.opcode i found _ allowed bit).trans same
 
-private theorem member_sums {shape : SparseShape} {input : PrologueInput shape}
+/-- The hosted sums prove the sparse member claims. Let the batch represent the sparse members
+of the shape at the datum `d`. If each batch claim is the cube sum of its member summand, then
+every sparse member claim holds. The premise `rep` aligns the batch with the sparse members. -/
+theorem member_claims_hold {shape : SparseShape} {input : PrologueInput shape}
     {sources : B.Data → SparseSources shape} {draws : Fin shape.drawCount → F128}
     {batch : SparseBatch B} (rep : batch.Represents shape input sources draws) (d : B.Data)
     (sums : ∀ i, batch.claims i = Hosted.cubeSum ((batch.members i).summand d)) :
@@ -129,7 +131,10 @@ private theorem member_sums {shape : SparseShape} {input : PrologueInput shape}
   obtain ⟨i, rfl⟩ := List.mem_ofFn.mp mem
   exact (SparseProof.host_cube ((batch.members i).summand d)).trans (sums i).symm
 
-private theorem primitive (stage : IntegerStage) (split : stage.Split) (x : stage.extended.Data)
+/-- Weighted bit values give the remaining checks of a split. Suppose each piece that is not a
+decoder has the weighted sum of its bits as value. Suppose also that the earlier stage is
+carried to the datum `x`. Then the split passes its remaining checks at `x`. -/
+theorem remaining_of_values (stage : IntegerStage) (split : stage.Split) (x : stage.extended.Data)
     (values : ∀ piece, (stage.sources.kind piece).IsDecoder = false →
       split.values.1 piece = ∑ bit, stage.catalogue.binding.weight (stage.originalWeight split)
         piece bit * Integer.bitValue (stage.bits x.1 bit)) (earlier : stage.Stage)
@@ -174,8 +179,6 @@ def Covered (sheets : Witness s) : Prop :=
     (d : bundle.Data), live.Matches project v ∧ project d = sheets ∧
       Coverage.Facts live project v claims input opening d
 
-set_option maxRecDepth 4096 in
-set_option maxHeartbeats 1200000 in
 /-- The original member indices determine both the reported outputs and the input
 sums. Coverage checks the native endpoints, and the opening checks the advice
 tensors and any pending partials of the same payload.
@@ -231,7 +234,7 @@ theorem sparse_outer (view : BridgeView B) (matched : live.Matches read view)
       draws batch (outerShape view.logT) result split rfl rep
     have records : stage.witness x.1 = read d := same
     obtain ⟨values, prefixReports, signs⟩ := logical.mp (by rw [records]; exact checked)
-    refine ⟨facts.slot, ?_, SparseSound.primitive stage split x values out.1.1 (Set.mem_univ _),
+    refine ⟨facts.slot, ?_, SparseSound.remaining_of_values stage split x values out.1.1 (Set.mem_univ _),
       signs, B, read, order.registeredView, _, _, _, d, live.registered_matches matched order,
       rfl, facts⟩
     intro i
@@ -245,10 +248,8 @@ theorem sparse_outer (view : BridgeView B) (matched : live.Matches read view)
       intro c hc
       exact (facts.earlier.1 _ (List.mem_map.mpr ⟨c, hc, rfl⟩)).symm
   · rintro ⟨_, sums, remaining, signs, covered⟩
-    exact ⟨⟨rfl, remaining, SparseSound.member_sums rep x sums, signs⟩, covered⟩
+    exact ⟨⟨rfl, remaining, SparseSound.member_claims_hold rep x sums, signs⟩, covered⟩
 
-open private pending_of_answers from
-  BinaryJoltQed.Piop.Composition.Configured.Proofs.Zicclsm.Front
 open private sparse_sound from
   BinaryJoltQed.Piop.Composition.Configured.Proofs.Integer.FrontSound
 
@@ -299,8 +300,6 @@ theorem sparse_input (read : B.Data → Witness s) (extend : B.Data → live.fro
   exact live.after_sparse read extend split out (opening out) data (same data)
     (ok out) (fun result => opens out result data)
 
-set_option maxRecDepth 4096 in
-set_option maxHeartbeats 1200000 in
 /-- The reserved batches establish the front equations and all live sparse checks
 on the original sheets. The registered coverage facts refer to those same sheets.
 `crates/binary-jolt-verifier/src/bitz/front.rs::verify_arithmetic_stream`,

@@ -128,7 +128,7 @@ private theorem upperFits (layout : IntegerPlacement) (wide : List ℕ) (cell : 
     intro slot _
     cases wide[slot]? <;> simp
   rw [List.length_flatMap, pow_add]
-  refine (List.sum_le_card_nsmul _ (2 ^ stride) ?_).trans ?_
+  refine (List.sum_le_length_nsmul _ (2 ^ stride) ?_).trans ?_
   · intro x hx
     obtain ⟨slot, hs, rfl⟩ := List.mem_map.mp hx
     exact each slot hs

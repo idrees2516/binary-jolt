@@ -1,6 +1,7 @@
 use super::claims::{SourceGather, SourceId};
 use super::weights::{active::port_lane, Omega, TermLimit, WeightContractions, WORD_BITS};
 use super::{draw, failure};
+use crate::domain::StageDomain;
 use crate::error::BinaryJoltVerifierError;
 use crate::points::eq_index;
 use crate::stages::reduce::ports::PortError;
@@ -9,6 +10,7 @@ use binary_jolt_arith::{keccak::KeccakPartition, MemoryFamily};
 use jolt_field::{Zero, F128};
 use jolt_transcript::FieldTranscript;
 use jolt_verifier::VerifierError;
+use std::borrow::Cow;
 use std::collections::{btree_map::Entry, BTreeMap};
 use std::sync::Mutex;
 
@@ -52,9 +54,9 @@ pub struct PortGeometry {
 }
 
 #[derive(Clone, Debug)]
-pub struct OffsetGather {
+pub struct OffsetGather<V = F128> {
     pub source: SourceId,
-    pub value: F128,
+    pub value: V,
     /// The weights the cycle join pushes, one per gathered pointer offset.
     pub weights: Vec<OffsetWeight>,
     /// Port mode: the RAM views' weights, which read `M` at the call's word
@@ -65,19 +67,27 @@ pub struct OffsetGather {
 
 impl OffsetGather {
     pub fn new(source: SourceId) -> Self {
-        Self {
-            source,
-            value: F128::default(),
-            weights: Vec::new(),
-            ports: BTreeMap::new(),
-        }
+        Self::with_value(source, F128::default())
     }
+}
 
-    pub(crate) fn prefix_claim(&self) -> SourceGather {
+impl<V: Clone> OffsetGather<V> {
+    pub(crate) fn prefix_claim(&self) -> SourceGather<V> {
         SourceGather {
             source: self.source,
             omega: Omega::default(),
-            value: self.value,
+            value: self.value.clone(),
+        }
+    }
+}
+
+impl<V> OffsetGather<V> {
+    pub(super) fn with_value(source: SourceId, value: V) -> Self {
+        Self {
+            source,
+            value,
+            weights: Vec::new(),
+            ports: BTreeMap::new(),
         }
     }
 
@@ -104,6 +114,24 @@ impl OffsetGather {
         self.ports
             .iter()
             .map(|(&(provider, offset), omega)| (provider, offset, omega))
+    }
+
+    pub(super) fn add_straddle_weight(
+        &mut self,
+        provider: PortProvider,
+        offset: usize,
+        coefficient: F128,
+        omega: Cow<'_, Omega>,
+    ) -> Result<(), VerifierError> {
+        // One endpoint per lane, with at most one tensor per public tile.
+        let Entry::Vacant(slot) = self.ports.entry((provider, offset)) else {
+            return Err(failure("invalid straddle lane weight"));
+        };
+        if omega.term_count() > u32::BITS as usize * Family::StraddleLoad.pairs().len() {
+            return Err(failure("invalid straddle lane weight"));
+        }
+        let _ = slot.insert(omega.into_owned().scaled(coefficient));
+        Ok(())
     }
 
     pub(super) fn reserve_port_key(&mut self, provider: PortProvider, offset: usize, terms: usize) {
@@ -136,54 +164,46 @@ pub struct OffsetWeight {
     pub omega: Omega,
 }
 
-/// An unbatched RAM equation from a port provider.
-pub struct PortGatherEndpoint {
+/// An unbatched RAM equation from a port provider, with its value in the
+/// stage's domain.
+pub struct PortGatherEndpoint<V = F128> {
     pub source: SourceId,
-    pub value: F128,
+    pub value: V,
     pub weights: Vec<OffsetWeight>,
 }
 
 /// Register the independent RamPre and RamPost equations. All endpoint values
 /// are fixed before the coefficients that combine the equations by source.
-pub fn register_port_gathers(
-    endpoints: &[PortGatherEndpoint],
+pub fn register_port_gathers<D: StageDomain>(
+    domain: &D,
+    endpoints: &[PortGatherEndpoint<D::Value>],
     transcript: &mut impl FieldTranscript<F128>,
-) -> Result<[OffsetGather; 2], BinaryJoltVerifierError> {
-    register_port_gathers_with(endpoints, || draw(transcript))
+) -> Result<[OffsetGather<D::Value>; 2], BinaryJoltVerifierError> {
+    register_port_gathers_with(domain, endpoints, || draw(transcript))
 }
 
-pub(super) fn register_port_gathers_with(
-    endpoints: &[PortGatherEndpoint],
+pub(super) fn register_port_gathers_with<D: StageDomain>(
+    domain: &D,
+    endpoints: &[PortGatherEndpoint<D::Value>],
     mut next: impl FnMut() -> Result<F128, VerifierError>,
-) -> Result<[OffsetGather; 2], BinaryJoltVerifierError> {
-    let mut gathers = [SourceId::RamPre, SourceId::RamPost].map(OffsetGather::new);
+) -> Result<[OffsetGather<D::Value>; 2], BinaryJoltVerifierError> {
+    let mut gathers = [SourceId::RamPre, SourceId::RamPost]
+        .map(|source| OffsetGather::with_value(source, domain.constant(F128::zero())));
     for endpoint in endpoints {
         let gather = gathers
             .iter_mut()
             .find(|gather| gather.source == endpoint.source)
             .ok_or_else(|| failure("port gather endpoint must read RAM"))?;
         let coefficient = next()?;
-        gather.value += coefficient * endpoint.value;
+        gather.value = domain.add_scaled(&gather.value, &endpoint.value, coefficient);
         for weight in &endpoint.weights {
             match weight.provider {
                 PortProvider::StraddleLoad | PortProvider::StraddleStore => {
-                    // One endpoint per lane, with at most one tensor per public tile.
-                    if weight.omega.term_count()
-                        > u32::BITS as usize * Family::StraddleLoad.pairs().len()
-                        || gather.ports.contains_key(&(weight.provider, weight.offset))
-                    {
-                        return Err(failure("invalid straddle lane weight").into());
-                    }
-                    gather.reserve_port_key(
-                        weight.provider,
-                        weight.offset,
-                        weight.omega.term_count(),
-                    );
-                    gather.add_registered_weight(
+                    gather.add_straddle_weight(
                         weight.provider,
                         weight.offset,
                         coefficient,
-                        &weight.omega,
+                        Cow::Borrowed(&weight.omega),
                     )?;
                 }
                 PortProvider::Bigint(_) | PortProvider::Keccak(_) => gather.add_port_weight(
@@ -235,13 +255,13 @@ pub struct PortLaneWeight<'a> {
 }
 
 /// The pushed word weights and delta of one occupied provider.
-pub struct PortWeights<'a> {
+pub struct PortWeights<'a, V = F128> {
     pub r_bit: &'a [F128],
     pub lanes: Vec<PortLaneWeight<'a>>,
     pub(crate) lane_bits: usize,
     pub(crate) records: usize,
-    pub(crate) delta: F128,
-    pub(crate) trace: Option<(Omega, F128)>,
+    pub(crate) delta: V,
+    pub(crate) trace: Option<(Omega, V)>,
     pub(crate) ports: usize,
     contractions: Mutex<PortContractions>,
 }
@@ -252,7 +272,7 @@ struct PortContractions {
     values: Vec<F128>,
 }
 
-impl PortWeights<'_> {
+impl<V> PortWeights<'_, V> {
     pub(crate) fn evaluate_pushed(
         &self,
         port: usize,
@@ -325,14 +345,16 @@ impl PortWeights<'_> {
 }
 
 /// The registered prefix weights and exit residuals read by `reduce.ports`.
-pub struct PortPrefix<'a>(BTreeMap<usize, PortWeights<'a>>);
+pub struct PortPrefix<'a, V = F128>(BTreeMap<usize, PortWeights<'a, V>>);
 
-impl<'a> PortPrefix<'a> {
-    pub fn new(
+impl<'a, V: Clone> PortPrefix<'a, V> {
+    /// Each geometry takes the next of `deltas`. A straddle family has no
+    /// exit residual, so its caller supplies a zero delta for each geometry.
+    pub fn new<G: 'a>(
         geometries: impl ExactSizeIterator<Item = PortGeometry>,
-        gathers: impl IntoIterator<Item = (&'a OffsetGather, F128)>,
+        gathers: impl IntoIterator<Item = (&'a OffsetGather<G>, F128)>,
         r_bit: &'a [F128],
-        deltas: &[F128],
+        deltas: &[V],
     ) -> Result<Option<Self>, PortError> {
         let shape = PortError::Geometry("port weights disagree with the bridge prefix");
         if r_bit.len() != WORD_BITS {
@@ -344,12 +366,7 @@ impl<'a> PortPrefix<'a> {
         let mut families = BTreeMap::new();
         let mut deltas = deltas.iter();
         for geometry in geometries {
-            let delta = match geometry.provider {
-                PortProvider::StraddleLoad | PortProvider::StraddleStore => F128::zero(),
-                PortProvider::Bigint(_) | PortProvider::Keccak(_) => {
-                    *deltas.next().ok_or_else(|| shape.clone())?
-                }
-            };
+            let delta = deltas.next().ok_or_else(|| shape.clone())?.clone();
             if families
                 .insert(
                     geometry.provider,
@@ -408,7 +425,7 @@ impl<'a> PortPrefix<'a> {
         }
     }
 
-    pub(super) fn attach(&mut self, family: usize, trace: (Omega, F128)) -> Result<(), PortError> {
+    pub(super) fn attach(&mut self, family: usize, trace: (Omega, V)) -> Result<(), PortError> {
         let weights = self
             .0
             .get_mut(&family)
@@ -417,10 +434,12 @@ impl<'a> PortPrefix<'a> {
         Ok(())
     }
 
-    pub fn weights(&self, family: usize) -> Option<&PortWeights<'a>> {
+    pub fn weights(&self, family: usize) -> Option<&PortWeights<'a, V>> {
         self.0.get(&family)
     }
+}
 
+impl PortPrefix<'_> {
     /// Snapshots this borrowed prefix into an owned carrier for device verifier replay.
     pub fn to_owned(&self) -> OwnedPortPrefix {
         OwnedPortPrefix(
@@ -519,6 +538,7 @@ mod tests {
     use crate::stages::reduce::ports::PushedWeight;
     use crate::transcript::recorded_fixture;
     use jolt_field::One;
+    use jolt_transcript::ClearDomain;
 
     // keep: (c) Two Bigint endpoints at one offset have independent limits.
     #[test]
@@ -583,9 +603,12 @@ mod tests {
                     .unwrap(),
             }],
         });
-        let [pre, post] =
-            register_port_gathers(&endpoints, &mut recorded_fixture(b"hash port registration"))
-                .unwrap();
+        let [pre, post] = register_port_gathers(
+            &ClearDomain,
+            &endpoints,
+            &mut recorded_fixture(b"hash port registration"),
+        )
+        .unwrap();
 
         let mut literal = recorded_fixture(b"hash port registration");
         let pre_coefficient = literal.challenge().unwrap();

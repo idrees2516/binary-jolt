@@ -99,7 +99,8 @@ the capacities alone.
 Every record costs one cycle, so the capacities sum to at most \\(T\\). Placement splits a capacity
 into aligned power-of-two spans, so no table pads to a power of two. This rules out records indexed
 by cycle, which would cost \\(T\\) rows per table, and one shared pool, where every slot costs the
-widest class. Capacities are public because Binary Jolt is not zero knowledge.
+widest class. Capacities are public. The proposed [zero-knowledge mode](future/zero-knowledge.md)
+keeps capacities public and hides live counts.
 
 **One format per build.** A verifier build reads exactly one proof format, and within a format a
 code change must keep every proof and key byte. The verifier then has one decoding path per object,
@@ -113,12 +114,74 @@ unsupported descriptor before reading any statement, keeps the planner's search 
 verifier, and states in the descriptor's own terms what was certified. This rules out checking
 each declaration at statement time and lists of approved digests.
 
+**One size law for every row.** Every shipped registration row except the recursion node's admits
+traces of up to \\(2^{28}\\) cycles and RAM of up to \\(2^{31}\\) words, and each record class holds
+at most one record per cycle. For a fixed configuration and hash suite, the non-node rows differ
+only in program mode and continuation scope, so a new workload within these bounds needs no new row
+and no new certificate cell. A \\(2^{31}\\) trace bound, which the format
+allows, would leave the record segments of a full trace one doubling below the committed-row
+ceiling, where \\(2^{28}\\) leaves four. This rules out rows per program that lift limits one
+workload at a time. See [Configurations and proof profiles](guide/configurations.md).
+
 **Grinding to \\(2^{-128}\\) per query.** Before each challenge of error \\(\varepsilon_j\\), the
 prover grinds \\(g_j\\) bits so that \\(2^{-g_j}\varepsilon_j \le 2^{-128}\\). One rule prices every
 phase: its loss is the largest, over its relations, of the summed losses of the groups that enter
 the relation. Each hash query then adds at most \\(2^{-128}\\), which is 127.13 bits by the stricter
 count of Kudinov, Wagner and Wambsgans. This rules out pricing sites by hand and plain sums of
 losses, which can cross a power of two and cost a bit. See [Soundness parameters](07-soundness.md).
+
+## Verifier structure
+
+**One declaration per sum-check batch.** Before, the prover, the verifier and the CUDA backend each
+spelled out which cells a batch sends, which members families add and what it hands to later
+batches. The copies drifted in ways that left the clear proof bytes unchanged, and the golden proofs
+therefore could not catch them. One declaration per batch, which every side follows, gives each
+formula and each state transition one owner
+([Batch declarations](05-layout.md#batch-declarations)). This rules out a second spelling of a
+batch's order on either side, a field-only copy of the shared driver beside its domain-generic one,
+and slot orders restated in the device backend.
+
+**Declarations in the verifier crate.** A separate protocol crate would add no dependency edge that
+the verifier crate lacks. Moving the relations, claims and declarations would also break the Lean
+citation of every moved item, because the citations resolve by file and item name.
+
+**Goal: one verifier for clear and zero-knowledge proofs.** The engine and the declarations are
+generic in the value domain, and a zero-knowledge domain could then reuse them instead of a second
+copy of every batch. Record terminals and the claims between batches still hold field elements.
+Converting them, the zero-knowledge domain and the zero-knowledge verifier are proposals and not
+built ([Zero knowledge](future/zero-knowledge.md)). Upstream Jolt's zero-knowledge verifier does
+not fit: at the pinned revision it rejects the zero extension that Binary Jolt's batches use, it is
+unimplemented in characteristic 2, and it uses a different masking scheme.
+
+**Reads and events as two lists, with actions and widths only.** Nesting reads in events, or events
+in reads, would change a truncation offset or an event identity
+([The plan](05-layout.md#the-plan)). Nothing at run time needs a reused cell's source, because the
+output hook already holds that cell. A test compares the reused values field by field instead.
+
+**Hosted members as one ordered list.** The engine takes the hosted members as one list in member
+order, which the batch builds from its shape, and the shape is the single owner of the group order.
+The list costs a constant number of dynamic calls per hosted member and none per field. The field
+loop therefore neither dispatches nor allocates. This rules out a typed struct with one parameter
+per group and a second derive macro for hosted groups, which would add machinery for an order that
+the engine only iterates. Prefix gathers are not hosted members with placeholder terminals, which
+would need a coefficient per gather and change the draws of the first round.
+
+**The stage finishes after the engine.** The later draws, registrations and hand-offs differ per
+stage, and a finish hook in the declaration would only forward them
+([The verifier's engine](05-layout.md#the-verifiers-engine)).
+
+**Identity functions for the bindings between batches.** A plan restarts its positions in each
+message and frames claims one field at a time. The bindings between batches need other framings and
+ordinals. A snapshot's ordinal follows its side, the column partials form one event, and phase draws
+separate the sends of successive straddle families
+([Bindings between batches](05-layout.md#bindings-between-batches)). One identity function per
+binding keeps each framing at its site.
+
+**The device backend takes only the clear sink, by type.** The proving backend's sink is part of
+its type. Code that would run a padding sink on the device therefore does not compile. Probing the
+sink at run time would consume an event, and the host cannot apply a sink to values that the device
+computes only during its run. A sink held behind a run-time borrow would hide which sink a proof
+uses, and a sink type parameter on the backend trait would make every concrete CPU call ambiguous.
 
 ## Long executions
 

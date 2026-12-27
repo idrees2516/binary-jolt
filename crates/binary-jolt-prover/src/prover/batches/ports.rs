@@ -33,6 +33,7 @@ use binary_jolt_verifier::stages::router::cycles::Output as RouterOutput;
 use binary_jolt_verifier::statement::CheckedInputs;
 use binary_jolt_verifier::transcript::PreparedTranscript;
 use jolt_field::F128;
+use jolt_transcript::ClearDomain;
 use std::sync::Arc;
 
 /// Non-trivial record cubes (`log_records > 0`) stay factored end-to-end so large
@@ -104,7 +105,13 @@ pub(super) fn prepare<S: BitsCommitmentScheme, T: PreparedTranscript>(
         fields,
         mut points,
         bounds,
-    } = PortBatchInputs::new(checked, outputs, prefix, (r_bit, Some(router)))?;
+    } = PortBatchInputs::new(
+        checked,
+        outputs,
+        prefix,
+        (r_bit, Some(router)),
+        &ClearDomain,
+    )?;
     points.r_3 = late.class_point(checked.port_links());
     let replay = PortReplaySpec {
         before_ports: transcript
@@ -115,8 +122,7 @@ pub(super) fn prepare<S: BitsCommitmentScheme, T: PreparedTranscript>(
         keccak_addresses: late.keccak_addresses.to_vec(),
         has_prefix: prefix.is_some(),
     };
-    let late =
-        late_links(ports, checked.port_links(), late).map_err(BinaryJoltVerifierError::from)?;
+    let late = late_links(ports, checked.port_links(), late)?;
     let links: Vec<_> = late
         .iter()
         .map(|link| link.as_ref().map(|link| link.family()))

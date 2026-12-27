@@ -33,7 +33,7 @@ open Interactive Interaction PFunctor FreeM Sumcheck Verifier.Transcript
 
 /-- The messages of a host batch after its rounds: the native values, then the output claims of
 every member, in member order.
-`crates/binary-jolt-verifier/src/stages/hosted.rs::append_outputs` -/
+`crates/binary-jolt-verifier/src/stages/mod.rs::append_output_values` -/
 abbrev hostTerminalProtocolSpec (shape : NativeShape) (shapes : List MemberShape) :
     OracleProtocolSpec :=
   OracleProtocolSpec.message (Fin shape.valueCount → F128) fun _ =>
@@ -54,8 +54,8 @@ abbrev hostRoundsProtocolSpec (shape : NativeShape) (shapes : List MemberShape) 
    coefficients one at a time; no message lies between the draws, so this is the same draw;
 2. the rounds with the degree schedule (`hostRoundsProtocolSpec`);
 3. the native values, then the members' output claims (`hostTerminalProtocolSpec`).
-`crates/binary-jolt-verifier/src/stages/hosted.rs::reduce`,
-`crates/binary-jolt-verifier/src/stages/hosted.rs::append_outputs` -/
+`crates/binary-jolt-verifier/src/stages/engine.rs::verify`,
+`crates/binary-jolt-verifier/src/stages/mod.rs::append_output_values` -/
 abbrev hostProtocolSpec (shape : NativeShape) (shapes : List MemberShape) :
     OracleProtocolSpec :=
   FreeM.append

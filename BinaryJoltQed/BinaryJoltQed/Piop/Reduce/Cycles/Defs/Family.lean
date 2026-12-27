@@ -13,7 +13,7 @@ $\sum_i \gamma_i v_i$, and its summand is
 $$\sum_z \Omega(x, z)\, \mathrm{Bits}(x, z), \qquad \Omega = \sum_i \gamma_i\, \hat\omega_i,$$
 over the committed columns $z$, of degree 2 in each of the $t$ cycle variables.
 
-Its terminal has two forms (`Closure`):
+Its terminal has two forms; `FamilyMember::defers_columns` says which one applies:
 * without growth, $\Omega$ vanishes off the trace sheets and the terminal is
   $\sum_y \Omega(r_6, y)\, C_y$ over the trace columns (`familyTerm`); the host checks it with the
   native terms;
@@ -38,7 +38,7 @@ None.
 
 ## References
 
-* `docs/executable-layer/mask3-events.md`.
+* `docs/arklib-model/epoch1-events.md`, section "Cycle reduction".
 -/
 
 noncomputable section
@@ -50,7 +50,7 @@ open Integer.Bridge (boundedPolynomial degreeOf_boundedPolynomial_le)
 open BinaryJoltQed.Protocol (EvalContext)
 open BinaryJoltQed.Verifier BinaryJoltQed.Verifier.Transcript
 
-variable {admitted : Admitted} {O : OracleBundle}
+variable {logT : ℕ} {admitted : Admitted} {O : OracleBundle}
 
 /-- **A tensor claim** over the committed table: the cell weights $\hat\omega(j, z)$ at every
 cycle $j$ and committed column $z$, and the claimed value
@@ -58,24 +58,24 @@ $\sum_j \sum_z \hat\omega(j, z)\, \mathrm{Bits}(j, z)$. The weight of a claim is
 linear reads, each zero off its placement rectangle and on omitted columns.
 `crates/binary-jolt-verifier/src/stages/reduce/cycles/family.rs::TensorClaim`,
 `crates/binary-jolt-verifier/src/stages/reduce/cycles/family.rs::TensorClaim::lifted_at_cell` -/
-structure TensorClaim (view : TableView admitted O) where
+structure TensorClaim (view : SizedTable logT O) where
   /-- The cell weight $\hat\omega(j, z)$. -/
-  weight : Fin (2 ^ admitted.logT) → Fin (256 * 2 ^ view.logCommittedSheets) → F128
+  weight : Fin (2 ^ logT) → Fin (256 * 2 ^ view.logCommittedSheets) → F128
   /-- The claimed value $v$. -/
   value : F128
 
 /-- The member's input claim $\sum_i \gamma_i v_i$.
 `crates/binary-jolt-verifier/src/stages/reduce/cycles/family/hosted.rs::FamilyMember::input_claim` -/
-def familyInput {view : TableView admitted O} {count : ℕ} (claims : Fin count → TensorClaim view)
+def familyInput {view : SizedTable logT O} {count : ℕ} (claims : Fin count → TensorClaim view)
     (γ : Fin count → F128) : F128 :=
   ∑ i, γ i * (claims i).value
 
 /-- **The member's summand** over the committed table read from `data`:
 $\sum_i \gamma_i \sum_z \hat\omega_i(x, z)\, \mathrm{Bits}(x, z)$, with both factors the
 multilinear extensions in the cycle variables $x$. -/
-def familyPolynomial (view : TableView admitted O) {count : ℕ}
+def familyPolynomial (view : SizedTable logT O) {count : ℕ}
     (claims : Fin count → TensorClaim view) (γ : Fin count → F128) (data : O.Data) :
-    MvPolynomial (Fin admitted.logT) F128 :=
+    MvPolynomial (Fin logT) F128 :=
   ∑ i, MvPolynomial.C (γ i) * ∑ z : Fin (256 * 2 ^ view.logCommittedSheets),
     cycleMle (fun j => (claims i).weight j z) * cycleMle (fun j => view.cells data j z)
 
@@ -83,8 +83,8 @@ def familyPolynomial (view : TableView admitted O) {count : ℕ}
 $\sum_y \Omega(r_6, y)\, C_y$ over the trace columns. It is the member's summand at $r_6$ when the
 table does not grow.
 `crates/binary-jolt-verifier/src/stages/reduce/cycles/family/hosted.rs::FamilyMember::trace_terminal` -/
-def familyTerm (view : TableView admitted O) {count : ℕ} (claims : Fin count → TensorClaim view)
-    (γ : Fin count → F128) (r : Fin admitted.logT → F128) (C : Fin view.traceColumns → F128) :
+def familyTerm (view : SizedTable logT O) {count : ℕ} (claims : Fin count → TensorClaim view)
+    (γ : Fin count → F128) (r : Fin logT → F128) (C : Fin view.traceColumns → F128) :
     F128 :=
   ∑ i, γ i * ∑ y : Fin view.traceColumns,
     EvalContext.mleAt r (fun j => (claims i).weight j (view.traceColumn y)) * C y
@@ -92,24 +92,24 @@ def familyTerm (view : TableView admitted O) {count : ℕ} (claims : Fin count �
 /-- **The member's value under growth** at the final point $r_6$:
 $\sum_z \Omega(r_6, z)\, \mathrm{Bits}(r_6, z)$ over all committed columns, growth sheets included.
 The residual of the host is the member's weight times this value; `open.columns` proves it.
-`crates/binary-jolt-verifier/src/stages/reduce/cycles/family/hosted.rs::Closure` -/
-def familyGrowthValue (view : TableView admitted O) {count : ℕ}
-    (claims : Fin count → TensorClaim view) (γ : Fin count → F128) (r : Fin admitted.logT → F128)
+`crates/binary-jolt-verifier/src/stages/reduce/cycles/family/hosted.rs::Deferred` -/
+def familyGrowthValue (view : SizedTable logT O) {count : ℕ}
+    (claims : Fin count → TensorClaim view) (γ : Fin count → F128) (r : Fin logT → F128)
     (data : O.Data) : F128 :=
   ∑ i, γ i * ∑ z : Fin (256 * 2 ^ view.logCommittedSheets),
     EvalContext.mleAt r (fun j => (claims i).weight j z) * committedValuesAt view r data z
 
 /-- The public data that the joint member reads: its `count` tensor claims and their
 coefficients $\gamma$. -/
-abbrev FamilyContext (view : TableView admitted O) (count : ℕ) : Type :=
+abbrev FamilyContext (view : SizedTable logT O) (count : ℕ) : Type :=
   (Fin count → TensorClaim view) × (Fin count → F128)
 
 /-- The oracles of the host: the batch's oracles `O` with the family context attached. -/
-abbrev HostOracle (view : TableView admitted O) (count : ℕ) : OracleBundle :=
+abbrev HostOracle (view : SizedTable logT O) (count : ℕ) : OracleBundle :=
   O.sum (contextBundle (FamilyContext view count))
 
 /-- The deferring family member runs on all cycle rounds at degree two and sends no outputs.
-`crates/binary-jolt-verifier/src/stages/reduce/cycles/family/hosted.rs::HostedFamily` -/
+`crates/binary-jolt-verifier/src/stages/reduce/cycles/verify.rs::FamilyHost` -/
 def familyShape (admitted : Admitted) : MemberShape where
   windowLength := admitted.logT
   degrees _ := 2
@@ -122,7 +122,7 @@ all $t$ cycle rounds, each of degree 2 (`FAMILY_DEGREE`). Its summand is `family
 from the committed table and the family context. It sends no output claims, and it defers: the
 host's residual carries its claim to `open.columns`, so the host never reads its expected final
 claim, which is therefore zero here.
-`crates/binary-jolt-verifier/src/stages/reduce/cycles/family/hosted.rs::HostedFamily`,
+`crates/binary-jolt-verifier/src/stages/reduce/cycles/verify.rs::FamilyHost`,
 `crates/binary-jolt-verifier/src/stages/reduce/cycles/family/hosted.rs::FamilyMember::defers_columns` -/
 def familyMember (view : TableView admitted O) (count : ℕ) :
     HostedMember (HostOracle view count) (familyShape admitted) where

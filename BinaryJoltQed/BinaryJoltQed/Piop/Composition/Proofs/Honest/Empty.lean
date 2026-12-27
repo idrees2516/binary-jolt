@@ -73,8 +73,6 @@ private theorem empty_preparation (data : bundle.Data) (router : RouterClaims ad
 
 variable {shape : Shape} {inst : Instance shape} {sheets : Witness shape}
 
--- The two dependent router outputs carry the same cycle point through the empty preparation.
-set_option maxHeartbeats 700000 in
 /-- The empty branch reaches bytecode with honest memory reports and the drawn link targets. -/
 private theorem empty_through_routers (honest : HonestProverInput inst sheets)
     (mask : shape.configuration.mask = 3)
@@ -178,10 +176,6 @@ private theorem port_reports (placement : PortPlacement geometry view)
     (port_claims_true placement params.1 params.2 part [] data binary)
   exact trueReports result reported.valid
 
--- Reducing the port schedule compares nested casts on the dependent list of member windows.
-set_option maxRecDepth 4096 in
--- The output of the port phase fixes both the public windows and the hosted member types.
-set_option maxHeartbeats 900000 in
 /-- A bytecode batch without integer members sends its address and port openings to reduction. -/
 private theorem empty_bytecode_complete (mask : shape.configuration.mask = 3)
     (rows : NativeRows inst native) (trace : bundle.Data → BitTable admitted)
@@ -217,8 +211,6 @@ private theorem empty_bytecode_complete (mask : shape.configuration.mask = 3)
     rw [fixed] at portTruth
     exact portTruth
 
--- Specializing the reduction at the original bundle unfolds the two dependent router reports.
-set_option maxHeartbeats 1400000 in
 /-- An empty integer census leaves only the native and straddle claims at the last reduction. -/
 theorem empty_complete (honest : HonestProverInput inst sheets)
     (mask : shape.configuration.mask = 3) (empty : shape.bitzPlan = none) :

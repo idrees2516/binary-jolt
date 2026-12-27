@@ -1,5 +1,6 @@
 //! Typed faults shared by commitment verification and proving.
 
+use super::code::Domain;
 use crate::commitment::{BitsGeometry, StaticGeometry};
 use crate::error::{BinaryJoltVerifierError, ProofDecodeError};
 use crate::hash_suite::HashSuite;
@@ -117,6 +118,12 @@ pub enum WhirError {
     LengthOverflow { part: WhirPart },
     #[error("{part} allocation failed")]
     Allocation { part: WhirPart },
+    #[error("the {domain:?} domain is not supported here")]
+    UnsupportedDomain { domain: Domain },
+    #[error(
+        "level {level} lanes hold coefficients past their messages, which no opening folds yet"
+    )]
+    UnsupportedExtras { level: usize },
     #[error("{phase} nonce shape at level {level}, round {round}")]
     NonceShape {
         phase: WhirPhase,
@@ -131,6 +138,8 @@ pub enum WhirError {
     },
     #[error("level {level} Merkle authentication failed")]
     MerkleAuthentication { level: usize },
+    #[error("level {level} positions are empty, repeated, unsorted or outside the domain")]
+    Positions { level: usize },
     #[error("final code mismatch at position {position}")]
     FinalCodeMismatch { position: usize },
     #[error("closing identity mismatch")]

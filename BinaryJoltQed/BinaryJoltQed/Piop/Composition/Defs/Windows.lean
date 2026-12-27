@@ -110,7 +110,7 @@ def added (bridge : Bool) : ℕ :=
     (if (occupiedFamilies windows.ports).isEmpty then 0 else 1)
 
 /-- One claim per endpoint of each occupied port family.
-`crates/binary-jolt-verifier/src/stages/reduce/ports/batch/claims.rs::tensor_claims` -/
+`crates/binary-jolt-verifier/src/stages/reduce/ports/batch/claims.rs::tensor_claims_with` -/
 def portCount : ℕ :=
   ((occupiedFamilies windows.ports).map fun family => (endpointPlan windows.ports family).length).sum
 

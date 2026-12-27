@@ -20,6 +20,7 @@ use binary_jolt_verifier::bitz::piop::{
 };
 use jolt_poly::{eval_round_wire, UnivariatePoly, WireFormat};
 use jolt_sumcheck::{BooleanHypercube, EqFactoredRound, SumcheckDomain};
+use jolt_transcript::ClearDomain;
 
 /// 2^118 - 5.
 const Q: u128 = (1 << 118) - 5;
@@ -99,7 +100,9 @@ fn rounds_decode_with_the_jolt_sumcheck_wire() {
                 let lambdas = residues(&fq, 3 * slots, 200);
                 let mut query = BitQuery::new(fq, &layout, &logical, &rho, &lambdas).unwrap();
                 let weights = block_weights(&fq, &layout, &rho);
-                let claim = batched_claim(&fq, &layout, &weights, &lambdas, &claims);
+                let claim =
+                    batched_claim((&fq, &ClearDomain), &layout, &weights, &lambdas, &claims)
+                        .unwrap();
                 let point = residues(&fq, layout.log_bits(), 300);
                 let _ = decode_rounds(&fq, &mut query, &point, claim, None);
             });
@@ -137,12 +140,14 @@ fn shared_rows_reduce_to_the_live_boolean_bit_table() {
                     decode_rounds(&fq, &mut zerocheck, &rho, fq.zero(), Some(&challenges.tau));
                 let claims = zerocheck.claims();
                 challenges
-                    .check_residual(&fq, slots, &claims, outer)
+                    .check_residual((&fq, &mut ClearDomain), slots, &claims, outer)
                     .unwrap();
                 let lambdas = residues(&fq, 3 * slots, 200);
                 let mut query = BitQuery::new(fq, &layout, &logical, &rho, &lambdas).unwrap();
                 let weights = block_weights(&fq, &layout, &rho);
-                let claim = batched_claim(&fq, &layout, &weights, &lambdas, &claims);
+                let claim =
+                    batched_claim((&fq, &ClearDomain), &layout, &weights, &lambdas, &claims)
+                        .unwrap();
                 let point = residues(&fq, layout.log_bits(), 300);
                 let inner = decode_rounds(&fq, &mut query, &point, claim, None);
                 let mut value = fq.zero();

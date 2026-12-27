@@ -3,9 +3,11 @@
 [`Verifier.verify`](../BinaryJoltQed/Verifier/Chain/Defs/Run.lean) accepts a statement
 and proof bytes. It checks a single execution of a public RV64I program with one
 sheet, no advice and no extension records. The test commitment reveals the table.
-Because it reads the epoch-5 proof format, it rejects the format prefix of an
-epoch-1 proof from the Rust prover (see the [format caveat](trust.md#the-main-caveats)).
-It is separate from the [interactive proof with ideal oracles](reader-path.md).
+It reads the epoch-1 proof format: `Decode.readPrefix` rejects every epoch other
+than `formatEpoch`, which is 1. Its tests run on epoch-1 proofs from the Rust prover
+([Rust correspondence](trust.md#rust-correspondence-and-its-limits)). It is separate
+from the [interactive proof with ideal oracles](reader-path.md), and its theorem
+does not imply the knowledge-soundness theorem there.
 
 Read [`Chain.verify_sound`](../BinaryJoltQed/Verifier/Chain.lean) from the premise
 `verify s proof = .ok ()`. Acceptance implies successful header and body decoding,
@@ -26,4 +28,4 @@ describe a different opening format. Inspect `readOpeningStream_ok` and
 `readOpeningStream_error_iff` for the layout and position assumptions. They identify
 the bytes consumed by a successful read and the first failure on a rejected read.
 These results do not replace the transparent opening in `Chain.verify_sound`.
-The [trust review](trust.md) lists the limits of both results.
+`Chain.verify_sound` says nothing about whether Rust accepts the same bytes.

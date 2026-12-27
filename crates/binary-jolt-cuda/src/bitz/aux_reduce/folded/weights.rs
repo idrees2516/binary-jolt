@@ -3,9 +3,10 @@
 #[cfg(feature = "cuda")]
 use std::ffi::c_void;
 
+use super::super::Projection;
 #[cfg(feature = "cuda")]
 use super::PARTIALS;
-use super::{DeviceTable, FoldedReductionError, Projection, SYMBOL_LOG};
+use super::{DeviceTable, FoldedReductionError, SYMBOL_LOG};
 use crate::device::encoding::limbs;
 #[cfg(feature = "cuda")]
 use crate::device::schedule::SchedulePlan;

@@ -83,6 +83,8 @@ case "$LANE" in
       cargo test --doc -p binary-jolt-integer
       # The verifier's compile_fail examples pin the admitted-input pairing API.
       cargo test --doc -p binary-jolt-verifier
+      # The ZK prover's compile_fail examples pin that the seed cannot be cloned, printed or compared.
+      cargo test --doc -p binary-jolt-zk-prover
     fi
     ;;
   *)

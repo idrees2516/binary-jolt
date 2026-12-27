@@ -33,8 +33,6 @@ section
 open Sail Sail.ConcurrencyInterfaceV1 Sail.ConcurrencyInterfaceV1.PreSail LeanRV64D
   LeanRV64D.Functions
 
-set_option autoImplicit false
-
 noncomputable section
 
 namespace WholeRun
@@ -112,7 +110,6 @@ section
 open Sail Sail.ConcurrencyInterfaceV1 Sail.ConcurrencyInterfaceV1.PreSail
   LeanRV64D LeanRV64D.Functions JoltISA
 
-set_option autoImplicit false
 noncomputable section
 
 namespace WholeRun.PlatformMemory
@@ -343,8 +340,6 @@ section
 
 open Sail Sail.ConcurrencyInterfaceV1 Sail.ConcurrencyInterfaceV1.PreSail
   LeanRV64D LeanRV64D.Functions
-
-set_option autoImplicit false
 
 noncomputable section
 

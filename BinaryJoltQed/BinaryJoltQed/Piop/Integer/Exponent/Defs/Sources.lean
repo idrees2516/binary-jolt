@@ -46,8 +46,10 @@ layout checks justify the placement of logical bits and the bound supplies the i
 structure LeafSources where
   /-- The public placement of the M records. -/
   layout : MLayout
-  /-- The rectangles or shared tiles cover the records without overlap. -/
-  admitted : layout.Admitted
+  /-- The rectangles or shared tiles cover the records without overlap. The layout need not
+  pass the bit-exponent check of an M-only layout: Rust checks the exponent of the joint layout
+  when the M classes share it with the Xbigint classes. -/
+  placed : layout.Placed
   /-- Every residual fits the advertised integer bound. -/
   bounded : layout.ResidualBounded
   /-- The sum of the cycle and committed sheet logarithms. -/

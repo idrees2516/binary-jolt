@@ -10,8 +10,8 @@ use binary_jolt_keccak::{
 use binary_jolt_transcript::LaneKeccak;
 use jolt_field::{One, Zero, F128};
 use jolt_transcript::{
-    prover_transcript, session_id, verifier_transcript, FieldTranscript, KeepChallenges,
-    PrivateChannel, ProverState, Script, ScriptedTranscript, TranscriptEvent,
+    prover_transcript, session_id, verifier_transcript, ClearDomain, FieldTranscript,
+    KeepChallenges, PrivateChannel, ProverState, Script, ScriptedTranscript, TranscriptEvent,
 };
 
 type Native = ProverState<LaneKeccak>;
@@ -95,7 +95,7 @@ fn lone_keccak_tick_matches_the_standalone_layer() {
             .truncate(f.witness.shape().proof_len_with_ticks(ticked));
         let (mut adapter, head) =
             verify_head(&mut transcript, &f.statement, &proof, ticked).unwrap();
-        let _state = head.verify_layer(&mut adapter).unwrap();
+        let _state = head.verify_layer(&mut adapter, &mut ClearDomain).unwrap();
         adapter.check_error().unwrap();
         let next: F128 = transcript.challenge().unwrap();
         (
@@ -252,7 +252,7 @@ fn shared_product_redraws_and_coefficients_are_one_phase() {
         );
         let (mut adapter, mut claim) =
             verify_head(&mut transcript, &f.statement, &proof, all_layers).unwrap();
-        let product = claim.layer_prologue(&mut adapter);
+        let product = claim.layer_prologue(&mut adapter, &mut ClearDomain);
         adapter.check_error().unwrap();
         let used = if failed_draws == 4 {
             assert_eq!(product, Err(VerifierError::SubfieldChallenge));

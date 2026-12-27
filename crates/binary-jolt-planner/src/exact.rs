@@ -192,6 +192,11 @@ impl Bytes {
         Self { whole, frac }
     }
 
+    /// The whole bytes, rounded up.
+    pub fn ceil(self) -> u64 {
+        self.whole + u64::from(self.frac > 0)
+    }
+
     /// `self * 2^128` as an integer.
     pub fn scaled(self) -> BigUint {
         (BigUint::from(self.whole) << FIELD_BITS) + self.frac

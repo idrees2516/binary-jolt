@@ -76,11 +76,11 @@ pub use native::{
     visit_sparse_domain, BytecodeBatch,
 };
 mod observed;
-pub(crate) use observed::record_memory;
 pub use observed::{
     check_phase_table, record, record_with_inventory, record_with_prover,
     record_with_prover_inventory, Audit,
 };
+pub(crate) use observed::{record_memory, record_rounds_end, rounds_end};
 mod columns;
 mod coverage;
 pub mod projection;

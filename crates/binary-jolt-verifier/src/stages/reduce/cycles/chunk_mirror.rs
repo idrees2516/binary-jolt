@@ -11,7 +11,7 @@ use binary_jolt_arith::{Chunk, Layout};
 use jolt_field::JoltField;
 use jolt_protocol_traits::claims::SumcheckChallenges;
 use jolt_protocol_traits::expr::SymbolicSumcheck;
-use jolt_transcript::FieldTranscript;
+use jolt_transcript::{ClaimDomain, FieldTranscript};
 use jolt_verifier::stages::relations::{ConcreteSumcheck, ConcreteSumcheckChallenges};
 use jolt_verifier::VerifierError;
 use std::collections::BTreeSet;
@@ -127,19 +127,24 @@ impl<F: JoltField> ChunkMirror<F> {
     }
     /// Projects transmitted columns in `0..Layout::columns()` onto `A_c = chunk(ch_c, a_c; C)`
     /// and `Ā_c = chunk(ch_c, 1 + a_c; C)` for every certified chunk.
-    pub fn project(&self, columns: &[F]) -> Result<ChunkMirrorOutputClaims<F>, PointsError> {
-        self.project_with(columns, [])
+    pub fn project<D: ClaimDomain<F>>(
+        &self,
+        domain: &D,
+        columns: &[D::Value],
+    ) -> Result<ChunkMirrorOutputClaims<D::Value>, PointsError> {
+        self.project_with(domain, columns, [])
     }
     /// As [`Self::project`], but takes `A_c` for the leading chunks from `known`:
     /// the batch passes its `BytecodeRaChunk` and `RamRaChunk` projections, which
     /// read the same chunks at the same points, and only the `Pos` chunks'
     /// `A_c` and every `Ā_c` are computed here. Each chunk prepares one table at
     /// `a_c`; `Ā_c` reads it at complemented digits instead of a second table.
-    pub fn project_with(
+    pub fn project_with<D: ClaimDomain<F>>(
         &self,
-        columns: &[F],
-        known: impl IntoIterator<Item = F>,
-    ) -> Result<ChunkMirrorOutputClaims<F>, PointsError> {
+        domain: &D,
+        columns: &[D::Value],
+        known: impl IntoIterator<Item = D::Value>,
+    ) -> Result<ChunkMirrorOutputClaims<D::Value>, PointsError> {
         let mut chunks = Vec::with_capacity(self.chunks.len());
         chunks.extend(known);
         if chunks.len() > self.chunks.len() {
@@ -153,9 +158,9 @@ impl<F: JoltField> ChunkMirror<F> {
         for (index, (chunk, point)) in self.chunks.iter().enumerate() {
             let weights = ChunkWeights::new(*chunk, point)?;
             if index >= known {
-                chunks.push(weights.evaluate(columns)?);
+                chunks.push(weights.evaluate_in(domain, columns, false)?);
             }
-            flips.push(weights.evaluate_complement(columns)?);
+            flips.push(weights.evaluate_in(domain, columns, true)?);
         }
         Ok(ChunkMirrorOutputClaims { chunks, flips })
     }
@@ -286,6 +291,7 @@ impl<F: JoltField> DimensionedRelation<F> for ChunkMirror<F> {
 mod tests {
     use super::*;
     use binary_jolt_arith::{BitsRow, SHEET_COLUMNS};
+    use jolt_transcript::ClearDomain;
     use jolt_field::{One, Zero, F128};
     use jolt_verifier::stages::relations::ConcreteSumcheck;
 
@@ -362,7 +368,7 @@ mod tests {
 
     /// `Σ_c μ_c·A_c·Ā_c` of one cycle's columns.
     fn cycle_sum(relation: &ChunkMirror<F128>, mu: &[F128], columns: &[F128]) -> F128 {
-        let claims = relation.project(columns).unwrap();
+        let claims = relation.project(&ClearDomain, columns).unwrap();
         claims
             .chunks
             .iter()
@@ -428,10 +434,10 @@ mod tests {
         }
         let relation = ChunkMirror::new(&layout, &zero(20), &zero(23), &zero(17), zero(4)).unwrap();
         assert!(relation.mirror_input(&zero(3)).is_err());
-        assert!(relation.project(&zero(64)).is_err());
+        assert!(relation.project(&ClearDomain, &zero(64)).is_err());
         let known = zero(relation.chunks().len() + 1);
         assert!(relation
-            .project_with(&zero(layout.columns()), known)
+            .project_with(&ClearDomain, &zero(layout.columns()), known)
             .is_err());
     }
 
@@ -451,7 +457,7 @@ mod tests {
         for _ in 0..8 {
             let digits = digits(&layout, &mut stream);
             let honest = relation
-                .project(&columns(&layout, &rows(&layout, &digits, None)))
+                .project(&ClearDomain, &columns(&layout, &rows(&layout, &digits, None)))
                 .unwrap();
             for (c, (_, point)) in relation.chunks().iter().enumerate() {
                 assert_eq!(
@@ -463,7 +469,7 @@ mod tests {
             for (c, (chunk, point)) in relation.chunks().iter().enumerate() {
                 assert!(chunk.indicators() >= 2);
                 let row = rows(&layout, &digits, Some(c));
-                let bad = relation.project(&columns(&layout, &row)).unwrap();
+                let bad = relation.project(&ClearDomain, &columns(&layout, &row)).unwrap();
                 assert_ne!(bad.chunks[c] * bad.flips[c], target(point), "chunk {c}");
                 let sheet = usize::from(chunk.start()) / SHEET_COLUMNS;
                 assert_eq!(
@@ -528,18 +534,18 @@ mod tests {
         let mut stream = Stream(4);
         let relation = mirror(&layout, &mut stream, 3);
         let columns = stream.point(layout.columns());
-        let direct = relation.project(&columns).unwrap();
+        let direct = relation.project(&ClearDomain, &columns).unwrap();
         let d = layout.bytecode_ra().len() + layout.ram_ra().len();
         assert_eq!(
             relation
-                .project_with(&columns, direct.chunks.iter().take(d).copied())
+                .project_with(&ClearDomain, &columns, direct.chunks.iter().take(d).copied())
                 .unwrap(),
             direct
         );
         let mut wrong = direct.chunks[..d].to_vec();
         wrong[0] += F128::one();
         let reused = relation
-            .project_with(&columns, wrong.iter().copied())
+            .project_with(&ClearDomain, &columns, wrong.iter().copied())
             .unwrap();
         assert_eq!(reused.chunks[..d], wrong[..]);
         assert_eq!(reused.chunks[d..], direct.chunks[d..]);
@@ -590,7 +596,7 @@ mod tests {
             assert_eq!(points.flips[c], expected);
         }
         assert!(relation.derive_opening_points(&r_6[1..], &inputs).is_err());
-        let values = relation.project(&stream.point(layout.columns())).unwrap();
+        let values = relation.project(&ClearDomain, &stream.point(layout.columns())).unwrap();
         let sum: F128 = values
             .chunks
             .iter()

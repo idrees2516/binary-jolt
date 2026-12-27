@@ -164,8 +164,6 @@ private theorem family_reads (family : StraddleFamily) (t a m : ℕ) (bound : sl
 variable {shape : Spec.Shape} {bundle : OracleBundle} {admitted : Verifier.Admitted}
   {view : Reduce.Cycles.TableView admitted bundle} {geometry : PortGeometry}
 
--- The table projects five dependent fields through the shared placement and family indices.
-set_option maxHeartbeats 600000 in
 /-- The physical port table decodes the family's records and leaves all remaining slots inactive. -/
 theorem port_rows_decode (inst : Spec.Instance shape) (placement : PortPlacement geometry view)
     (data : bundle.Data) (straddles : List StraddleRecord) (integer : List Constraints.Run.MRecord)

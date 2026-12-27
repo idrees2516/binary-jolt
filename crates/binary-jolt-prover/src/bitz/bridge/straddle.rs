@@ -13,23 +13,28 @@ use crate::plane::{BinaryJoltPlane, DigitWord};
 use crate::stages::hosted::HostedProver;
 use crate::stages::link::ports::{straddle::StraddleRead, PortRecord};
 use crate::state::{
-    BinaryProofState, HostMembers, MemberGroup, TakeHostedOutcomes, TakeStraddleFields,
+    BinaryProofState, GatherSource, HostMembers, MemberGroup, TakeGatherPiece, TakeHostedOutcomes,
 };
 use binary_jolt_kernels::router::cycle::SparseCycleColumn;
+use binary_jolt_transcript::event::Sends;
 use binary_jolt_transcript::schedule::Output;
-use binary_jolt_verifier::bitz::bridge::straddle::{Bound, Registration, Straddles, ValuePoint};
+use binary_jolt_verifier::bitz::bridge::straddle::{
+    straddle_value_event, Bound, Registration, Straddles, ValuePoint,
+};
 use binary_jolt_verifier::bitz::bridge::weights::{Omega, WORD_BITS};
 use binary_jolt_verifier::commitment::BitsCommitmentScheme;
 use binary_jolt_verifier::error::BinaryJoltVerifierError;
 use binary_jolt_verifier::grinding::VectorProver;
 use binary_jolt_verifier::points::equality_table;
 use binary_jolt_verifier::stages::memory::read::ports::{RamMemoryRead, RamMemoryWord};
+use binary_jolt_verifier::stages::router::cycles::GatherReads;
 use binary_jolt_verifier::statement::CheckedInputs;
 use binary_jolt_verifier::transcript::PreparedTranscript;
 use jolt_field::F128;
 use jolt_kernels::KernelContext;
 use jolt_prover::ProverError;
 use jolt_sumcheck::SumcheckError;
+use jolt_transcript::ClearDomain;
 use rayon::prelude::*;
 use std::ops::Range;
 use std::sync::Arc;
@@ -248,6 +253,10 @@ pub(crate) struct Run {
 }
 
 impl Run {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the straddle values go to the wire through the proof's sink"
+    )]
     pub fn queue<S: BitsCommitmentScheme, T: PreparedTranscript, B: ?Sized, D: DigitWord>(
         checked: &CheckedInputs<'_, S>,
         resident: bool,
@@ -256,6 +265,7 @@ impl Run {
         transcript: &mut T,
         vectors: &mut VectorProver,
         wire: &mut Output,
+        sends: &mut impl Sends<F128>,
     ) -> ResultOf<Self> {
         let mut run = Self::default();
         let mut members: Vec<Box<dyn HostedProver>> = Vec::new();
@@ -279,17 +289,21 @@ impl Run {
                 &family.straddles[point.slot],
                 resident,
             )?;
-            wire.fields("straddle.value", &values);
+            let sent = sends.send(&straddle_value_event(point.slot).1, &values);
+            wire.fields("straddle.value", &sent);
+            let mut vectors = vectors
+                .writing(|nonce| wire.append("straddle.gather", "nonce", &nonce.to_le_bytes()));
             let registration = point.register(
+                &mut ClearDomain,
                 geometry,
                 &values,
-                transcript,
-                &mut vectors
-                    .writing(|nonce| wire.append("straddle.gather", "nonce", &nonce.to_le_bytes())),
+                &sent,
+                (transcript, &mut vectors),
             )?;
             let trace = tables(&registration.trace.omega, trace)?;
             members.push(Box::new(
-                BridgeMember::gather(trace, registration.trace.value).map_err(error)?,
+                BridgeMember::gather(trace, registration.trace.source, registration.trace.value)
+                    .map_err(error)?,
             ));
             let mut ram = Vec::new();
             {
@@ -304,7 +318,7 @@ impl Run {
             }
             let share = 0..ram.len();
             members.push(Box::new(
-                BridgeMember::gather(ram, registration.ram.value)
+                BridgeMember::gather(ram, registration.ram.source, registration.ram.value)
                     .map_err(error)?
                     .with_shares(vec![share]),
             ));
@@ -401,6 +415,7 @@ impl Run {
         Ok(Some(CycleRegistration::new(
             terms,
             NativeCycles::new(completion, log_t, residual, pushed, None, Vec::new()),
+            GatherReads::scalar(&self.registrations),
         )))
     }
 
@@ -453,11 +468,9 @@ impl Run {
         transcript: &mut impl PreparedTranscript,
     ) -> ResultOf<()> {
         if !self.registrations.0.is_empty() {
-            let count = self.registrations.0.len();
-            let fields = kernels
-                .apply_state(TakeStraddleFields(count))
-                .ok_or_else(shape)?;
-            self.bound = self.registrations.bind(&fields, transcript)?;
+            let piece = kernels.apply_state(TakeGatherPiece(GatherSource::Scalar));
+            let (_, fields) = piece.ok_or_else(shape)?;
+            self.bound = self.registrations.bind(&ClearDomain, &fields, transcript)?;
         }
         Ok(())
     }

@@ -1,5 +1,0 @@
-{
-  "bounded-cuda": [
-    ["binary-jolt-cuda", "device::schedule::bigint::bytecode::tests::bigint_sumcheck_round_matches_host_mirror"]
-  ]
-}

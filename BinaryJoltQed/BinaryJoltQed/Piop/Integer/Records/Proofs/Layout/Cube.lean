@@ -1,3 +1,4 @@
+import BinaryJoltQed.Piop.Integer.Proofs.Multilinear
 import BinaryJoltQed.Piop.Integer.Records.Proofs.Layout.Geometry
 
 /-!
@@ -31,30 +32,11 @@ theorem cubeWeight_split (p : Fin n → R) {k lo : ℕ} (hk : k ≤ n)
       subPoint, dite_eq_left hj]
     rfl
 
-/-- Summing a product of independent bit factors sums each factor separately. -/
-private theorem sum_bitFactors (f : Fin n → Bool → R) :
-    (∑ i ∈ Finset.range (2 ^ n), ∏ j : Fin n, f j (i.testBit j)) =
-      ∏ j, (f j true + f j false) := by
-  rw [Finset.sum_range, ← Equiv.sum_comp (finFunctionFinEquiv (m := 2) (n := n))]
-  let g := fun (j : Fin n) (b : Fin 2) => f j (decide (b.val = 1))
-  calc
-    _ = ∑ v : Fin n → Fin 2, ∏ j, g j (v j) := by
-      refine Finset.sum_congr rfl fun v _ => Finset.prod_congr rfl fun j _ => ?_
-      have h := finFunctionFinEquiv_symm_apply_val (finFunctionFinEquiv v) j
-      rw [Equiv.symm_apply_apply] at h
-      rw [Nat.testBit_eq_decide_div_mod_eq, ← h]
-    _ = _ := by rw [← Fintype.prod_sum g]; simp [g, Fin.sum_univ_two, add_comm]
-
-/-- The equality weights of the whole cube sum to one. -/
-theorem sum_cubeWeight (p : Fin n → R) :
-    (∑ i ∈ Finset.range (2 ^ n), cubeWeight p i) = 1 := by
-  simpa [cubeWeight] using (sum_bitFactors fun j (b : Bool) => if b then p j else 1 - p j)
-
 /-- Pairing two tables of equality weights yields the equality polynomial. -/
 theorem sum_cubeWeight_mul (p q : Fin n → R) :
     (∑ i ∈ Finset.range (2 ^ n), cubeWeight p i * cubeWeight q i) = pointEq p q := by
   simp only [cubeWeight, ← Finset.prod_mul_distrib]
-  simpa [pointEq] using (sum_bitFactors fun j (b : Bool) =>
+  simpa [pointEq] using (sum_prod_testBit fun j (b : Bool) =>
     (if b then p j else 1 - p j) * (if b then q j else 1 - q j))
 
 /-- Taking a slice of a prefix is the same as slicing the original point. -/

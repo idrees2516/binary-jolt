@@ -74,7 +74,7 @@ variable (shape : NativeShape) (shapes : List MemberShape)
 
 /-- The host's compressed messages and terminal values. Even a member with no rounds
 contributes its output block.
-`crates/binary-jolt-verifier/src/stages/hosted.rs::append_outputs` -/
+`crates/binary-jolt-verifier/src/stages/mod.rs::append_output_values` -/
 structure HostMessages where
   /-- The rounds of the combined degree schedule. -/
   rounds : ScheduledMessages (degreeLeftOf (degreeSchedule shape shapes)) (hostRounds shape shapes)
@@ -84,7 +84,7 @@ structure HostMessages where
   outputs : (member : Fin shapes.length) → Fin (shapes.get member).outputCount → F128
 
 /-- The prefix messages include the native claim that starts the remaining rounds.
-`crates/binary-jolt-verifier/src/sumcheck/stream.rs::Channel::reduce_prefix` -/
+`crates/binary-jolt-verifier/src/sumcheck/stream.rs::Channel::reduce_prefix_in` -/
 structure PrefixMessages (exit : ℕ) where
   /-- The rounds shared with the gathers. -/
   head : ScheduledMessages (degreeLeftOf (prefixDegreeSchedule shape shapes exit)) exit
@@ -100,9 +100,8 @@ variable {shape shapes} {oracles : OracleBundle}
 /-- Replay a host batch with derived inputs. The cycle host binds fresh link targets
 before this reduction. The verifier binds each fresh output in member order and
 returns any deferred residual.
-`crates/binary-jolt-verifier/src/stages/hosted.rs::begin`,
-`crates/binary-jolt-verifier/src/stages/hosted.rs::HostedRounds::check_terminal`,
-`crates/binary-jolt-verifier/src/stages/hosted.rs::append_outputs` -/
+`crates/binary-jolt-verifier/src/stages/engine.rs::verify`,
+`crates/binary-jolt-verifier/src/stages/mod.rs::append_output_values` -/
 def runHost (native : NativePart oracles shape) (members : HostedMembers oracles shapes)
     (claims : Fin (shape.claimCount + shapes.length) → F128)
     (messages : HostMessages shape shapes) : FS ReplayFailure (HostOutput shape shapes) := do

@@ -24,11 +24,12 @@ use binary_jolt_verifier::grinding::{
     PhaseNonces, PhaseTable, PlannedPhase, VectorProver, VectorVerifier,
 };
 use binary_jolt_verifier::points::eq_index;
-use binary_jolt_verifier::stages::hosted::{verify_standalone, HostSchedule, HostedMember};
+use binary_jolt_verifier::stages::engine::{Hosted, HostedOnly, Member};
+use binary_jolt_verifier::stages::hosted::HostSchedule;
 use binary_jolt_verifier::stages::link::keccak::Proof;
 use binary_jolt_verifier::stages::link::keccak::Routing;
 use binary_jolt_verifier::stages::link::keccak_port::link::{
-    late_link, EarlyLink, KeccakPortRecordProof, LinkGeometry, STAGE,
+    late_link, EarlyLink, KeccakPortRecordProof, LinkCheck, LinkGeometry, STAGE,
 };
 use binary_jolt_verifier::stages::link::keccak_port::{KeccakPortRecord, KeccakPortShape};
 use binary_jolt_verifier::stages::reduce::ports::{FamilyLowering, PortFamily};
@@ -36,6 +37,7 @@ use binary_jolt_verifier::stages::router::cycles::ports::FlagLinkDraw;
 use binary_jolt_verifier::transcript::{recorded_fixture, RecordedTranscript};
 use jolt_field::{Zero, F128};
 use jolt_sumcheck::CompressedSumcheckProof;
+use jolt_transcript::ClearDomain;
 
 pub fn random_fields(mut state: u128) -> impl Iterator<Item = F128> {
     std::iter::from_fn(move || {
@@ -268,18 +270,30 @@ impl Early {
         let (draw, checks) = self
             .shape
             .prepare_link(link, &proof.proof, transcript, vectors)?;
-        let members: Vec<&dyn HostedMember> = (checks.iter())
-            .map(|check| check as &dyn HostedMember)
-            .collect();
-        let degrees: Vec<&[usize]> = members.iter().map(|member| member.degrees()).collect();
+        let degrees: Vec<&[usize]> = checks.iter().map(|check| check.degrees()).collect();
         let schedule = HostSchedule::standalone(&degrees)?.into_schedule();
-        let endpoints = verify_standalone(STAGE, &members, &schedule, &proof.rounds, transcript)?;
+        let members = (checks.iter())
+            .map(|check| {
+                (
+                    check as Member<_>,
+                    check.input_claim(),
+                    check.output_claims().len(),
+                )
+            })
+            .collect();
+        let fields = checks.iter().flat_map(LinkCheck::output_claims).copied();
+        let endpoints = HostedOnly::new(STAGE, &schedule, members).verify(
+            transcript,
+            &proof.rounds,
+            fields.collect(),
+        )?;
         let claims = self.shape.finish_link(
             &self.geometry,
             link.r_3,
             &draw,
             &endpoints,
             &proof.proof.outputs,
+            &mut ClearDomain,
         )?;
         native.prepend_record_claims(claims);
         Ok(())

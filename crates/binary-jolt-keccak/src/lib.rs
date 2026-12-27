@@ -28,8 +28,8 @@ pub use binary_jolt_keccak_gkr::{
 #[cfg(feature = "prover")]
 pub use binary_jolt_keccak_gkr::{BoundaryView, ProveError, Witness};
 pub use binary_jolt_keccak_gkr::{
-    Challenger, Claims, Opening, OutputClaim, Shape, VerificationClaim, VerifierError,
-    MAX_PRODUCT_DRAWS,
+    Challenger, Claims, Opening, OutputClaim, Shape, Values, VerificationClaim, VerifierError,
+    MAX_PRODUCT_DRAWS, SEND_STAGE,
 };
 pub use schedule::{
     difficulty, event_schedule, event_schedule_with_ticks, Action, ChallengeRow, Event,
@@ -41,6 +41,6 @@ pub use wrapper::{
     prove_with_backend_stream, BackendProofError,
 };
 pub use wrapper::{
-    verify, verify_head, verify_head_stream, verify_stream, verify_tail, Adapter, Error,
-    PermutationStatement, Proof, StreamReader, WRAPPER_LABEL,
+    output_events, verify, verify_head, verify_head_stream, verify_stream, verify_tail, Adapter,
+    Error, PermutationStatement, Proof, StreamReader, WRAPPER_LABEL,
 };
