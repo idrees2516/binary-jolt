@@ -36,6 +36,7 @@ fn main() {
         rows: 8,
         columns: lane_size,
         seed: [0x42_u8; 32],
+        witness_bound: 1024,
     };
     let public = AjtaiPublic::new(&params);
 

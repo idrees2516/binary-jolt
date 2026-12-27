@@ -91,6 +91,7 @@ pub mod ring;
 pub mod kn;
 pub mod lane;
 pub mod quotient;
+pub mod rns;
 pub mod seedstream;
 pub mod wire;
 

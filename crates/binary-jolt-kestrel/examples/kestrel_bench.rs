@@ -32,33 +32,43 @@ use binary_jolt_kestrel::wire::{encode_folding, encode_opening, encode_root, Wir
 
 /// One regenerated witness column: a seeded LCG over the ring's
 /// coefficients — the same column on every pass, never resident together.
+///
+/// The per-column LCG lanes are precomputed once (the witness index lane,
+/// one word per column), so the random-access form derives column `j`
+/// directly — the threaded commit's worker seam.
 struct RegenColumns {
     rows: usize,
     columns: usize,
-    state: u64,
+    states: Vec<u64>,
     next: usize,
 }
 
 impl RegenColumns {
     fn new(rows: usize, columns: usize) -> Self {
+        let mut state = 0x5EED_C0DE_1234_5678_u64;
+        let states = (0..columns)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                state
+            })
+            .collect();
         Self {
             rows,
             columns,
-            state: 0x5EED_C0DE_1234_5678,
+            states,
             next: 0,
         }
     }
 }
 
-impl ColumnStream for RegenColumns {
-    fn next_column(&mut self) -> Option<Vec<RingElt>> {
-        if self.next >= self.columns {
-            return None;
-        }
-        self.next += 1;
-        let mut state = self.state;
-        self.state = self.state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
-        let column = (0..self.rows)
+impl RegenColumns {
+    /// The deterministic column at `j`, the random-access form the threaded
+    /// commit runs — the same LCG lane per column index.
+    fn column_at_index(&self, j: usize) -> Vec<RingElt> {
+        let mut state = self.states[j];
+        (0..self.rows)
             .map(|_| {
                 let mut coefficients = [0_u64; 128];
                 for coefficient in coefficients.iter_mut() {
@@ -69,8 +79,24 @@ impl ColumnStream for RegenColumns {
                 }
                 RingElt::from_coefficients(coefficients)
             })
-            .collect::<Vec<_>>();
+            .collect()
+    }
+}
+
+impl ColumnStream for RegenColumns {
+    fn next_column(&mut self) -> Option<Vec<RingElt>> {
+        if self.next >= self.columns {
+            return None;
+        }
+        let column = self.column_at_index(self.next);
+        self.next += 1;
         Some(column)
+    }
+}
+
+impl binary_jolt_kestrel::flat::ColumnSource for RegenColumns {
+    fn column_at(&self, j: usize) -> Vec<RingElt> {
+        self.column_at_index(j)
     }
 }
 
@@ -97,6 +123,7 @@ struct Cell {
     columns: usize,
     kappa: usize,
     layers: usize,
+    threads: usize,
     commit_ms: f64,
     prove_ms: f64,
     verify_ms: f64,
@@ -107,9 +134,13 @@ struct Cell {
 
 impl Cell {
     fn json(&self) -> String {
+        // The commit throughput in decimal MB/s: the witness's coordinate
+        // bytes over the commit wall clock.
+        let witness_bytes = self.coords as f64 * 8.0;
+        let commit_mbps = witness_bytes / (self.commit_ms.max(1e-9) * 1e-3) / 1e6;
         format!(
-            "{{\"label\":\"{}\",\"coords\":{},\"rows\":{},\"columns\":{},\"kappa\":{},\"layers\":{},\
-             \"commit_ms\":{:.2},\"prove_ms\":{:.2},\"verify_ms\":{:.2},\
+            "{{\"label\":\"{}\",\"coords\":{},\"rows\":{},\"columns\":{},\"kappa\":{},\"layers\":{},\"threads\":{},\
+             \"commit_ms\":{:.2},\"commit_mbps\":{:.1},\"prove_ms\":{:.2},\"verify_ms\":{:.2},\
              \"proof_bytes_reveal\":{},\"proof_bytes_digest\":{},\"peak_resident_bytes\":{},\
              \"proof_bytes_digest_kib\":{:.2}}}",
             self.label,
@@ -118,7 +149,9 @@ impl Cell {
             self.columns,
             self.kappa,
             self.layers,
+            self.threads,
             self.commit_ms,
+            commit_mbps,
             self.prove_ms,
             self.verify_ms,
             self.proof_bytes_reveal,
@@ -140,14 +173,18 @@ fn flat_cell(coords_log2: u32, kappa: usize) -> Cell {
         rows,
         columns,
         seed: [0x6B_u8; 32],
+        witness_bound: 1024,
     };
     let public = AjtaiPublic::new(&params);
+    let threads = std::thread::available_parallelism()
+        .map(|count| count.get())
+        .unwrap_or(1);
+    let witness = RegenColumns::new(rows, columns);
     let commit_start = Instant::now();
-    let mut witness = RegenColumns::new(rows, columns);
-    let commitment = public.commit(&mut witness);
+    let commitment = public.commit_from_source(&witness, threads);
     let open_start = Instant::now();
-    let mut witness = RegenColumns::new(rows, columns);
-    let opening = public.open(&commitment, &mut witness);
+    let mut open_witness = RegenColumns::new(rows, columns);
+    let opening = public.open(&commitment, &mut open_witness);
     let verify_start = Instant::now();
     let verified = public.verify(&opening).is_ok();
     let verify_ms = verify_start.elapsed().as_secs_f64() * 1_000.0;
@@ -162,6 +199,7 @@ fn flat_cell(coords_log2: u32, kappa: usize) -> Cell {
         columns,
         kappa,
         layers: 0,
+        threads,
         commit_ms,
         prove_ms: open_ms,
         verify_ms,
@@ -182,6 +220,7 @@ fn folding_cell(coords_log2: u32, kappa: usize, layers: usize) -> Cell {
         columns,
         layers,
         seed: [0x6B_u8; 32],
+        witness_bound: 1024,
     };
     let protocol = KestrelFolding::new(&params).expect("the regime");
     // The folding prover takes the re-iterable view: collect once (the
@@ -208,6 +247,7 @@ fn folding_cell(coords_log2: u32, kappa: usize, layers: usize) -> Cell {
         columns,
         kappa,
         layers,
+        threads: 1,
         commit_ms: 0.0,
         prove_ms,
         verify_ms,

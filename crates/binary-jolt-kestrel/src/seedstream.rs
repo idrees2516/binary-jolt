@@ -65,6 +65,39 @@ impl AesCtr128 {
         }
     }
 
+    /// The stream from pre-derived key material — the flat columns' cached
+    /// derivation: the label/seed separation ran once, the counter seeks
+    /// per column.
+    #[must_use]
+    pub fn from_material(key: [u8; 16], counter: [u8; 16], start_block: u64) -> Self {
+        let mut counter_block = counter;
+        let word = (start_block & 0xffff_ffff) as u32;
+        counter_block[12..].copy_from_slice(&word.to_be_bytes());
+        Self {
+            seed: [0; 32],
+            round_keys: key_schedule(&key),
+            counter_block,
+            keystream: [0; 16],
+            used: 16,
+        }
+    }
+
+    /// The stream of `seed` domain-separated by `label`, its counter
+    /// seeked to `start_block` — the random-access derivation the flat
+    /// matrices' per-column expansion rides (the paper's counter-derivation
+    /// shape: each column an independent function of the index).
+    #[must_use]
+    pub fn new_at(label: &[u8], seed: [u8; 32], start_block: u64) -> Self {
+        let mut stream = Self::new(label, seed);
+        // The counter word is the last 32 bits, big-endian; the seek wraps
+        // exactly the 32-bit counter's own wrap.
+        let word = (start_block & 0xffff_ffff) as u32;
+        stream.counter_block[12..].copy_from_slice(&word.to_be_bytes());
+        // The keystream buffer is empty at the new position.
+        stream.used = 16;
+        stream
+    }
+
     /// One block of keystream, advancing the counter.
     fn next_block(&mut self) -> [u8; 16] {
         let encrypted = encrypt_block(&self.counter_block, &self.round_keys);
@@ -81,8 +114,10 @@ impl AesCtr128 {
     }
 }
 
-impl SeedStream for AesCtr128 {
-    fn fill(&mut self, out: &mut [u8]) {
+impl AesCtr128 {
+    /// The software fill: one byte at a time through the FIPS-197 core —
+    /// the reference lane the hardware path is differentially tested against.
+    pub(crate) fn fill_software(&mut self, out: &mut [u8]) {
         for byte in out.iter_mut() {
             if self.used == 16 {
                 self.keystream = self.next_block();
@@ -92,9 +127,162 @@ impl SeedStream for AesCtr128 {
             self.used += 1;
         }
     }
+}
+
+impl SeedStream for AesCtr128 {
+    fn fill(&mut self, out: &mut [u8]) {
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("aes") {
+            self.fill_hw(out);
+            return;
+        }
+        self.fill_software(out);
+    }
 
     fn seed(&self) -> [u8; 32] {
         self.seed
+    }
+}
+
+/// The hardware AES expansion: AES-NI single blocks, VAES-512 four-block
+/// chains — the paper's `vaes` backend (its Appendix B.3 Table 12), producing
+/// the byte-identical CTR keystream as the software FIPS-197 core.
+#[cfg(target_arch = "x86_64")]
+impl AesCtr128 {
+    /// Whether the host runs the VAES-512 pipeline.
+    fn vaes512_supported() -> bool {
+        static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *SUPPORTED.get_or_init(|| {
+            std::arch::is_x86_feature_detected!("vaes") && std::arch::is_x86_feature_detected!("avx512f")
+        })
+    }
+
+    /// The stream's derived key and initial counter block — the cached
+    /// material for [`Self::from_material`].
+    #[must_use]
+    pub fn material(&self) -> ([u8; 16], [u8; 16]) {
+        let mut counter = self.counter_block;
+        counter[12..].fill(0);
+        (self.round_keys[0], counter)
+    }
+
+    /// The counter word as big-endian `u32`, and its increment.
+    fn counter_word(&self) -> u32 {
+        u32::from_be_bytes([
+            self.counter_block[12],
+            self.counter_block[13],
+            self.counter_block[14],
+            self.counter_block[15],
+        ])
+    }
+
+    /// Writes the counter word back, big-endian.
+    fn set_counter_word(&mut self, word: u32) {
+        self.counter_block[12..].copy_from_slice(&word.to_be_bytes());
+    }
+
+    /// The hardware fill: drains the buffered block, then runs whole blocks
+    /// through the pipeline, VAES-512 four at a time when the host carries it.
+    fn fill_hw(&mut self, out: &mut [u8]) {
+        let mut written = 0;
+        // Drain the buffered keystream first.
+        if self.used < 16 {
+            let take = (16 - self.used).min(out.len());
+            out[..take].copy_from_slice(&self.keystream[self.used..self.used + take]);
+            written = take;
+            self.used += take;
+            if written == out.len() {
+                return;
+            }
+        }
+        debug_assert_eq!(self.used, 16);
+        let vaes = Self::vaes512_supported();
+        let mut keys = [unsafe { core::mem::zeroed() }; 11];
+        for (wide, bytes) in keys.iter_mut().zip(self.round_keys.iter()) {
+            *wide = unsafe { core::arch::x86_64::_mm_loadu_si128(bytes.as_ptr().cast()) };
+        }
+        while out.len() - written >= 16 {
+            let room = out.len() - written;
+            if vaes && room >= 64 {
+                // Four counter blocks through the VAES-512 chain.
+                let base = self.counter_word();
+                let mut blocks = [[0_u8; 16]; 4];
+                for (lane, block) in blocks.iter_mut().enumerate() {
+                    *block = self.counter_block;
+                    let word = base.wrapping_add(lane as u32);
+                    block[12..].copy_from_slice(&word.to_be_bytes());
+                }
+                let counters = unsafe {
+                    core::arch::x86_64::_mm512_loadu_si512(blocks.as_ptr().cast())
+                };
+                let round512 = {
+                    let mut keys512 =
+                        [unsafe { core::arch::x86_64::_mm512_setzero_si512() }; 11];
+                    for (wide, narrow) in keys512.iter_mut().zip(keys.iter()) {
+                        *wide = unsafe { core::arch::x86_64::_mm512_broadcast_i32x4(*narrow) };
+                    }
+                    keys512
+                };
+                let stream = unsafe { hw::blocks_vaes(counters, &round512) };
+                let mut bytes = [0_u8; 64];
+                unsafe { core::arch::x86_64::_mm512_storeu_si512(bytes.as_mut_ptr().cast(), stream) };
+                out[written..written + 64].copy_from_slice(&bytes);
+                written += 64;
+                self.set_counter_word(base.wrapping_add(4));
+            } else {
+                // One counter block through the AES-NI chain.
+                let counter =
+                    unsafe { core::arch::x86_64::_mm_loadu_si128(self.counter_block.as_ptr().cast()) };
+                let block = unsafe { hw::block_aesni(counter, &keys) };
+                let mut bytes = [0_u8; 16];
+                unsafe { core::arch::x86_64::_mm_storeu_si128(bytes.as_mut_ptr().cast(), block) };
+                out[written..written + 16].copy_from_slice(&bytes);
+                written += 16;
+                self.set_counter_word(self.counter_word().wrapping_add(1));
+            }
+        }
+        // A trailing partial block runs one more block through the pipeline.
+        if written < out.len() {
+            let counter =
+                unsafe { core::arch::x86_64::_mm_loadu_si128(self.counter_block.as_ptr().cast()) };
+            let block = unsafe { hw::block_aesni(counter, &keys) };
+            unsafe { core::arch::x86_64::_mm_storeu_si128(self.keystream.as_mut_ptr().cast(), block) };
+            self.set_counter_word(self.counter_word().wrapping_add(1));
+            let take = out.len() - written;
+            out[written..].copy_from_slice(&self.keystream[..take]);
+            self.used = take;
+        }
+    }
+}
+
+/// The hardware AES round pipelines.
+#[cfg(target_arch = "x86_64")]
+mod hw {
+    /// One AES-128 block through the AES-NI round chain.
+    #[target_feature(enable = "aes")]
+    pub(crate) unsafe fn block_aesni(
+        counter: core::arch::x86_64::__m128i,
+        keys: &[core::arch::x86_64::__m128i; 11],
+    ) -> core::arch::x86_64::__m128i {
+        let mut state = unsafe { core::arch::x86_64::_mm_xor_si128(counter, keys[0]) };
+        for key in keys.iter().take(10).skip(1) {
+            state = unsafe { core::arch::x86_64::_mm_aesenc_si128(state, *key) };
+        }
+        unsafe { core::arch::x86_64::_mm_aesenclast_si128(state, keys[10]) }
+    }
+
+    /// Four AES-128 blocks through the VAES-512 round chain — the paper's
+    /// four-blocks-per-register expansion shape.
+    #[target_feature(enable = "vaes,avx512f")]
+    pub(crate) unsafe fn blocks_vaes(
+        counters: core::arch::x86_64::__m512i,
+        keys: &[core::arch::x86_64::__m512i; 11],
+    ) -> core::arch::x86_64::__m512i {
+        let mut state = unsafe { core::arch::x86_64::_mm512_xor_si512(counters, keys[0]) };
+        for key in keys.iter().take(10).skip(1) {
+            state = unsafe { core::arch::x86_64::_mm512_aesenc_epi128(state, *key) };
+        }
+        unsafe { core::arch::x86_64::_mm512_aesenclast_epi128(state, keys[10]) }
     }
 }
 
@@ -343,5 +531,42 @@ mod tests {
 
         assert_eq!(shake_first.seed(), seed);
         assert_eq!(first.seed(), seed);
+    }
+}
+
+#[cfg(test)]
+mod hw_tests {
+    use super::{AesCtr128, SeedStream};
+
+    // keep: the hardware pipeline is byte-identical to the FIPS-197 core
+    // across whole four-block chains, single blocks, and partial blocks.
+    #[test]
+    fn hardware_stream_matches_software_core() {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if !std::arch::is_x86_feature_detected!("aes") {
+                return;
+            }
+            let seed = [0x42_u8; 32];
+            // The lengths sweep whole 64-byte VAES chains, 16-byte AES-NI
+            // blocks, and every partial residue.
+            for len in [
+                64_usize, 128, 192, 16, 17, 63, 65, 100, 1000, 1027,
+            ] {
+                let mut hardware = AesCtr128::new(b"lane/hw-diff", seed);
+                let mut software = AesCtr128::new(b"lane/hw-diff", seed);
+                let mut hw_out = vec![0_u8; len];
+                hardware.fill(&mut hw_out);
+                // The software path: block-by-block through the FIPS-197
+                // core, one byte at a time.
+                let mut sw_out = vec![0_u8; len];
+                for byte in sw_out.iter_mut() {
+                    let mut one = [0_u8; 1];
+                    software.fill_software(&mut one);
+                    *byte = one[0];
+                }
+                assert_eq!(hw_out, sw_out, "hardware and software agree at len {len}");
+            }
+        }
     }
 }

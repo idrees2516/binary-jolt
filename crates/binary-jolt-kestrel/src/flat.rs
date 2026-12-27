@@ -1,5 +1,6 @@
 //! The flat unstructured Ajtai commitment over `R_q = Z_q[Y]/(Y^128 + 1)`,
-//! `q = 2^64 − 59`: the paper's Section 4.1 lane, streamed.
+//! `q = 2^64 − 59`: the paper's Section 4.1 lane, streamed — **the NTT
+//! engine cut of the paper's Appendix B**.
 //!
 //! The witness matrix `W ∈ R^{r×m}` — `r ≈ √M` rows, `m` columns — is
 //! committed column-by-column under a flat uniform matrix
@@ -8,65 +9,64 @@
 //! - **Committing is one sequential pass in O(1) working memory** — the
 //!   witness arrives as a [`ColumnStream`], the matrix columns recompute from
 //!   the seed band-by-band inside cache (the zero-byte-key discipline of
-//!   [`crate::seedstream`]), the column commitments `t_j = A·w_j`
-//!   accumulate into the digit-decomposed root `u = B·vec(b_T)` under a
-//!   second flat matrix, and nothing else is ever resident: no witness-length
-//!   NTT, no global codeword, no tree.
-//! - **The root is 3–5 KiB at the witnessing scales** (`κ` ring elements),
-//!   the outer commitment the paper sizes to the smaller collision norm.
+//!   [`crate::seedstream`]), and nothing else is ever resident: no witness
+//!   materialized, no global codeword, no tree.
+//! - **The arithmetic runs the paper's Appendix B.2 engine**: the inner
+//!   product `t_j = A·w_j` lifts through a residue number system of
+//!   fully-splitting NTT primes ([`crate::rns`]) — the A-band's spectra are
+//!   hoisted once at construction, each witness element transforms once per
+//!   prime, the frequency-domain multiply-accumulates defer their reductions
+//!   into one `u128` accumulator per bin, and Garner's centered recovery
+//!   returns the exact integer matrix product folded into `R_q`. The flat
+//!   matrix expansion itself runs the hardware AES-128-CTR pipeline
+//!   (AES-NI/VAES — the paper's `vaes` backend), the keystream identical to
+//!   the FIPS-197 core the lane verifies against.
+//! - **The root is the paper's digit-decomposed compression**: `T_b ∈
+//!   R^{(κℓ_g)×m}`, balanced base-`2^16` digits, folded under the second
+//!   flat matrix `B` in the transform domain, with the inverse transform run
+//!   once over all columns — the same commitment the paper's Section 4.1
+//!   defines, at the paper's arithmetic discipline.
 //! - **The opening is O(√M)**: the columns fold under the short fold
-//!   challenges into one column — `m − 1` fold rounds of pairwise linear
-//!   combinations — and the leaf column of `r ≈ √M` ring elements is what
-//!   the prover reveals. The verifier's one pass recomputing `A·w*` against
-//!   the claimed folded `t*` is the O(√M) algebraic verification wall the
-//!   paper names as the flat-lattice boundary, held here in plain sight.
+//!   challenges into one leaf of `r ≈ √M` ring elements, the leaf is what the
+//!   prover reveals, and the verifier's one pass recomputing `A·w*` — now
+//!   through the same NTT engine, the algebraic O(√M) wall the paper names
+//!   as the flat-lattice boundary, held in plain sight.
 //! - **Binding is standard unstructured MSIS** (Lemma 4.1): any collision
 //!   `F·x ≡ F·x′` with distinct short `x, x′` and both norms ≤ β yields a
 //!   nonzero MSIS_{κ,L,q,2β} solution — the flat matrices carry no structure
-//!   beyond their seed, so the assumption is exactly as conservative as the
-//!   paper's bet.
+//!   beyond their seed.
 //!
-//! # The spike's honest scope
+//! # The exactness contract on the fast lane
 //!
-//! What this spike carries end-to-end: the streaming commit with O(1)
-//! working memory, the seed's verifier-side recompute, the fold-and-reveal
-//! opening, the linear identity check `A·w* = t*`, and the MLE contraction
-//! of Lemma 4.1.2 as the streaming evaluation discipline. What stays the
-//! roadmap item the deep dive priced: the full k-layer protocol — the
-//! per-layer folding sumchecks `Π_sc`, the denominator reset that keeps
-//! extracted norms depth-independent, and the opening-time tail selection
-//! (Kestrel-Fanned versus Kestrel-Tucked). The seam this lane leaves for
-//! that protocol is exactly the adapter shape: one commitment, the opening
-//! chosen at open time.
-//!
-//! # The gadget base
-//!
-//! The digit decomposition of the root runs in base `b_g = 2^16` with
-//! `ℓ_g = ⌈log_{b_g} q⌉ = 4` digits per coefficient — one of the two
-//! bases the paper's gadget admits, chosen here for the fourfold fewer B
-//! columns the root pass touches.
+//! The plan's prime count follows the declared witness bound by arithmetic
+//! ([`crate::rns::RnsPlan::for_bound`]), and the commit asserts every
+//! streamed coefficient against that declared bound — a bound violation
+//! fails loudly, never silently wraps.
 
 use crate::conductor::Challenge;
 use crate::ring::RingElt;
+use crate::rns::{RnsPlan, NTT_LEN};
+use crate::seedstream::AesCtr128;
 use crate::seedstream::SeedStream;
 use shake::digest::{ExtendableOutput, Update, XofReader};
 
-/// The label of the flat matrix `A`'s seed stream.
-pub const FLAT_A_LABEL: &[u8] = b"binary-jolt-kestrel/flat/A/v1";
-/// The label of the flat matrix `B`'s seed stream.
-pub const FLAT_B_LABEL: &[u8] = b"binary-jolt-kestrel/flat/B/v1";
-/// The label of the commitment digest.
-pub const COMMIT_LABEL: &[u8] = b"binary-jolt-kestrel/flat/commit/v1";
+/// The label of the A-matrix's expansion.
+pub const FLAT_A_LABEL: &[u8] = b"binary-jolt-kestrel/flat/a/v2";
+/// The label of the B-matrix's expansion.
+pub const FLAT_B_LABEL: &[u8] = b"binary-jolt-kestrel/flat/b/v2";
+/// The label of the commit digest's absorb.
+pub const COMMIT_LABEL: &[u8] = b"binary-jolt-kestrel/flat/commit/v2";
 /// The label of the fold challenges' stream.
-pub const FOLD_LABEL: &[u8] = b"binary-jolt-kestrel/flat/fold/v1";
+pub const FOLD_LABEL: &[u8] = b"binary-jolt-kestrel/flat/fold/v2";
 
 /// The gadget base of the root's digit decomposition: `b_g = 2^16`.
 pub const DIGIT_BASE_BITS: u32 = 16;
 /// The gadget digits per coefficient: `ℓ_g = ⌈64 / 16⌉`.
-pub const DIGITS_PER_COEFFICIENT: u32 = 4;
+pub const DIGITS_PER_COEFFICIENT: usize = 4;
 
-/// The commitment's shape: the module rank `κ`, the leaf rows `r ≈ √M`, and
-/// the column count `m` of the witness matrix `W ∈ R^{r×m}`.
+/// The commitment's shape: the module rank `κ`, the leaf rows `r ≈ √M`, the
+/// column count `m` of the witness matrix, and the declared witness bound the
+/// RNS plan's exactness contract rides on.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AjtaiParams {
     /// The module rank: the root `u` holds `κ` ring elements.
@@ -77,22 +77,36 @@ pub struct AjtaiParams {
     pub columns: usize,
     /// The 32-byte seed both flat matrices expand from.
     pub seed: [u8; 32],
+    /// The declared bound on every streamed witness coefficient, the
+    /// RNS regime selector — the narrow-witness regime the paper's Table 15
+    /// prices, with the commit asserting the declaration as it streams.
+    pub witness_bound: u64,
 }
 
 impl AjtaiParams {
     /// The default rank of the paper's outer roots: `κ = 5`.
     pub const DEFAULT_KAPPA: usize = 5;
+    /// The narrow-witness regime's default bound: the F2-packed and one-hot
+    /// trace witnesses the lane actually carries.
+    pub const DEFAULT_WITNESS_BOUND: u64 = 1024;
 
     /// The parameters of a square witness layout: `r = m` balanced around
-    /// `⌈√M⌉`-shape.
+    /// `⌈√M⌉`-shape, at the default witness bound.
     #[must_use]
     pub fn square(kappa: usize, ring_elements: usize) -> Self {
+        Self::with_bound(kappa, ring_elements, Self::DEFAULT_WITNESS_BOUND)
+    }
+
+    /// The square layout with an explicit witness bound.
+    #[must_use]
+    pub fn with_bound(kappa: usize, ring_elements: usize, witness_bound: u64) -> Self {
         let side = ring_elements.isqrt().max(1);
         Self {
             kappa,
             rows: side,
             columns: ring_elements.div_ceil(side).max(1),
             seed: [0; 32],
+            witness_bound,
         }
     }
 
@@ -107,93 +121,63 @@ impl AjtaiParams {
 /// `κ × L` ring matrix, expanded from the seed, never materialized.
 ///
 /// The discipline: recomputation in cache beats DRAM bandwidth — the
-/// verifier re-derives exactly the columns it touches, in any order, with
-/// no sequential walk and O(1) resident material. Each column is an
-/// independent function of `(label, seed, index)` — the counter-derivation
-/// shape the AES-CTR lane of the paper implements in hardware.
+/// verifier re-derives exactly the columns it touches, in any order, with no
+/// sequential walk and O(1) resident material. Each column is an independent
+/// function of `(label, seed, index)` through the hardware AES-128-CTR
+/// keystream — the counter-derivation shape the paper's `vaes` lane
+/// implements, random-access by column index.
 #[derive(Clone, Debug)]
 pub struct FlatColumns {
-    label: &'static [u8],
     seed: [u8; 32],
     rank: usize,
+    /// The derived key material, separated once — every column's stream
+    /// re-derives nothing.
+    key: [u8; 16],
+    counter: [u8; 16],
 }
 
 impl FlatColumns {
-    /// The columns of a `rank × L` matrix.
+    /// The columns of a `rank × L` matrix: the label/seed separation runs
+    /// once here, the columns expand per index from the cached material.
     #[must_use]
     pub fn new(label: &'static [u8], params: &AjtaiParams) -> Self {
+        let probe = AesCtr128::new_at(label, params.seed, 0);
+        let (key, counter) = probe.material();
         Self {
-            label,
             seed: params.seed,
             rank: params.kappa,
+            key,
+            counter,
         }
     }
 
     /// The `κ` ring elements of column `index`, each below `q`.
     #[must_use]
     pub fn column(&self, index: usize) -> Vec<RingElt> {
-        let mut sponge = shake::Shake256::default();
-        sponge.update(self.label);
-        sponge.update(&self.seed);
-        sponge.update(&(index as u64).to_le_bytes());
-        let mut reader = sponge.finalize_xof();
-        (0..self.rank).map(|_| read_ring(&mut reader)).collect()
-    }
-
-    /// A sequential cursor over the matrix's ring elements: one sponge,
-    /// elements squeezed in index order — the streaming pass the paper's
-    /// Lemma B.3 shapes, `O(1)` resident material beyond the current band.
-    ///
-    /// The commit's digit loop walks the B matrix's columns in exactly the
-    /// flat index order, so the sequential cursor replaces the per-index
-    /// sponge setup the random-access path pays for.
-    #[must_use]
-    pub fn sequential(&self) -> SeqColumns<'_> {
-        let mut sponge = shake::Shake256::default();
-        sponge.update(self.label);
-        sponge.update(&self.seed);
-        // The stream's position is the cursor's own state: the sequential
-        // lane starts at flat index zero and advances by consumption.
-        sponge.update(&0_u64.to_le_bytes());
-        SeqColumns {
-            reader: sponge.finalize_xof(),
-            rank: self.rank,
-            position: 0,
-            _marker: std::marker::PhantomData,
-        }
+        // One ring element is 1024 bytes = 64 AES blocks; the column's
+        // keystream starts at the block for its flat index.
+        let start = (index as u64).wrapping_mul(self.rank as u64 * 64);
+        let mut stream = AesCtr128::from_material(self.key, self.counter, start);
+        (0..self.rank).map(|_| read_ring(&mut stream)).collect()
     }
 }
 
-/// The sequential ring-element cursor of a flat matrix.
-pub struct SeqColumns<'a> {
-    reader: shake::Shake256Reader,
-    rank: usize,
-    position: usize,
-    _marker: std::marker::PhantomData<&'a ()>,
-}
-
-
-impl SeqColumns<'_> {
-    /// The next column of `rank` ring elements, in flat index order.
-    #[must_use]
-    pub fn next_column(&mut self) -> Vec<RingElt> {
-        self.position += self.rank;
-        (0..self.rank).map(|_| read_ring(&mut self.reader)).collect()
-    }
-
-    /// The cursor's flat position, in ring elements consumed.
-    #[must_use]
-    pub const fn position(&self) -> usize {
-        self.position
-    }
-}
-
-/// One ring element from an XOF reader: 128 little-endian words, each below
-/// `q`.
-fn read_ring(reader: &mut shake::Shake256Reader) -> RingElt {
+/// One ring element from the AES-CTR stream: 128 little-endian words, each
+/// below `q` by the conditional subtract (the 59/2^64 tail is the negligible
+/// bias the paper's uniformity carries as well).
+fn read_ring(stream: &mut dyn SeedStream) -> RingElt {
     let mut bytes = [0_u8; crate::ring::RING_DIM * 8];
-    reader.read(&mut bytes);
-    RingElt::from_bytes(&bytes)
+    stream.fill(&mut bytes);
+    let mut coefficients = [0_u64; crate::ring::RING_DIM];
+    for (coefficient, chunk) in coefficients.iter_mut().zip(bytes.chunks_exact(8)) {
+        let word = u64::from_le_bytes(chunk.try_into().expect("eight bytes"));
+        *coefficient = if word >= crate::RING_Q {
+            word - crate::RING_Q
+        } else {
+            word
+        };
+    }
+    RingElt::from_coefficients(coefficients)
 }
 
 /// The witness matrix arriving column-by-column: the committing pass holds
@@ -204,6 +188,14 @@ fn read_ring(reader: &mut shake::Shake256Reader) -> RingElt {
 pub trait ColumnStream {
     /// The next column of `r` ring elements, or `None` when the matrix ends.
     fn next_column(&mut self) -> Option<Vec<RingElt>>;
+}
+
+/// A random-access witness: the column at `j`, regenerable on demand — the
+/// threading seam for [`AjtaiPublic::commit_from_source`], the paper's
+/// Algorithm 1 workers over matrix columns.
+pub trait ColumnSource {
+    /// The column at index `j`.
+    fn column_at(&self, j: usize) -> Vec<RingElt>;
 }
 
 /// The in-memory column stream of tests and small lanes.
@@ -237,6 +229,12 @@ impl ColumnStream for OwnedColumns {
     }
 }
 
+impl ColumnSource for OwnedColumns {
+    fn column_at(&self, j: usize) -> Vec<RingElt> {
+        self.columns[j].clone()
+    }
+}
+
 /// The commitment: the root `u` the witness folds into, and the digest
 /// binding the pass.
 #[derive(Clone, Debug)]
@@ -251,11 +249,6 @@ pub struct Commitment {
 
 /// The fold challenges drawn between the columns: short differences, the
 /// admissible-set shape the fold's soundness rides on.
-///
-/// The paper's admissible set over the 64-bit ring is the `(2^131, 12)`
-/// set `C128`; this spike draws small-coefficient challenges so every
-/// nonzero difference stays short — the lane's exact challenge construction
-/// lives in the paper's Lemma 2.3 and stays the roadmap's to port.
 pub type FoldChallenges = Vec<RingElt>;
 
 /// The opening: the folded leaf column the prover reveals.
@@ -281,36 +274,217 @@ pub enum OpenError {
     Shape,
 }
 
-/// The flat public material derived from the parameters: the `A` columns,
-/// held as the in-cache band the committing pass folds under.
+
+/// The batched forward transform of a run of ring elements: `w_hat`
+/// receives the prime-major spectra, layout `[(i·np + u)·128 + f]`.
 ///
-/// The paper's law: the flat matrix's working band lives inside L2 cache —
-/// recomputation in cache beats DRAM bandwidth. The `A` band is
-/// `κ · rows` ring elements (40 KiB at the spike's shape), derived once and
-/// held; the verifier's sparse reads still re-derive through [`Self::a_entry`].
+/// The AVX-512 backend transforms eight elements per register — the paper's
+/// Appendix B.3 register-resident kernel; the scalar lanes fall back without
+/// changing the values.
+#[cfg(target_arch = "x86_64")]
+fn forward_elements(
+    plan: &crate::rns::RnsPlan,
+    elements: &[RingElt],
+    reduce_words: bool,
+    w_hat: &mut [u64],
+) {
+    let np = plan.prime_count();
+    let mut soa = [[0_u64; 8]; NTT_LEN];
+    let mut i = 0;
+    while i < elements.len() {
+        let lanes = (elements.len() - i).min(8);
+        for u in 0..np {
+            for f in 0..NTT_LEN {
+                for lane in 0..lanes {
+                    let word = elements[i + lane].coefficients()[f];
+                    soa[f][lane] = if reduce_words { plan.reduce_word(word, u) } else { word };
+                }
+                for lane in lanes..8 {
+                    soa[f][lane] = 0;
+                }
+            }
+            plan.forward_soa8(u, &mut soa);
+            for lane in 0..lanes {
+                let base = ((i + lane) * np + u) * NTT_LEN;
+                for f in 0..NTT_LEN {
+                    w_hat[base + f] = soa[f][lane];
+                }
+            }
+        }
+        i += lanes;
+    }
+}
+
+/// The batched inverse transform and Garner recovery of a run of elements'
+/// prime-major spectra: returns the recovered ring elements.
+#[cfg(target_arch = "x86_64")]
+fn inverse_recover(plan: &crate::rns::RnsPlan, spectra: &[u64], elements: usize) -> Vec<RingElt> {
+    let np = plan.prime_count();
+    let mut soa = [[0_u64; 8]; NTT_LEN];
+    let mut residues = vec![0_u64; elements * np * NTT_LEN];
+    let mut i = 0;
+    while i < elements {
+        let lanes = (elements - i).min(8);
+        for u in 0..np {
+            for f in 0..NTT_LEN {
+                for lane in 0..lanes {
+                    soa[f][lane] = spectra[((i + lane) * np + u) * NTT_LEN + f];
+                }
+                for lane in lanes..8 {
+                    soa[f][lane] = 0;
+                }
+            }
+            plan.inverse_soa8(u, &mut soa);
+            for lane in 0..lanes {
+                let base = ((i + lane) * np + u) * NTT_LEN;
+                for f in 0..NTT_LEN {
+                    residues[base + f] = soa[f][lane];
+                }
+            }
+        }
+        i += lanes;
+    }
+    let mut out = Vec::with_capacity(elements);
+    for e in 0..elements {
+        let recovered = plan.recover_mod_q(&residues[e * np * NTT_LEN..(e + 1) * np * NTT_LEN]);
+        out.push(RingElt::from_coefficients(recovered));
+    }
+    out
+}
+
+/// The scalar fallback of [`forward_elements`] for hosts without the
+/// vector backend.
+#[cfg(not(target_arch = "x86_64"))]
+fn forward_elements(
+    plan: &crate::rns::RnsPlan,
+    elements: &[RingElt],
+    reduce_words: bool,
+    w_hat: &mut [u64],
+) {
+    let np = plan.prime_count();
+    let mut plain = vec![0_u64; np * NTT_LEN];
+    for (i, element) in elements.iter().enumerate() {
+        for u in 0..np {
+            for (f, &word) in element.coefficients().iter().enumerate() {
+                plain[u * NTT_LEN + f] = if reduce_words {
+                    plan.reduce_word(word, u)
+                } else {
+                    word
+                };
+            }
+        }
+        plan.forward(
+            &plain,
+            &mut w_hat[i * np * NTT_LEN..(i + 1) * np * NTT_LEN],
+        );
+    }
+}
+
+/// The scalar fallback of [`inverse_recover`].
+#[cfg(not(target_arch = "x86_64"))]
+fn inverse_recover(plan: &crate::rns::RnsPlan, spectra: &[u64], elements: usize) -> Vec<RingElt> {
+    let np = plan.prime_count();
+    let mut residues = vec![0_u64; elements * np * NTT_LEN];
+    for e in 0..elements {
+        plan.inverse(
+            &spectra[e * np * NTT_LEN..(e + 1) * np * NTT_LEN],
+            &mut residues[e * np * NTT_LEN..(e + 1) * np * NTT_LEN],
+        );
+    }
+    let mut out = Vec::with_capacity(elements);
+    for e in 0..elements {
+        let recovered = plan.recover_mod_q(&residues[e * np * NTT_LEN..(e + 1) * np * NTT_LEN]);
+        out.push(RingElt::from_coefficients(recovered));
+    }
+    out
+}
+
+/// The flat public material derived from the parameters: the A columns,
+/// their hoisted NTT spectra, and the RNS plan the engine runs.
+///
+/// The paper's law: the flat matrix's working band lives inside cache —
+/// recomputation in cache beats DRAM bandwidth. The `A` band is `κ · rows`
+/// ring elements, derived once, NTT'd once per prime, and held; the fast
+/// paths multiply against the hoisted spectra, the legacy paths read the
+/// plain band.
 #[derive(Clone, Debug)]
 pub struct AjtaiPublic {
     params: AjtaiParams,
     a_columns: FlatColumns,
     band: Vec<Vec<RingElt>>,
+    /// The hoisted A-band spectra: `[(i·κ + k)·np + u]·128 + f` in
+    /// Montgomery form — the commit's multiply side, transformed once.
+    ntt_band: Vec<u64>,
+    /// The RNS plan the exactness contract selects for the declared bound.
+    plan: RnsPlan,
+    /// The verifier's plan: the full-width regime the leaf recompute demands
+    /// — the verifier must recompute `A·w*` exactly for **any** leaf the
+    /// prover sends (tampered included), never wrap.
+    leaf_plan: RnsPlan,
+    /// The A-band's spectra under the verifier's regime.
+    leaf_band: Vec<u64>,
     empty_column: Vec<RingElt>,
 }
 
 impl AjtaiPublic {
-    /// The public material of `params`.
+    /// The public material of `params`: the A-band expanded, reduced per
+    /// prime, and transformed — the hoisting the commit's per-column work
+    /// rides.
     #[must_use]
     pub fn new(params: &AjtaiParams) -> Self {
         let a_columns = FlatColumns::new(FLAT_A_LABEL, params);
-        // The in-cache band: A's rows, each column a flat derivation.
-        let band = (0..params.rows)
+        let plan = Self::plan_for(params);
+        // The verifier's regime: full-width inner products, `rows · 128 ·
+        // q · q` — the exact bound any leaf the prover sends must recompute
+        // under without wrapping.
+        let leaf_plan = RnsPlan::for_bound(
+            u128::from(params.rows as u64) * 128
+                * u128::from(crate::RING_Q)
+                * u128::from(crate::RING_Q),
+        );
+        let np = plan.prime_count();
+        let leaf_np = leaf_plan.prime_count();
+        // The plain band (the legacy and test paths) and both spectra —
+        // the A columns expanded once, then transformed in batches per
+        // regime, eight elements per register.
+        let mut band = Vec::with_capacity(params.rows);
+        let columns: Vec<Vec<RingElt>> = (0..params.rows)
             .map(|row| a_columns.column(row))
             .collect();
+        let elements: Vec<RingElt> = columns.iter().flatten().cloned().collect();
+        let mut ntt_band = vec![0_u64; params.rows * params.kappa * np * NTT_LEN];
+        forward_elements(&plan, &elements, true, &mut ntt_band);
+        let mut leaf_band = vec![0_u64; params.rows * params.kappa * leaf_np * NTT_LEN];
+        forward_elements(&leaf_plan, &elements, true, &mut leaf_band);
+        for (row, column) in columns.into_iter().enumerate() {
+            band.push(column);
+        }
         Self {
+            params: params.clone(),
             a_columns,
             band,
+            ntt_band,
+            plan,
+            leaf_plan,
+            leaf_band,
             empty_column: vec![RingElt::zero(); params.kappa],
-            params: params.clone(),
         }
+    }
+
+    /// The RNS plan the declared bound selects — the paper's Table 15
+    /// regime, by arithmetic, covering the commit and open passes' inner
+    /// products: `A·w` at `rows · 128 · q · bound`, the root's `B·vec(T_b)`
+    /// at `κℓ_g · columns · 128 · q · 2^15`, and the fold's challenge
+    /// contraction at `columns · 128 · 16 · q`.
+    fn plan_for(params: &AjtaiParams) -> RnsPlan {
+        let q = u128::from(crate::RING_Q);
+        let a_bound = u128::from(params.rows as u64) * 128 * q * u128::from(params.witness_bound);
+        let b_bound = u128::from((params.kappa * DIGITS_PER_COEFFICIENT * params.columns) as u64)
+            * 128
+            * q
+            * (1_u128 << (DIGIT_BASE_BITS - 1));
+        let fold_bound = u128::from(params.columns as u64) * 128 * 16 * q;
+        RnsPlan::for_bound(a_bound.max(b_bound).max(fold_bound))
     }
 
     /// The parameters.
@@ -319,61 +493,160 @@ impl AjtaiPublic {
         &self.params
     }
 
+    /// The RNS prime count the lane runs — the regime label the benchmark
+    /// carries.
+    #[must_use]
+    pub fn prime_count(&self) -> usize {
+        self.plan.prime_count()
+    }
+
     /// One witness column's commitment: `t_j = A · w_j`, `κ` ring elements —
-    /// one streamed pass over the column's rows and the A columns they touch.
+    /// the NTT pipeline: one transform per prime per element, the
+    /// frequency-domain MAC against the hoisted band, one inverse transform
+    /// per `k`, Garner's centered recovery.
     #[must_use]
     pub fn commit_column(&self, column: &[RingElt]) -> Vec<RingElt> {
-        let mut t = vec![RingElt::zero(); self.params.kappa];
-        for (row, witness_element) in column.iter().enumerate() {
-            // A[:, row]: the κ entries from the in-cache band.
-            let a_column = &self.band[row];
-            for (t_k, a_k) in t.iter_mut().zip(a_column.iter()) {
-                t_k.add_assign(&a_k.mul(witness_element));
+        let (rows, kappa) = (self.params.rows, self.params.kappa);
+        let np = self.plan.prime_count();
+        assert_eq!(
+            column.len(),
+            rows,
+            "the column carries the band's row count"
+        );
+        // The declared bound's loud check: a violation would wrap the
+        // recovery silently otherwise.
+        for element in column {
+            for &coefficient in element.coefficients() {
+                assert!(
+                    coefficient < self.params.witness_bound,
+                    "the streamed witness exceeds its declared bound"
+                );
             }
         }
-        t
+        // The witness spectra: the batched transform, eight elements per
+        // register against the hoisted band.
+        let mut w_hat = vec![0_u64; rows * np * NTT_LEN];
+        let reduce = self.params.witness_bound > self.plan.tables()[0].p;
+        forward_elements(&self.plan, column, reduce, &mut w_hat);
+        // The deferred MAC per (k, u, f): raw products accumulate in u128,
+        // the f-lanes' independent accumulators pipelined through sliced
+        // rows — no bounds checks in the hot loop.
+        let mut acc = vec![0_u128; kappa * np * NTT_LEN];
+        for i in 0..rows {
+            for k in 0..kappa {
+                let band_base = ((i * kappa + k) * np) * NTT_LEN;
+                let w_base = i * np * NTT_LEN;
+                for u in 0..np {
+                    let band_row =
+                        &self.ntt_band[band_base + u * NTT_LEN..band_base + (u + 1) * NTT_LEN];
+                    let w_row = &w_hat[w_base + u * NTT_LEN..w_base + (u + 1) * NTT_LEN];
+                    let acc_row =
+                        &mut acc[(k * np + u) * NTT_LEN..(k * np + u + 1) * NTT_LEN];
+                    for (slot, (&a, &w)) in acc_row
+                        .iter_mut()
+                        .zip(band_row.iter().zip(w_row.iter()))
+                    {
+                        *slot += u128::from(a) * u128::from(w);
+                    }
+                }
+            }
+        }
+        // The inverse: fold the deferred accumulators, de-Montgomery, the
+        // batched inverse transform and Garner's recovery.
+        let mut spectra = vec![0_u64; kappa * np * NTT_LEN];
+        for k in 0..kappa {
+            for u in 0..np {
+                for f in 0..NTT_LEN {
+                    spectra[(k * np + u) * NTT_LEN + f] =
+                        self.plan.fold_u128_at(acc[(k * np + u) * NTT_LEN + f], u);
+                }
+            }
+        }
+        inverse_recover(&self.plan, &spectra, kappa)
+    }
+
+    /// The column's commitment without the bound check — the verifier's
+    /// entry: the leaf recompute must be exact for **any** coefficients the
+    /// prover sends (tampered included), so this path runs the full-width
+    /// regime's band and plan, never the declared witness regime, and never
+    /// wraps.
+    #[must_use]
+    pub fn recompute_column(&self, column: &[RingElt]) -> Vec<RingElt> {
+        let (rows, kappa) = (self.params.rows, self.params.kappa);
+        let np = self.leaf_plan.prime_count();
+        assert_eq!(
+            column.len(),
+            rows,
+            "the column carries the band's row count"
+        );
+        // The leaf spectra: the batched transform, eight elements per
+        // register, every coefficient reduced mod each prime.
+        let mut w_hat = vec![0_u64; rows * np * NTT_LEN];
+        forward_elements(&self.leaf_plan, column, true, &mut w_hat);
+        // The deferred MAC per (k, u, f) against the verifier's band, the
+        // pipelined row form.
+        let mut acc = vec![0_u128; kappa * np * NTT_LEN];
+        for i in 0..rows {
+            for k in 0..kappa {
+                let band_base = ((i * kappa + k) * np) * NTT_LEN;
+                let w_base = i * np * NTT_LEN;
+                for u in 0..np {
+                    let band_row =
+                        &self.leaf_band[band_base + u * NTT_LEN..band_base + (u + 1) * NTT_LEN];
+                    let w_row = &w_hat[w_base + u * NTT_LEN..w_base + (u + 1) * NTT_LEN];
+                    let acc_row =
+                        &mut acc[(k * np + u) * NTT_LEN..(k * np + u + 1) * NTT_LEN];
+                    for (slot, (&a, &w)) in acc_row
+                        .iter_mut()
+                        .zip(band_row.iter().zip(w_row.iter()))
+                    {
+                        *slot += u128::from(a) * u128::from(w);
+                    }
+                }
+            }
+        }
+        // The inverse: fold, de-Montgomery, the batched inverse transform
+        // and Garner's recovery.
+        let mut spectra = vec![0_u64; kappa * np * NTT_LEN];
+        for k in 0..kappa {
+            for u in 0..np {
+                for f in 0..NTT_LEN {
+                    spectra[(k * np + u) * NTT_LEN + f] =
+                        self.leaf_plan.fold_u128_at(acc[(k * np + u) * NTT_LEN + f], u);
+                }
+            }
+        }
+        inverse_recover(&self.leaf_plan, &spectra, kappa)
     }
 
     /// The streaming commit: one sequential pass over `witness` in O(1)
     /// working memory, folding every column's `t_j = A·w_j` into the digest
     /// and the digit-decomposed root `u = B·vec(b_T)` under the second flat
-    /// matrix `B`.
+    /// matrix — the single-threaded lane of the discipline.
     #[must_use]
     pub fn commit(&self, witness: &mut dyn ColumnStream) -> Commitment {
+        let kappa = self.params.kappa;
+        let np = self.plan.prime_count();
         let mut sponge = shake::Shake256::default();
         sponge.update(COMMIT_LABEL);
         sponge.update(&self.params.seed);
-        let mut root = vec![RingElt::zero(); self.params.kappa];
-        // The B pass is sequential: one cursor, the digit loop walking the
-        // flat index order column by column — the streaming discipline of the
-        // paper's Lemma B.3, no per-index sponge setup.
-        let b_flat = FlatColumns::new(FLAT_B_LABEL, &self.params);
-        let mut b_cursor = b_flat.sequential();
+        // The root's deferred spectra accumulate across all columns; the
+        // inverse transform runs once at the pass's end.
+        let mut root_acc = vec![0_u128; kappa * np * NTT_LEN];
+        let b_columns = FlatColumns::new(FLAT_B_LABEL, &self.params);
+        let mut column_index = 0;
         while let Some(column) = witness.next_column() {
             let t_j = self.commit_column(&column);
-            for t_k in &t_j {
-                // The digit decomposition: each coefficient's four base-2^16
-                // digits, folded into the root under the B columns the cursor
-                // yields in order — every digit position consumes its column,
-                // the set ones scale it into the root.
-                for &word in t_k.coefficients().iter() {
-                    for digit in 0..DIGITS_PER_COEFFICIENT {
-                        let value = word >> (DIGIT_BASE_BITS * digit) & 0xffff;
-                        let b_column = b_cursor.next_column();
-                        if value == 0 {
-                            continue;
-                        }
-                        for (root_element, b_k) in root.iter_mut().zip(b_column.iter()) {
-                            root_element.add_scaled(b_k, value);
-                        }
-                    }
-                }
-            }
-            // The digest absorbs the column commitment.
-            for t_k in &t_j {
-                sponge.update(&t_k.to_bytes());
-            }
+            self.absorb_column(&mut sponge, &t_j);
+            self.accumulate_root(
+                &t_j,
+                column_index,
+                &b_columns,
+                &mut root_acc,
+            );
+            column_index += 1;
         }
+        let root = self.finish_root(&root_acc);
         let mut reader = sponge.finalize_xof();
         let mut digest = [0_u8; 32];
         reader.read(&mut digest);
@@ -382,6 +655,187 @@ impl AjtaiPublic {
             digest,
             params: self.params.clone(),
         }
+    }
+
+    /// The threaded commit over a random-access witness source — the paper's
+    /// Algorithm 1 shape: workers over matrix columns, per-worker scratch
+    /// hoisted, the root's deferred spectra summed across workers and the
+    /// inverse transform run once.
+    ///
+    /// Identical roots and digests to the streaming commit — the same
+    /// arithmetic in a different order, the addition lanes commutative.
+    #[must_use]
+    pub fn commit_from_source(&self, source: &(dyn ColumnSource + Sync), threads: usize) -> Commitment {
+        let kappa = self.params.kappa;
+        let np = self.plan.prime_count();
+        let columns = self.params.columns;
+        let mut sponge = shake::Shake256::default();
+        sponge.update(COMMIT_LABEL);
+        sponge.update(&self.params.seed);
+        let b_columns = FlatColumns::new(FLAT_B_LABEL, &self.params);
+        let mut root_acc = vec![0_u128; kappa * np * NTT_LEN];
+        let mut tj_bytes = Vec::with_capacity(columns * kappa * crate::ring::RING_DIM * 8);
+        let threads = threads.max(1);
+        if threads == 1 || columns < 2 {
+            for j in 0..columns {
+                let column = source.column_at(j);
+                let t_j = self.commit_column(&column);
+                for t in &t_j {
+                    tj_bytes.extend_from_slice(&t.to_bytes());
+                }
+                self.accumulate_root_into(&t_j, j, &b_columns, &mut root_acc);
+            }
+        } else {
+            // The workers: each holds its deferred root accumulator and the
+            // t_j bytes of its column range; the merge is exact u128
+            // addition, order-free.
+            let chunks: Vec<(usize, usize)> = split_range(columns, threads);
+            let mut partials: Vec<(Vec<u128>, Vec<u8>)> =
+                chunks.iter().map(|_| (vec![0_u128; kappa * np * NTT_LEN], Vec::new())).collect();
+            std::thread::scope(|scope| {
+                let plans: Vec<std::thread::ScopedJoinHandle<'_, ()>> = chunks
+                    .iter()
+                    .zip(partials.iter_mut())
+                    .map(|((start, end), partial)| {
+                        scope.spawn(|| {
+                            let (root_slice, bytes) = partial;
+                            for j in *start..*end {
+                                let column = source.column_at(j);
+                                let t_j = self.commit_column(&column);
+                                for t in &t_j {
+                                    bytes.extend_from_slice(&t.to_bytes());
+                                }
+                                self.accumulate_root_into(&t_j, j, &b_columns, root_slice);
+                            }
+                        })
+                    })
+                    .collect();
+                for plan in plans {
+                    plan.join().expect("the column workers join cleanly");
+                }
+            });
+            for (root_slice, bytes) in partials {
+                for (slot, add) in root_acc.iter_mut().zip(root_slice) {
+                    *slot += add;
+                }
+                tj_bytes.extend_from_slice(&bytes);
+            }
+        }
+        for chunk in tj_bytes.chunks_exact(crate::ring::RING_DIM * 8) {
+            sponge.update(chunk);
+        }
+        let root = self.finish_root(&root_acc);
+        let mut reader = sponge.finalize_xof();
+        let mut digest = [0_u8; 32];
+        reader.read(&mut digest);
+        Commitment {
+            root,
+            digest,
+            params: self.params.clone(),
+        }
+    }
+
+    /// The digest's absorb of one column's `t_j`.
+    fn absorb_column(&self, sponge: &mut shake::Shake256, t_j: &[RingElt]) {
+        for t_k in t_j {
+            sponge.update(&t_k.to_bytes());
+        }
+    }
+
+    /// The B-pass of one column: the balanced digit decomposition of `t_j`
+    /// into `κℓ_g` ring elements, folded under the B columns' spectra into
+    /// the root's deferred accumulator.
+    fn accumulate_root(
+        &self,
+        t_j: &[RingElt],
+        column_index: usize,
+        b_columns: &FlatColumns,
+        root_acc: &mut [u128],
+    ) {
+        self.accumulate_root_into(t_j, column_index, b_columns, root_acc);
+    }
+
+    /// The B-pass into a caller's accumulator — the shared worker body:
+    /// the balanced digit decomposition of `t_j` into `κℓ_g` ring elements
+    /// and their B-column spectra, the transform-domain MAC.
+    fn accumulate_root_into(
+        &self,
+        t_j: &[RingElt],
+        column_index: usize,
+        b_columns: &FlatColumns,
+        root_acc: &mut [u128],
+    ) {
+        let kappa = self.params.kappa;
+        let np = self.plan.prime_count();
+        let positions = kappa * DIGITS_PER_COEFFICIENT;
+        // The balanced base-2^16 digits: `κℓ_g` ring elements with
+        // coefficients in `[−2^15, 2^15)` held as plain residues below
+        // every prime (the digit magnitudes sit far under the 31-bit lane).
+        let mut digits = vec![RingElt::zero(); positions];
+        for (k, t_k) in t_j.iter().enumerate() {
+            for (f, &word) in t_k.coefficients().iter().enumerate() {
+                let centered = t_k.centered_coefficient_at(f);
+                let mut rem = centered;
+                for digit in 0..DIGITS_PER_COEFFICIENT {
+                    let raw = rem & 0xffff;
+                    let mut d = raw;
+                    if d >= 1 << 15 {
+                        d -= 1 << 16;
+                    }
+                    digits[k * DIGITS_PER_COEFFICIENT + digit].0[f] = if d < 0 {
+                        self.plan.tables()[0].p - d.unsigned_abs()
+                    } else {
+                        d as u64
+                    };
+                    rem = (rem - d) >> 16;
+                }
+                debug_assert!(rem == 0 || rem == -1, "the centered coefficient decomposes");
+            }
+        }
+        // The digit spectra: the batched transform, positions at a time.
+        let mut digit_hat = vec![0_u64; positions * np * NTT_LEN];
+        forward_elements(&self.plan, &digits, false, &mut digit_hat);
+        // The B elements of this witness column's positions: the flat index
+        // runs (witness column, digit position)-major, `κ` ring elements per
+        // position consumed once — collected, then transformed in batches.
+        let mut b_elements: Vec<RingElt> = Vec::with_capacity(positions * kappa);
+        for position in 0..positions {
+            let b_pos = b_columns.column(column_index * positions + position);
+            b_elements.extend_from_slice(&b_pos);
+        }
+        let mut b_hat = vec![0_u64; positions * kappa * np * NTT_LEN];
+        forward_elements(&self.plan, &b_elements, true, &mut b_hat);
+        // The transform-domain MAC into the root's deferred accumulator.
+        for k in 0..kappa {
+            for u in 0..np {
+                for f in 0..NTT_LEN {
+                    let mut acc: u128 = 0;
+                    for position in 0..positions {
+                        let b = b_hat[(position * kappa + k) * np * NTT_LEN + u * NTT_LEN + f];
+                        let d = digit_hat[position * np * NTT_LEN + u * NTT_LEN + f];
+                        acc += u128::from(b) * u128::from(d);
+                    }
+                    root_acc[(k * np + u) * NTT_LEN + f] += acc;
+                }
+            }
+        }
+    }
+
+    /// The root's finish: fold the deferred spectra, the batched inverse
+    /// transform, Garner's recovery.
+    fn finish_root(&self, root_acc: &[u128]) -> Vec<RingElt> {
+        let kappa = self.params.kappa;
+        let np = self.plan.prime_count();
+        let mut spectra = vec![0_u64; kappa * np * NTT_LEN];
+        for k in 0..kappa {
+            for u in 0..np {
+                for f in 0..NTT_LEN {
+                    let folded = self.plan.fold_u128_at(root_acc[(k * np + u) * NTT_LEN + f], u);
+                    spectra[(k * np + u) * NTT_LEN + f] = folded;
+                }
+            }
+        }
+        inverse_recover(&self.plan, &spectra, kappa)
     }
 
     /// The fold challenges the opening folds under, drawn from the
@@ -397,33 +851,101 @@ impl AjtaiPublic {
     }
 
     /// The opening: the witness folds column-by-column under the challenges
-    /// into the leaf `w*`, revealed beside the claimed `t* = A·w*`.
+    /// into the leaf `w*`, revealed beside the claimed `t* = A·w*` — the
+    /// fold's inner products through the same NTT engine.
     #[must_use]
     pub fn open(&self, commitment: &Commitment, witness: &mut dyn ColumnStream) -> Opening {
         let challenges = self.fold_challenges(commitment);
-        let mut leaf = vec![RingElt::zero(); self.params.rows];
-        let mut folded = vec![RingElt::zero(); self.params.kappa];
-        for challenge in challenges.iter() {
+        self.open_with_challenges(&challenges, witness)
+    }
+
+    /// The opening under caller-supplied challenges — the folding lane's
+    /// entry, the challenges derived from the layer's own root binding.
+    #[must_use]
+    pub fn open_with_challenges(
+        &self,
+        challenges: &[RingElt],
+        witness: &mut dyn ColumnStream,
+    ) -> Opening {
+        let (rows, kappa, columns) =
+            (self.params.rows, self.params.kappa, self.params.columns);
+        let np = self.plan.prime_count();
+        // The per-row leaf accumulators and the per-k folded accumulators,
+        // deferred in the transform domain across all columns.
+        let mut leaf_acc = vec![0_u128; rows * np * NTT_LEN];
+        let mut folded_acc = vec![0_u128; kappa * np * NTT_LEN];
+        // The challenge spectra: the batched transform, the challenge
+        // coefficients already below every prime.
+        let mut c_hat = vec![0_u64; columns * np * NTT_LEN];
+        forward_elements(&self.plan, challenges, false, &mut c_hat);
+        // The pass: per column, the witness spectra feed both the t_j
+        // recompute and the leaf fold; the t_j spectra feed the folded
+        // accumulator.
+        let mut w_hat = vec![0_u64; rows * np * NTT_LEN];
+        let mut t_hat = vec![0_u64; kappa * np * NTT_LEN];
+        for j in 0..columns {
             let Some(column) = witness.next_column() else {
                 break;
             };
-            for (leaf_element, witness_element) in leaf.iter_mut().zip(column.iter()) {
-                leaf_element.add_assign(&challenge.mul(witness_element));
+            forward_elements(
+                &self.plan,
+                &column,
+                self.params.witness_bound > self.plan.tables()[0].p,
+                &mut w_hat,
+            );
+            // The leaf fold: leaf_i += c_j ⊛ W[i][j], in the domain.
+            for i in 0..rows {
+                for u in 0..np {
+                    for f in 0..NTT_LEN {
+                        let c = c_hat[(j * np + u) * NTT_LEN + f];
+                        let w = w_hat[(i * np + u) * NTT_LEN + f];
+                        leaf_acc[(i * np + u) * NTT_LEN + f] += u128::from(c) * u128::from(w);
+                    }
+                }
             }
+            // The t_j recompute against the hoisted band, its spectra
+            // batched for the folded accumulator.
             let t_j = self.commit_column(&column);
-            for (folded_element, t_k) in folded.iter_mut().zip(t_j.iter()) {
-                folded_element.add_assign(&challenge.mul(t_k));
+            forward_elements(&self.plan, &t_j, true, &mut t_hat);
+            for k in 0..kappa {
+                for u in 0..np {
+                    for f in 0..NTT_LEN {
+                        let c = c_hat[(j * np + u) * NTT_LEN + f];
+                        let t = t_hat[(k * np + u) * NTT_LEN + f];
+                        folded_acc[(k * np + u) * NTT_LEN + f] += u128::from(c) * u128::from(t);
+                    }
+                }
             }
         }
+        // The inverse transforms: the leaf rows and the folded root.
+        let leaf = self.finish_fold(&leaf_acc, rows);
+        let folded = self.finish_fold(&folded_acc, kappa);
         Opening {
             leaf,
             folded,
-            challenges,
+            challenges: challenges.to_vec(),
         }
     }
 
+    /// The deferred-accumulator finish of a fold: fold, de-Montgomery, the
+    /// batched inverse transform, Garner's recovery.
+    fn finish_fold(&self, acc: &[u128], elements: usize) -> Vec<RingElt> {
+        let np = self.plan.prime_count();
+        let mut spectra = vec![0_u64; elements * np * NTT_LEN];
+        for e in 0..elements {
+            for u in 0..np {
+                for f in 0..NTT_LEN {
+                    let folded = self.plan.fold_u128_at(acc[(e * np + u) * NTT_LEN + f], u);
+                    spectra[(e * np + u) * NTT_LEN + f] = folded;
+                }
+            }
+        }
+        inverse_recover(&self.plan, &spectra, elements)
+    }
+
     /// The verification: the verifier recomputes `A·w*` — the O(κ·r)
-    /// algebraic wall — and checks it against the claimed fold.
+    /// algebraic wall through the NTT engine — and checks it against the
+    /// claimed fold.
     ///
     /// # Errors
     /// Returns [`OpenError`] when the linear identity fails or the shape
@@ -435,50 +957,27 @@ impl AjtaiPublic {
         {
             return Err(OpenError::Shape);
         }
-        // The linear identity: A · w* must equal the claimed t*. The
-        // verifier's single O(κ·r) pass — the flat-lattice verification wall.
-        let mut recompute = vec![RingElt::zero(); self.params.kappa];
-        for (row, leaf_element) in opening.leaf.iter().enumerate() {
-            // The in-cache band serves the verifier's O(kappa · r) pass.
-            let a_column = self.band.get(row).unwrap_or(&self.empty_column);
-            for (t_k, a_k) in recompute.iter_mut().zip(a_column.iter()) {
-                t_k.add_assign(&a_k.mul(leaf_element));
-            }
-        }
-        for (recomputed, claimed) in recompute.iter().zip(opening.folded.iter()) {
+        // The linear identity: A · w* must equal the claimed t* — the
+        // verifier's single O(κ·r) pass, the flat-lattice verification wall.
+        let recomputed = self.recompute_column(&opening.leaf);
+        for (recomputed, claimed) in recomputed.iter().zip(opening.folded.iter()) {
             if recomputed != claimed {
                 return Err(OpenError::LinearIdentity);
             }
         }
         Ok(())
     }
+}
 
-    /// The streaming MLE contraction of Lemma 4.1.2: the linear functional
-    /// `v^top = α^top A` evaluated multilinearly over the matrix's columns
-    /// at the point `r`, in one streaming pass with O(κ) working memory.
-    ///
-    /// The evaluation contracts column-by-column: each column `j` contributes
-    /// `eq(r, j) · (Σ_k α_k · A[k][j])` — the `eq` weight of the multilinear
-    /// extension over the column index, exactly the paper's streaming
-    /// evaluation with zero per-column NTTs.
-    #[must_use]
-    pub fn mle_contract(&self, alpha: &[RingElt], point: &[bool]) -> RingElt {
-        let mut total = RingElt::zero();
-        // The A matrix's columns are the witness-row space: the multilinear
-        // point's bits index it.
-        for j in 0..self.params.rows {
-            let weight = eq_weight(point, j);
-            if weight == 0 {
-                continue;
-            }
-            let column = self.a_columns.column(j);
-            let mut functional = RingElt::zero();
-            for (a_k, alpha_k) in column.iter().zip(alpha.iter()) {
-                functional.add_assign(&a_k.mul(alpha_k));
-            }
-            total.add_assign(&RingElt::constant(weight).mul(&functional));
+impl RingElt {
+    /// The centered representative of the coefficient at `f`.
+    fn centered_coefficient_at(&self, f: usize) -> i64 {
+        let value = self.0[f];
+        if value > crate::RING_Q / 2 {
+            (i128::from(value) - i128::from(crate::RING_Q)) as i64
+        } else {
+            value as i64
         }
-        total
     }
 }
 
@@ -488,6 +987,20 @@ impl AjtaiPublic {
     pub fn a_entry(&self, k: usize, j: usize) -> RingElt {
         self.a_columns.column(j)[k].clone()
     }
+}
+
+/// Split `total` into `threads` contiguous chunks.
+fn split_range(total: usize, threads: usize) -> Vec<(usize, usize)> {
+    let threads = threads.min(total).max(1);
+    let chunk = total.div_ceil(threads);
+    (0..threads)
+        .map(|t| {
+            let start = t * chunk;
+            let end = (start + chunk).min(total);
+            (start, end)
+        })
+        .filter(|(start, end)| start < end)
+        .collect()
 }
 
 /// The multilinear `eq` weight of column `j` at the Boolean point `point`:
@@ -533,7 +1046,7 @@ pub fn leaf_conductor_fold(
 
 #[cfg(test)]
 mod tests {
-    use super::{AjtaiParams, AjtaiPublic, OwnedColumns, OpenError};
+    use super::{AjtaiParams, AjtaiPublic, ColumnSource, OpenError, OwnedColumns};
     use crate::ring::RingElt;
 
     fn sample_column(seed: u64, rows: usize) -> Vec<RingElt> {
@@ -558,6 +1071,7 @@ mod tests {
             rows,
             columns,
             seed: [9_u8; 32],
+            witness_bound: 1024,
         };
         let witness = OwnedColumns::new(
             (0..columns)
@@ -578,8 +1092,17 @@ mod tests {
         assert_eq!(first.root.len(), 3, "the root holds kappa ring elements");
     }
 
-    // keep: (b) distinct witnesses bind distinctly — the MSIS binding's
-    // testable face
+    // keep: (b) the threaded commit equals the streaming commit
+    #[test]
+    fn threaded_commit_matches_streaming() {
+        let (public, witness) = lane(3, 8, 8);
+        let streaming = public.commit(&mut witness.clone());
+        let threaded = public.commit_from_source(&witness, 2);
+        assert_eq!(streaming.root, threaded.root, "the roots agree");
+        assert_eq!(streaming.digest, threaded.digest, "the digests agree");
+    }
+
+    // keep: (c) distinct witnesses bind distinctly
     #[test]
     fn distinct_witnesses_bind_distinctly() {
         let (public, mut witness) = lane(2, 8, 8);
@@ -594,7 +1117,7 @@ mod tests {
         assert_ne!(first.root, second.root);
     }
 
-    // keep: (c) the fold-and-reveal opening verifies honestly
+    // keep: (d) the fold-and-reveal opening verifies honestly
     #[test]
     fn opening_verifies() {
         let (public, mut witness) = lane(2, 8, 8);
@@ -607,7 +1130,7 @@ mod tests {
         );
     }
 
-    // keep: (d) a tampered leaf fails the linear identity
+    // keep: (e) a tampered leaf fails the linear identity
     #[test]
     fn tampered_leaf_fails() {
         let (public, mut witness) = lane(2, 8, 8);
@@ -622,7 +1145,7 @@ mod tests {
         );
     }
 
-    // keep: (e) the commitment's column map is linear in the witness
+    // keep: (f) the commitment's column map is linear in the witness
     #[test]
     fn commit_column_is_linear() {
         let params = AjtaiParams {
@@ -630,6 +1153,9 @@ mod tests {
             rows: 4,
             columns: 4,
             seed: [5_u8; 32],
+            // The sum of two < 1024 samples reaches 2046: the declared
+            // regime covers the linearity test's arithmetic honestly.
+            witness_bound: 4096,
         };
         let public = AjtaiPublic::new(&params);
         let left = sample_column(11, 4);
@@ -652,7 +1178,7 @@ mod tests {
         }
     }
 
-    // keep: (f) the square layout shapes the witness into r ~ sqrt(M)
+    // keep: (g) the square layout shapes the witness into r ~ sqrt(M)
     #[test]
     fn square_layout_shapes_sqrt() {
         let params = AjtaiParams::square(5, 64);
@@ -660,33 +1186,28 @@ mod tests {
         assert_eq!(params.columns, 8);
         assert_eq!(params.witness_rings(), 64);
         assert_eq!(params.kappa, 5);
+        assert_eq!(params.witness_bound, 1024);
     }
 
-    // keep: (g) the streaming MLE contraction matches the dense evaluation
+    // keep: (h) the bound violation fails loudly, never wraps silently
     #[test]
-    fn mle_contract_matches_dense_evaluation() {
-        let (public, _witness) = lane(2, 4, 4);
-        let alpha = vec![RingElt::constant(3), RingElt::constant(5)];
-        let point = [true, false];
-        let streamed = public.mle_contract(&alpha, &point);
-        // The dense evaluation: the same column functionals, eq-weighted.
-        let mut dense = RingElt::zero();
-        for j in 0..4 {
-            let weight = super::eq_weight(&point, j);
-            let mut functional = RingElt::zero();
-            for k in 0..2 {
-                // A[k][j]: the flat matrix's entry (k, j), through the same
-                // derivation the streaming path uses.
-                let entry = public.a_entry(k, j);
-                functional.add_assign(&entry.mul(&alpha[k]));
-            }
-            dense.add_assign(&RingElt::constant(weight).mul(&functional));
-        }
-        assert_eq!(streamed, dense);
+    #[should_panic(expected = "declared bound")]
+    fn bound_violation_is_loud() {
+        let params = AjtaiParams {
+            kappa: 2,
+            rows: 4,
+            columns: 2,
+            seed: [3_u8; 32],
+            witness_bound: 16,
+        };
+        let public = AjtaiPublic::new(&params);
+        // Coefficients up to 1023: far past the declared bound of 16.
+        let column = sample_column(7, 4);
+        let _ = public.commit_column(&column);
     }
 
-    // keep: (h) the O(1)-memory claim: the committing pass holds one column
-    // and the root, nothing else — the stream seam enforces it
+    // keep: (i) the O(1)-memory claim: the committing pass holds one column
+    // at a time — the stream seam enforces it
     #[test]
     fn commit_holds_one_column_at_a_time() {
         let (public, mut witness) = lane(2, 4, 6);
@@ -697,7 +1218,6 @@ mod tests {
             observed: count.clone(),
         };
         let _ = public.commit(&mut { counted });
-        // The counting stream was consumed once per column: six pulls.
         assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 6);
     }
 
@@ -720,4 +1240,3 @@ mod tests {
         }
     }
 }
-

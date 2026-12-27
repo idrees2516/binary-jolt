@@ -140,6 +140,10 @@ pub struct FoldingParams {
     pub layers: usize,
     /// The lane's 32-byte seed, layered by derivation.
     pub seed: [u8; 32],
+    /// Layer zero's declared witness bound — the RNS regime selector the
+    /// flat lane's exactness contract rides on. The tail layers carry the
+    /// reset's full-width handed-up witnesses and run the full regime.
+    pub witness_bound: u64,
 }
 
 /// The folding protocol's failure modes.
@@ -454,6 +458,14 @@ impl KestrelFolding {
                 rows: shape.0,
                 columns: shape.1,
                 seed: layer_seed(&params.seed, layer),
+                // Layer zero runs the declared regime; the tail layers carry
+                // the reset's handed-up witnesses — full-width centered
+                // integers — so they run the full regime.
+                witness_bound: if layer == 0 {
+                    params.witness_bound
+                } else {
+                    crate::RING_Q
+                },
             };
             publics.push(AjtaiPublic::new(&layer_params));
         }
@@ -788,6 +800,7 @@ mod tests {
             columns: 16,
             layers,
             seed: [0xA5_u8; 32],
+            witness_bound: 1024,
         }
     }
 

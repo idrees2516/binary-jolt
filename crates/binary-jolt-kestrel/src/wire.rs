@@ -436,6 +436,7 @@ mod tests {
             rows: 4,
             columns: 4,
             seed: [21_u8; 32],
+            witness_bound: 1024,
         };
         let mut state = 0xfeed_u64;
         let columns = (0..4)
@@ -529,6 +530,7 @@ mod tests {
             columns: 16,
             layers: 3,
             seed: [0x5A_u8; 32],
+            witness_bound: 1024,
         };
         let mut state = 0xc0ffee_u64;
         let columns = (0..16)
@@ -587,6 +589,7 @@ mod tests {
             columns: 16,
             layers: 3,
             seed: [0x5A_u8; 32],
+            witness_bound: 1024,
         };
         let mut state = 0xc0ffee_u64;
         let columns = (0..16)
@@ -633,6 +636,7 @@ mod tests {
             columns: 16,
             layers: 2,
             seed: [0x5A_u8; 32],
+            witness_bound: 1024,
         };
         let mut state = 0xbeef_u64;
         let columns = (0..16)
