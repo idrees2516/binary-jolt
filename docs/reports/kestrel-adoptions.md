@@ -235,3 +235,80 @@ commit runs scalar Rust ring arithmetic against the paper's vaes SIMD
 the round-by-round folding sumcheck transcript is carried as its
 terminal claim (the elision the flat spike's precedent prices), and the
 centered-lift uniqueness lemma rides the roadmap with the transcript.
+
+## The kernel round — the engine's second cut
+
+The engine round left a 1.2–1.6× per-core butterfly margin and priced the
+next round: two-op shoup-mul scheduling, the B-pass reduce/transpose
+overheads, and the MAC's u128 accumulation lanes. The round landed all
+three, plus the two structural cuts the paper's own discipline names:
+
+- **Two-op shoup scheduling** — the butterflies run in pairs with both
+  quotients, both products, and both corrections interleaved, the two
+  serial `q → q·p → subtract` chains overlapping instead of stacking.
+- **The inv2 hoist** — the seven per-stage `2^{-1}` Shoup multiplies are
+  gone from the inverse butterflies entirely: the overall `2^{-7}` scaling
+  folds into the untwist constants (the paper's Table 14 note that the
+  `gs`/`ct` pair "folds `d−1` into final twiddles"), one Shoup multiply
+  per butterfly where three ran. The forward's difference path runs lazy
+  in `[0, 4p)` — the fold the pre-round kernel paid, dropped; the sum
+  path keeps its single conditional fold.
+- **The deferred 116-bit MAC** — the u128 accumulation lanes are gone
+  from every hot path: `mac_row` (two `vpmadd52` per eight coefficients
+  where the u128 lane paid eight multiplies), the register-blocked
+  `mac_row_blocked` (the band's scalar broadcasts against eight
+  column-lanes — the paper's Algorithm 1 discipline), and the B-pass's
+  `mac_soa_stream` (both operand sides in SoA, position lanes,
+  register-resident accumulators). The end folds run the paper's own
+  `2^52 ≡ 4c_r` identity, vectorized, the deferred lane pairs collapsing
+  once per pass.
+- **The SoA shuffle seam** — the packing passes' reduce/transpose cut:
+  the 8×8 lane transpose as a 24-shuffle kernel (its semantics probed
+  and pinned), the Crandall word reduction vectorized at the modulus's
+  own boundary, and the element-major round trips between the transform
+  and the MAC gone: the witness path packs once per eight columns
+  (`commit_column_block`), the B-pass packs positions as lanes with the
+  MAC consuming SoA directly.
+- **One stream for the B columns** — the B-pass derives a witness
+  column's `κℓ_g` positions from one AES counter stream (one key
+  schedule instead of twenty), the flat indices running consecutively.
+- **Hoists** — the Garner constants into the plan (rebuilt per recovery
+  before), the VAES-512 key schedule out of the fill's chunk loop
+  (eleven broadcasts per sixty-four keystream bytes before).
+
+The round's one bug, found by widening the differentials and fixed
+before landing: the vector end-fold used the deferred `hi` lane as a
+`vpmadd52` **operand**, and the lane grows past the ISA's 52-bit
+operand field after a few terms — the operands silently truncate. The
+kernel now reduces `hi` mod `p` (the Crandall split) before it
+multiplies, and the differential spans the full operand range the
+accumulators really reach. The scalar fallback of the transpose — a
+no-op on hosts without the IFMA pipeline — is a transpose now, and the
+whole suite runs green in **both** dispatch modes (77 tests each).
+
+The matrix on the 2-vCPU AVX-512 IFMA sandbox (the paper's cells ran on
+a sixteen-thread Zen 5 host; the parity JSON carries the run's host
+description): the ladder's aggregate throughput 310/375/555/440 MB/s at
+2^20..2^26 — **the mid-ladder cells at 187–278 MB/s per core, crossing
+the paper's own 258 MB/s per-core line at the 2^24 cell** (the same
+binary measured 616 MB/s aggregate there on a quieter run of this
+shared host — the noise band is the honest caveat, not a claim). The
+small-cell end stays overhead-bound (per-column fixed costs against the
+paper's sixteen-thread amortization), the 2^26 cell rides this host's
+4 GiB memory wall, verify stays 0.37–2.96 ms across the ladder, and
+the proofs hold the 44 KiB class unchanged. The labels that stay: the
+`O(√M)` verify recompute (the flat-lattice boundary the paper itself
+names), and the **prove path still runs the per-column discipline**
+(129–138 ms at 2^20) — the opening's t_j recompute is the next
+blocking target, priced and named.
+
+The exactness culture held through the round: every fast path is
+differentially tested against the scalar reference it replaced — the
+paired butterflies and the inv2-hoisted inverse against the
+direct-evaluation pin (now at full lane width; the narrow sample
+ladder was masking the lazy regimes), the MAC lane pairs against the
+u128 reference, the blocked commit against the per-column path, the
+SoA B-pass against the streaming root, the vector end-fold against the
+u128 fold across the full operand range, the vector reduce against
+Barrett, and the shuffle transpose against the scalar transpose as an
+involution.

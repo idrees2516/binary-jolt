@@ -201,6 +201,16 @@ impl AesCtr128 {
         for (wide, bytes) in keys.iter_mut().zip(self.round_keys.iter()) {
             *wide = unsafe { core::arch::x86_64::_mm_loadu_si128(bytes.as_ptr().cast()) };
         }
+        // The widened key schedule hoists once per fill: the kernel round
+        // cut — the per-chunk rebuild paid eleven broadcasts for every
+        // sixty-four keystream bytes, the very overhead the paper's
+        // register-resident discipline never pays.
+        let mut keys512 = [unsafe { core::arch::x86_64::_mm512_setzero_si512() }; 11];
+        if vaes {
+            for (wide, narrow) in keys512.iter_mut().zip(keys.iter()) {
+                *wide = unsafe { core::arch::x86_64::_mm512_broadcast_i32x4(*narrow) };
+            }
+        }
         while out.len() - written >= 16 {
             let room = out.len() - written;
             if vaes && room >= 64 {
@@ -215,15 +225,7 @@ impl AesCtr128 {
                 let counters = unsafe {
                     core::arch::x86_64::_mm512_loadu_si512(blocks.as_ptr().cast())
                 };
-                let round512 = {
-                    let mut keys512 =
-                        [unsafe { core::arch::x86_64::_mm512_setzero_si512() }; 11];
-                    for (wide, narrow) in keys512.iter_mut().zip(keys.iter()) {
-                        *wide = unsafe { core::arch::x86_64::_mm512_broadcast_i32x4(*narrow) };
-                    }
-                    keys512
-                };
-                let stream = unsafe { hw::blocks_vaes(counters, &round512) };
+                let stream = unsafe { hw::blocks_vaes(counters, &keys512) };
                 let mut bytes = [0_u8; 64];
                 unsafe { core::arch::x86_64::_mm512_storeu_si512(bytes.as_mut_ptr().cast(), stream) };
                 out[written..written + 64].copy_from_slice(&bytes);

@@ -64,6 +64,14 @@ pub const DIGIT_BASE_BITS: u32 = 16;
 /// The gadget digits per coefficient: `ℓ_g = ⌈64 / 16⌉`.
 pub const DIGITS_PER_COEFFICIENT: usize = 4;
 
+/// The deferred MAC's lane exactness ceiling: each `(lo, hi)` lane pair
+/// holds `S = hi·2^52 + lo` exactly only while the term count stays at or
+/// below `2^12` (the low lane's 64 bits fit at most 4096 low-52 fields).
+/// Every pass that accumulates through the kernel asserts against it — a
+/// violation would wrap silently otherwise, and the exactness culture keeps
+/// it loud instead.
+const MAC_TERM_CEILING: usize = 4096;
+
 /// The commitment's shape: the module rank `κ`, the leaf rows `r ≈ √M`, the
 /// column count `m` of the witness matrix, and the declared witness bound the
 /// RNS plan's exactness contract rides on.
@@ -159,6 +167,22 @@ impl FlatColumns {
         let start = (index as u64).wrapping_mul(self.rank as u64 * 64);
         let mut stream = AesCtr128::from_material(self.key, self.counter, start);
         (0..self.rank).map(|_| read_ring(&mut stream)).collect()
+    }
+
+    /// A contiguous range of flat columns from **one** counter stream —
+    /// consecutive flat indices ride consecutive keystream blocks, so the
+    /// range derives with one key schedule instead of one per column. The
+    /// B-pass's seam: a witness column's `κℓ_g` positions consume
+    /// `positions·κ` elements in one pass.
+    ///
+    /// Byte-identical to deriving each column separately — the counter
+    /// arithmetic is the only state.
+    pub fn columns_range(&self, start: usize, count: usize) -> Vec<RingElt> {
+        let block = (start as u64).wrapping_mul(self.rank as u64 * 64);
+        let mut stream = AesCtr128::from_material(self.key, self.counter, block);
+        (0..count * self.rank)
+            .map(|_| read_ring(&mut stream))
+            .collect()
     }
 }
 
@@ -279,9 +303,9 @@ pub enum OpenError {
 /// receives the prime-major spectra, layout `[(i·np + u)·128 + f]`.
 ///
 /// The AVX-512 backend transforms eight elements per register — the paper's
-/// Appendix B.3 register-resident kernel; the scalar lanes fall back without
-/// changing the values.
-#[cfg(target_arch = "x86_64")]
+/// Appendix B.3 register-resident kernel — with the packing pass's
+/// reduce/transpose seam on the shuffle kernel; the scalar lanes fall back
+/// without changing the values.
 fn forward_elements(
     plan: &crate::rns::RnsPlan,
     elements: &[RingElt],
@@ -290,24 +314,45 @@ fn forward_elements(
 ) {
     let np = plan.prime_count();
     let mut soa = [[0_u64; 8]; NTT_LEN];
+    let mut group = [[0_u64; 8]; 8];
     let mut i = 0;
     while i < elements.len() {
         let lanes = (elements.len() - i).min(8);
         for u in 0..np {
-            for f in 0..NTT_LEN {
-                for lane in 0..lanes {
-                    let word = elements[i + lane].coefficients()[f];
-                    soa[f][lane] = if reduce_words { plan.reduce_word(word, u) } else { word };
+            // The packing pass's reduce/transpose cut: eight element-major
+            // coefficient groups reduced mod the prime (when the caller
+            // carries raw `R_q` words) and transposed into the SoA rows by
+            // the shuffle kernel — the scalar 64-word sweep gone.
+            for g in 0..NTT_LEN / 8 {
+                for (e, slot) in group.iter_mut().enumerate() {
+                    let index = i + e;
+                    if index < elements.len() {
+                        slot.copy_from_slice(
+                            &elements[index].coefficients()[8 * g..8 * g + 8],
+                        );
+                        if reduce_words {
+                            plan.reduce_words8_at(u, slot);
+                        }
+                    } else {
+                        *slot = [0; 8];
+                    }
                 }
-                for lane in lanes..8 {
-                    soa[f][lane] = 0;
+                plan.transpose_block8_at(&mut group);
+                for (c, row) in group.iter().enumerate() {
+                    soa[8 * g + c] = *row;
                 }
             }
             plan.forward_soa8(u, &mut soa);
-            for lane in 0..lanes {
-                let base = ((i + lane) * np + u) * NTT_LEN;
-                for f in 0..NTT_LEN {
-                    w_hat[base + f] = soa[f][lane];
+            // The unpack: the same shuffle kernel back to element-major,
+            // stored at the caller's prime-major layout.
+            for g in 0..NTT_LEN / 8 {
+                for c in 0..8 {
+                    group[c] = soa[8 * g + c];
+                }
+                plan.transpose_block8_at(&mut group);
+                for e in 0..lanes {
+                    let base = ((i + e) * np + u) * NTT_LEN + 8 * g;
+                    w_hat[base..base + 8].copy_from_slice(&group[e]);
                 }
             }
         }
@@ -317,79 +362,47 @@ fn forward_elements(
 
 /// The batched inverse transform and Garner recovery of a run of elements'
 /// prime-major spectra: returns the recovered ring elements.
-#[cfg(target_arch = "x86_64")]
 fn inverse_recover(plan: &crate::rns::RnsPlan, spectra: &[u64], elements: usize) -> Vec<RingElt> {
     let np = plan.prime_count();
     let mut soa = [[0_u64; 8]; NTT_LEN];
+    let mut group = [[0_u64; 8]; 8];
     let mut residues = vec![0_u64; elements * np * NTT_LEN];
     let mut i = 0;
     while i < elements {
         let lanes = (elements - i).min(8);
         for u in 0..np {
-            for f in 0..NTT_LEN {
-                for lane in 0..lanes {
-                    soa[f][lane] = spectra[((i + lane) * np + u) * NTT_LEN + f];
+            // The pack: element-major spectra rows transposed into the SoA.
+            for g in 0..NTT_LEN / 8 {
+                for (e, slot) in group.iter_mut().enumerate() {
+                    let index = i + e;
+                    if index < elements {
+                        slot.copy_from_slice(
+                            &spectra[((index * np + u) * NTT_LEN + 8 * g)
+                                ..((index * np + u) * NTT_LEN + 8 * g + 8)],
+                        );
+                    } else {
+                        *slot = [0; 8];
+                    }
                 }
-                for lane in lanes..8 {
-                    soa[f][lane] = 0;
+                plan.transpose_block8_at(&mut group);
+                for (c, row) in group.iter().enumerate() {
+                    soa[8 * g + c] = *row;
                 }
             }
             plan.inverse_soa8(u, &mut soa);
-            for lane in 0..lanes {
-                let base = ((i + lane) * np + u) * NTT_LEN;
-                for f in 0..NTT_LEN {
-                    residues[base + f] = soa[f][lane];
+            // The unpack: back to element-major residues.
+            for g in 0..NTT_LEN / 8 {
+                for c in 0..8 {
+                    group[c] = soa[8 * g + c];
+                }
+                plan.transpose_block8_at(&mut group);
+                for e in 0..lanes {
+                    let base = ((i + e) * np + u) * NTT_LEN + 8 * g;
+                    residues[base..base + 8].copy_from_slice(&group[e]);
                 }
             }
         }
         i += lanes;
-    }
-    let mut out = Vec::with_capacity(elements);
-    for e in 0..elements {
-        let recovered = plan.recover_mod_q(&residues[e * np * NTT_LEN..(e + 1) * np * NTT_LEN]);
-        out.push(RingElt::from_coefficients(recovered));
-    }
-    out
-}
-
-/// The scalar fallback of [`forward_elements`] for hosts without the
-/// vector backend.
-#[cfg(not(target_arch = "x86_64"))]
-fn forward_elements(
-    plan: &crate::rns::RnsPlan,
-    elements: &[RingElt],
-    reduce_words: bool,
-    w_hat: &mut [u64],
-) {
-    let np = plan.prime_count();
-    let mut plain = vec![0_u64; np * NTT_LEN];
-    for (i, element) in elements.iter().enumerate() {
-        for u in 0..np {
-            for (f, &word) in element.coefficients().iter().enumerate() {
-                plain[u * NTT_LEN + f] = if reduce_words {
-                    plan.reduce_word(word, u)
-                } else {
-                    word
-                };
-            }
-        }
-        plan.forward(
-            &plain,
-            &mut w_hat[i * np * NTT_LEN..(i + 1) * np * NTT_LEN],
-        );
-    }
-}
-
-/// The scalar fallback of [`inverse_recover`].
-#[cfg(not(target_arch = "x86_64"))]
-fn inverse_recover(plan: &crate::rns::RnsPlan, spectra: &[u64], elements: usize) -> Vec<RingElt> {
-    let np = plan.prime_count();
-    let mut residues = vec![0_u64; elements * np * NTT_LEN];
-    for e in 0..elements {
-        plan.inverse(
-            &spectra[e * np * NTT_LEN..(e + 1) * np * NTT_LEN],
-            &mut residues[e * np * NTT_LEN..(e + 1) * np * NTT_LEN],
-        );
     }
     let mut out = Vec::with_capacity(elements);
     for e in 0..elements {
@@ -528,10 +541,19 @@ impl AjtaiPublic {
         let mut w_hat = vec![0_u64; rows * np * NTT_LEN];
         let reduce = self.params.witness_bound > self.plan.tables()[0].p;
         forward_elements(&self.plan, column, reduce, &mut w_hat);
-        // The deferred MAC per (k, u, f): raw products accumulate in u128,
-        // the f-lanes' independent accumulators pipelined through sliced
-        // rows — no bounds checks in the hot loop.
-        let mut acc = vec![0_u128; kappa * np * NTT_LEN];
+        // The deferred MAC per (k, u, f): the lane pairs accumulate the
+        // products through the 52-bit fields — the paper's deferred 116-bit
+        // ifma sums — two `vpmadd52` per eight coefficients where the
+        // pre-round kernel paid eight `u128` multiplies. The lane
+        // exactness ceiling is loud: `2^12` terms per fold.
+        assert!(
+            rows <= MAC_TERM_CEILING,
+            "the deferred MAC's lane exactness ceiling is {} terms, the column carries {}",
+            MAC_TERM_CEILING,
+            rows
+        );
+        let mut acc_lo = vec![0_u64; kappa * np * NTT_LEN];
+        let mut acc_hi = vec![0_u64; kappa * np * NTT_LEN];
         for i in 0..rows {
             for k in 0..kappa {
                 let band_base = ((i * kappa + k) * np) * NTT_LEN;
@@ -540,29 +562,162 @@ impl AjtaiPublic {
                     let band_row =
                         &self.ntt_band[band_base + u * NTT_LEN..band_base + (u + 1) * NTT_LEN];
                     let w_row = &w_hat[w_base + u * NTT_LEN..w_base + (u + 1) * NTT_LEN];
-                    let acc_row =
-                        &mut acc[(k * np + u) * NTT_LEN..(k * np + u + 1) * NTT_LEN];
-                    for (slot, (&a, &w)) in acc_row
-                        .iter_mut()
-                        .zip(band_row.iter().zip(w_row.iter()))
-                    {
-                        *slot += u128::from(a) * u128::from(w);
-                    }
+                    let acc_base = (k * np + u) * NTT_LEN;
+                    self.plan.mac_row_at(
+                        band_row,
+                        w_row,
+                        &mut acc_lo[acc_base..acc_base + NTT_LEN],
+                        &mut acc_hi[acc_base..acc_base + NTT_LEN],
+                    );
                 }
             }
         }
-        // The inverse: fold the deferred accumulators, de-Montgomery, the
-        // batched inverse transform and Garner's recovery.
+        // The inverse: fold the deferred lane pairs (`S = hi·2^52 + lo`,
+        // `2^52 ≡ 4c_r`, the vector end-fold), the batched inverse transform
+        // and Garner's recovery.
         let mut spectra = vec![0_u64; kappa * np * NTT_LEN];
         for k in 0..kappa {
             for u in 0..np {
-                for f in 0..NTT_LEN {
-                    spectra[(k * np + u) * NTT_LEN + f] =
-                        self.plan.fold_u128_at(acc[(k * np + u) * NTT_LEN + f], u);
+                let base = (k * np + u) * NTT_LEN;
+                for g in 0..NTT_LEN / 8 {
+                    let lo8: &[u64; 8] =
+                        acc_lo[base + 8 * g..base + 8 * g + 8].try_into().expect("eight lanes");
+                    let hi8: &[u64; 8] =
+                        acc_hi[base + 8 * g..base + 8 * g + 8].try_into().expect("eight lanes");
+                    spectra[base + 8 * g..base + 8 * g + 8]
+                        .copy_from_slice(&self.plan.fold_pair8_at(u, lo8, hi8));
                 }
             }
         }
         inverse_recover(&self.plan, &spectra, kappa)
+    }
+
+    /// The register-blocked commit of up to eight columns at once — the
+    /// paper's Algorithm 1 column-block discipline: the eight columns'
+    /// row-`i` elements pack into one SoA register batch, the forward
+    /// transform runs once per row per prime, the MAC broadcasts the
+    /// hoisted A-band's scalar per coefficient against the eight
+    /// column-lanes (the band row read once for the whole block), and the
+    /// accumulator SoA flows straight into the per-`(k, u)` inverse — no
+    /// element-major round trip between the transform and the MAC. The
+    /// per-column single-threaded discipline stays
+    /// [`Self::commit_column`]; this is the threaded lane's body.
+    ///
+    /// Identical `t_j` to the per-column path — the same arithmetic in a
+    /// different register blocking, the addition lanes commutative.
+    #[must_use]
+    pub fn commit_column_block(&self, columns: &[Vec<RingElt>]) -> Vec<Vec<RingElt>> {
+        let lanes = columns.len();
+        assert!(lanes >= 1 && lanes <= 8, "the column block spans one register");
+        let (rows, kappa) = (self.params.rows, self.params.kappa);
+        let np = self.plan.prime_count();
+        assert_eq!(
+            columns[0].len(),
+            rows,
+            "every column in the block carries the band's row count"
+        );
+        assert!(
+            rows <= MAC_TERM_CEILING,
+            "the deferred MAC's lane exactness ceiling is {} terms, the column carries {}",
+            MAC_TERM_CEILING,
+            rows
+        );
+        for column in columns {
+            for element in column {
+                for &coefficient in element.coefficients() {
+                    assert!(
+                        coefficient < self.params.witness_bound,
+                        "the streamed witness exceeds its declared bound"
+                    );
+                }
+            }
+        }
+        // The SoA spectra per (row i, prime u): pack, transform, keep.
+        let reduce = self.params.witness_bound > self.plan.tables()[0].p;
+        let mut w_soa = vec![[[0_u64; 8]; NTT_LEN]; rows * np];
+        let mut group = [[0_u64; 8]; 8];
+        for i in 0..rows {
+            for u in 0..np {
+                let soa = &mut w_soa[i * np + u];
+                for g in 0..NTT_LEN / 8 {
+                    for (e, slot) in group.iter_mut().enumerate() {
+                        if e < lanes {
+                            slot.copy_from_slice(
+                                &columns[e][i].coefficients()[8 * g..8 * g + 8],
+                            );
+                            if reduce {
+                                self.plan.reduce_words8_at(u, slot);
+                            }
+                        } else {
+                            *slot = [0; 8];
+                        }
+                    }
+                    self.plan.transpose_block8_at(&mut group);
+                    for (c, row) in group.iter().enumerate() {
+                        soa[8 * g + c] = *row;
+                    }
+                }
+                self.plan.forward_soa8(u, soa);
+            }
+        }
+        // The blocked MAC per (k, u): the band row broadcasts per
+        // coefficient against the column-lanes, the lane pairs accumulate
+        // the deferred sums for the whole block.
+        let mut acc_lo = vec![[[0_u64; 8]; NTT_LEN]; kappa * np];
+        let mut acc_hi = vec![[[0_u64; 8]; NTT_LEN]; kappa * np];
+        for i in 0..rows {
+            for k in 0..kappa {
+                let band_base = ((i * kappa + k) * np) * NTT_LEN;
+                for u in 0..np {
+                    let band_row =
+                        &self.ntt_band[band_base + u * NTT_LEN..band_base + (u + 1) * NTT_LEN];
+                    let w_row = &w_soa[i * np + u];
+                    let acc_base = k * np + u;
+                    self.plan.mac_row_blocked_at(
+                        band_row,
+                        w_row,
+                        &mut acc_lo[acc_base],
+                        &mut acc_hi[acc_base],
+                    );
+                }
+            }
+        }
+        // The inverse per (k, u): fold the lane pairs — the vector end-fold
+        // — transform the accumulator SoA once, unpack the residues per
+        // column.
+        let mut residues = vec![0_u64; lanes * kappa * np * NTT_LEN];
+        for k in 0..kappa {
+            for u in 0..np {
+                let lo = &acc_lo[k * np + u];
+                let hi = &acc_hi[k * np + u];
+                let mut soa = [[0_u64; 8]; NTT_LEN];
+                for f in 0..NTT_LEN {
+                    soa[f] = self.plan.fold_pair8_at(u, &lo[f], &hi[f]);
+                }
+                self.plan.inverse_soa8(u, &mut soa);
+                for g in 0..NTT_LEN / 8 {
+                    for c in 0..8 {
+                        group[c] = soa[8 * g + c];
+                    }
+                    self.plan.transpose_block8_at(&mut group);
+                    for e in 0..lanes {
+                        let base = ((e * kappa + k) * np + u) * NTT_LEN + 8 * g;
+                        residues[base..base + 8].copy_from_slice(&group[e]);
+                    }
+                }
+            }
+        }
+        let mut out = Vec::with_capacity(lanes);
+        for e in 0..lanes {
+            let mut t_j = Vec::with_capacity(kappa);
+            for k in 0..kappa {
+                let base = (e * kappa + k) * np * NTT_LEN;
+                let recovered = self.plan.recover_mod_q(&residues[base..base + np * NTT_LEN]);
+                t_j.push(RingElt::from_coefficients(recovered));
+            }
+            out.push(t_j);
+        }
+        out
     }
 
     /// The column's commitment without the bound check — the verifier's
@@ -584,8 +739,15 @@ impl AjtaiPublic {
         let mut w_hat = vec![0_u64; rows * np * NTT_LEN];
         forward_elements(&self.leaf_plan, column, true, &mut w_hat);
         // The deferred MAC per (k, u, f) against the verifier's band, the
-        // pipelined row form.
-        let mut acc = vec![0_u128; kappa * np * NTT_LEN];
+        // pipelined row form — the lane pairs' deferred sums.
+        assert!(
+            rows <= MAC_TERM_CEILING,
+            "the deferred MAC's lane exactness ceiling is {} terms, the column carries {}",
+            MAC_TERM_CEILING,
+            rows
+        );
+        let mut acc_lo = vec![0_u64; kappa * np * NTT_LEN];
+        let mut acc_hi = vec![0_u64; kappa * np * NTT_LEN];
         for i in 0..rows {
             for k in 0..kappa {
                 let band_base = ((i * kappa + k) * np) * NTT_LEN;
@@ -594,25 +756,29 @@ impl AjtaiPublic {
                     let band_row =
                         &self.leaf_band[band_base + u * NTT_LEN..band_base + (u + 1) * NTT_LEN];
                     let w_row = &w_hat[w_base + u * NTT_LEN..w_base + (u + 1) * NTT_LEN];
-                    let acc_row =
-                        &mut acc[(k * np + u) * NTT_LEN..(k * np + u + 1) * NTT_LEN];
-                    for (slot, (&a, &w)) in acc_row
-                        .iter_mut()
-                        .zip(band_row.iter().zip(w_row.iter()))
-                    {
-                        *slot += u128::from(a) * u128::from(w);
-                    }
+                    let acc_base = (k * np + u) * NTT_LEN;
+                    self.plan.mac_row_at(
+                        band_row,
+                        w_row,
+                        &mut acc_lo[acc_base..acc_base + NTT_LEN],
+                        &mut acc_hi[acc_base..acc_base + NTT_LEN],
+                    );
                 }
             }
         }
-        // The inverse: fold, de-Montgomery, the batched inverse transform
+        // The inverse: fold the lane pairs, the batched inverse transform
         // and Garner's recovery.
         let mut spectra = vec![0_u64; kappa * np * NTT_LEN];
         for k in 0..kappa {
             for u in 0..np {
-                for f in 0..NTT_LEN {
-                    spectra[(k * np + u) * NTT_LEN + f] =
-                        self.leaf_plan.fold_u128_at(acc[(k * np + u) * NTT_LEN + f], u);
+                let base = (k * np + u) * NTT_LEN;
+                for g in 0..NTT_LEN / 8 {
+                    let lo8: &[u64; 8] =
+                        acc_lo[base + 8 * g..base + 8 * g + 8].try_into().expect("eight lanes");
+                    let hi8: &[u64; 8] =
+                        acc_hi[base + 8 * g..base + 8 * g + 8].try_into().expect("eight lanes");
+                    spectra[base + 8 * g..base + 8 * g + 8]
+                        .copy_from_slice(&self.leaf_plan.fold_pair8_at(u, lo8, hi8));
                 }
             }
         }
@@ -630,9 +796,10 @@ impl AjtaiPublic {
         let mut sponge = shake::Shake256::default();
         sponge.update(COMMIT_LABEL);
         sponge.update(&self.params.seed);
-        // The root's deferred spectra accumulate across all columns; the
-        // inverse transform runs once at the pass's end.
-        let mut root_acc = vec![0_u128; kappa * np * NTT_LEN];
+        // The root's residues accumulate mod each prime across all columns
+        // — the per-column lane pairs fold once, the inverse transform runs
+        // once at the pass's end.
+        let mut root_res = vec![0_u64; kappa * np * NTT_LEN];
         let b_columns = FlatColumns::new(FLAT_B_LABEL, &self.params);
         let mut column_index = 0;
         while let Some(column) = witness.next_column() {
@@ -642,11 +809,11 @@ impl AjtaiPublic {
                 &t_j,
                 column_index,
                 &b_columns,
-                &mut root_acc,
+                &mut root_res,
             );
             column_index += 1;
         }
-        let root = self.finish_root(&root_acc);
+        let root = self.finish_root(&root_res);
         let mut reader = sponge.finalize_xof();
         let mut digest = [0_u8; 32];
         reader.read(&mut digest);
@@ -673,25 +840,29 @@ impl AjtaiPublic {
         sponge.update(COMMIT_LABEL);
         sponge.update(&self.params.seed);
         let b_columns = FlatColumns::new(FLAT_B_LABEL, &self.params);
-        let mut root_acc = vec![0_u128; kappa * np * NTT_LEN];
+        let mut root_res = vec![0_u64; kappa * np * NTT_LEN];
         let mut tj_bytes = Vec::with_capacity(columns * kappa * crate::ring::RING_DIM * 8);
         let threads = threads.max(1);
         if threads == 1 || columns < 2 {
-            for j in 0..columns {
-                let column = source.column_at(j);
-                let t_j = self.commit_column(&column);
-                for t in &t_j {
-                    tj_bytes.extend_from_slice(&t.to_bytes());
+            for block in (0..columns).step_by(8) {
+                let lane_end = (block + 8).min(columns);
+                let materialized: Vec<Vec<RingElt>> =
+                    (block..lane_end).map(|j| source.column_at(j)).collect();
+                let t_block = self.commit_column_block(&materialized);
+                for (j, t_j) in (block..lane_end).zip(t_block) {
+                    for t in &t_j {
+                        tj_bytes.extend_from_slice(&t.to_bytes());
+                    }
+                    self.accumulate_root_into(&t_j, j, &b_columns, &mut root_res);
                 }
-                self.accumulate_root_into(&t_j, j, &b_columns, &mut root_acc);
             }
         } else {
-            // The workers: each holds its deferred root accumulator and the
-            // t_j bytes of its column range; the merge is exact u128
-            // addition, order-free.
+            // The workers: each holds its residue accumulator and the t_j
+            // bytes of its column range; the merge is mod-p addition lane
+            // by lane, order-free, each add's lazy fold deterministic.
             let chunks: Vec<(usize, usize)> = split_range(columns, threads);
-            let mut partials: Vec<(Vec<u128>, Vec<u8>)> =
-                chunks.iter().map(|_| (vec![0_u128; kappa * np * NTT_LEN], Vec::new())).collect();
+            let mut partials: Vec<(Vec<u64>, Vec<u8>)> =
+                chunks.iter().map(|_| (vec![0_u64; kappa * np * NTT_LEN], Vec::new())).collect();
             std::thread::scope(|scope| {
                 let plans: Vec<std::thread::ScopedJoinHandle<'_, ()>> = chunks
                     .iter()
@@ -699,13 +870,29 @@ impl AjtaiPublic {
                     .map(|((start, end), partial)| {
                         scope.spawn(|| {
                             let (root_slice, bytes) = partial;
-                            for j in *start..*end {
-                                let column = source.column_at(j);
-                                let t_j = self.commit_column(&column);
-                                for t in &t_j {
-                                    bytes.extend_from_slice(&t.to_bytes());
+                            let mut t_blocks = 0.0_f64;
+                            let mut t_bpass = 0.0_f64;
+                            let mut t_regen = 0.0_f64;
+                            for block in (*start..*end).step_by(8) {
+                                let lane_end = (block + 8).min(*end);
+                                let tr = std::time::Instant::now();
+                                let materialized: Vec<Vec<RingElt>> =
+                                    (block..lane_end).map(|j| source.column_at(j)).collect();
+                                t_regen += tr.elapsed().as_secs_f64();
+                                let tb = std::time::Instant::now();
+                                let t_block = self.commit_column_block(&materialized);
+                                t_blocks += tb.elapsed().as_secs_f64();
+                                let tp = std::time::Instant::now();
+                                for (j, t_j) in (block..lane_end).zip(t_block) {
+                                    for t in &t_j {
+                                        bytes.extend_from_slice(&t.to_bytes());
+                                    }
+                                    self.accumulate_root_into(&t_j, j, &b_columns, root_slice);
                                 }
-                                self.accumulate_root_into(&t_j, j, &b_columns, root_slice);
+                                t_bpass += tp.elapsed().as_secs_f64();
+                            }
+                            if std::env::var_os("KESTREL_PROF5").is_some() {
+                                eprintln!("  worker: regen {:.1} ms, blocks {:.1} ms, bpass {:.1} ms", t_regen*1e3, t_blocks*1e3, t_bpass*1e3);
                             }
                         })
                     })
@@ -715,8 +902,10 @@ impl AjtaiPublic {
                 }
             });
             for (root_slice, bytes) in partials {
-                for (slot, add) in root_acc.iter_mut().zip(root_slice) {
-                    *slot += add;
+                for idx in 0..kappa * np * NTT_LEN {
+                    let p = self.plan.tables()[(idx / NTT_LEN) % np].p;
+                    let sum = root_res[idx] + root_slice[idx];
+                    root_res[idx] = if sum >= p { sum - p } else { sum };
                 }
                 tj_bytes.extend_from_slice(&bytes);
             }
@@ -724,7 +913,7 @@ impl AjtaiPublic {
         for chunk in tj_bytes.chunks_exact(crate::ring::RING_DIM * 8) {
             sponge.update(chunk);
         }
-        let root = self.finish_root(&root_acc);
+        let root = self.finish_root(&root_res);
         let mut reader = sponge.finalize_xof();
         let mut digest = [0_u8; 32];
         reader.read(&mut digest);
@@ -750,20 +939,22 @@ impl AjtaiPublic {
         t_j: &[RingElt],
         column_index: usize,
         b_columns: &FlatColumns,
-        root_acc: &mut [u128],
+        root_res: &mut [u64],
     ) {
-        self.accumulate_root_into(t_j, column_index, b_columns, root_acc);
+        self.accumulate_root_into(t_j, column_index, b_columns, root_res);
     }
 
-    /// The B-pass into a caller's accumulator — the shared worker body:
-    /// the balanced digit decomposition of `t_j` into `κℓ_g` ring elements
-    /// and their B-column spectra, the transform-domain MAC.
+    /// The B-pass into a caller's residue accumulator — the shared worker
+    /// body: the balanced digit decomposition of `t_j` into `κℓ_g` ring
+    /// elements and their B-column spectra, the transform-domain MAC on
+    /// the deferred lane pairs, one fold per column, the residues added
+    /// mod each prime with the lazy single fold.
     fn accumulate_root_into(
         &self,
         t_j: &[RingElt],
         column_index: usize,
         b_columns: &FlatColumns,
-        root_acc: &mut [u128],
+        root_res: &mut [u64],
     ) {
         let kappa = self.params.kappa;
         let np = self.plan.prime_count();
@@ -792,50 +983,117 @@ impl AjtaiPublic {
                 debug_assert!(rem == 0 || rem == -1, "the centered coefficient decomposes");
             }
         }
-        // The digit spectra: the batched transform, positions at a time.
-        let mut digit_hat = vec![0_u64; positions * np * NTT_LEN];
-        forward_elements(&self.plan, &digits, false, &mut digit_hat);
-        // The B elements of this witness column's positions: the flat index
-        // runs (witness column, digit position)-major, `κ` ring elements per
-        // position consumed once — collected, then transformed in batches.
-        let mut b_elements: Vec<RingElt> = Vec::with_capacity(positions * kappa);
-        for position in 0..positions {
-            let b_pos = b_columns.column(column_index * positions + position);
-            b_elements.extend_from_slice(&b_pos);
+        // The B elements of this witness column's positions — one counter
+        // stream over the consecutive flat indices (one key schedule
+        // instead of `positions`), the flat order position-major,
+        // `κ`-minor.
+        let b_elements: Vec<RingElt> =
+            b_columns.columns_range(column_index * positions, positions);
+        // The kernel round's B-pass: both sides pack into SoA position
+        // lanes — the digits per prime, the B elements per `(k, prime)` —
+        // and the MAC runs lane-parallel with the lanes collapsed once at
+        // the pass's end. No element-major round trip between the
+        // transform and the MAC.
+        let blocks = positions.div_ceil(8);
+        let mut group = [[0_u64; 8]; 8];
+        // The digit spectra: `digit_soa[(u·blocks + b)]` — position lanes.
+        let mut digit_soa = vec![[[0_u64; 8]; NTT_LEN]; np * blocks];
+        for u in 0..np {
+            for (b, block_start) in (0..positions).step_by(8).enumerate() {
+                let soa = &mut digit_soa[u * blocks + b];
+                for g in 0..NTT_LEN / 8 {
+                    for (e, slot) in group.iter_mut().enumerate() {
+                        if block_start + e < positions {
+                            slot.copy_from_slice(
+                                &digits[block_start + e].coefficients()[8 * g..8 * g + 8],
+                            );
+                        } else {
+                            *slot = [0; 8];
+                        }
+                    }
+                    self.plan.transpose_block8_at(&mut group);
+                    for (c, row) in group.iter().enumerate() {
+                        soa[8 * g + c] = *row;
+                    }
+                }
+                self.plan.forward_soa8(u, soa);
+            }
         }
-        let mut b_hat = vec![0_u64; positions * kappa * np * NTT_LEN];
-        forward_elements(&self.plan, &b_elements, true, &mut b_hat);
-        // The transform-domain MAC into the root's deferred accumulator.
+        // The B spectra: `b_soa[((k·np + u)·blocks + b)]` — the `k`-th
+        // ring element of each position block, position lanes.
+        let mut b_soa = vec![[[0_u64; 8]; NTT_LEN]; kappa * np * blocks];
         for k in 0..kappa {
             for u in 0..np {
-                for f in 0..NTT_LEN {
-                    let mut acc: u128 = 0;
-                    for position in 0..positions {
-                        let b = b_hat[(position * kappa + k) * np * NTT_LEN + u * NTT_LEN + f];
-                        let d = digit_hat[position * np * NTT_LEN + u * NTT_LEN + f];
-                        acc += u128::from(b) * u128::from(d);
+                for (b, block_start) in (0..positions).step_by(8).enumerate() {
+                    let soa = &mut b_soa[(k * np + u) * blocks + b];
+                    for g in 0..NTT_LEN / 8 {
+                        for (e, slot) in group.iter_mut().enumerate() {
+                            if block_start + e < positions {
+                                slot.copy_from_slice(
+                                    &b_elements[(block_start + e) * kappa + k].coefficients()
+                                        [8 * g..8 * g + 8],
+                                );
+                                self.plan.reduce_words8_at(u, slot);
+                            } else {
+                                *slot = [0; 8];
+                            }
+                        }
+                        self.plan.transpose_block8_at(&mut group);
+                        for (c, row) in group.iter().enumerate() {
+                            soa[8 * g + c] = *row;
+                        }
                     }
-                    root_acc[(k * np + u) * NTT_LEN + f] += acc;
+                    self.plan.forward_soa8(u, soa);
+                }
+            }
+        }
+        // The lane-parallel MAC per `(k, u)`: the position blocks stream
+        // through the register-resident accumulator lane pairs — the per
+        // lane partial sums over the lane's positions, collapsed and
+        // folded once below (the lane sums stay exact: `positions` terms
+        // spread over eight lanes, each lane under the `2^12` ceiling).
+        let mut acc_lo = vec![[[0_u64; 8]; NTT_LEN]; kappa * np];
+        let mut acc_hi = vec![[[0_u64; 8]; NTT_LEN]; kappa * np];
+        for k in 0..kappa {
+            for u in 0..np {
+                self.plan.mac_soa_stream_at(
+                    &b_soa[(k * np + u) * blocks..(k * np + u + 1) * blocks],
+                    &digit_soa[u * blocks..(u + 1) * blocks],
+                    &mut acc_lo[k * np + u],
+                    &mut acc_hi[k * np + u],
+                );
+            }
+        }
+        // The collapse and the fold: the eight lane partials fold first —
+        // the vector end-fold — then the residues add mod the prime into
+        // the root (the unique residue makes the lane-then-add order
+        // immaterial: the same integer, the same residue).
+        for k in 0..kappa {
+            for u in 0..np {
+                let p = self.plan.tables()[u].p;
+                let lo = &acc_lo[k * np + u];
+                let hi = &acc_hi[k * np + u];
+                for f in 0..NTT_LEN {
+                    let folded = self.plan.fold_pair8_at(u, &lo[f], &hi[f]);
+                    let mut sum = root_res[(k * np + u) * NTT_LEN + f];
+                    for residue in folded {
+                        sum += residue;
+                    }
+                    while sum >= p {
+                        sum -= p;
+                    }
+                    root_res[(k * np + u) * NTT_LEN + f] = sum;
                 }
             }
         }
     }
 
-    /// The root's finish: fold the deferred spectra, the batched inverse
-    /// transform, Garner's recovery.
-    fn finish_root(&self, root_acc: &[u128]) -> Vec<RingElt> {
+    /// The root's finish: the residues are already folded mod each prime
+    /// — the batched inverse transform, Garner's recovery.
+    fn finish_root(&self, root_res: &[u64]) -> Vec<RingElt> {
         let kappa = self.params.kappa;
-        let np = self.plan.prime_count();
-        let mut spectra = vec![0_u64; kappa * np * NTT_LEN];
-        for k in 0..kappa {
-            for u in 0..np {
-                for f in 0..NTT_LEN {
-                    let folded = self.plan.fold_u128_at(root_acc[(k * np + u) * NTT_LEN + f], u);
-                    spectra[(k * np + u) * NTT_LEN + f] = folded;
-                }
-            }
-        }
-        inverse_recover(&self.plan, &spectra, kappa)
+        debug_assert_eq!(root_res.len(), kappa * self.plan.prime_count() * NTT_LEN);
+        inverse_recover(&self.plan, root_res, kappa)
     }
 
     /// The fold challenges the opening folds under, drawn from the
@@ -870,17 +1128,25 @@ impl AjtaiPublic {
         let (rows, kappa, columns) =
             (self.params.rows, self.params.kappa, self.params.columns);
         let np = self.plan.prime_count();
-        // The per-row leaf accumulators and the per-k folded accumulators,
+        assert!(
+            columns <= MAC_TERM_CEILING,
+            "the deferred MAC's lane exactness ceiling is {} terms, the fold carries {} columns",
+            MAC_TERM_CEILING,
+            columns
+        );
+        // The per-row leaf lane pairs and the per-k folded lane pairs,
         // deferred in the transform domain across all columns.
-        let mut leaf_acc = vec![0_u128; rows * np * NTT_LEN];
-        let mut folded_acc = vec![0_u128; kappa * np * NTT_LEN];
+        let mut leaf_lo = vec![0_u64; rows * np * NTT_LEN];
+        let mut leaf_hi = vec![0_u64; rows * np * NTT_LEN];
+        let mut folded_lo = vec![0_u64; kappa * np * NTT_LEN];
+        let mut folded_hi = vec![0_u64; kappa * np * NTT_LEN];
         // The challenge spectra: the batched transform, the challenge
         // coefficients already below every prime.
         let mut c_hat = vec![0_u64; columns * np * NTT_LEN];
         forward_elements(&self.plan, challenges, false, &mut c_hat);
         // The pass: per column, the witness spectra feed both the t_j
         // recompute and the leaf fold; the t_j spectra feed the folded
-        // accumulator.
+        // lane pairs.
         let mut w_hat = vec![0_u64; rows * np * NTT_LEN];
         let mut t_hat = vec![0_u64; kappa * np * NTT_LEN];
         for j in 0..columns {
@@ -895,31 +1161,43 @@ impl AjtaiPublic {
             );
             // The leaf fold: leaf_i += c_j ⊛ W[i][j], in the domain.
             for i in 0..rows {
+                let c_base = j * np * NTT_LEN;
+                let w_base = i * np * NTT_LEN;
                 for u in 0..np {
-                    for f in 0..NTT_LEN {
-                        let c = c_hat[(j * np + u) * NTT_LEN + f];
-                        let w = w_hat[(i * np + u) * NTT_LEN + f];
-                        leaf_acc[(i * np + u) * NTT_LEN + f] += u128::from(c) * u128::from(w);
-                    }
+                    let c_row = &c_hat[c_base + u * NTT_LEN..c_base + (u + 1) * NTT_LEN];
+                    let w_row = &w_hat[w_base + u * NTT_LEN..w_base + (u + 1) * NTT_LEN];
+                    let acc_base = (i * np + u) * NTT_LEN;
+                    self.plan.mac_row_at(
+                        c_row,
+                        w_row,
+                        &mut leaf_lo[acc_base..acc_base + NTT_LEN],
+                        &mut leaf_hi[acc_base..acc_base + NTT_LEN],
+                    );
                 }
             }
             // The t_j recompute against the hoisted band, its spectra
-            // batched for the folded accumulator.
+            // batched for the folded lane pairs.
             let t_j = self.commit_column(&column);
             forward_elements(&self.plan, &t_j, true, &mut t_hat);
             for k in 0..kappa {
+                let c_base = j * np * NTT_LEN;
+                let t_base = k * np * NTT_LEN;
                 for u in 0..np {
-                    for f in 0..NTT_LEN {
-                        let c = c_hat[(j * np + u) * NTT_LEN + f];
-                        let t = t_hat[(k * np + u) * NTT_LEN + f];
-                        folded_acc[(k * np + u) * NTT_LEN + f] += u128::from(c) * u128::from(t);
-                    }
+                    let c_row = &c_hat[c_base + u * NTT_LEN..c_base + (u + 1) * NTT_LEN];
+                    let t_row = &t_hat[t_base + u * NTT_LEN..t_base + (u + 1) * NTT_LEN];
+                    let acc_base = (k * np + u) * NTT_LEN;
+                    self.plan.mac_row_at(
+                        c_row,
+                        t_row,
+                        &mut folded_lo[acc_base..acc_base + NTT_LEN],
+                        &mut folded_hi[acc_base..acc_base + NTT_LEN],
+                    );
                 }
             }
         }
         // The inverse transforms: the leaf rows and the folded root.
-        let leaf = self.finish_fold(&leaf_acc, rows);
-        let folded = self.finish_fold(&folded_acc, kappa);
+        let leaf = self.finish_fold(&leaf_lo, &leaf_hi, rows);
+        let folded = self.finish_fold(&folded_lo, &folded_hi, kappa);
         Opening {
             leaf,
             folded,
@@ -927,16 +1205,24 @@ impl AjtaiPublic {
         }
     }
 
-    /// The deferred-accumulator finish of a fold: fold, de-Montgomery, the
-    /// batched inverse transform, Garner's recovery.
-    fn finish_fold(&self, acc: &[u128], elements: usize) -> Vec<RingElt> {
+    /// The deferred-lane-pair finish of a fold: fold each `(lo, hi)` pair
+    /// (`2^52 ≡ 4c_r`, the vector end-fold), the batched inverse
+    /// transform, Garner's recovery.
+    fn finish_fold(&self, lo: &[u64], hi: &[u64], elements: usize) -> Vec<RingElt> {
         let np = self.plan.prime_count();
         let mut spectra = vec![0_u64; elements * np * NTT_LEN];
         for e in 0..elements {
             for u in 0..np {
-                for f in 0..NTT_LEN {
-                    let folded = self.plan.fold_u128_at(acc[(e * np + u) * NTT_LEN + f], u);
-                    spectra[(e * np + u) * NTT_LEN + f] = folded;
+                let base = (e * np + u) * NTT_LEN;
+                for g in 0..NTT_LEN / 8 {
+                    let lo8: &[u64; 8] = lo[base + 8 * g..base + 8 * g + 8]
+                        .try_into()
+                        .expect("eight lanes");
+                    let hi8: &[u64; 8] = hi[base + 8 * g..base + 8 * g + 8]
+                        .try_into()
+                        .expect("eight lanes");
+                    spectra[base + 8 * g..base + 8 * g + 8]
+                        .copy_from_slice(&self.plan.fold_pair8_at(u, lo8, hi8));
                 }
             }
         }
@@ -1046,7 +1332,7 @@ pub fn leaf_conductor_fold(
 
 #[cfg(test)]
 mod tests {
-    use super::{AjtaiParams, AjtaiPublic, OpenError, OwnedColumns};
+    use super::{AjtaiParams, AjtaiPublic, ColumnSource, OpenError, OwnedColumns};
     use crate::ring::RingElt;
 
     fn sample_column(seed: u64, rows: usize) -> Vec<RingElt> {
@@ -1100,6 +1386,25 @@ mod tests {
         let threaded = public.commit_from_source(&witness, 2);
         assert_eq!(streaming.root, threaded.root, "the roots agree");
         assert_eq!(streaming.digest, threaded.digest, "the digests agree");
+    }
+
+    // keep: (b2) the register-blocked column commit equals the per-column
+    // commit — the same arithmetic in a different blocking
+    #[test]
+    fn blocked_commit_matches_single_columns() {
+        let (public, witness) = lane(3, 8, 11);
+        // Eleven columns: a full eight-wide block, a ragged tail, and the
+        // single-column degenerate block all in one pass.
+        for (start, width) in [(0, 8), (8, 3), (10, 1)] {
+            let block: Vec<Vec<RingElt>> = (start..start + width)
+                .map(|j| witness.column_at(j))
+                .collect();
+            let blocked = public.commit_column_block(&block);
+            for (j, t_j) in (start..start + width).zip(blocked) {
+                let single = public.commit_column(&witness.column_at(j));
+                assert_eq!(t_j, single, "column {j}: the blocked and single t_j agree");
+            }
+        }
     }
 
     // keep: (c) distinct witnesses bind distinctly
