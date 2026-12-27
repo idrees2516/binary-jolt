@@ -137,7 +137,11 @@ impl Cell {
         // The commit throughput in decimal MB/s: the witness's coordinate
         // bytes over the commit wall clock.
         let witness_bytes = self.coords as f64 * 8.0;
-        let commit_mbps = witness_bytes / (self.commit_ms.max(1e-9) * 1e-3) / 1e6;
+        let commit_mbps = if self.commit_ms > 0.0 {
+            witness_bytes / (self.commit_ms * 1e-3) / 1e6
+        } else {
+            0.0
+        };
         format!(
             "{{\"label\":\"{}\",\"coords\":{},\"rows\":{},\"columns\":{},\"kappa\":{},\"layers\":{},\"threads\":{},\
              \"commit_ms\":{:.2},\"commit_mbps\":{:.1},\"prove_ms\":{:.2},\"verify_ms\":{:.2},\
@@ -257,11 +261,38 @@ fn folding_cell(coords_log2: u32, kappa: usize, layers: usize) -> Cell {
     }
 }
 
+/// The host's description, honestly labeled at run time.
+fn host_description() -> String {
+    let cpus = std::thread::available_parallelism()
+        .map(|count| count.get())
+        .unwrap_or(1);
+    let memory_kib = std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|meminfo| {
+            meminfo.lines().find_map(|line| {
+                let rest = line.strip_prefix("MemTotal:")?;
+                rest.trim().split_whitespace().next()?.parse::<u64>().ok()
+            })
+        })
+        .unwrap_or(0);
+    let simd = if std::arch::is_x86_feature_detected!("avx512ifma") {
+        "AVX-512 IFMA"
+    } else if std::arch::is_x86_feature_detected!("avx2") {
+        "AVX2"
+    } else {
+        "scalar"
+    };
+    format!(
+        "{{\"logical_cpus\":{},\"memory_kib\":{},\"simd\":\"{}\",\"profile\":\"release (optimized)\"}}",
+        cpus, memory_kib, simd
+    )
+}
+
 fn main() {
     let ladder: [u32; 4] = [20, 22, 24, 26];
     let kappa = AjtaiParams::DEFAULT_KAPPA;
     println!("== KestrelF2 lane benchmark parity (their cells on our lane, beside ours)");
-    println!("   host: the instabox 4-vCPU cell; the paper's cells ran on sixteen threads");
+    println!("   host: {}; the paper's cells ran on a sixteen-thread Zen 5 host", host_description());
 
     let mut our_cells = Vec::new();
     let mut their_cells = Vec::new();
@@ -298,12 +329,13 @@ fn main() {
     // The paper's published constants, carried as reference cells — Talon
     // is not public; nothing here claims to measure it.
     let paper_reference = "{\"commit_throughput_gbps\":4.13,\"peak_ram_gib_at_2p72e9_bits\":0.66,\
-        \"proof_kib\":59.8,\"verify_ms_at_2p28\":7.51,\"threads\":16}";
+        \"proof_kib\":59.8,\"verify_ms_at_2p28\":7.51,\"threads\":16,\"per_core_mbps\":258}";
 
     println!("== json");
     println!(
-        "{{\n  \"paper_reference\": {},\n  \"their_cells_on_our_lane\": [\n    {}\n  ],\n  \"our_cells\": [\n    {}\n  ]\n}}",
+        "{{\n  \"paper_reference\": {},\n  \"host\": {},\n  \"their_cells_on_our_lane\": [\n    {}\n  ],\n  \"our_cells\": [\n    {}\n  ]\n}}",
         paper_reference,
+        host_description(),
         their_cells.iter().map(|c| c.json()).collect::<Vec<_>>().join(",\n    "),
         our_cells.iter().map(|c| c.json()).collect::<Vec<_>>().join(",\n    "),
     );

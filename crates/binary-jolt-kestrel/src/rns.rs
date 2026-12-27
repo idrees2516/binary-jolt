@@ -814,9 +814,12 @@ mod vec {
         let q = _mm512_madd52hi_epu64(zero, wsh, v);
         let a = _mm512_madd52lo_epu64(zero, w, v);
         let b = _mm512_madd52lo_epu64(zero, q, p);
-        let bias = _mm512_set1_epi64((1_u64 << 52) as i64);
-        let value = _mm512_sub_epi64(_mm512_add_epi64(a, bias), b);
-        _mm512_and_si512(value, _mm512_set1_epi64(((1_u64 << 52) - 1) as i64))
+        // The 2^64 wrap vanishes under the 52-bit mask (2^64 ≡ 0 mod 2^52),
+        // so the masked subtraction alone recovers the remainder.
+        _mm512_and_si512(
+            _mm512_sub_epi64(a, b),
+            _mm512_set1_epi64(((1_u64 << 52) - 1) as i64),
+        )
     }
 
     /// One conditional fold: `v − 2p·(v ≥ 2p)`.

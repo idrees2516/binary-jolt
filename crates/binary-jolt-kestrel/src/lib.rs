@@ -45,10 +45,19 @@
 //!   Falcon-512 relation's shape (p = 12289, R512, β²_F), and Proposition
 //!   5.3's headroom condition `36·β₁² < q`.
 //! - **[`seedstream`]** — the streaming discipline: the seed-streamed
-//!   expansion of the flat matrices from one 32-byte seed — AES-CTR in the
-//!   paper's Talon (vaes); here an AES-128 counter stream and a shake256
-//!   stream behind one trait, expanding ring-element columns inside cache,
-//!   never materializing the 10–120 MiB of keys from DRAM.
+//!   expansion of the flat matrices from one 32-byte seed — the paper's
+//!   Talon (vaes): here a hardware AES-128 counter stream (AES-NI/VAES-512,
+//!   byte-identical to the FIPS-197 core it is differentially tested
+//!   against) and a shake256 stream behind one trait, expanding ring
+//!   element columns inside cache, never materializing the 10–120 MiB of
+//!   keys from DRAM.
+//! - **[`rns`]** — the arithmetic engine: the paper's Appendix B.2 residue
+//!   number system over its own 50-bit fully-splitting NTT primes, the
+//!   Shoup-domain negacyclic transforms on the AVX-512 IFMA units (eight
+//!   transforms per register, `vpmadd52` pairs), the centered Garner
+//!   recovery and the Crandall fold into `R_q` — the exactness contract
+//!   the lane's commit and verify paths ride, regime-selected by the
+//!   declared bound the way the paper's Table 15 does.
 //! - **[`lane`]** — the host-class policy seam: the release-default
 //!   machinery that already selects parameter sets per codeword envelope
 //!   (`working_set_id` / `working_set_id_streamed`) extended one level up —
@@ -107,6 +116,7 @@ pub use folding::{
 pub use kn::{KaneNelson, KnChain, Scope};
 pub use lane::{CommitmentLane, HostClass, release_lane};
 pub use seedstream::{AesCtr128, SeedStream, ShakeStream};
+pub use rns::{RnsPlan, PRIMES, MAX_PRIMES, NTT_LEN};
 
 /// The Kestrel core modulus: `q = 2^64 − 59` over `R_q = Z_q[Y]/(Y^128 + 1)`.
 pub const RING_Q: u64 = (1_u64 << 63).wrapping_mul(2).wrapping_sub(59);
