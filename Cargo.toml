@@ -8,6 +8,7 @@ members = [
   "crates/binary-jolt-keccak-f",
   "crates/binary-jolt-keccak-gkr",
   "crates/binary-jolt-keccak/rv-census/layout",
+  "crates/binary-jolt-omelette",
   "crates/binary-jolt-lean-gen",
   "crates/binary-jolt-verifier",
   "crates/binary-jolt-planner",
@@ -234,6 +235,7 @@ jolt-sumcheck = { git = "https://github.com/a16z/jolt", branch = "extension-poin
 jolt-zk = { git = "https://github.com/a16z/jolt", branch = "extension-points" }
 jolt-riscv = { git = "https://github.com/a16z/jolt", branch = "extension-points", default-features = false }
 binary-jolt-xbigint = { path = "./crates/binary-jolt-xbigint" }
+binary-jolt-omelette = { path = "./crates/binary-jolt-omelette" }
 binary-jolt-arith = { path = "./crates/binary-jolt-arith" }
 binary-jolt-integer = { path = "./crates/binary-jolt-integer" }
 binary-jolt-verifier = { path = "./crates/binary-jolt-verifier" }

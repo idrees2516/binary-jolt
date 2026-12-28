@@ -489,6 +489,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "binary-jolt-omelette"
+version = "0.1.0"
+dependencies = [
+ "rand 0.8.7",
+ "rand_chacha",
+ "rayon",
+ "shake",
+ "thiserror",
+]
+
+[[package]]
 name = "binary-jolt-pcs"
 version = "0.1.0"
 dependencies = [
