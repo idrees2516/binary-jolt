@@ -130,7 +130,7 @@ reduction (`runs`) at the placed context of a full statement. The context has th
 exponent and placement widths (`Instance.placedContext_logT`), so this is
 `HostBatches.reduceCycles_spanCheckedAt_of_widths` at the shape's ledger with no width or trace
 premise.
-`crates/binary-jolt-verifier/src/verifier/openings.rs:102` (`reduce::verify_stream`) -/
+`crates/binary-jolt-verifier/src/verifier/openings.rs:114` (`reduce::verify_stream`) -/
 theorem HostBatches.reduceCycles_spanCheckedAt_placed (placed : PlacementLayoutFacts s)
     (view : TableView (x.placedContext program at_ placed commitment) B)
     (shape : BatchShape (x.placedContext program at_ placed commitment)) (inputs : LedgerInputs)

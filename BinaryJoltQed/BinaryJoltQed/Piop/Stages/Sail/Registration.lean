@@ -79,9 +79,9 @@ which the model omits since it does not hold the proof bytes.
 
 The key reader also decodes the static key and replays its commitment. The static key is a WHIR
 commitment under the static schedule (`Schedule::static_table`,
-`crates/binary-jolt-verifier/src/whir/params.rs:719-753`), whose only level is of kind `Static0`
+`crates/binary-jolt-verifier/src/whir/params.rs:719-763`), whose only level is of kind `Static0`
 and so has no commit-phase out-of-domain samples (`commit_samples`,
-`crates/binary-jolt-verifier/src/whir/params.rs:1084-1098`). Its payload is therefore exactly the
+`crates/binary-jolt-verifier/src/whir/params.rs:1101-1115`). Its payload is therefore exactly the
 32-byte root: the decoder checks only the byte length
 (`crates/binary-jolt-verifier/src/whir/wire.rs:439-451`,
 `crates/binary-jolt-verifier/src/whir/wire.rs:277-289`). The replay starts a static transcript
@@ -93,8 +93,8 @@ of the eighth word (the entry PC is not bound), and the inner digest
 `crates/binary-jolt-verifier/src/key/staged.rs:102-117`; `static_descriptor_session`,
 `crates/binary-jolt-verifier/src/transcript.rs:149-165`). It then checks the schedule and the
 sample count against the static geometry and absorbs the root, and draws no sample point
-(`verify_static_commit`, `crates/binary-jolt-verifier/src/whir/verify.rs:362-378`;
-`crates/binary-jolt-verifier/src/whir/verify.rs:683-716`). Neither step reads the static table.
+(`verify_static_commit`, `crates/binary-jolt-verifier/src/whir/verify.rs:362-371`;
+`crates/binary-jolt-verifier/src/whir/verify.rs:688-721`). Neither step reads the static table.
 The model reads no static key bytes.
 
 The full key digest is a different value: a hash of a domain tag, the format epoch, the envelope

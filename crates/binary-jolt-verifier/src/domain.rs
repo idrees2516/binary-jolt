@@ -34,6 +34,13 @@ pub enum TraceRead {
     Stall { point: Vec<F128>, shift: bool },
     /// The packed increment word `Inc` at `point`.
     Increment { point: Vec<F128> },
+    /// The tensor evaluation at `row_point` and `column_point` of the static
+    /// face whose first row is `start` in a committed program's static table.
+    Face {
+        start: usize,
+        row_point: Vec<F128>,
+        column_point: Vec<F128>,
+    },
 }
 
 /// A vector whose original wire message is absorbed after the terminal check.

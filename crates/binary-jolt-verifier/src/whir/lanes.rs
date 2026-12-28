@@ -5,6 +5,7 @@ use super::code::Domain;
 use super::error::{try_vec, WhirError, WhirPart};
 use super::mask::MaskWeight;
 use super::params::{shrinks, Level, LevelKind, Queries, Schedule};
+use crate::commitment::StaticGeometry;
 use crate::grinding::GrindBits;
 use binary_jolt_arith::layout::{chunk_counts, MAX_LOG_K_BYTECODE, MAX_LOG_K_RAM};
 
@@ -237,7 +238,8 @@ impl PrivateJoin {
             let Some(first) = source.levels().first() else {
                 return Err(invalid);
             };
-            let statics = Schedule::static_entrance(source.mu(), first.queries, first.grind_bits);
+            let statics =
+                Schedule::static_entrance(source.mu(), first.k, first.queries, first.grind_bits);
             let source_lanes = match source.private_level(0)? {
                 Some(lanes) if source.levels().len() > 1 && source.domain() == tail.domain() => {
                     SourceLanes::Private(lanes)
@@ -398,6 +400,17 @@ pub fn front_pads(log_T: u32, log_K_bytecode: usize, log_K_ram: usize) -> Option
     Some(pads + 17 + chains + b.saturating_sub(1) + u64::from(d_b >= 2))
 }
 
+/// The pads that a committed program's front adds to [`front_pads`] with `2^m` image words
+/// and `d_bc` bytecode chunks (`specs/zk-whir.md`, "Ordinary layout"): the bytecode face's
+/// 256 columns; the image batch's input claim, 256 columns and `2m` round fields; the
+/// lookup's private `H(r)` with the product it adds to the `E(h, r)` chain; and, when
+/// `d_bc ≥ 2`, a product of the chunk product of `reduce.cycles` with each of the four
+/// bytecode folds that only a committed program keeps private.
+pub fn committed_pads(m: usize, d_bc: usize) -> Option<u64> {
+    let m = u64::try_from(m).ok()?;
+    Some(515 + 2 * m + 4 * u64::from(d_bc >= 2))
+}
+
 /// `W`, the shape bits of a public Single without advice or reserved classes: the
 /// endpoint `f, h` of `64 + n_bc` bits and the halt-stall column `p` of `2^log_T` bits
 /// (`specs/zk-whir.md`, "Ordinary layout"). Its integer stream is empty.
@@ -407,14 +420,18 @@ pub fn single_shape_bits(log_T: u32, n_bc: usize) -> Option<u64> {
         .checked_add(u64::try_from(n_bc).ok()?)
 }
 
-/// The public fields a version-1 public private single carries at level 0: the shape
-/// cells of its `shape_bits` shape bits, the [`front_pads`] at the largest bytecode and
-/// RAM exponents that descriptor validation admits, an assumed allowance of 70 residual
-/// cells and the 129 bridge fields (`specs/zk-whir.md`, "Ordinary layout"). A smaller
-/// program zero-fills the pads it does not use.
+/// The public fields a version-1 private single carries at level 0: the shape cells of its
+/// `shape_bits` shape bits, the [`front_pads`] and [`committed_pads`] at the largest
+/// bytecode, RAM and image exponents that descriptor validation admits, an assumed
+/// allowance of 70 residual cells and the 129 bridge fields (`specs/zk-whir.md`, "Ordinary
+/// layout"). A public or smaller program zero-fills the pads it does not use.
 pub fn private_carry(log_T: u32, shape_bits: u64) -> Option<u64> {
     let pads = front_pads(log_T, MAX_LOG_K_BYTECODE, MAX_LOG_K_RAM)?;
-    shape_bits.div_ceil(128).checked_add(pads + 70 + 129)
+    let (d_bc, _) = chunk_counts(MAX_LOG_K_BYTECODE, MAX_LOG_K_RAM)?;
+    let committed = committed_pads(StaticGeometry::MAX_LOG_IMAGE_WORDS, d_bc)?;
+    shape_bits
+        .div_ceil(128)
+        .checked_add(pads + committed + 70 + 129)
 }
 
 /// [`private_carry`] at the [`single_shape_bits`] of a public RV64I trace with bytecode

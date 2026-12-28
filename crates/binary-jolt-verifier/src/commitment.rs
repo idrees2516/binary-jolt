@@ -332,10 +332,10 @@ impl<'a> BitsOpening<'a> {
 
 /// One face's column evaluations at its own row and column points.
 #[derive(Clone, Copy, Debug)]
-pub struct FaceClaim<'a> {
+pub struct FaceClaim<'a, V = F128> {
     pub row_point: &'a [F128],
     pub column_point: &'a [F128],
-    pub columns: &'a [F128],
+    pub columns: &'a [V],
 }
 
 /// Role-selected claims authenticated against the program key's shared static table.

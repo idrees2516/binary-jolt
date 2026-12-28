@@ -40,8 +40,8 @@ pub struct Output<V = F128> {
     columns: Vec<V>,
 }
 
-impl Output {
-    pub fn face_claim(&self) -> FaceClaim<'_> {
+impl<V> Output<V> {
+    pub fn face_claim(&self) -> FaceClaim<'_, V> {
         FaceClaim {
             row_point: &self.row_point,
             column_point: &self.column_point,

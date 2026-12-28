@@ -244,8 +244,14 @@ Both are largest at the largest exponents that descriptor validation admits,
 `n_bc = 28` and `log_K_ram = 32`, where `d_bc = d_ram = 9` and
 `G + I = 770 + 28 log_T`. One row per `log_T`
 prices every program at that maximum, and a smaller program zero-fills
-the pads it does not use. The trace carry is
-`ceil(W/128) + 770 + 28 log_T + 70 + 129`, which is 1,529, 1,585 and 1,641
+the pads it does not use. A committed program's front adds
+`515 + 2m + 4 [d_bc ≥ 2]` pads over `2^m` image words: the 256 columns of
+each static face, the image batch's input claim and `2m` round fields, the
+lookup's private `H(r)` with its product in the `E(h, r)` chain, and one
+product of the chunk product of `reduce.cycles` with each of the four
+bytecode folds that only a committed program keeps private; the row prices
+it at `m = 26` and `d_bc = 9`, which gives 571. The trace carry is
+`ceil(W/128) + 770 + 28 log_T + 571 + 70 + 129`, which is 2,100, 2,156 and 2,212
 fields before shape cells at `log_T` 20, 22 and 24 (computed from source and
 checked against the plan of the real front at 40 shapes up to
 `n_bc = 24`). The `(n_bc, log_K_ram) = (2, 5)` case of the front's
@@ -767,11 +773,13 @@ At key creation take `μ_s` from
 `crates/binary-jolt-verifier/src/commitment.rs::StaticGeometry::packed_variables`.
 Use `μ_enc=max(5,μ_s)`, appending zero cells after both faces up to
 `2^μ_enc`. This proposed minimum leaves room for the private entrance.
-Apply the width rule of
-`crates/binary-jolt-verifier/src/whir/params.rs::Schedule::static_table`
-to that padded exponent. Fix `k=min(5,μ_enc−2)`, `l=2^k`,
-`K=D=2^(μ_enc−k)` and `n=8K`. Neither the trace horizon nor its
-schedule can change this width. Use cell `l s+u` as coefficient `s`
+Commit the table at the private trace's width
+(`crates/binary-jolt-verifier/src/whir/params.rs::Schedule::private_static`),
+not at the clear width of `Schedule::static_table`: fix `k=3`, `l=8`,
+`K=D=2^(μ_enc−3)` and `n=8K`. A ZK key has its own static slot (S7), so
+the clear static root and clear proofs keep their bytes. Neither the
+trace horizon nor its schedule can change this width, and a trace row
+whose level 0 does not fold 3 variables refuses a committed ZK key. Use cell `l s+u` as coefficient `s`
 of lane `u`. At position `x` hash the evaluations at `β(x)` in
 increasing lane order with the clear static leaf and node rules under
 the key suite. Store leaves in increasing `x` order. Require the
@@ -1195,7 +1203,8 @@ come from its own `JoinSites`, and its tail has no bridge site. The
 join's wire has the ordered stream form only, in the event order above,
 followed by the tail's ordered opening. The static source's schedule is
 `crates/binary-jolt-verifier/src/whir/params.rs::Schedule::static_entrance`
-of `μ_enc` variables under the row's query rule, and the opening refuses a
+of `μ_enc` variables at the trace's width under the row's query rule, and
+the opening refuses a
 key whose `μ_s` differs from it, so a key with `μ_s < 5` cannot enter until
 the key carries the padded commitment. The static source sends no mask
 claim, draws no `γ` or `ε`, and sends an empty overflow. It folds by each

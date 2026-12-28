@@ -36,6 +36,8 @@ pub enum AdmissionError {
     ChunkCapExceeded { cap: u32, limit: u32 },
     #[error("descriptor names no defined route")]
     RouteUndefined,
+    #[error("no certification covers the joined entry of a committed zero-knowledge row")]
+    JoinUncertified,
     #[cfg(any(test, feature = "test-utils"))]
     #[error(transparent)]
     ComponentMap(#[from] ComponentMapError),

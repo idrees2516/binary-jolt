@@ -531,7 +531,7 @@ fn an_admitted_private_row_opens_through_the_stream() {
         .1;
     let mut ordered = Vec::new();
     proof.write_ordered(&mut ordered, &schedule).unwrap();
-    let bound = BackendWireBound::private(&schedule).unwrap();
+    let bound = BackendWireBound::private(&schedule, None).unwrap();
     assert!(ordered.len() as u64 <= bound.framed_opening_bytes);
     let bridge = u64::from(proof.bridge_nonce.unwrap());
     assert_eq!(ordered[..8], bridge.to_le_bytes());
@@ -587,7 +587,7 @@ fn private_sources_and_the_static_table_open_through_one_join() {
         rounds,
     };
     let geometry = StaticGeometry::new(10, 2).unwrap();
-    let statics = Schedule::static_entrance(12, Queries::Count(3), None).unwrap();
+    let statics = Schedule::static_entrance(12, 5, Queries::Count(3), None).unwrap();
     let joined = [&sources[..], &[statics]].concat();
     let join = PrivateJoin::new(joined, sites, tail.clone()).unwrap();
     let main = lanes[0].coefficients() - lanes[0].extra();

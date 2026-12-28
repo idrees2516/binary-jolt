@@ -97,7 +97,7 @@ error of `open.columns`. The static openings draw nothing and add no error.
 
 Rust opens the trace claim and the two face claims together, in one call of
 `verify_trace_stream` at the end of `open`
-(`crates/binary-jolt-verifier/src/verifier/openings.rs:211-218`). The model stands an
+(`crates/binary-jolt-verifier/src/verifier/openings.rs:238-245`). The model stands an
 oracle for each opening, `TraceOracle` for the trace and `StaticFaceOracle` for the static
 commitment, and checks the two face claims in a stage of their own after `open.columns`. That
 stage draws nothing, so its place changes no challenge and its error is zero; the WHIR proof of

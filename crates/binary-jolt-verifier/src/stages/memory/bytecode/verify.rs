@@ -83,9 +83,9 @@ impl<V: Clone> BytecodeFolds<V> {
     }
 }
 
-impl Output {
+impl<V> Output<V> {
     /// Borrows a committed program's checked bytecode face for the joint opening request.
-    pub fn face_claim(&self) -> Option<FaceClaim<'_>> {
+    pub fn face_claim(&self) -> Option<FaceClaim<'_, V>> {
         self.column_point.as_ref().map(|column_point| FaceClaim {
             row_point: &self.points.bytecode_read_address.address_claim,
             column_point,

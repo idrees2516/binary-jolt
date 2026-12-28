@@ -16,7 +16,7 @@ use crate::key::{FamilyEntry, ProgramMetadata, StaticProfile};
 use crate::preprocessing::VerifierPreprocessing;
 use crate::program::ProgramMode;
 use crate::statement::FamilyDescriptor;
-use crate::whir::lanes::front_pads;
+use crate::whir::lanes::{committed_pads, front_pads};
 use crate::whir::WhirBits;
 use admission::Admission;
 use binary_jolt_arith::family::planner::PLACEMENT_RULE_VERSION;
@@ -894,7 +894,7 @@ fn zk_pairs_are_recognized_but_unrouted() {
     }
 }
 
-// keep: (e) only the experimental policy routes the scheduled ZK row: release, capped continuations, mixed policies, another experimental cap and public construction refuse it
+// keep: (e) only the experimental policy routes the scheduled ZK row: release, capped continuations, mixed policies, another experimental cap and public construction refuse it, and release refuses a committed one for its uncertified join
 #[test]
 fn only_the_experimental_policy_routes_the_scheduled_zk_row() {
     let bytes = zk_row(Configuration::RV64I, 3, 128).encode();
@@ -922,6 +922,16 @@ fn only_the_experimental_policy_routes_the_scheduled_zk_row() {
         unrouted
     );
     assert_eq!(RegistrationDescriptor::decode(&bytes), unrouted);
+    let mut committed = rows::fixture(Configuration::RV64I, 2)
+        .unwrap()
+        .fields()
+        .clone();
+    (committed.commitment_backend, committed.parameter_set) = (3, 128);
+    let bytes = committed.encode();
+    let admitted = DescriptorPolicy::experimental().admit(&bytes).unwrap();
+    assert_eq!(admitted.descriptor().route, Some(Route::Single));
+    let refused = DescriptorPolicy::release().admit(&bytes);
+    assert_eq!(refused, Err(AdmissionError::JoinUncertified));
 }
 
 // keep: (c) pricing the carry at the two largest admitted exponents covers every accepted pair
@@ -953,7 +963,8 @@ fn the_admitted_zk_row_reads_its_private_schedule() {
     let row = full.descriptor();
     let ram_max = 63 - fields.sizes.ram_bits.leading_zeros() as usize;
     let first = row.private_trace_schedule(1).unwrap().private_lanes();
-    let pads = front_pads(1, MAX_LOG_K_BYTECODE, ram_max).unwrap();
+    let pads = front_pads(1, MAX_LOG_K_BYTECODE, ram_max).unwrap()
+        + committed_pads(StaticGeometry::MAX_LOG_IMAGE_WORDS, 2).unwrap();
     assert_eq!(
         first.unwrap().unwrap()[0].carry() as u64,
         1 + pads + 70 + 129
@@ -994,7 +1005,7 @@ fn the_admitted_zk_row_reads_its_private_schedule() {
     );
     let lanes = schedule.private_lanes().unwrap().unwrap();
     let carries: Vec<_> = lanes.iter().map(|lanes| lanes.carry()).collect();
-    assert_eq!(carries, [2470, 756, 216]);
+    assert_eq!(carries, [3041, 756, 216]);
     let unchecked = RegistrationDescriptor::from_fields_unchecked(fields);
     let clear = rows::fixture(Configuration::RV64I, 1).unwrap();
     for (row, log_T) in [

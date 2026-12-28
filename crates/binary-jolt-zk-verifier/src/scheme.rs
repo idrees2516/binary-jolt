@@ -39,6 +39,17 @@ pub fn tree_tag(nonce: &[u8; 16], [role, side, object, c, level]: [u64; 5]) -> T
     TreeTag(out)
 }
 
+/// The tags of a join's `levels` tail trees in the Single session with `nonce`:
+/// they follow the trace's root, so tail level `i` is the session's commitment
+/// and level `i + 1`.
+pub(crate) fn join_tags(nonce: &[u8; 16], levels: usize) -> Vec<TreeTag> {
+    let (role, object) = (Role::Single.code(), Object::Join.code());
+    let levels = 1..=levels as u64;
+    levels
+        .map(|l| tree_tag(nonce, [role, 0, object, l, l]))
+        .collect()
+}
+
 /// Binds the private trace commitment `root || answers` of `row` on its
 /// private trace `schedule`: `W(set)` in place of the wire prefix, then the
 /// root, the sample draws and the answers (`specs/zk-formats.md`, "Standalone
@@ -137,14 +148,16 @@ impl BitsCommitmentScheme for ZkBits {
         WhirBits::read_opening(bytes, geometry, opening, commitment)
     }
 
+    /// Binds the static key at the private trace's width.
     fn verify_static_commit<T: FieldTranscript<F128>>(
-        setup: &(),
+        (): &(),
         suite: HashSuite,
         geometry: StaticGeometry,
         key: &WhirCommitment,
         transcript: &mut T,
     ) -> Result<WhirStaticState, WhirError> {
-        WhirBits::verify_static_commit(setup, suite, geometry, key, transcript)
+        let schedule = Schedule::private_static(geometry)?;
+        WhirBits::verify_static_commit_on(suite, (geometry, schedule), key, transcript)
     }
 
     /// Refuses: the trace binds through [`bind_trace`].

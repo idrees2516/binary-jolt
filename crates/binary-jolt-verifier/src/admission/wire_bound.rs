@@ -334,12 +334,18 @@ impl BackendWireBound {
     /// The wire bound of a private trace schedule, whose opening is the nonce of
     /// each positive finalizer site, the [`PACKING_FIELDS`] and the opening that
     /// [`OpeningWireBound::for_schedule`] counts with its mask claims and base
-    /// close.
-    pub fn private(schedule: &Schedule) -> Result<PrivateWireBound, WireBoundError> {
+    /// close, or the entrance of `join` and its tail.
+    pub fn private(
+        schedule: &Schedule,
+        join: Option<&PrivateJoin>,
+    ) -> Result<PrivateWireBound, WireBoundError> {
         let sites = schedule
             .finalizer_sites()
             .ok_or(WireBoundError::OpeningEncoding)?;
-        let mut opening = OpeningWireBound::for_schedule(schedule)?;
+        let mut opening = match join {
+            Some(join) => OpeningWireBound::join(join)?,
+            None => OpeningWireBound::for_schedule(schedule)?,
+        };
         for bits in [sites.cells, sites.bits, sites.joint, sites.delta] {
             opening.nonce(bits)?;
         }

@@ -11,7 +11,7 @@
 use crate::opening::{self, Coordinates, OpeningError};
 use crate::residual::{self, Grinds, ResidualError, ResidualProof};
 use crate::rows::{Counting, Plan, Recorded, Recording};
-use crate::scheme::{bind_trace, ZkBits};
+use crate::scheme::{bind_trace, join_tags, ZkBits};
 use binary_jolt_arith::{
     family::capacity::{RecordType, Reservations},
     TraceExponent,
@@ -23,7 +23,7 @@ use binary_jolt_verifier::{
     },
     admission::wire_bound::BackendWireBound,
     advice::{AdviceError, AdvicePolicy, AdviceRegion},
-    commitment::BitsCommitmentScheme,
+    commitment::{BitsCommitmentScheme, StaticGeometry},
     domain::StageDomain,
     error::{BinaryJoltVerifierError, ProofDecodeError},
     format::{read_reservations, FormatError, ProofKind, RecordBlock},
@@ -43,8 +43,10 @@ use binary_jolt_verifier::{
     verifier::{replay_bound_stages_in, TraceCommitment},
     whir::{
         error::WhirError,
+        lanes::PrivateJoin,
         params::Schedule,
         verify::{JointClaim, PrivateTrace},
+        WhirStaticState,
     },
 };
 use binary_jolt_zk_common::{domain, Profile, Role, CATALOGUE, F128, ZK_BACKEND};
@@ -413,17 +415,20 @@ pub fn verify(
     let front = Front::new(preprocessing, context.statement, shape, reservations)?;
     check_length(bytes.len(), front.ceiling(header.body_offset)?)?;
     let plan = front.plan()?;
-    front.finish(&plan, bytes, context, header)
+    let statics = preprocessing.key().map(|key| key.static_state());
+    front.finish(&plan, bytes, context, header, statics)
 }
 
 /// The admitted front of a kind-8 bare Single at one shape: its program, row,
-/// checked inputs, stage allowance and private trace schedule.
+/// checked inputs, stage allowance, private trace schedule and, for a
+/// committed program, the join of the trace with the key's static table.
 pub struct Front<'s> {
     program: &'s [u8; 32],
     row: &'s RegistrationDescriptor,
     checked: CheckedInputs<'s, ZkBits>,
     stage_allowance: usize,
     schedule: Schedule,
+    join: Option<PrivateJoin>,
 }
 
 impl<'s> Front<'s> {
@@ -444,8 +449,10 @@ impl<'s> Front<'s> {
         let row = row.ok_or(DomainError::NotAdmitted)?;
         let row = preprocessing.admission().resolve_row(&row)?;
         let schedule = row.private_trace_schedule(checked.trace_exponent().get().into());
-        let schedule =
-            schedule.map_err(|error| BinaryJoltVerifierError::Opening(Box::new(error)))?;
+        let schedule = schedule.map_err(opening_error)?;
+        let join = checked.static_geometry();
+        let join = join.map(|geometry| committed_join(&schedule, geometry));
+        let join = join.transpose()?;
         let clear = usize::try_from(header.byte_bound()).ok();
         let allowance = wire_allowance(&checked)?
             .zip(clear)
@@ -456,6 +463,7 @@ impl<'s> Front<'s> {
             stage_allowance: allowance.ok_or_else(length)?,
             checked,
             schedule,
+            join,
         })
     }
 
@@ -472,6 +480,21 @@ impl<'s> Front<'s> {
     /// The private trace schedule.
     pub fn schedule(&self) -> &Schedule {
         &self.schedule
+    }
+
+    /// The join of a committed program's trace with the key's static table.
+    pub fn join(&self) -> Option<&PrivateJoin> {
+        self.join.as_ref()
+    }
+
+    /// The cells of a committed program's static table, which a joined claim
+    /// weighs after the trace's.
+    pub fn static_cells(&self) -> usize {
+        let geometry = self
+            .checked
+            .static_geometry()
+            .filter(|_| self.join.is_some());
+        geometry.map_or(0, |geometry| 1 << geometry.packed_variables())
     }
 
     /// The counting pass over zero stages after a private trace commitment
@@ -502,13 +525,19 @@ impl<'s> Front<'s> {
         Ok(self.record_header(plan, bytes, context, header)?.0)
     }
 
-    fn finish(
+    /// Verifies the body of a proof within [`Self::ceiling`] whose `header`
+    /// and `context` declare this front's program, row, statement and shape,
+    /// against `plan`, this front's plan, and a committed program's static
+    /// table `statics`, the key's in [`verify`].
+    pub fn finish(
         &self,
         plan: &Plan,
         bytes: &[u8],
         context: &Context<'_>,
         header: Header<'_>,
+        statics: Option<&WhirStaticState>,
     ) -> Result<(), EntryError> {
+        let nonce = *header.nonce;
         let (recorded, at, read) = self.record_header(plan, bytes, context, header)?;
         let Read {
             mut transcript,
@@ -527,6 +556,7 @@ impl<'s> Front<'s> {
             context.metadata.geometry.log_K_bytecode(),
         );
         let coordinates = Coordinates::new(&self.schedule, shape, private)?;
+        let coordinates = coordinates.with_statics(self.static_cells());
         let start = at + len;
         let opening = rest.get(len..).unwrap_or_default();
         with_stream(opening, start, |mut stream| -> Result<(), EntryError> {
@@ -545,11 +575,16 @@ impl<'s> Front<'s> {
             let [a] = stream.values()?;
             let packed = packing.bind(a, &mut transcript);
             let claim = |eta| {
-                let (sigma, w) = packed.claim(eta);
-                let weights = vec![w];
+                let (sigma, weights) = packed.claim(eta);
                 JointClaim { sigma, weights }
             };
-            let opened = PrivateTrace::open(vec![trace], None, &mut stream, claim, &mut transcript);
+            let tail = self
+                .join
+                .as_ref()
+                .map_or(0, |join| join.tail().levels().len());
+            let tags = join_tags(&nonce, tail);
+            let join = self.join.as_ref().map(|join| (join, &tags[..], statics));
+            let opened = PrivateTrace::open(vec![trace], join, &mut stream, claim, &mut transcript);
             opened.map_err(WhirError::into_verifier)?;
             Ok(stream.finish()?)
         })
@@ -603,7 +638,8 @@ impl<'s> Front<'s> {
     /// stages and its residual: the aligned header, the frame of `C(trace)`,
     /// the stages, the residual and the opening section.
     fn total(&self, body: usize, stages: usize, residual: usize) -> Result<u64, EntryError> {
-        let trace = BackendWireBound::private(&self.schedule).map_err(|_| length())?;
+        let trace = BackendWireBound::private(&self.schedule, self.join.as_ref());
+        let trace = trace.map_err(|_| length())?;
         let parts = [
             u64::try_from(body).ok(),
             Some(2),
@@ -650,6 +686,28 @@ struct Read<T> {
     transcript: T,
     end: usize,
     trace: PrivateTrace,
+}
+
+/// The join of the trace on `schedule` with a committed key's static table of
+/// `geometry`, which needs at least 5 variables and a trace that folds the
+/// static table's 3 at level 0.
+fn committed_join(
+    schedule: &Schedule,
+    geometry: StaticGeometry,
+) -> Result<PrivateJoin, EntryError> {
+    let (mu_s, first) = (geometry.packed_variables(), schedule.levels().first());
+    let k = first.map_or(0, |level| level.k);
+    if mu_s < 5 {
+        return Err(OpeningError::StaticWidth(mu_s).into());
+    }
+    if k != 3 {
+        return Err(OpeningError::TraceWidth(k).into());
+    }
+    Ok(schedule.committed_join(mu_s).map_err(opening_error)?)
+}
+
+fn opening_error(error: WhirError) -> BinaryJoltVerifierError {
+    BinaryJoltVerifierError::Opening(Box::new(error))
 }
 
 fn length() -> BinaryJoltVerifierError {

@@ -43,12 +43,16 @@ pub enum OpeningError {
     Order,
     #[error("a trace read has a {0}-variable column point")]
     Column(usize),
-    #[error("a trace read has a {0}-variable row point, off the clear span")]
+    #[error("a read has a {0}-variable row point, off the clear span or its static face")]
     Row(usize),
     #[error("a finalizer nonce misses its site's difficulty")]
     Grind,
     #[error("an equation names {0:?}, which is not a pad or a residual cell")]
     Coordinate(ResidualVar),
+    #[error("a committed key's static table has {0} variables, below a join's 5")]
+    StaticWidth(usize),
+    #[error("the trace's level 0 folds {0} variables, not the static table's 3")]
+    TraceWidth(usize),
     #[error("the private coordinates overrun the trace schedule")]
     Layout,
     #[error("packing message {0} has nonzero trace")]
@@ -68,7 +72,8 @@ pub fn shape_cells(log_T: u32, n_bc: usize) -> Option<usize> {
 /// cells, of which the clear trace of `2^t` cycles fills the first
 /// `2^(t + 1)`, then the carried fields, which are the shape cells of
 /// `shape_bits` bits, the `private` pads and residual cells from `pads` on,
-/// and the bridge, all below `prefix`; and the finalizer's sites.
+/// and the bridge, all below `prefix`; the `statics` cells of a joined static
+/// table after `prefix`; and the finalizer's sites.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Coordinates {
     t: u32,
@@ -77,6 +82,7 @@ pub struct Coordinates {
     pads: usize,
     private: usize,
     prefix: usize,
+    statics: usize,
     sites: FinalizerSites,
 }
 
@@ -103,12 +109,28 @@ impl Coordinates {
                 pads,
                 private,
                 prefix: usize::try_from(lanes.prefix().get()).ok()?,
+                statics: 0,
                 sites,
             };
             let clear = bits(log_T.checked_add(1)?)?;
             (clear <= main && end <= main.checked_add(lanes.carry())?).then_some(at)
         })();
         at.ok_or(OpeningError::Layout)
+    }
+
+    /// The same coordinates with a static table of `cells` cells joined after
+    /// the trace's weighed coefficients.
+    pub fn with_statics(self, cells: usize) -> Self {
+        Self {
+            statics: cells,
+            ..self
+        }
+    }
+
+    /// The trace's weighed coefficients `N`, after which a joined static
+    /// table's cells start.
+    pub fn prefix(&self) -> usize {
+        self.prefix
     }
 
     fn bridge(&self) -> usize {
@@ -148,14 +170,15 @@ impl Coordinates {
         })
     }
 
-    /// The bit terms of `read` on the clear span or the stall column, and the
-    /// public constant that its substitutions move to the target.
+    /// The bit terms of `read` on the clear span, the stall column or a static
+    /// face, and the public constant that its substitutions move to the
+    /// target.
     fn read(&self, read: &TraceRead) -> Result<(Vec<Bits>, F128), OpeningError> {
         match read {
             TraceRead::Columns {
                 row_point,
                 column_point,
-            } => Ok((vec![tensor(row_point, column_point, self.t)?], ZERO)),
+            } => Ok((vec![tensor(0, self.span(row_point)?, column_point)?], ZERO)),
             TraceRead::Increment { point } => {
                 let rows = eq_table(self.span(point)?);
                 let mut bits = [ZERO; BITS];
@@ -165,6 +188,24 @@ impl Coordinates {
                 Ok((vec![(0, cells, bits)], ZERO))
             }
             TraceRead::Stall { point, shift } => self.stall(self.span(point)?, *shift),
+            TraceRead::Face {
+                start,
+                row_point,
+                column_point,
+            } => {
+                let cells = u32::try_from(row_point.len() + 1).ok();
+                let cells = cells.and_then(|n| 1usize.checked_shl(n));
+                let first = start
+                    .checked_mul(2)
+                    .and_then(|c| c.checked_add(self.prefix));
+                let end = first
+                    .zip(cells)
+                    .and_then(|(first, cells)| first.checked_add(cells));
+                let inside = end.is_some_and(|end| end <= self.prefix + self.statics);
+                let first = first.filter(|_| inside);
+                let first = first.ok_or(OpeningError::Row(row_point.len()))?;
+                Ok((vec![tensor(first, row_point, column_point)?], ZERO))
+            }
         }
     }
 
@@ -338,23 +379,18 @@ fn grind<T: SessionTranscript, E: From<OpeningError>>(
 
 /// The bit weight of the columns read at `row_point` and `column` (`specs/zk-whir.md`,
 /// "Bit weights"): `eq(v, i) eq(c[0:7], j)` times `1 + c_7` on cell `2i` and `c_7` on
-/// cell `2i + 1`. The row point spans the clear trace of `2^t` cycles, so its
-/// cells are the clear cells.
-fn tensor(row_point: &[F128], column: &[F128], t: u32) -> Result<Bits, OpeningError> {
+/// cell `2i + 1` after the read's first cell `start`.
+fn tensor(start: usize, row_point: &[F128], column: &[F128]) -> Result<Bits, OpeningError> {
     let (Some((&high, low)), 8) = (column.split_last(), column.len()) else {
         return Err(OpeningError::Column(column.len()));
     };
-    let rows = row_point.len();
-    if u32::try_from(rows).ok() != Some(t) {
-        return Err(OpeningError::Row(rows));
-    }
     let mut bits = [ZERO; BITS];
     bits.iter_mut()
         .zip(eq_table(low))
         .for_each(|(bit, weight)| *bit = weight);
     let halves = eq_table(row_point).into_iter();
     let cells = halves.flat_map(|w| [w * (ONE + high), w * high]).collect();
-    Ok((0, cells, bits))
+    Ok((start, cells, bits))
 }
 
 impl Joint {
@@ -462,15 +498,16 @@ pub struct Packed {
 }
 
 impl Packed {
-    /// The target `σ` and the weights on level 0 of `Σ_k γ_k (U_k + ρ c_k) +
-    /// A² + η A`, the second packing equation plus `η` times the first.
-    pub fn claim(&self, eta: F128) -> (F128, Vec<F128>) {
+    /// The target `σ` and the weights of `Σ_k γ_k (U_k + ρ c_k) + A² + η A`,
+    /// the second packing equation plus `η` times the first: on level 0, then
+    /// on a joined static table.
+    pub fn claim(&self, eta: F128) -> (F128, Vec<Vec<F128>>) {
         let Packing { joint, u, delta } = &self.packing;
         let Joint {
             at, basis, packed, ..
         } = joint;
         let gamma = delta.map(square);
-        let mut w = vec![ZERO; at.prefix];
+        let mut w = vec![ZERO; at.prefix + at.statics];
         for term in packed {
             let phi = term
                 .psi
@@ -500,7 +537,13 @@ impl Packed {
             .enumerate()
             .map(|(k, &u)| u + if c >> k & 1 == 1 { rho } else { ZERO });
         let sigma = gamma.iter().zip(sums).map(|(g, s)| *g * s).sum::<F128>();
-        (sigma + square(self.a) + eta * self.a, w)
+        let statics = w.split_off(at.prefix);
+        let weights = if at.statics > 0 {
+            vec![w, statics]
+        } else {
+            vec![w]
+        };
+        (sigma + square(self.a) + eta * self.a, weights)
     }
 }
 

@@ -30,7 +30,7 @@ its own output. So `finish` is not a fact about the host output alone.
 Rust runs `router.cycles`, then `memory.read`, then `openings::verify_stream`
 (`crates/binary-jolt-verifier/src/verifier.rs::verify_body`). The memory segment ends with
 `memory.bytecode` and the port reduction. `openings::verify_stream` runs `reduce.cycles` first
-(`crates/binary-jolt-verifier/src/verifier/openings.rs:79`), then the opening (line 80).
+(`crates/binary-jolt-verifier/src/verifier/openings.rs:91`), then the opening (line 92).
 `reduce.cycles` reads the bytecode output in
 `crates/binary-jolt-verifier/src/stages/reduce/cycles/verify.rs::from_upstream`. It reads the port
 packet and the Keccak and Xbigint claims as family claims

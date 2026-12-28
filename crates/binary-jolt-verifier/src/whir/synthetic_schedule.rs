@@ -5,6 +5,7 @@ use crate::commitment::BitsGeometry;
 use crate::grinding::GrindBits;
 use crate::whir::error::{try_vec, WhirError, WhirPart};
 use crate::whir::join_schedule::JoinSchedule;
+use crate::whir::lanes::{FinalizerSites, JoinSites, PrivateJoin};
 
 fn cap_grinding(site: Option<GrindBits>, cap: GrindBits) -> Option<GrindBits> {
     site.map(|bits| if bits.get() > cap.get() { cap } else { bits })
@@ -145,6 +146,75 @@ impl Schedule {
         }
         schedule.parameters = parameters;
         Ok(schedule)
+    }
+}
+
+impl Schedule {
+    /// The join that the experimental policy gives a private trace on this schedule and a
+    /// key's static table of `mu_s ≥ 5` variables, both at the trace's width, carrying no
+    /// soundness claim: the tail takes this schedule's later levels and sites on the least
+    /// power of two of main rows over both messages, and the static table enters with the
+    /// trace's level-0 query count when it fits, every position otherwise.
+    pub fn committed_join(&self, mu_s: usize) -> Result<PrivateJoin, WhirError> {
+        let invalid = WhirError::InvalidSchedule { level: 0 };
+        let (Lanes::Private { entry, base, .. }, Some((first, later))) =
+            (self.lanes, self.levels.split_first())
+        else {
+            return Err(invalid);
+        };
+        let lanes = self.private_level(0)?.ok_or(invalid.clone())?;
+        let static_c = mu_s.checked_sub(first.k).ok_or(invalid.clone())?;
+        let messages = (1usize << first.c).checked_add(1 << static_c);
+        let main = messages.and_then(usize::checked_next_power_of_two);
+        let top = main.ok_or(invalid.clone())?.trailing_zeros() as usize;
+        let mut mu = top;
+        let mut levels = try_vec(WhirPart::Levels, later.len())?;
+        for at in later {
+            mu = mu.checked_sub(at.k).ok_or(invalid.clone())?;
+            let d = mu + at.d.saturating_sub(at.c);
+            let level = Level {
+                c: mu,
+                d,
+                ..at.clone()
+            };
+            levels.push(level);
+        }
+        let ends = &self.parameters.closing_grind_bits;
+        let (head, last) = (
+            ends.first().copied().flatten(),
+            ends.last().copied().flatten(),
+        );
+        let mut closing = vec![head; mu.saturating_sub(1)];
+        closing.push(last);
+        let carry = lanes.extra();
+        let finalizer = FinalizerSites::default();
+        let tail = Self {
+            mu: top,
+            res: mu,
+            levels,
+            parameters: OpeningParameters {
+                bridge_grind_bits: None,
+                closing_grind_bits: closing,
+            },
+            lanes: Lanes::Private {
+                carry,
+                entry,
+                base,
+                finalizer,
+            },
+        };
+        tail.check_lanes()?;
+        let queries = match first.queries {
+            Queries::Count(q) if u64::from(q) < 1 << (static_c + 3) => first.queries,
+            Queries::Count(_) | Queries::All => Queries::All,
+        };
+        let statics = Self::static_entrance(mu_s, first.k, queries, None)?;
+        let sites = JoinSites {
+            bridge: self.parameters.bridge_grind_bits,
+            entry,
+            rounds: first.fold_grind_bits.clone(),
+        };
+        PrivateJoin::new(vec![self.clone(), statics], sites, tail)
     }
 }
 

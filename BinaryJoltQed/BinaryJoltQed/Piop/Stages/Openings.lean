@@ -130,7 +130,7 @@ The two oracles stand for the opening of the trace commitment. The compiler that
 by the WHIR commitment and its opening proof is outside this model. In particular:
 
 * Without a deferred family, the model runs every draw Rust makes up to the trace claim: the
-  sheet challenges `π` and `ρ_col` (`crates/binary-jolt-verifier/src/verifier/openings.rs:136-149`).
+  sheet challenges `π` and `ρ_col` (`crates/binary-jolt-verifier/src/verifier/openings.rs:148-161`).
   The WHIR opening then checks the 128 partials against the committed table at a row point of
   `log_rows` coordinates (`openings.rs:193-219`), where `log_rows = log T + log P_C` when a
   family is present and `log T + log P_T` otherwise
@@ -167,7 +167,7 @@ by the WHIR commitment and its opening proof is outside this model. In particula
   formula used here from the Boolean weights, but only tests call it.)
 * `CycleOutput` carries the endpoint as an option, and the verifier checks that it is present
   exactly when the family defers. Rust has no separate check: its endpoint exists exactly when
-  the deferred member does (`crates/binary-jolt-verifier/src/verifier/openings.rs:125`), and
+  the deferred member does (`crates/binary-jolt-verifier/src/verifier/openings.rs:137`), and
   `columns.rs::verify_stream` rejects a member that does not defer its columns
   (`columns.rs:283-285`) and a cycle point or column vector of the wrong length
   (`columns.rs:286-290`). Here the types fix the lengths.
@@ -298,7 +298,7 @@ columns `t_i = ∑_{j, v} eq(u, (j, v)) Trace(j, i + 256 v)` (`foldedTrueColumns
 derives from the 256 folded columns (`BitsOpening::claim`,
 `crates/binary-jolt-verifier/src/commitment.rs:296-318`) carries the same data: the row point,
 the last column coordinate and the 128 partials (`commitment.rs:270-276`), which
-`S::verify_trace_stream` checks (`crates/binary-jolt-verifier/src/verifier/openings.rs:212-219`).
+`S::verify_trace_stream` checks (`crates/binary-jolt-verifier/src/verifier/openings.rs:239-246`).
 The answers are those of the packed trace rows, not of the packed committed rows that the WHIR
 opening authenticates. Without growth sheets the two agree, and `BitsClaimOracle.ofCommitted`
 (`OpeningsCert.lean`) builds this oracle from an oracle of the packed committed rows
@@ -342,7 +342,7 @@ def bitsClaimCheck (oracle : BitsClaimOracle view) : Stage O (BitsClaim view) Un
 opening with a deferred family queries, and the oracle of the packed trace rows, which the
 direct opening queries. The two paths open the trace commitment at different kinds of point, so
 the model has one oracle per path. On each path Rust opens the commitment once
-(`crates/binary-jolt-verifier/src/verifier/openings.rs:193-221`), and the oracle of that path
+(`crates/binary-jolt-verifier/src/verifier/openings.rs:220-248`), and the oracle of that path
 stands for that opening. -/
 structure TraceOracle where
   /-- The oracle of the committed table. -/
@@ -375,7 +375,7 @@ check of the trace claim against the oracle of the packed trace rows.
    `s_i`.
 
 Input claims: `SheetFoldHolds view s`. Output claims: none. Its error is `(s + 1) / |F|`.
-`crates/binary-jolt-verifier/src/verifier/openings.rs:136-149` (steps 1 and 2) and
+`crates/binary-jolt-verifier/src/verifier/openings.rs:148-161` (steps 1 and 2) and
 `openings.rs:193-219` (step 3) -/
 def bitsOpeningStage (oracle : BitsClaimOracle view) :
     Stage O (SheetFoldState L view.logTraceSheets) Unit :=

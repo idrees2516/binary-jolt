@@ -213,7 +213,7 @@ theorem ReductionBatchRuns.wireIs {host : HostBatches I B σ} {view : TableView 
 /-- **A host stage that runs the reduction has the reduction's shape**, once the admitted trace
 length is the ledger shape's (`logT`). The wire follows from the stage's script; the trace
 length is a fact about the admission, not about the script.
-`crates/binary-jolt-verifier/src/verifier/openings.rs:102` (`reduce::verify_stream`) -/
+`crates/binary-jolt-verifier/src/verifier/openings.rs:114` (`reduce::verify_stream`) -/
 theorem ReductionBatchRuns.hasShape {host : HostBatches I B σ} {view : TableView admitted B}
     {shape : BatchShape admitted} {inputOf : I → σ → ConfiguredInput view shape}
     {merge : σ → CyclesOutput view shape → σ} {full : FullShape}
@@ -227,7 +227,7 @@ widths fix the round degree $D$ on both sides, so the rows price every later dra
 (`reductionHostRowsPriced`), and the shape follows from the stage's script
 (`ReductionBatchRuns.hasShape`). This is `HostBatches.reduceCycles_spanCheckedAt` with those two
 premises discharged.
-`crates/binary-jolt-verifier/src/verifier/openings.rs:102` (`reduce::verify_stream`),
+`crates/binary-jolt-verifier/src/verifier/openings.rs:114` (`reduce::verify_stream`),
 `crates/binary-jolt-verifier/src/stages/reduce/cycles/verify.rs::verify_stream` -/
 theorem HostBatches.reduceCycles_spanCheckedAt_of_widths (view : TableView admitted B)
     (shape : BatchShape admitted) (full : FullShape) (host : HostBatches I B σ)

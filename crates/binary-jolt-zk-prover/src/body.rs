@@ -11,7 +11,7 @@ use crate::hiding::{take, Claims, Hiding, HidingError, RecordError};
 use crate::pads::{pads, PadError};
 use crate::residual::cells;
 use crate::seed::{Seed, Session, StreamError, Streams, TreeLevel};
-use binary_jolt_pcs::commit::{commit_private_lanes, PrivateTree, ProverState};
+use binary_jolt_pcs::commit::{commit_private_lanes, commit_static_on, PrivateTree, ProverState};
 use binary_jolt_pcs::open::{open_private, packed_rows, FreshLevel};
 use binary_jolt_prover::backend::BinaryJoltBackend;
 use binary_jolt_prover::commitment::driver::{BitsCommitmentDriver, Commitment, StaticKey};
@@ -34,7 +34,7 @@ use binary_jolt_verifier::transcript::{
     BinaryJoltTranscript, PreparedTranscript, SessionTranscript,
 };
 use binary_jolt_verifier::whir::error::WhirError;
-use binary_jolt_verifier::whir::lanes::LaneRows;
+use binary_jolt_verifier::whir::lanes::{LaneRows, PrivateJoin};
 use binary_jolt_verifier::whir::params::Schedule;
 use binary_jolt_verifier::whir::verify::PrivateTrace;
 use binary_jolt_verifier::whir::WhirBits;
@@ -101,14 +101,16 @@ impl BitsCommitmentDriver for ZkDriver {
         *id
     }
 
+    /// Commits the static table at the private trace's width.
     fn commit_static<T: PreparedTranscript>(
-        setup: &(),
+        (): &(),
         suite: HashSuite,
         geometry: StaticGeometry,
         rows: &Arc<Vec<[u64; 4]>>,
         transcript: &mut T,
     ) -> Result<(StaticKey<Self>, Self::StaticProverState), WhirError> {
-        WhirBits::commit_static(setup, suite, geometry, rows, transcript)
+        let schedule = Schedule::private_static(geometry)?;
+        commit_static_on(suite, (geometry, schedule), rows, transcript)
     }
 
     /// Refuses: the trace commits privately in [`prove`].
@@ -135,13 +137,15 @@ impl BitsCommitmentDriver for ZkDriver {
 type MainRows = Arc<[[u64; 4]]>;
 
 /// A committed private trace and what its opening needs: level 0's main rows
-/// and carried fields, the later levels, the shape that places the private
-/// fields, the plan's obligations and the residual's claims, which the
+/// and carried fields, a committed program's join with the static table, the
+/// later levels of the trace or the join's tail, the shape that places the
+/// private fields, the plan's obligations and the residual's claims, which the
 /// hiding sink sets. Only tests set `pack`, which changes the packing
 /// messages; it is the identity otherwise.
 pub struct TraceState {
     state: ProverState,
     values: (MainRows, Vec<F128>),
+    join: Option<PrivateJoin>,
     later: Vec<FreshLevel>,
     shape: (Schedule, (u32, usize), usize),
     claims: (Vec<ObligationId>, Claims),
@@ -151,16 +155,22 @@ pub struct TraceState {
 impl TraceState {
     /// Runs the finalizer and the packing reduction on the recorded
     /// obligations, opens the trace from the packing claim, and sends the
-    /// opening section (`specs/zk-whir.md`, "Opening event order"). The
-    /// request only selects the public opening.
+    /// opening section (`specs/zk-whir.md`, "Opening event order"). A
+    /// committed program's request gives the static table that the trace
+    /// joins.
     fn open<T: PreparedTranscript>(
         self,
         request: TraceOpeningRequest<'_, '_, ZkDriver>,
         transcript: &mut T,
         wire: &mut Output,
     ) -> Result<(), BodyError> {
-        let TraceOpeningRequest::Public(_) = request else {
-            return Err(BodyError::Layout);
+        let statics = match request {
+            TraceOpeningRequest::Public(_) => None,
+            TraceOpeningRequest::Committed {
+                static_state,
+                statics,
+                ..
+            } => Some((static_state, statics.geometry)),
         };
         let (obligations, claims) = self.claims;
         let (schedule, shape, private) = self.shape;
@@ -168,6 +178,14 @@ impl TraceState {
         let (main, carried) = self.values;
         let mut values = packed_rows(&main);
         values.extend(carried);
+        let at = match statics {
+            Some((state, geometry)) => {
+                values.resize(at.prefix(), F128::from_raw(0));
+                values.extend(packed_rows(state.rows()));
+                at.with_statics(1 << geometry.packed_variables())
+            }
+            None => at,
+        };
         let mut bytes = Vec::new();
         let joint = submit(
             take(&claims)?,
@@ -183,9 +201,27 @@ impl TraceState {
         let a = at.response(&values, packing.delta());
         bytes.extend(a.to_raw().to_le_bytes());
         let packed = packing.bind(a, transcript);
-        let claim = |eta| Ok(vec![packed.claim(eta).1]);
-        let (_, proof) = open_private(vec![self.state], None, self.later, claim, transcript)?;
-        proof.write_ordered(&mut bytes, &schedule)?;
+        let claim = |eta| Ok(packed.claim(eta).1);
+        let mut later = self.later.into_iter();
+        if let Some(join) = &self.join {
+            let entrance = later.next().ok_or(BodyError::Layout)?;
+            let join_in = Some((join, entrance, statics.map(|(state, _)| state)));
+            let opened = open_private(
+                vec![self.state],
+                join_in,
+                later.collect(),
+                claim,
+                transcript,
+            )?;
+            let (entrance, proof) = opened;
+            entrance
+                .ok_or(BodyError::Layout)?
+                .write_ordered(&mut bytes, join, &proof)?;
+        } else {
+            let (_, proof) =
+                open_private(vec![self.state], None, later.collect(), claim, transcript)?;
+            proof.write_ordered(&mut bytes, &schedule)?;
+        }
         wire.send("opening", &bytes);
         Ok(())
     }
@@ -275,7 +311,9 @@ fn prove_sending<S: Sends<F128>>(
         &plan,
         &mut stream,
     )?;
-    let later = later(front.schedule(), &tree, &mut stream, &nonce)?;
+    let join = front.join().cloned();
+    let opened = join.as_ref().map_or(front.schedule(), PrivateJoin::tail);
+    let later = later(opened, join.is_some(), &tree, &mut stream, &nonce)?;
     let record =
         |bytes: &[u8]| -> Result<Recorded, RecordError> { Ok(front.rows(&plan, bytes, &context)?) };
     let mut hiding = Hiding::with(record, &plan, (&pads, &cells), after);
@@ -297,6 +335,7 @@ fn prove_sending<S: Sends<F128>>(
         let state = TraceState {
             state,
             values: (main, carry),
+            join,
             later,
             shape: (schedule, (shape.0.get().into(), n_bc), private),
             claims: (obligations, claims),
@@ -426,12 +465,14 @@ fn commit_trace<T: PreparedTranscript>(
     Ok((frame, state, main))
 }
 
-/// The levels after level 0 of the trace `tree` on `schedule`, each a
-/// transition in the session `stream` with proof nonce `nonce`: its tag, its
-/// sample pads, each lane's opening masks and seeds, and on the last level
-/// the base mask.
+/// The levels after level 0 of the trace `tree` on `schedule`, or every level
+/// of a join's tail on `schedule` when `joined`, each a transition, or the
+/// tail's level 0 a join, in the session `stream` with proof nonce `nonce`:
+/// its tag, its sample pads, each lane's opening masks and seeds, and on the
+/// last level the base mask.
 fn later(
     schedule: &Schedule,
+    joined: bool,
     tree: &TreeLevel<'_>,
     stream: &mut Session<'_>,
     nonce: &[u8; 16],
@@ -439,8 +480,12 @@ fn later(
     let count = schedule.levels().len();
     let mut previous = None;
     let mut levels = Vec::new();
-    for i in 1..count {
-        let level = stream.transition(previous.as_ref().unwrap_or(tree));
+    for i in usize::from(!joined)..count {
+        let level = match &previous {
+            Some(previous) => stream.transition(previous),
+            None if joined => stream.join(tree),
+            None => stream.transition(tree),
+        };
         let invalid = WhirError::InvalidSchedule { level: i };
         let lanes = schedule.private_level(i)?.ok_or(invalid)?;
         let LaneRows {

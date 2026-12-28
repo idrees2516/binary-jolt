@@ -150,7 +150,7 @@ batches is the reduction's script on the input `inputOf i x`, with its output me
 
 This is not proved: the host's batches are a field of the parts, and no module builds the stage
 from the shape yet (as for `ReductionBatchHasShape`). Rust's stage:
-`crates/binary-jolt-verifier/src/verifier/openings.rs:102` (`reduce::verify_stream`). -/
+`crates/binary-jolt-verifier/src/verifier/openings.rs:114` (`reduce::verify_stream`). -/
 def ReductionBatchRuns (host : HostBatches I B σ) (view : TableView admitted B)
     (shape : BatchShape admitted) (inputOf : I → σ → ConfiguredInput view shape)
     (merge : σ → CyclesOutput view shape → σ) : Prop :=
@@ -161,7 +161,7 @@ def ReductionBatchRuns (host : HostBatches I B σ) (view : TableView admitted B)
 `ReductionBatchHasShape` and `ReductionBatchRuns`, this is `Step.spanCheckedAt_reduceCycles`.
 The stage's one segment is that of `reductionRowSegments` at `reduce.cycles`: the reduction's
 protocol at the joint span of $1 + f$ rows.
-`crates/binary-jolt-verifier/src/verifier/openings.rs:102` (`reduce::verify_stream`) -/
+`crates/binary-jolt-verifier/src/verifier/openings.rs:114` (`reduce::verify_stream`) -/
 theorem HostBatches.reduceCycles_spanCheckedAt (view : TableView admitted B)
     (shape : BatchShape admitted) (full : FullShape) (host : HostBatches I B σ)
     (inputOf : I → σ → ConfiguredInput view shape) (merge : σ → CyclesOutput view shape → σ)

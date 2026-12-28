@@ -150,7 +150,7 @@ These caveats bound what this certificate says.
   both carry over for the halt check.
 * **The commitment opening stays outside the model.** `open.columns` runs every draw that Rust
   makes up to the trace claim (the sheet challenges `π` and `ρ_col`,
-  `crates/binary-jolt-verifier/src/verifier/openings.rs:136-149`) and checks the claim against
+  `crates/binary-jolt-verifier/src/verifier/openings.rs:148-161`) and checks the claim against
   an ideal oracle of the packed trace rows (`BitsClaimOracle`). The soundness of the WHIR opening
   that replaces the oracle (`openings.rs:212-219`) is not in `rv64iStage_errBound`. On plain
   RV64I no family is present, so Rust expects a row point of `log_rows = log T + log P_T`
@@ -169,7 +169,7 @@ These caveats bound what this certificate says.
 * **Grinding and the wire format sit below the model.** Rust reads and checks a proof-of-work
   nonce before `τ` and with each round message of a sum-check
   (`crates/binary-jolt-verifier/src/sumcheck/stream.rs::Channel::reduce_window`), and
-  `phases.finish()` (`crates/binary-jolt-verifier/src/verifier/openings.rs:124`;
+  `phases.finish()` (`crates/binary-jolt-verifier/src/verifier/openings.rs:136`;
   `crates/binary-jolt-verifier/src/grinding/vector/stream.rs::StreamPhases::finish`, lines 24-26,
   through `crates/binary-jolt-verifier/src/grinding/vector.rs::PhaseCursor::finish`, lines
   142-148) rejects a proof unless every planned grinding phase has run.

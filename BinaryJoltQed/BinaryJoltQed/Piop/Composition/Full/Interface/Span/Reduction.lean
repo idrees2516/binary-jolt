@@ -71,7 +71,7 @@ runs the host batch of the native part and the family members (`reduceCyclesProt
 nothing else (`wire`). Its trace length is the ledger shape's (`logT`).
 
 This is not proved: the host's batches are a field of the parts, and no module builds the stage
-from the shape yet. Rust's stage: `crates/binary-jolt-verifier/src/verifier/openings.rs:102`
+from the shape yet. Rust's stage: `crates/binary-jolt-verifier/src/verifier/openings.rs:114`
 (`reduce::verify_stream`); the native draw
 `crates/binary-jolt-verifier/src/stages/reduce/cycles/verify.rs::draw_family`, `:310`, then the
 family draws (`:315-326`,

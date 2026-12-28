@@ -114,7 +114,7 @@ fn kind_8_wire_classes_fail_at_their_first_check() {
     let cleartext = prover::prove(&plain, &statement, &witness, &backend).unwrap();
     let fixture = program_words_fixture_with_facts::<ZkDriver>;
     let (_, zk, witness, _) = fixture(Program::ShiftXor, 1, words, 0, mode, config);
-    let seed = || Seed::new([7; 32]);
+    let seed = || Seed::new([9; 32]);
     let prove = || binary_jolt_zk_prover::prove(&zk, &statement, &witness, &backend, seed());
     let (hidden, mut items) = capture(prove);
     let (hidden, items) = (hidden.unwrap(), items.pop().unwrap());

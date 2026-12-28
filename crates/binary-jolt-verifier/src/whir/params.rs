@@ -19,6 +19,8 @@ use super::error::{checked_product, try_vec, WhirError, WhirPart, WhirPhase};
 use super::fold::FoldForm;
 use super::join::JoinContext;
 use super::join_schedule::Selection;
+#[cfg(not(feature = "test-utils"))]
+use super::lanes::PrivateJoin;
 use super::lanes::{FinalizerSites, LaneDimensions, Lanes, SamplePrefix};
 use crate::commitment::{BitsGeometry, StaticGeometry};
 use crate::grinding::{policy::DEFAULT_MAX_BITS, GrindBits};
@@ -717,19 +719,29 @@ impl Schedule {
 
     /// Level-zero static commitment geometry, at rate 1/8, independent of trace size.
     pub fn static_table(geometry: StaticGeometry) -> Result<Self, WhirError> {
-        Self::static_entrance(geometry.packed_variables(), Queries::All, None)
+        let mu = geometry.packed_variables();
+        Self::static_entrance(mu, 5.min(mu.saturating_sub(2)), Queries::All, None)
     }
 
-    /// The level-zero static geometry of `mu` variables at rate 1/8 under a
-    /// position rule: every position without a grind, or `0 < Q < n` sampled
-    /// after `grind_bits`.
+    /// The static table of a zero-knowledge key, at the private trace's width `k = 3`,
+    /// below which it is the clear width.
+    pub fn private_static(geometry: StaticGeometry) -> Result<Self, WhirError> {
+        let mu = geometry.packed_variables();
+        Self::static_entrance(mu, 3.min(mu.saturating_sub(2)), Queries::All, None)
+    }
+
+    /// The level-zero static geometry of `mu` variables, `k` of them lane variables, at
+    /// rate 1/8 under a position rule: every position without a grind, or `0 < Q < n`
+    /// sampled after `grind_bits`.
     pub fn static_entrance(
         mu: usize,
+        k: usize,
         queries: Queries,
         grind_bits: Option<GrindBits>,
     ) -> Result<Self, WhirError> {
-        let k = 5.min(mu.saturating_sub(2));
-        let c = mu - k;
+        let c = mu
+            .checked_sub(k)
+            .ok_or(WhirError::InvalidSchedule { level: 0 })?;
         let sampled = match queries {
             Queries::All => grind_bits.is_none(),
             Queries::Count(q) => q > 0 && u64::from(q) < 1u64 << (c + 3).min(63),
@@ -901,6 +913,13 @@ impl Schedule {
                 .and_then(|level| level.next_batch_grind_bits),
             None => self.entry_grind_bits(),
         }
+    }
+
+    /// No policy admits a committed zero-knowledge row without `test-utils`, which
+    /// builds its experimental join.
+    #[cfg(not(feature = "test-utils"))]
+    pub fn committed_join(&self, _mu_s: usize) -> Result<PrivateJoin, WhirError> {
+        Err(WhirError::InvalidSchedule { level: 0 })
     }
 
     /// The layout checks of a private schedule ([`Self::private_lanes`]).

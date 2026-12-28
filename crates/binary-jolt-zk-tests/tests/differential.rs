@@ -449,9 +449,11 @@ fn under_suite(
 // In every public configuration outside BitZ, a second seed changes the bytes
 // of one trace, a second trace of the same shape keeps every section's offset
 // through the start of the opening, whose length follows its distinct query
-// positions, and both verify. In the configurations with Zbc, Xgf128 or
-// Zicclsm, the Zbc, Xgf128 and straddle guests reserve a record class and are
-// refused.
+// positions, and both verify. A committed program whose static table has 3
+// variables is refused, and the proof of one with 5 under the experimental
+// policy verifies and is refused at the opening against another key's static
+// table. In the configurations with Zbc, Xgf128 or Zicclsm, the
+// Zbc, Xgf128 and straddle guests reserve a record class and are refused.
 #[test]
 fn kind_8_proof_verifies_and_refuses_tampered_openings() {
     let backend = BinaryJoltBackend::optimized();
@@ -622,6 +624,35 @@ fn kind_8_proof_verifies_and_refuses_tampered_openings() {
         let (proof, layout) = prove(1, 7);
         assert_ne!(prove(1, 8).0, proof);
         assert_eq!(prove(2, 7).1, layout);
+        let committed = |immediate, n| {
+            let words = [
+                vec![asm::addi(5, 0, immediate); n],
+                vec![asm::jolt_success()],
+            ];
+            let mode = ProgramMode::Committed;
+            fixture(Program::ShiftXor, 3, words.concat(), 0, mode, configuration)
+        };
+        let seed = || Seed::new([7; 32]);
+        let (statement, zk, witness, _) = committed(1, 1);
+        let narrow = binary_jolt_zk_prover::prove(&zk, &statement, &witness, &backend, seed());
+        let width = BodyError::Entry(EntryError::Opening(OpeningError::StaticWidth(3)));
+        assert_eq!(format!("{narrow:?}"), format!("{:?}", Err::<(), _>(width)));
+        let ((statement, zk, witness, _), (_, other, _, _)) = (committed(1, 7), committed(2, 7));
+        let proof = binary_jolt_zk_prover::prove(&zk, &statement, &witness, &backend, seed());
+        let (proof, verifier) = (proof.unwrap(), zk.verifier());
+        let digest = verifier.admission().selected_row().digest();
+        let context = Context::new(verifier, &digest, &statement, AdvicePolicy::Forbid, 0).unwrap();
+        verify(&proof, &context, verifier).unwrap();
+        let header = binary_jolt_zk_verifier::inspect(&proof, &context).unwrap();
+        let shape = (header.log_T, header.log_K_ram);
+        let front = Front::new(verifier, &statement, shape, header.reservations.clone()).unwrap();
+        let statics = other.verifier().key().map(|key| key.static_state());
+        let refused = front.finish(&front.plan().unwrap(), &proof, &context, header, statics);
+        let opening = matches!(
+            refused,
+            Err(EntryError::Verifier(BinaryJoltVerifierError::Opening(_)))
+        );
+        assert!(opening, "{refused:?}");
         if configuration.zbc() || configuration.xgf128() || configuration.zicclsm() {
             let admission = Admission::fixture::<ZkBits>(configuration, public);
             let prepare = binary_fixture::prepare_with_scheme::<ZkDriver>;
