@@ -49,6 +49,14 @@ struct PaperReference {
     ceiling_per_pair_b: f64,
 }
 
+fn env_usize(name: &str, default: usize) -> usize {
+    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+}
+
+fn env_u32(name: &str, default: u32) -> u32 {
+    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+}
+
 /// One signed batch of `pairs` pairs under the benchmark policy.
 fn signed_batch(pairs: usize, policy: Policy) -> (
     Vec<(F128, [u8; 32])>,
@@ -136,7 +144,14 @@ fn proof_bytes(proof: &binary_jolt_omelette::omelette::AggregateProof) -> usize 
 
 fn main() {
     let policy = Policy::BENCH;
-    let params = Params::BENCH;
+    // The tuning overrides: the sweep varies the local error, the keep
+    // denominator and the direct threshold without recompiling.
+    let params = Params {
+        kappa: env_u32("OMELETTE_KAPPA", Params::BENCH.kappa),
+        stages_l: env_usize("OMELETTE_STAGES", Params::BENCH.stages_l),
+        direct_m: env_usize("OMELETTE_DIRECT", Params::BENCH.direct_m),
+        keep_denominator: env_usize("OMELETTE_KEEP", Params::BENCH.keep_denominator),
+    };
     let host = rayon::current_num_threads();
     println!("== Omelette lane benchmark parity (our cells on this host, their constants carried)");
     println!("   host: {} threads; the paper's cells ran on {} threads", host, PAPER.threads);

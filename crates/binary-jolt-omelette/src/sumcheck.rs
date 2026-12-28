@@ -25,7 +25,7 @@ use crate::table::{RowMeta, Table, Target};
 use rayon::prelude::*;
 
 /// The circuit messages: the round polynomials and the final reveal.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct CircuitMessages {
     /// The four cubic coefficients of each round.
     pub rounds: Vec<[F128; 4]>,

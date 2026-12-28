@@ -102,6 +102,23 @@ impl F128 {
         acc
     }
 
+    /// The exponentiation `self^e` by binary squaring: the accumulator
+    /// folds the set bits of the exponent. Used by the projection's
+    /// geometric form, where the exponent is a moment count.
+    pub fn pow(self, exp: u64) -> F128 {
+        let mut acc = F128::ONE;
+        let mut base = self;
+        let mut e = exp;
+        while e > 0 {
+            if e & 1 == 1 {
+                acc = acc.mul(base);
+            }
+            base = base.square();
+            e >>= 1;
+        }
+        acc
+    }
+
     /// Interpret the next 16 little-endian bytes as a field element. Every
     /// 128-bit string is a field element in the polynomial basis, so the
     /// codec needs no rejection sampling.
@@ -200,6 +217,34 @@ fn reduce_256(hi: u128, lo: u128) -> u128 {
         h = c_hi;
     }
     l
+}
+
+/// Montgomery's batch inversion: one field inversion and three multiplies
+/// per element beyond the first, instead of an inversion each. The zero
+/// entries invert to `None` — the projection's `q = 1` positions arrive
+/// exactly there and take their special-case value.
+pub fn batch_inverse(values: &[F128]) -> Vec<Option<F128>> {
+    let mut out = vec![None; values.len()];
+    let idxs: Vec<usize> = (0..values.len())
+        .filter(|&i| values[i].0 != 0)
+        .collect();
+    if idxs.is_empty() {
+        return out;
+    }
+    // The prefix products of the nonzero values.
+    let mut prefix = vec![F128::ONE; idxs.len() + 1];
+    for (k, &i) in idxs.iter().enumerate() {
+        prefix[k + 1] = prefix[k].mul(values[i]);
+    }
+    let inv_all = prefix[idxs.len()].inv();
+    // Walk the prefix back: the running inverse trades for each element in
+    // turn, leaving each element's inverse in place.
+    let mut running = inv_all;
+    for k in (0..idxs.len()).rev() {
+        out[idxs[k]] = Some(running.mul(prefix[k]));
+        running = running.mul(values[idxs[k]]);
+    }
+    out
 }
 
 #[cfg(test)]

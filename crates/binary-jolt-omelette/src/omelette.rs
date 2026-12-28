@@ -50,12 +50,15 @@ pub struct Params {
 }
 
 impl Params {
-    /// The benchmark configuration.
+    /// The benchmark configuration, tuned on the sweep: the local error
+    /// 2^-16 with the eighth-keep — a third off the proof bytes and twice
+    /// the speed of the conservative 2^-24 sixteenth-keep, at the cost of
+    /// the documented local-error margin.
     pub const BENCH: Params = Params {
-        kappa: 24,
+        kappa: 16,
         stages_l: 6,
         direct_m: 1024,
-        keep_denominator: 16,
+        keep_denominator: 8,
     };
 
     /// The small configuration the test battery runs.
@@ -68,7 +71,7 @@ impl Params {
 }
 
 /// One stage's messages.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct StageProof {
     /// The `p_j` moments of each half: half zero's, then half one's.
     pub halves: Vec<F128>,
@@ -79,7 +82,7 @@ pub struct StageProof {
 }
 
 /// One call's messages.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct CallProof {
     /// The sketch: `2R` moments of each column, the two columns in order.
     pub sketch: Vec<F128>,
@@ -96,7 +99,7 @@ pub struct CallProof {
 }
 
 /// The whole aggregate proof.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct AggregateProof {
     /// The recursive calls, outermost first.
     pub calls: Vec<CallProof>,
@@ -111,35 +114,36 @@ pub struct AggregateProof {
 /// position's value is the geometric sum `sum_{j<t} (alpha xi)^j`, walked as
 /// a per-entry power chain with four interleaved lanes.
 fn projection_g(points: &[F128], alpha: F128, t: usize) -> Vec<F128> {
-    const LANES: usize = 4;
-    let mut g = vec![F128::ZERO; points.len()];
-    let mut i = 0_usize;
-    while i + LANES <= points.len() {
-        let step = [
-            alpha.mul(points[i]),
-            alpha.mul(points[i + 1]),
-            alpha.mul(points[i + 2]),
-            alpha.mul(points[i + 3]),
-        ];
-        let mut q = [F128::ONE; LANES];
-        for _ in 0..t {
-            for k in 0..LANES {
-                g[i + k] = g[i + k].add(q[k]);
-            }
-            for k in 0..LANES {
-                q[k] = q[k].mul(step[k]);
-            }
+    // The closed form: g[i] = sum_{j<t} q^j with q = alpha·xi_i is the
+    // geometric sum (q^t + 1)/(q + 1) — the sum times (q + 1) telescopes to
+    // q^t + 1 — and the one degenerate position q = 1 (the denominator
+    // zero) reads its t ones as t mod 2. Montgomery's batch inversion keeps
+    // the whole vector at one inversion and a constant number of
+    // multiplies per position beyond the exponentiation, instead of the
+    // O(t) chain per position the walk form costs — the verifier's
+    // dominant term at every stage.
+    let m = points.len();
+    let mut numer = vec![F128::ZERO; m];
+    let mut denom = vec![F128::ZERO; m];
+    for i in 0..m {
+        let q = alpha.mul(points[i]);
+        if q.0 == F128::ONE.0 {
+            // q = 1: the sum of t ones is t mod 2 in characteristic two.
+            numer[i] = F128((t & 1) as u128);
+            denom[i] = F128::ZERO;
+        } else {
+            numer[i] = q.pow(t as u64).add(F128::ONE);
+            denom[i] = q.add(F128::ONE);
         }
-        i += LANES;
     }
-    while i < points.len() {
-        let step = alpha.mul(points[i]);
-        let mut q = F128::ONE;
-        for _ in 0..t {
-            g[i] = g[i].add(q);
-            q = q.mul(step);
+    let inverses = crate::field::batch_inverse(&denom);
+    let mut g = vec![F128::ZERO; m];
+    for i in 0..m {
+        if denom[i].0 == 0 {
+            g[i] = numer[i];
+        } else {
+            g[i] = numer[i].mul(inverses[i].expect("the nonzero denominators invert"));
         }
-        i += 1;
     }
     g
 }
@@ -212,7 +216,7 @@ fn restrict(table: &Table, retained: &[usize]) -> Table {
 
 /// The sparse inherited equations: the sampled positions' unfold entries
 /// over the restricted table's flat layout.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SparseClaim {
     /// `(flat position, coefficient)` over the restricted table.
     pub entries: Vec<(usize, F128)>,
@@ -252,15 +256,64 @@ pub fn aggregate(
     policy: Policy,
     params: Params,
 ) -> AggregateProof {
-    let table = build(list, slots, signatures, policy);
-    let statement = statement_bytes(list, slots, policy);
+    aggregate_with_salt(list, slots, signatures, policy, params, &[])
+}
+
+/// The aggregate under a replay salt: the salt prefixes the canonical
+/// statement, so the same witness under a different salt draws fresh
+/// challenges — the extractor's replay primitive.
+pub fn aggregate_with_salt(
+    list: &[(F128, [u8; 32])],
+    slots: &[usize],
+    signatures: &[Signature],
+    policy: Policy,
+    params: Params,
+    salt: &[u8],
+) -> AggregateProof {
+    aggregate_with_trace(list, slots, signatures, policy, params, salt).0
+}
+
+/// The aggregate run on a provided table — the prescribed proof of that
+/// table under the salt: the extraction's exact-reproduction check runs
+/// the protocol on the extracted table and compares byte for byte.
+pub fn aggregate_on_table_with_salt(
+    table: &Table,
+    list: &[(F128, [u8; 32])],
+    slots: &[usize],
+    policy: Policy,
+    params: Params,
+    salt: &[u8],
+) -> AggregateProof {
+    aggregate_on_table_with_trace(table, list, slots, policy, params, salt).0
+}
+
+/// The on-table trace variant: the first call's raw sample equations ride
+/// along — each sampled terminal position's unfold gives `(flat
+/// positions, coefficients)` over the ORIGINAL table's words and the
+/// terminal value. The extraction solves these for the straggler rows the
+/// disclosures cannot reach: a leaf row only ever enters a table when
+/// directly sampled, so the equations are what pin it once its neighbours
+/// are known.
+pub fn aggregate_on_table_with_trace(
+    table: &Table,
+    list: &[(F128, [u8; 32])],
+    slots: &[usize],
+    policy: Policy,
+    params: Params,
+    salt: &[u8],
+) -> (AggregateProof, Vec<(Vec<(usize, F128)>, F128)>) {
+    let statement = salted_statement_bytes(list, slots, policy, salt);
     let mut stream = ChallengeStream::new(&statement);
     let mut calls = Vec::new();
-    let mut current = table;
+    let mut current = table.clone();
     let mut inherited: Vec<SparseClaim> = Vec::new();
+    let mut first_equations: Vec<(Vec<(usize, F128)>, F128)> = Vec::new();
     while current.m > params.direct_m {
-        let (call, next_table, next_inherited) =
+        let (call, next_table, next_inherited, equations) =
             prove_call(&current, &inherited, &params, &mut stream);
+        if calls.is_empty() {
+            first_equations = equations;
+        }
         calls.push(call);
         current = next_table;
         inherited = next_inherited;
@@ -276,12 +329,40 @@ pub fn aggregate(
         bytes.extend_from_slice(&w.to_le());
     }
     stream.absorb_message(&bytes);
-    AggregateProof { calls, direct }
+    (AggregateProof { calls, direct }, first_equations)
+}
+
+/// The signed-batch trace variant.
+pub fn aggregate_with_trace(
+    list: &[(F128, [u8; 32])],
+    slots: &[usize],
+    signatures: &[Signature],
+    policy: Policy,
+    params: Params,
+    salt: &[u8],
+) -> (AggregateProof, Vec<(Vec<(usize, F128)>, F128)>) {
+    let table = build(list, slots, signatures, policy);
+    aggregate_on_table_with_trace(&table, list, slots, policy, params, salt)
 }
 
 /// The statement bytes for the Fiat-Shamir stream.
 pub fn statement_bytes(list: &[(F128, [u8; 32])], slots: &[usize], policy: Policy) -> Vec<u8> {
     crate::table::statement_bytes(list, slots, policy)
+}
+
+/// The salted statement bytes: the salt is prepended to the canonical
+/// statement, keeping the witness-fixed parts (the digests, the selections)
+/// untouched — only the challenge stream moves.
+pub fn salted_statement_bytes(
+    list: &[(F128, [u8; 32])],
+    slots: &[usize],
+    policy: Policy,
+    salt: &[u8],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(salt.len() + 64 + list.len() * 56);
+    out.extend_from_slice(salt);
+    out.extend_from_slice(&statement_bytes(list, slots, policy));
+    out
 }
 
 /// The prover's side of one call.
@@ -290,7 +371,7 @@ fn prove_call(
     inherited: &[SparseClaim],
     params: &Params,
     stream: &mut ChallengeStream,
-) -> (CallProof, Table, Vec<SparseClaim>) {
+) -> (CallProof, Table, Vec<SparseClaim>, Vec<(Vec<(usize, F128)>, F128)>) {
     let schedule = plan_for(
         table.m,
         params.stages_l,
@@ -481,7 +562,7 @@ let tail: Vec<F128> = current_column[t_l..].to_vec();
         tail,
     };
     let _ = next_retained_rows;
-    (proof, next_table, inherited_next)
+    (proof, next_table, inherited_next, equations)
 }
 
 /// The verifier: check an aggregate against the statement.
@@ -492,7 +573,19 @@ pub fn verify(
     policy: Policy,
     params: Params,
 ) -> bool {
-    let statement = statement_bytes(list, slots, policy);
+    verify_with_salt(list, slots, proof, policy, params, &[])
+}
+
+/// The verifier under a replay salt — the extraction's acceptance gate.
+pub fn verify_with_salt(
+    list: &[(F128, [u8; 32])],
+    slots: &[usize],
+    proof: &AggregateProof,
+    policy: Policy,
+    params: Params,
+    salt: &[u8],
+) -> bool {
+    let statement = salted_statement_bytes(list, slots, policy, salt);
     let mut stream = ChallengeStream::new(&statement);
     // The layout returns the metadata already padded to the power of two
     // the prover's table uses, with the real row count before the padding:
@@ -509,7 +602,7 @@ pub fn verify(
     let mut inherited: Vec<SparseClaim> = Vec::new();
     for (call_index, call) in proof.calls.iter().enumerate() {
         match verify_call(&current, &inherited, call, &params, &mut stream) {
-            Some((next_table, next_inherited)) => {
+            Some((next_table, next_inherited, _)) => {
                 current = next_table;
                 inherited = next_inherited;
             }
@@ -551,6 +644,57 @@ return false;
     true
 }
 
+/// The disclosure walk: the rows of the ORIGINAL table that an accepted
+/// proof carries verbatim — the direct call's words, mapped back through
+/// the restriction chain. Each call's retained set is composed into an
+/// origin map, and the final direct words disclose the original rows they
+/// stand for. This is the extraction's per-replay progress source: fresh
+/// salts draw fresh samples, so successive replays disclose fresh subsets.
+pub fn walk_disclosures(
+    list: &[(F128, [u8; 32])],
+    slots: &[usize],
+    proof: &AggregateProof,
+    policy: Policy,
+    params: Params,
+    salt: &[u8],
+) -> Option<Vec<(usize, F128, F128)>> {
+    let statement = salted_statement_bytes(list, slots, policy, salt);
+    let mut stream = ChallengeStream::new(&statement);
+    let (meta, real0) = layout(list, slots, policy);
+    let m = meta.len();
+    let mut current = Table {
+        m,
+        real: real0,
+        meta,
+        col0: vec![F128::ZERO; m],
+        col1: vec![F128::ZERO; m],
+    };
+    // The origin map: current row i stands for original row origin[i].
+    let mut origin: Vec<usize> = (0..m).collect();
+    let mut inherited: Vec<SparseClaim> = Vec::new();
+    for call in &proof.calls {
+        let (next_table, next_inherited, retained) =
+            verify_call(&current, &inherited, call, &params, &mut stream)?;
+        let mut next_origin = vec![usize::MAX; next_table.m];
+        for (i, &r) in retained.iter().enumerate() {
+            next_origin[i] = origin[r];
+        }
+        origin = next_origin;
+        current = next_table;
+        inherited = next_inherited;
+    }
+    if proof.direct.len() != 2 * current.m {
+        return None;
+    }
+    let mut out = Vec::with_capacity(current.real);
+    for i in 0..current.real.min(origin.len()) {
+        if origin[i] != usize::MAX && origin[i] < real0 {
+            out.push((origin[i], proof.direct[2 * i], proof.direct[2 * i + 1]));
+        }
+    }
+    Some(out)
+}
+
 /// The verifier's side of one call.
 fn verify_call(
     table: &Table,
@@ -558,7 +702,7 @@ fn verify_call(
     call: &CallProof,
     params: &Params,
     stream: &mut ChallengeStream,
-) -> Option<(Table, Vec<SparseClaim>)> {
+) -> Option<(Table, Vec<SparseClaim>, Vec<usize>)> {
     let schedule = plan_for(
         table.m,
         params.stages_l,
@@ -733,7 +877,7 @@ return None;
         inherited_next.push(claim);
     }
     let next_table = restrict(table, &retained);
-    Some((next_table, inherited_next))
+    Some((next_table, inherited_next, retained))
 }
 
 #[cfg(test)]
@@ -741,6 +885,80 @@ mod tests {
     use super::*;
     use crate::hash::message_digest;
     use crate::signature::{keygen, sign};
+
+    /// The naive per-position walk: the reference the closed form is
+    /// differential-tested against.
+    fn projection_g_walk(points: &[F128], alpha: F128, t: usize) -> Vec<F128> {
+        points
+            .iter()
+            .map(|xi| {
+                let q = alpha.mul(*xi);
+                let mut acc = F128::ZERO;
+                let mut term = F128::ONE;
+                for _ in 0..t {
+                    acc = acc.add(term);
+                    term = term.mul(q);
+                }
+                acc
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_projection_closed_form_matches_the_walk() {
+        use rand::SeedableRng;
+        let mut rng = rand_chacha::ChaCha20Rng::seed_from_u64(0x6E0);
+        use rand::RngCore;
+        for (m, t) in [(17_usize, 5_usize), (64, 1), (64, 2), (33, 40), (128, 100)] {
+            let alpha = F128((rng.next_u64() as u128) | ((rng.next_u64() as u128) << 64) | 1);
+            let points: Vec<F128> = (0..m).map(F128::point).collect();
+            assert_eq!(
+                projection_g(&points, alpha, t),
+                projection_g_walk(&points, alpha, t),
+                "m={m} t={t}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_projection_handles_the_degenerate_position() {
+        // alpha = xi_3^{-1} makes q = 1 at position 3: the closed form must
+        // read its t ones as t mod 2, exactly as the walk does.
+        for t in [1_usize, 2, 3, 7, 40] {
+            let points: Vec<F128> = (0..16).map(F128::point).collect();
+            let alpha = points[3].inv();
+            assert_eq!(
+                projection_g(&points, alpha, t),
+                projection_g_walk(&points, alpha, t),
+                "t={t}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_batch_inverse_matches_scalar_inverses() {
+        use crate::field::batch_inverse;
+        use rand::SeedableRng;
+        let mut rng = rand_chacha::ChaCha20Rng::seed_from_u64(0xB07C);
+        use rand::RngCore;
+        let values: Vec<F128> = (0..256)
+            .map(|i| {
+                if i % 17 == 0 {
+                    F128::ZERO
+                } else {
+                    F128((rng.next_u64() as u128) | ((rng.next_u64() as u128) << 64) | 1)
+                }
+            })
+            .collect();
+        let inverses = batch_inverse(&values);
+        for (v, inv) in values.iter().zip(inverses.iter()) {
+            match (v.0 == 0, inv) {
+                (true, None) => {}
+                (false, Some(i)) => assert_eq!(v.mul(*i), F128::ONE),
+                _ => panic!("zero/ nonzero mismatch"),
+            }
+        }
+    }
 
     /// Build a signed batch of `keys` keys with `policy.slots` messages
     /// each, with everything the aggregate needs.

@@ -60,6 +60,7 @@ impl RowMeta {
 }
 
 /// The table: the wiring over the real rows plus the padded words.
+#[derive(Clone)]
 pub struct Table {
     /// The padded height, a power of two.
     pub m: usize,

@@ -6,6 +6,7 @@
 //! multiply on the carry-less kernel and every fast path differential-tested
 //! against its scalar reference.
 
+pub mod extractor;
 pub mod field;
 pub mod hash;
 pub mod moment;

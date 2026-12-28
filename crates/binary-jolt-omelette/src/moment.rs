@@ -182,10 +182,63 @@ pub fn solve_head(s: &[F128], tail: &[F128]) -> Vec<F128> {
         }
         *r = r.sub(acc);
     }
-    let matrix: Vec<Vec<F128>> = (0..t)
-        .map(|j| (0..t).map(|i| points[i].pow_small(j as u64)).collect())
-        .collect();
-    solve_linear(&matrix, &rhs).expect("the Vandermonde block is invertible")
+    solve_power_sums(&points[..t], &rhs)
+}
+
+/// Solve `sum_i xi_i^j w_i = s_j` for `j < t` over the first `t` distinct
+/// points — the transposed Vandermonde system — in `O(t^2)`: build the
+/// annihilator `A(z) = prod (z + xi_i)`, take each Lagrange basis
+/// polynomial `L_i = A/(z + xi_i)` by synthetic division (its remainder is
+/// zero, its normalizer `prod_{k != i} (xi_i + xi_k)` is a product), and
+/// read `w_i` as the dot of `L_i`'s coefficients with the moment vector.
+/// The entry `w_i = sum_j c_{i,j} s_j` is the `(i, j)` entry of the
+/// transposed inverse of the Vandermonde matrix — verified by the
+/// differential test against the Gaussian elimination.
+pub fn solve_power_sums(points: &[F128], s: &[F128]) -> Vec<F128> {
+    let t = points.len();
+    debug_assert_eq!(s.len(), t);
+    // The annihilator's coefficients, ascending.
+    // The annihilator, ascending coefficients, built one factor at a time
+    // with the descending in-place update: `a[j] <- a[j-1] + xi a[j]` reads
+    // only untouched entries, and the constant term folds last.
+    let mut a = vec![F128::ZERO; t + 1];
+    a[0] = F128::ONE;
+    let mut degree = 0_usize;
+    for &xi in points.iter() {
+        for j in (1..=degree + 1).rev() {
+            a[j] = a[j - 1].add(xi.mul(a[j]));
+        }
+        a[0] = xi.mul(a[0]);
+        degree += 1;
+    }
+    debug_assert_eq!(degree, t);
+    let mut w = vec![F128::ZERO; t];
+    for i in 0..t {
+        let xi = points[i];
+        // The synthetic division of A by (z + xi_i): the quotient is
+        // prod_{k != i} (z + xi_k), ascending coefficients.
+        let mut q = vec![F128::ZERO; t];
+        let mut carry = a[t];
+        for j in (0..t).rev() {
+            q[j] = carry;
+            carry = a[j].add(xi.mul(carry));
+        }
+        // The normalizer: prod_{k != i} (xi_i + xi_k).
+        let mut den = F128::ONE;
+        for k in 0..t {
+            if k != i {
+                den = den.mul(xi.add(points[k]));
+            }
+        }
+        let inv_den = den.inv();
+        // w_i = sum_j L_i's j-th coefficient times s_j.
+        let mut acc = F128::ZERO;
+        for (cj, sj) in q.iter().zip(s.iter()) {
+            acc = acc.add(cj.mul(*sj));
+        }
+        w[i] = acc.mul(inv_den);
+    }
+    w
 }
 
 /// The locator's decode: given the moments of the *difference* `x - Z`, find
@@ -289,6 +342,25 @@ mod tests {
         let held = moments(&column, 4);
         let extended = extend(&column, &held, 10);
         assert_eq!(extended, moments(&column, 10));
+    }
+
+    #[test]
+    fn power_sum_solver_matches_gaussian_elimination() {
+        let mut rng = rng();
+        for t in [1_usize, 2, 3, 5, 8, 17, 40] {
+            let points: Vec<F128> = (0..t).map(F128::point).collect();
+            let w_true: Vec<F128> = (0..t).map(|_| word(&mut rng)).collect();
+            // The moments of the head under the first t points.
+            let s: Vec<F128> = (0..t)
+                .map(|j| {
+                    (0..t)
+                        .map(|i| points[i].pow_small(j as u64).mul(w_true[i]))
+                        .fold(F128::ZERO, |x, y| x.add(y))
+                })
+                .collect();
+            let solved = solve_power_sums(&points, &s);
+            assert_eq!(solved, w_true, "t={t}");
+        }
     }
 
     #[test]
