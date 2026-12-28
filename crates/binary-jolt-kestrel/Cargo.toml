@@ -1,0 +1,29 @@
+[package]
+name = "binary-jolt-kestrel"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+authors = ["Jolt Contributors"]
+repository = "https://github.com/a16z/binary-jolt"
+homepage = "https://github.com/a16z/binary-jolt"
+publish = false
+description = "The KestrelF2 adapter lane: the flat-lattice commitment backend behind the commitment interface, the exact Kane-Nelson projections and the Fejer three-regime bounds"
+
+[features]
+default = []
+test-utils = []
+
+[dependencies]
+binary-jolt-codec = { workspace = true }
+shake = { workspace = true }
+num-bigint = { workspace = true }
+num-traits = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+rand = { workspace = true }
+rand_chacha = { workspace = true }
+
+[lints]
+workspace = true

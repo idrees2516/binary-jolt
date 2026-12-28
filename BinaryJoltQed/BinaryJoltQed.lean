@@ -163,6 +163,9 @@ import BinaryJoltQed.InstructionSet.Sets.ZbcLaws
 import BinaryJoltQed.Lane.Adder
 import BinaryJoltQed.Lane.Compare
 import BinaryJoltQed.Lane.Relation
+import BinaryJoltQed.Kestrel.Fejer
+import BinaryJoltQed.Kestrel.Folding
+import BinaryJoltQed.Kestrel.Kn
 import BinaryJoltQed.Lane.Table
 import BinaryJoltQed.Lane.Words
 import BinaryJoltQed.Machine.Run.Defs

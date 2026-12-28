@@ -1,0 +1,25 @@
+[package]
+name = "binary-jolt-codec"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+authors = ["Jolt Contributors"]
+repository = "https://github.com/a16z/binary-jolt"
+homepage = "https://github.com/a16z/binary-jolt"
+publish = false
+description = "The Kestrel wire-codec lane: the Table 17 canonical encodings and the streaming-hygiene disciplines of the flat-lattice frontier read"
+
+[features]
+default = []
+test-utils = []
+
+[dependencies]
+shake = { workspace = true }
+
+[dev-dependencies]
+rand = { workspace = true }
+rand_chacha = { workspace = true }
+
+[lints]
+workspace = true

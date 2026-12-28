@@ -19,6 +19,7 @@ mod families;
 mod geometry;
 mod grinding_report;
 mod join;
+pub mod ledger;
 mod levels;
 mod phases;
 mod prover_time;
@@ -41,6 +42,7 @@ pub use families::families_report;
 pub use grinding_report::family_levels;
 pub use grinding_report::{grinding_census, CensusError};
 pub use phases::{Phase, Site};
+pub use ledger::{ledger_report, soundness_ledger_lean};
 pub use report::{
     compose_report, join_report, openings, private_report, table, Openings, ReportError,
 };
