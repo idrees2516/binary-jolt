@@ -9,9 +9,8 @@ use std::time::Instant;
 
 use binary_jolt_planner::{
     check, check_zk, compose_report, families_report, generate, jobs, johnson_committed_table,
-    johnson_tables_from, join_report, ledger_report, manifest_text, openings, parameter_sets,
-    parse_manifest, private_report, soundness_ledger_lean, table, trace_parameter_sets,
-    Candidates, Table, JOHNSON_COMMAND,
+    johnson_tables_from, join_report, ledger_report, manifest_text, openings, parse_manifest,
+    private_report, soundness_ledger_lean, table, Candidates, Table, JOHNSON_COMMAND,
 };
 use clap::Parser;
 use rayon::ThreadPoolBuilder;
