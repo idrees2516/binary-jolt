@@ -346,7 +346,7 @@ tail's rows.** At a shape with an Xbigint front whose forest shares no tick with
 `Integer.exponentFrontRoundError` at the tail's schedule and leaf sources, moved to the tail's
 protocol along `FrontTail.loneSpec_eq`, is at most `ledgerError (C.tailEvents s) (C.tailSpec s)`
 at every challenge. The tail's rows are the auxiliary commitment and the forest's
-(`crates/binary-jolt-verifier/src/bitz/front.rs:451` and `:389`). -/
+(`crates/binary-jolt-verifier/src/bitz/front.rs:455` and `:391`). -/
 theorem loneTail_chargedBelow {s : Shape} (runs : frontRuns s = true)
     (lone : (C.tailParts s).Lone)
     (bits : (xbigintArithmeticFront s).front.plan.logBits =

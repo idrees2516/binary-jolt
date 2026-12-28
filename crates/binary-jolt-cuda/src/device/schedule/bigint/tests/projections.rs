@@ -764,10 +764,8 @@ fn device_prefix_cycle_ram_record_and_port_projections_match_cpu() {
         let mut t_spec = fresh_transcript(12);
         let mut v_spec = reg_vectors(placement);
         let spec_leaves = NormalizedLeaves {
-            native: Vec::new(),
-            advice: Vec::new(),
-            auxiliary: Vec::new(),
             bigint_native: sample_native_endpoints(placement),
+            ..Default::default()
         };
         let mut spec_run = bridge
             .register(checked.families(), &spec_leaves, &mut t_spec, &mut v_spec)

@@ -88,6 +88,8 @@ pub enum PieceClass {
     Quotient(MOpcode),
     Gap(MOpcode),
     Auxiliary(usize),
+    /// The pad block's input bits, which the private trace holds in `J_bits`.
+    Pads,
     BigintAdvice {
         ordinal: usize,
         first_bit: u32,
@@ -115,7 +117,7 @@ pub struct Piece {
 impl Piece {
     fn new(class: PieceClass) -> Self {
         let weight = match class {
-            PieceClass::Auxiliary(_) => PieceWeight::Auxiliary(Vec::new()),
+            PieceClass::Auxiliary(_) | PieceClass::Pads => PieceWeight::Auxiliary(Vec::new()),
             PieceClass::BigintNative { .. } => PieceWeight::Offsets(Vec::new()),
             PieceClass::Native { .. }
             | PieceClass::Advice(_)
@@ -323,6 +325,12 @@ impl<V> BoundLeaves<V> {
                         value: bound.value,
                     });
                 }
+                (PieceClass::Pads, PieceWeight::Auxiliary(terms)) => {
+                    out.pads.push(AuxiliaryEndpoint {
+                        terms,
+                        value: bound.value,
+                    });
+                }
                 (
                     PieceClass::Quotient(_) | PieceClass::Gap(_),
                     PieceWeight::Original(_) | PieceWeight::Auxiliary(_),
@@ -337,14 +345,15 @@ impl<V> BoundLeaves<V> {
                     PieceClass::BigintNative { .. },
                     PieceWeight::Original(_) | PieceWeight::Auxiliary(_),
                 )
-                | (PieceClass::Auxiliary(_), PieceWeight::Original(_))
+                | (PieceClass::Auxiliary(_) | PieceClass::Pads, PieceWeight::Original(_))
                 | (
                     PieceClass::Native { .. }
                     | PieceClass::Advice(_)
                     | PieceClass::BigintAdvice { .. }
                     | PieceClass::Quotient(_)
                     | PieceClass::Gap(_)
-                    | PieceClass::Auxiliary(_),
+                    | PieceClass::Auxiliary(_)
+                    | PieceClass::Pads,
                     PieceWeight::Offsets(_),
                 ) => return Err(LeavesError::Primitive),
             }
@@ -465,16 +474,19 @@ pub struct NormalizedLeaves<V = F128> {
     pub native: Vec<PrimitiveEndpoint<V>>,
     pub advice: Vec<AdviceEndpoint<V>>,
     pub auxiliary: Vec<AuxiliaryEndpoint<V>>,
+    /// Claims on the pad bits, read at their `J_bits` offsets.
+    pub pads: Vec<AuxiliaryEndpoint<V>>,
     pub bigint_native: Vec<BigintNativeEndpoint<V>>,
 }
 
 impl<V> Default for NormalizedLeaves<V> {
     fn default() -> Self {
-        let (native, advice, auxiliary, bigint_native) = Default::default();
+        let (native, advice, auxiliary, pads, bigint_native) = Default::default();
         Self {
             native,
             advice,
             auxiliary,
+            pads,
             bigint_native,
         }
     }
@@ -680,6 +692,7 @@ fn native_endpoints(
         | PieceClass::BigintNative { .. }
         | PieceClass::Quotient(_)
         | PieceClass::Gap(_)
-        | PieceClass::Auxiliary(_) => None,
+        | PieceClass::Auxiliary(_)
+        | PieceClass::Pads => None,
     })
 }

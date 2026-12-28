@@ -39,7 +39,8 @@ use jolt_verifier::VerifierError;
 pub const DEGREE: usize = 2;
 
 /// The table a term reads, after checking that its row and column factors span exactly that
-/// table and that the table lies inside `variables` coordinates.
+/// table and that the table starts inside `variables` coordinates. A pad-block chain's tables
+/// need not be aligned to their size.
 pub fn term_table(
     layout: &AuxLayout,
     term: &TensorTerm,
@@ -48,12 +49,10 @@ pub fn term_table(
     let table = layout.table(term.table).ok_or(AuxError::Term)?;
     let log_bits = usize::from(table.log_bits());
     let rows = term.rows.len();
-    let aligned = table.offset().trailing_zeros() as usize >= log_bits;
     let inside = table.offset().checked_shr(variables as u32) == Some(0);
     if !rows.is_power_of_two()
         || rows.trailing_zeros() as usize + term.columns.len() != log_bits
         || log_bits > variables
-        || !aligned
         || !inside
     {
         return Err(AuxError::Term);
@@ -73,6 +72,9 @@ fn term_weight_with_scratch(
     q: &[F128],
     scratch: &mut Vec<F128>,
 ) -> Result<F128, AuxError> {
+    if table.offset().trailing_zeros() < u32::from(table.log_bits()) {
+        return shifted_weight(table, term, q);
+    }
     let row_log = term.rows.len().trailing_zeros() as usize;
     let log_bits = usize::from(table.log_bits());
     let (row_point, rest) = q.split_at_checked(row_log).ok_or(AuxError::Term)?;
@@ -110,6 +112,56 @@ fn term_weight_with_scratch(
         })
         .product::<F128>();
     Ok(rows * eq(&term.columns, column_point)? * position)
+}
+
+/// `W_T(q) = sum_i w(i) eq(q, offset + i)` for a table not aligned to its size, with the carry
+/// of `offset + i` as a two-state automaton over the coordinates, low first.
+fn shifted_weight(table: AuxTable, term: &TensorTerm, q: &[F128]) -> Result<F128, AuxError> {
+    let zero = F128::zero();
+    let bit = |k: usize| {
+        let shifted = u32::try_from(k)
+            .ok()
+            .and_then(|k| table.offset().checked_shr(k));
+        shifted.is_some_and(|offset| offset & 1 == 1)
+    };
+    let row_log = term.rows.len().trailing_zeros() as usize;
+    let (row_point, rest) = q.split_at_checked(row_log).ok_or(AuxError::Term)?;
+    let mut carries = [term.rows.clone(), vec![zero; term.rows.len()]];
+    for (k, &t) in row_point.iter().enumerate() {
+        let [low, high] = &carries;
+        let (low, high) = (low.as_chunks::<2>().0.iter().zip(high.as_chunks::<2>().0))
+            .map(|(&low, &high)| {
+                let [low, high] = carry_step([low, high], bit(k), t);
+                (low, high)
+            })
+            .unzip();
+        carries = [low, high];
+    }
+    let [low, high] = carries.map(|carry| carry.first().copied());
+    let mut state = [low.ok_or(AuxError::Term)?, high.ok_or(AuxError::Term)?];
+    for (k, &t) in rest.iter().enumerate() {
+        let one = F128::one();
+        let [w0, w1] = (term.columns.get(k)).map_or([one, zero], |&column| [column + one, column]);
+        let [s0, s1] = state;
+        state = carry_step(
+            [[s0 * w0, s0 * w1], [s1 * w0, s1 * w1]],
+            bit(row_log + k),
+            t,
+        );
+    }
+    Ok(state[0])
+}
+
+/// One coordinate `t` of `offset + i` at offset bit `b`: `a[c][x]` weighs bit `x` of `i` under
+/// carry `c`, and the result weighs each carry out by `eq(t, b + x + c)`.
+fn carry_step(a: [[F128; 2]; 2], b: bool, t: F128) -> [F128; 2] {
+    let [[a00, a01], [a10, a11]] = a;
+    let zero = t + F128::one();
+    if b {
+        [a00 * t, (a01 + a10) * zero + a11 * t]
+    } else {
+        [a00 * zero + (a01 + a10) * t, a11 * zero]
+    }
 }
 
 pub struct AuxDraw<'a, V = F128> {

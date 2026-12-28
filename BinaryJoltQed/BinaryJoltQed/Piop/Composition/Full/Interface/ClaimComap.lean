@@ -4,7 +4,7 @@ import BinaryJoltQed.Piop.Composition.Full.Interface.Proof
 # Hosted claims and gathers read through a map of data
 
 After the BitZ front commits the auxiliary payload
-(`crates/binary-jolt-verifier/src/bitz/front.rs:451`), the later stages read the host's
+(`crates/binary-jolt-verifier/src/bitz/front.rs:455`), the later stages read the host's
 committed oracles with the payload beside them. A hosted claim or a gather that the host
 registered reads only the host's part. Read through the map that drops the payload, it is the
 same claim: it holds on `(b, e)` exactly when it holds on `b`.

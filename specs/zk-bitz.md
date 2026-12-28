@@ -578,11 +578,11 @@ the next power of two of its partial bits and quotient digits as its
 auxiliary capacity. The prover's PIOP still discards `theta`, so no
 prover derives `u_*` and the `lambda_i` yet. Only a test derives them as the
 verifier does, by replaying the verifier's prime-field phase on the body of
-the PIOP component alone, since the admitted front rejects a value with pad
-weights. Until
-the pad region of the private trace lands, the claims on the pad bits leave
-the exponent circuit unrouted, and the verifier rejects a bit query value
-with pad weights, since no admitted schedule has a pad block.
+the PIOP component alone, since no admitted schedule has a pad block. The
+claims on the pad bits are dense weights on `J_bits`, with zero weight on
+every bit of the region that the pad block does not read. Until the private
+trace opens `J_bits`, the verifier refuses a front with pad-bit claims with
+its own error, before it draws the auxiliary coefficients.
 
 #### Committed quotient and binary opening
 
@@ -759,7 +759,9 @@ and multiply by the folded partials from
 This extends `crates/binary-jolt-verifier/src/bitz/auxiliary/reduce.rs::AuxDraw::new`
 to unaligned spans and the short quotient. Do not apply the clear
 power-of-two alignment test to these spans. Use zero weights outside
-them. Send all resulting equations with their public weights and pad
+them. The verifier evaluates a span whose offset is not a multiple of its
+padded size by carrying `o+i` through the coordinates, low first, and
+keeps the clear closed form for every aligned span. Send all resulting equations with their public weights and pad
 terms to [S2, Opening contract](zk-pads-and-residual.md#opening-contract).
 After the binary residual, run the single finalizer in the order specified by
 [S3, Opening event order](zk-whir.md#opening-event-order).

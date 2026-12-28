@@ -76,6 +76,8 @@ pub enum FrontError {
     Auxiliary(#[from] AuxError),
     #[error(transparent)]
     Lease(#[from] LeaseError),
+    #[error("the pad-bit claims need the private trace opening of J_bits")]
+    PadBits,
 }
 
 /// P1–P8 from the declared opcode capacities and admitted pointer.
@@ -352,7 +354,7 @@ pub(crate) fn verify_arithmetic<B: AsRef<[u8]>, T: SessionTranscript>(
         let mut reader = Stream::new(arithmetic.exponent.as_ref(), 0);
         verify_exponent(
             shape,
-            (fq, tensors),
+            (fq, tensors, None),
             auxiliary,
             &arithmetic.partials,
             (&mut reader, &mut ClearDomain, Some(&arithmetic.splits)),
@@ -388,7 +390,7 @@ pub fn verify_arithmetic_stream<T: SessionTranscript, D: StageDomain>(
             })??;
             verify_exponent(
                 shape,
-                (fq, instance.tensors),
+                (fq, instance.tensors, instance.quotient),
                 instance.auxiliary,
                 &instance.partials,
                 (stream, domain, None),
@@ -419,11 +421,13 @@ struct Query<'a, 'q, 'wire, T> {
     transcript: &'a mut T,
 }
 
-/// The public part of the checked exponent instance.
+/// The public part of the checked exponent instance, with `lift(u_*)` for a chain whose
+/// terminal commits its quotient.
 struct Instance<'q> {
     auxiliary: Option<AuxCommitted>,
     partials: Vec<u128>,
     tensors: Option<Vec<CoefficientTensor<'q>>>,
+    quotient: Option<u128>,
 }
 
 impl<'q, T: SessionTranscript> PrimeWork for Query<'_, 'q, '_, T> {
@@ -438,37 +442,46 @@ impl<'q, T: SessionTranscript> PrimeWork for Query<'_, 'q, '_, T> {
         } = self;
         let query = transcript.integer_query_stream(fq, &shape.layout, stream, prime)?;
         let tensor = leaves::query_tensor(fq, &shape.layout, &query).map_err(FrontError::from)?;
-        // No admitted schedule has a pad block yet, so a padded value has no exponent circuit.
-        let target = match prime.batched_target(&tensor.target) {
-            Some(target) if target.weights.is_empty() => target.target,
-            Some(_) => return Err(FrontError::Shape.into()),
-            None => {
-                return Err(BinaryJoltVerifierError::HiddenValue {
-                    check: "bitz target",
-                })
-            }
+        let target = prime.batched_target(&tensor.target);
+        let target = target.ok_or(BinaryJoltVerifierError::HiddenValue {
+            check: "bitz target",
+        })?;
+        let levels = &shape.plan.schedule.levels;
+        let pads = match (levels.pads(), target.weights.is_empty()) {
+            (None, true) => None,
+            (Some((_, pads)), false) => CoefficientTensor::pads(fq, &target.weights, pads),
+            (None, false) | (Some(_), true) => return Err(FrontError::Shape.into()),
         };
         let auxiliary = auxiliary::commit_stream(shape.auxiliary.clone(), stream, transcript)?;
         let partials = stream.raw_u128(shape.terminal_columns)?;
         let input = PublicInput {
             prime: *fq,
             tensor: &tensor.tensor,
-            target,
-            levels: &shape.plan.schedule.levels,
-            pads: None,
+            target: target.target,
+            levels,
+            pads: pads.as_ref(),
         };
-        let tensors = exponent::check_instance(&input, &partials);
+        let tensors = exponent::check_instance(&input, &partials).map_err(FrontError::from)?;
+        let quotient = match input.terminal(&partials).map_err(FrontError::from)? {
+            Terminal::Quotient(target) => Some(target),
+            Terminal::Disclosed(_) => None,
+        };
         Ok(Instance {
-            tensors: tensors.map_err(FrontError::from)?,
             auxiliary,
             partials,
+            tensors,
+            quotient,
         })
     }
 }
 
 fn verify_exponent<'q, T: SessionTranscript, D: StageDomain>(
     shape: &ArithmeticShape,
-    (prime, tensors): (ProofPrime<'q>, Option<Vec<CoefficientTensor<'q>>>),
+    (prime, tensors, quotient): (
+        ProofPrime<'q>,
+        Option<Vec<CoefficientTensor<'q>>>,
+        Option<u128>,
+    ),
     auxiliary: Option<AuxCommitted>,
     partials: &[u128],
     (reader, domain, component_splits): (&mut Stream<'_>, &mut D, Option<&[F128]>),
@@ -482,8 +495,7 @@ fn verify_exponent<'q, T: SessionTranscript, D: StageDomain>(
     let ArithmeticShape { layout, leaves, .. } = shape;
     let levels = &shape.plan.schedule.levels;
     let batch = Batch::new(levels);
-    // `check_instance` refused a chain with a pad block, since the front has no pad weights.
-    let terminal = Terminal::Disclosed(partials);
+    let terminal = quotient.map_or(Terminal::Disclosed(partials), Terminal::Quotient);
     let keccak_error = |error| FrontError::Keccak(Box::new(error));
     let finish = |opened, (reader, domain): (&mut Stream<'_>, &mut D), transcript: &mut T| {
         let (terms, value) = if let Some(opened) = opened {

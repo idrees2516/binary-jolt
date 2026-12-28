@@ -247,6 +247,8 @@ pub(super) fn classes_for_tables(
                 .into_iter()
                 .map(|source| source.class)
                 .collect()
+        } else if levels.pads().is_some_and(|(pads, _)| pads == table) {
+            vec![PieceClass::Pads]
         } else {
             if auxiliary.table(table).is_none() {
                 return Err(LeavesError::Table);
@@ -712,9 +714,17 @@ fn claim<R: AsRef<[F128]> + Into<Vec<F128>>, C: AsRef<[F128]> + Into<Vec<F128>>,
     let mut pieces = classes.iter().copied().map(Piece::new).collect::<Vec<_>>();
     let mut constant = F128::zero();
     let auxiliary = levels.aux_layout();
+    let pads = levels.pads().map(|(table, _)| table);
     for term in terms {
+        let class = if pads == Some(term.table) {
+            PieceClass::Pads
+        } else {
+            PieceClass::Auxiliary(term.table)
+        };
         let expected = if term.table == 0 {
             layout.log_bits()
+        } else if class == PieceClass::Pads {
+            levels.input_logs()[1].map_or(0, usize::from)
         } else {
             auxiliary
                 .table(term.table)
@@ -735,7 +745,7 @@ fn claim<R: AsRef<[F128]> + Into<Vec<F128>>, C: AsRef<[F128]> + Into<Vec<F128>>,
         } else {
             let piece = pieces
                 .iter_mut()
-                .find(|piece| piece.class == PieceClass::Auxiliary(term.table))
+                .find(|piece| piece.class == class)
                 .ok_or(LeavesError::Table)?;
             let PieceWeight::Auxiliary(terms) = &mut piece.weight else {
                 return Err(LeavesError::Table);

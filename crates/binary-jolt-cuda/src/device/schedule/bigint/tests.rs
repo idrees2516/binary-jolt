@@ -523,15 +523,13 @@ fn stage_slots_mixed_multi_family_short_last_block_matches_unstaged_order() {
         value,
     };
     let leaves = NormalizedLeaves {
-        native: Vec::new(),
-        advice: Vec::new(),
-        auxiliary: Vec::new(),
         bigint_native: vec![
             ep(0, SourceId::RamPre, &[0, 1, 4, 7], &omega_mul, f(11)),
             ep(0, SourceId::RamPost, &[8, 11], &omega_mul, f(29)),
             ep(1, SourceId::RamPre, &[0, 3], &omega_inv, f(13)),
             ep(1, SourceId::RamPost, &[4, 6], &omega_inv, f(31)),
         ],
+        ..Default::default()
     };
     let (mut t, mut v) = (fresh_transcript(41), reg_vectors(placement));
     let run = source

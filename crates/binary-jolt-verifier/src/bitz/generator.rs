@@ -240,17 +240,15 @@ pub fn inverse_q_power(q: u128) -> F128 {
     pow_g(u128::MAX - q)
 }
 
-/// The rows after the merged terminal's `2^r`: digit `k_j` of the committed quotient has base
-/// `g^(-2^j q)` and parity `[j = 0]`, since `q` is odd, and the other `2^r - r` rows are
-/// identity leaves.
-pub fn quotient_rows(q: u128, r: u8) -> impl Iterator<Item = (F128, bool)> {
+/// The quotient leaves after the merged terminal's `2^r` rows: digit `k_j` has base
+/// `g^(-2^j q)` and parity `[j = 0]`, since `q` is odd.
+pub(super) fn quotient_rows(q: u128, r: u8) -> impl Iterator<Item = (F128, bool)> {
     let mut base = inverse_q_power(q);
-    (0..1usize << r).map(move |digit| {
-        if digit >= usize::from(r) {
-            return (ONE, false);
-        }
+    (0..r).map(move |digit| {
         let row = (base, digit == 0);
-        base = base.square();
+        if digit + 1 < r {
+            base = base.square();
+        }
         row
     })
 }

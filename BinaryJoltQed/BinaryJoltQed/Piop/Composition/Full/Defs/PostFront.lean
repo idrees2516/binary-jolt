@@ -5,7 +5,7 @@ import BinaryJoltQed.Piop.Openings.Defs.Auxiliary
 # The committed oracles after the BitZ front, as a function of the shape
 
 After the prime and the bit query, the BitZ front of a plan with more than one exponent level
-commits the auxiliary payload (`crates/binary-jolt-verifier/src/bitz/front.rs:451`,
+commits the auxiliary payload (`crates/binary-jolt-verifier/src/bitz/front.rs:455`,
 `auxiliary::commit_stream`, which returns `None` without an auxiliary source). Every later stage
 reads the host's oracles joined with that payload. This file gives that bundle as a function of
 the shape alone, so that every stage after the front can be typed at it with no cast.
@@ -84,7 +84,7 @@ abbrev Shape.auxBundle (s : Shape) : OracleBundle :=
 
 /-- **The committed oracles after the front**: the host's oracles `B` joined with the shape's
 auxiliary payload. Every stage after the front reads them.
-`crates/binary-jolt-verifier/src/bitz/front.rs:451` (the auxiliary commitment) -/
+`crates/binary-jolt-verifier/src/bitz/front.rs:455` (the auxiliary commitment) -/
 abbrev PostFront (B : OracleBundle) (s : Shape) : OracleBundle :=
   B.sum s.auxBundle
 

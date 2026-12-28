@@ -8,7 +8,7 @@ import BinaryJoltQed.Piop.Integer.Proofs.Bigint.LeafPieces
 At the end of the forest the verifier binds one value per class and compiles each class's piece
 from the logical weight (`crates/binary-jolt-verifier/src/bitz/leaves/compile.rs:190-206`,
 `BigintChunk::weight`). Each piece becomes one endpoint
-(`crates/binary-jolt-verifier/src/bitz/leaves.rs:270-354`, `normalize_endpoints`): the opening of
+(`crates/binary-jolt-verifier/src/bitz/leaves.rs:272-363`, `normalize_endpoints`): the opening of
 the committed advice checks the advice endpoints and the RAM gathers check the native ones. The
 auxiliary claims go to the opening of the payload. This file shows that true endpoints and true
 auxiliary claims put the front's claims in the library's language of exponent claims.
@@ -77,7 +77,7 @@ configured logical vector. If every piece's endpoint holds on `bits` and every a
 holds on the committed payload, the claims are in `exponentClaimsLanguage` of the Xbigint front.
 This is the `finish` premise of the lone Xbigint tail, with the endpoints and the auxiliary claims
 the end claim that the later openings check.
-`crates/binary-jolt-verifier/src/bitz/leaves.rs:270-354` (`normalize_endpoints`),
+`crates/binary-jolt-verifier/src/bitz/leaves.rs:272-363` (`normalize_endpoints`),
 `crates/binary-jolt-verifier/src/bitz/bridge/bigint.rs:345-359` (`RegisteredBigint::register`) -/
 theorem claims_of_endpoints {schedule : ExponentSchedule base.system.logBits}
     {claims : ExponentClaims (layout.toSplitSources region pad) schedule}

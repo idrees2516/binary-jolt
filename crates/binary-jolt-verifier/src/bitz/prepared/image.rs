@@ -79,6 +79,7 @@ fn class_source(class: PieceClass) -> String {
         PieceClass::Quotient(opcode) => format!("Quotient(MOpcode::{opcode:?})"),
         PieceClass::Gap(opcode) => format!("Gap(MOpcode::{opcode:?})"),
         PieceClass::Auxiliary(table) => format!("Auxiliary({table})"),
+        PieceClass::Pads => "Pads".to_owned(),
         PieceClass::BigintAdvice { ordinal, first_bit, bits } => format!(
             "BigintAdvice {{ ordinal: {ordinal}, first_bit: {first_bit}, bits: binary_jolt_verifier::bitz::bridge::weights::TableBits::{bits:?} }}"
         ),

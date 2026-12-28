@@ -7,7 +7,7 @@ import BinaryJoltQed.Piop.Composition.Full.Spine.Bigint.Contents
 The front's head carries the integer equations on the committed bits to a true bit query
 (`bitzFrontHead_checked`): if the equations fail, the head returns a bit query whose claims are
 the committed bits' values only after a bad draw. The tail then commits the auxiliary payload and
-runs the exponent forest (`crates/binary-jolt-verifier/src/bitz/front.rs:451` and `:389`), which
+runs the exponent forest (`crates/binary-jolt-verifier/src/bitz/front.rs:455` and `:391`), which
 tests those claims against the committed bits.
 
 ## What stays unproved
@@ -153,7 +153,7 @@ error is the one the ledger charges the tail's rows (`BigintParts.tailEvents`).
 advice and auxiliary endpoints. Without it the statement is false: at a front with no native
 endpoint, `EndpointsTrue` holds on every run, and the tail would have to reject a false query on
 its own.
-`crates/binary-jolt-verifier/src/bitz/front.rs:451` (`auxiliary::commit_stream`),
+`crates/binary-jolt-verifier/src/bitz/front.rs:455` (`auxiliary::commit_stream`),
 `crates/binary-jolt-verifier/src/bitz/front.rs::verify_exponent` -/
 def TailChecked
     (deferred : (s : Shape) → H.Instance s → C.Fronted s → (H.Bundle s).Data → Prop) : Prop :=

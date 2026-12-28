@@ -86,6 +86,7 @@ impl LeafSource {
             PieceClass::Quotient(opcode) => Some((opcode, Self::Quotient)),
             PieceClass::Gap(opcode) => Some((opcode, Self::Gap)),
             PieceClass::Auxiliary(_)
+            | PieceClass::Pads
             | PieceClass::BigintAdvice { .. }
             | PieceClass::BigintNative { .. } => None,
         }

@@ -175,6 +175,7 @@ fn word(class: PieceClass, record: &Record) -> u64 {
             ViewKind::GapWithZero.value(opcode.width(), record) & (opcode.width().mask() >> 1)
         }
         PieceClass::Auxiliary(_)
+        | PieceClass::Pads
         | PieceClass::BigintAdvice { .. }
         | PieceClass::BigintNative { .. } => {
             panic!("expected an M source")
@@ -592,6 +593,7 @@ fn mixed_row12_narrow_lifts_preserve_weighted_sources() {
                 | PieceClass::Quotient(opcode)
                 | PieceClass::Gap(opcode) => opcode,
                 PieceClass::Auxiliary(_)
+                | PieceClass::Pads
                 | PieceClass::BigintAdvice { .. }
                 | PieceClass::BigintNative { .. } => {
                     panic!("expected an M source")

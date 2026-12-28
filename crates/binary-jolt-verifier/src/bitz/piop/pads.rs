@@ -5,6 +5,10 @@
 use std::num::NonZeroU32;
 
 use binary_jolt_integer::ProofPrime;
+use jolt_field::F128;
+
+use crate::bitz::exponent::claims::TensorTerm;
+use crate::points::{equality_table, PointsError};
 
 use super::layout::MAX_LOG_BITS;
 use super::residual::{RESIDUAL_ROUNDS, RESIDUAL_SLOTS};
@@ -119,5 +123,30 @@ impl IntegerPads {
     /// without arithmetic has no integer pads.
     pub fn bits(&self) -> u64 {
         self.residues() as u64 * u64::from(self.width.get())
+    }
+
+    /// The weights on `J_bits` of a claim whose `terms` read the pad block's table, where
+    /// bit `j` of pad `i` sits at `i + 2^ceil(log2 L) j`. The table's other bits are zero.
+    pub fn bit_weights(&self, terms: &[TensorTerm]) -> Result<Vec<F128>, PointsError> {
+        let [pad_log, _] = self.block_logs();
+        let width = self.width.get() as usize;
+        let mut weights = vec![F128::default(); self.residues() * width];
+        for term in terms {
+            let columns = equality_table(&term.columns)?;
+            let row_log = term.rows.len().trailing_zeros();
+            for (at, weight) in weights.iter_mut().enumerate() {
+                let s = ((at % width) << pad_log) | (at / width);
+                let row = s
+                    .checked_rem(term.rows.len())
+                    .and_then(|i| term.rows.get(i));
+                let column = columns.get(s >> row_log);
+                let (row, column) = row.zip(column).ok_or(PointsError::Index {
+                    index: s,
+                    variables: term.columns.len(),
+                })?;
+                *weight += *row * *column;
+            }
+        }
+        Ok(weights)
     }
 }

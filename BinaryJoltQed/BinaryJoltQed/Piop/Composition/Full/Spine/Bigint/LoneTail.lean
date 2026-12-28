@@ -6,7 +6,7 @@ import BinaryJoltQed.Piop.Integer.Proofs.Bigint.OnHost
 # The Xbigint front's tail where the forest runs alone
 
 After its head, the BitZ front commits the auxiliary payload and runs the exponent forest
-(`crates/binary-jolt-verifier/src/bitz/front.rs:451` and `:389`). Where the Keccak GKR is off or
+(`crates/binary-jolt-verifier/src/bitz/front.rs:455` and `:391`). Where the Keccak GKR is off or
 the forest has no layer, no tick is shared
 (`crates/binary-jolt-verifier/src/bitz/front.rs::verify_exponent`, in `verify_exponent`), and the
 tail is the library's exponent front (`Integer.exponentFront`) on the configured bits. On the host
@@ -99,7 +99,7 @@ theorem loneUniform_heq (lone : T.Lone) (bits : front.plan.logBits = T.sources.s
 (`Integer.exponentFront`) at the bit query `query` on the configured bits, which it reads from
 the host's bundle through `configured`, maps the claims it returns with `result`, and hands the
 host's bundle on. Its challenges are the library's uniform draws (`loneUniform`). It commits the
-auxiliary payload (`crates/binary-jolt-verifier/src/bitz/front.rs:451`) and runs the forest
+auxiliary payload (`crates/binary-jolt-verifier/src/bitz/front.rs:455`) and runs the forest
 (`crates/binary-jolt-verifier/src/bitz/front.rs::verify_exponent`). The route does not change it. -/
 def loneExchange {R Out : Type} (lone : T.Lone)
     (bits : front.plan.logBits = T.sources.system.logBits)

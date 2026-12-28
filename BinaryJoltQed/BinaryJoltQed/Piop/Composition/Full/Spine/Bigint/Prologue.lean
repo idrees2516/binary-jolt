@@ -13,9 +13,9 @@ prologue has no Xbigint member and draws nothing for an Xbigint class:
 
 * it walks the M blocks of the integer layout only, and draws a comparison, the decoder
   coefficients and a sign extension per M block
-  (`crates/binary-jolt-verifier/src/bitz/sparse.rs:737-815`, `SparsePrologue::draw_in`);
+  (`crates/binary-jolt-verifier/src/bitz/sparse.rs:738-817`, `SparsePrologue::draw_in`);
 * it rejects a decoder input of an Xbigint class, so a proof that passes has none
-  (`crates/binary-jolt-verifier/src/bitz/sparse.rs:713-721`).
+  (`crates/binary-jolt-verifier/src/bitz/sparse.rs:713-722`).
 
 So the Xbigint part of this host stage is empty: its member list is `[]`, and the prologue is
 the M prologue of the front's plan. What Xbigint changes is which front the outer stage reads:

@@ -117,7 +117,7 @@ private theorem decoderDraw_bound (x : DecoderInput) (d : O.Data) (bad : ¬ x.Ho
 the member's true input claim at every draw (`DecoderBlock.sumHolds_iff`), and from false pieces
 the draw makes it true with probability at most `1 / |F|`. The claims `Q` do not depend on the
 draw. Rust draws `c_Q`, then `c_G`, from the transcript
-(`crates/binary-jolt-verifier/src/bitz/sparse.rs:775-787`). -/
+(`crates/binary-jolt-verifier/src/bitz/sparse.rs:776-789`). -/
 theorem decoderDrawStage_cert {I : Type} (proj : I → DecoderInput) (Q : I → O.Data → Prop) :
     (decoderDrawStage B proj Q).Cert := by
   refine drawStage_cert (fun x d c ⟨h, q⟩ => ⟨?_, q⟩) fun x d bad => ?_

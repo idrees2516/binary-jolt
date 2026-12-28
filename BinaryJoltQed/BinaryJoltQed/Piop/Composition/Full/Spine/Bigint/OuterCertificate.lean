@@ -217,7 +217,7 @@ def FrontKeeps : Prop :=
 so this is a premise; a tail that runs on a projection of the host's bundle has it
 (`tailKeeps_of_hosted`), as the lone tail does (`FrontTail.loneExchange`). Where the shape has an
 Xbigint front, at every bit query, transcript and route the tail's run ends with the data it started
-from. The tail receives the auxiliary payload (`crates/binary-jolt-verifier/src/bitz/front.rs:451`,
+from. The tail receives the auxiliary payload (`crates/binary-jolt-verifier/src/bitz/front.rs:455`,
 `auxiliary::commit_stream`), an oracle that the host's bundle does not hold; the tail reads it from
 the transcript and hands the host's bundle on, and the claims on the auxiliary leaves go to
 `deferred` (`crates/binary-jolt-verifier/src/bitz/leaves.rs::NormalizedLeaves`). -/

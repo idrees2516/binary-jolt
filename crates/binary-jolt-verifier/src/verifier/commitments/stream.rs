@@ -411,6 +411,12 @@ fn outer_stream<'a, S: Source<'a>, T: FieldTranscript<F128>, D: StageDomain>(
     } else {
         (None, None)
     };
+    if front
+        .as_deref()
+        .is_some_and(|front| !front.normalized.pads.is_empty())
+    {
+        return Err(FrontError::PadBits.into());
+    }
     let claims;
     let auxiliary = match front.as_deref_mut() {
         Some(front) => match &front.auxiliary {

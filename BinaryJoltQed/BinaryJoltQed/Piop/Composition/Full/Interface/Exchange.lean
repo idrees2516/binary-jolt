@@ -49,7 +49,7 @@ exchange reads the committed oracles `In`, runs over the fixed protocol spec `sp
 a value of type `Out` to the later parts of the same add-on. It ends with the oracles `OutB`,
 which the rest of the verifier reads: the committed oracles, with the oracles the exchange sends
 added, such as the auxiliary payload of the Xbigint front
-(`crates/binary-jolt-verifier/src/bitz/front.rs:451`).
+(`crates/binary-jolt-verifier/src/bitz/front.rs:455`).
 
 * `uniform` says that every challenge of `spec` is a uniform draw.
 * `protocol r` gives the prover and verifier steps when the honest prover follows the route

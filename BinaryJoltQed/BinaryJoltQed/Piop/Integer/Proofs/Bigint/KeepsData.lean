@@ -5,7 +5,7 @@ import BinaryJoltQed.Piop.Integer.Proofs.Composition
 
 The head of the BitZ front, the prime phase and the integer argument over $\mathbb{F}_q$, reads
 the committed bits only through the openings that later stages discharge
-(`crates/binary-jolt-verifier/src/bitz/front.rs:380` to `:388`). As a script, every step outputs
+(`crates/binary-jolt-verifier/src/bitz/front.rs:382` to `:390`). As a script, every step outputs
 the oracles it received. This file states that property for any script and proves it for the
 head in every stage context.
 
@@ -41,8 +41,8 @@ theorem KeepsData.bind {X Y : Type} {p q : OracleProtocolSpec}
 
 /-- **The BitZ front's head keeps the configured oracles**, in every stage context and from
 every stage data: the prime phase and the integer argument output the oracles they received.
-`crates/binary-jolt-verifier/src/bitz/front.rs:380` (the prime),
-`crates/binary-jolt-verifier/src/bitz/front.rs:439` (the integer argument) -/
+`crates/binary-jolt-verifier/src/bitz/front.rs:382` (the prime),
+`crates/binary-jolt-verifier/src/bitz/front.rs:443` (the integer argument) -/
 theorem FrontContext.bitzFront_keepsData {system : IntegerSystem} (context : FrontContext system)
     (source : PrimeSource) (stage : context.Stage) :
     KeepsData (context.bitzFront source stage) := fun d tr =>

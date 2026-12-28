@@ -5,7 +5,7 @@ import BinaryJoltQed.Piop.Composition.Full.Defs.Schedule.RouteFree
 
 Every `Step` keeps the committed oracles: it reads the bundle `B` and hands the rest the same
 bundle. The BitZ front does not. After the prime and the bit query it commits the auxiliary
-payload (`crates/binary-jolt-verifier/src/bitz/front.rs:451`, `auxiliary::commit_stream`), so
+payload (`crates/binary-jolt-verifier/src/bitz/front.rs:455`, `auxiliary::commit_stream`), so
 every stage after it reads the host's oracles joined with that payload. This file names such a
 stage, a `Handoff`: it reads `B`, and its rest reads a second bundle `B'`.
 
@@ -50,7 +50,7 @@ It serves every instance of type `I` and passes a value of type `σ` on.
 * `run i x q k` runs the stage at the instance `i` with incoming value `x`, then the rest `k`,
   which reads `B'`.
 
-`crates/binary-jolt-verifier/src/bitz/front.rs:451` (the auxiliary commitment) -/
+`crates/binary-jolt-verifier/src/bitz/front.rs:455` (the auxiliary commitment) -/
 structure RawHandoff (I : Type) (B B' : OracleBundle) (σ : Type) where
   /-- The wire of the stage followed by a rest with wire `q`. -/
   wire : OracleProtocolSpec → OracleProtocolSpec
@@ -115,7 +115,7 @@ end RawHandoff
 /-- **A stage that reads the oracles `B` and hands the rest the oracles `B'`.** It is a
 `RawHandoff` built from the forms of `RawHandoff.Continues`, so it calls the rest on every
 branch. The schedule runs one handoff, the BitZ front, before its body.
-`crates/binary-jolt-verifier/src/bitz/front.rs:451` (the auxiliary commitment) -/
+`crates/binary-jolt-verifier/src/bitz/front.rs:455` (the auxiliary commitment) -/
 structure Handoff (I : Type) (B B' : OracleBundle) (σ : Type) extends RawHandoff I B B' σ where
   /-- The handoff hands over to the rest on every branch. -/
   continues : toRawHandoff.Continues
@@ -178,7 +178,7 @@ def fullWireWith (facts : DerivedFacts) (s : Shape) (front : Handoff I B B' σ)
 instance `i` the handoff runs from the host's start value over the oracles `B`. Its rest is the
 body over `B'` from the handoff's value, then the closing script.
 `crates/binary-jolt-verifier/src/verifier.rs::verify_body`,
-`crates/binary-jolt-verifier/src/bitz/front.rs:451` (the auxiliary commitment) -/
+`crates/binary-jolt-verifier/src/bitz/front.rs:455` (the auxiliary commitment) -/
 def fullRemainingWith (facts : DerivedFacts) (s : Shape) (front : Handoff I B B' σ)
     (host : HostBatches I B' σ) (ext : Extensions I B' σ) (i : I) :
     Rest B (fullWireWith facts s front host ext) :=

@@ -8,7 +8,7 @@ import BinaryJoltQed.Piop.Router.Slots.Proofs.GatherSoundness
 Under Xbigint the verifier runs the BitZ front before `spartan.outer`, where the shape has an
 Xbigint arithmetic plan
 (`crates/binary-jolt-verifier/src/verifier/commitments/stream.rs::read_body`, `:126` to `:139`). The
-front is `verify_arithmetic_stream` (`crates/binary-jolt-verifier/src/bitz/front.rs:365`), in two
+front is `verify_arithmetic_stream` (`crates/binary-jolt-verifier/src/bitz/front.rs:367`), in two
 parts:
 
 1. **The head**: the prime phase (`prime::verify_stream`, `front.rs:380`) and the integer
@@ -90,8 +90,8 @@ def bitzFrontExchange (O : OracleBundle) {R Out : Type} (system : IntegerSystem)
 not hold on the committed bits, the head accepts with a true bit query only after a bad draw,
 at the errors of the prime phase and the integer argument. `large` asks that a fixed prime is
 at least $2^D$, as the front's soundness does.
-`crates/binary-jolt-verifier/src/bitz/front.rs:380` (the prime),
-`crates/binary-jolt-verifier/src/bitz/front.rs:439` (the integer argument) -/
+`crates/binary-jolt-verifier/src/bitz/front.rs:382` (the prime),
+`crates/binary-jolt-verifier/src/bitz/front.rs:443` (the integer argument) -/
 theorem bitzFrontHead_checked (O : OracleBundle) (system : IntegerSystem)
     (bits : O.Data → system.Bits) (source : PrimeSource)
     (large : ∀ prime hPrime hLarge hFits, source = .fixed prime hPrime hLarge hFits →

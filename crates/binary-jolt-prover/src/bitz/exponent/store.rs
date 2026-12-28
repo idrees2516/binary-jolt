@@ -221,24 +221,19 @@ impl PartialStore {
         Ok((source, &mut self.terminal))
     }
 
-    /// Writes the quotient's digits, which fit their one word since `r <= 12`.
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "the quotient is below 2^r, and r is at most 12"
-    )]
-    pub(super) fn write_quotient(&mut self, quotient: u128) -> Result<(), StoreError> {
+    /// Writes the quotient's digits into their one word.
+    pub(super) fn write_quotient(&mut self, quotient: u64) -> Result<(), StoreError> {
         let rows = self.rows.as_mut().and_then(Arc::get_mut);
         let word = (self.quotient.zip(rows))
             .and_then(|(word, rows)| rows.as_flattened_mut().get_mut(word))
             .ok_or(StoreError::SharedRows)?;
-        *word = quotient as u64;
+        *word = quotient;
         Ok(())
     }
 
-    /// The word of the quotient's digits.
     pub(super) fn quotient(&self) -> Option<&[u64]> {
         let word = self.quotient?;
-        self.rows.as_ref()?.as_flattened().get(word..=word)
+        self.rows.as_ref()?.as_flattened().get(word..word + 2)
     }
 
     /// Nonterminal output table, indexed from zero rather than including the input bits.

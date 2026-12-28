@@ -81,7 +81,7 @@ variable {H : Host} (C : BigintParts H.toHostObjects) (replay : C.Replay)
 /-- **The tail's rows price the tail**, where the shape has an Xbigint front: the auxiliary
 commitment and the forest, in shared ticks with the Keccak GKR where both run
 (`FrontTail.exactlyPricedBy`).
-`crates/binary-jolt-verifier/src/bitz/front.rs:451` (the auxiliary commitment),
+`crates/binary-jolt-verifier/src/bitz/front.rs:455` (the auxiliary commitment),
 `crates/binary-jolt-verifier/src/bitz/front.rs::verify_exponent` -/
 theorem tailPriced {s : Shape} (runs : frontRuns s = true) :
     ExactlyPricedBy (C.tailEvents s) (C.tailSpec s) :=

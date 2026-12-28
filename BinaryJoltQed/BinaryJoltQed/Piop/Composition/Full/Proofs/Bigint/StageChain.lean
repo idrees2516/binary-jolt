@@ -126,7 +126,7 @@ The five exchange certificates, with their start claim, end claim and error:
   tables at the common points, as for the binary products.
 
 * sparse prologue: Xbigint adds no member, since Rust's prologue walks the M blocks only and
-  rejects an Xbigint decoder input (`crates/binary-jolt-verifier/src/bitz/sparse.rs:713-721`). Its
+  rejects an Xbigint decoder input (`crates/binary-jolt-verifier/src/bitz/sparse.rs:713-722`). Its
   script is the empty member list. What Xbigint changes is the front the outer stage reads:
   `BigintParts.ledgerShape_outerEvents_exactlyPricedBy_jointPlan` prices the outer stage at the
   joint plan's front, for the sparse plan that the verifier recovers from the joint plan

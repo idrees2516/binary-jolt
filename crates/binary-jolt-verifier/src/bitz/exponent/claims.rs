@@ -219,7 +219,6 @@ pub struct LeafPoint {
 pub enum PartialParity<'a> {
     /// A nonterminal level: bit position 0 of table `level + 1`.
     Committed,
-    /// The terminal level: its terminal side, with `eq(ell, .)`.
     Terminal {
         terminal: Terminal<'a>,
         column_weights: &'a [F128],

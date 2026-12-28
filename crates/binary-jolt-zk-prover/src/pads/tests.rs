@@ -1,18 +1,24 @@
 use super::{integer_pads, pads, Padding};
 use crate::seed::{EventOrdinal, Seed, Streams};
 use binary_jolt_arith::integer::MOpcode;
+use binary_jolt_arith::LOG_SHEET_COLUMNS;
 use binary_jolt_integer::{Modulus, ProofPrime, Residue};
+use binary_jolt_prover::bitz::auxiliary::{commit, open};
 use binary_jolt_prover::bitz::exponent::{self, BitzWitness};
 use binary_jolt_prover::bitz::piop::{prove_masked, Witness};
 use binary_jolt_prover::bitz::witness::packed_bits;
 use binary_jolt_prover::prover::backend::Output;
+use binary_jolt_prover::stages::hosted::prove_standalone;
 use binary_jolt_verifier::admission::descriptor::DescriptorDigest;
-use binary_jolt_verifier::bitz::auxiliary::AuxSource;
+use binary_jolt_verifier::bitz::auxiliary::reduce::{AuxDraw, AuxHost};
+use binary_jolt_verifier::bitz::auxiliary::{self, commit_session, AuxSource};
 use binary_jolt_verifier::bitz::exponent::{
     claims::{BitClaim, ClaimKind, TensorTerm},
     PublicInput,
 };
-use binary_jolt_verifier::bitz::leaves::query_tensor;
+use binary_jolt_verifier::bitz::leaves::{
+    compile, query_tensor, AuxiliaryEndpoint, CompiledClaim, PieceClass, PieceWeight,
+};
 use binary_jolt_verifier::bitz::piop::{
     draw_bits, eq_at_index, sample, IntegerLayout, IntegerPads, PiopError, PiopSend, Support,
     Window, BATCH_LOSS, INNER_DEGREE, MAX_LOG_BITS, OUTER_DEGREE, RESIDUAL_LOSS, RESIDUAL_ROUNDS,
@@ -23,11 +29,14 @@ use binary_jolt_verifier::bitz::tensor::CoefficientTensor;
 use binary_jolt_verifier::domain::{PrimeDomain, StageDomain};
 use binary_jolt_verifier::grinding::GrindBits;
 use binary_jolt_verifier::proof::stream::Stream;
+use binary_jolt_verifier::stages::engine::{HostedOnly, Member};
+use binary_jolt_verifier::stages::hosted::HostSchedule;
+use binary_jolt_verifier::stages::reduce::cycles::columns::{ColumnsClaim, PARTIALS};
 use binary_jolt_verifier::transcript::{
     absorb, absorb_send, absorb_tag, recorded_fixture, Integers128, PreparedTranscript,
     SessionTranscript,
 };
-use binary_jolt_verifier::FieldTranscript;
+use binary_jolt_verifier::{ClearDomain, FieldTranscript};
 use binary_jolt_zk_common::rows::RowError;
 use binary_jolt_zk_common::{Action, AffineRow, Encoding, EventId, Message, Role, Sends, F128};
 use binary_jolt_zk_verifier::rows::Plan;
@@ -182,8 +191,8 @@ fn replayed<'q, T: FieldTranscript<Residue<'q>> + FieldTranscript<Window>>(
     (rho, theta)
 }
 
-/// The value of `claim`'s linear form on the bit tables of `tables`.
-fn claimed(claim: &BitClaim, tables: &BitzWitness<'_>, flip: Option<(usize, usize)>) -> F128 {
+/// The value of the linear form of `terms` on the bit tables of `tables`.
+fn claimed(terms: &[TensorTerm], tables: &BitzWitness<'_>, flip: Option<(usize, usize)>) -> F128 {
     let one = F128::from_raw(1);
     let term = |term: &TensorTerm| {
         let words = tables.table(term.table).unwrap();
@@ -201,7 +210,7 @@ fn claimed(claim: &BitClaim, tables: &BitzWitness<'_>, flip: Option<(usize, usiz
             .map(|s| term.rows[s % rows] * eq(s / rows))
             .sum::<F128>()
     };
-    claim.terms.iter().map(term).sum()
+    terms.iter().map(term).sum()
 }
 
 // keep: (c) an M proof records no row: its bit query equals the clear value
@@ -212,7 +221,10 @@ fn claimed(claim: &BitClaim, tables: &BitzWitness<'_>, flip: Option<(usize, usiz
 // the batched target from the witness and pad blocks at n = 9 and r_max = 9
 // through the committed quotient, with claims that hold on the bits; (e) each
 // flipped quotient digit breaks the terminal leaf claim, and k_0 also the
-// parity claim; the split cap and the merged terminal's cap refuse a schedule;
+// parity claim; the leaf compiler routes the pad-bit claims, which hold on the
+// pads at their J_bits offsets, and the auxiliary claims on the unaligned
+// partial tables and the short quotient prove, verify and open through the
+// hosted reduction; the split cap and the merged terminal's cap refuse a schedule;
 // the recording refuses an omitted
 // endpoint, two exchanged sends of equal width and a modulus not below 2^b,
 // and the shape refuses each log past MAX_LOG_BITS, E outside 1..=12 and
@@ -333,28 +345,35 @@ fn prime_rows_hold_at_the_pads() {
                     let event = again.event(ordinal).unwrap();
                     event.integer_pads(shape9.width(), lanes as u64).unwrap()
                 });
+            let width = shape9.width().get() as usize;
+            let mut j_bits = vec![false; shape9.residues() * width];
             for (i, lane) in lanes.enumerate() {
                 for j in (0..8 * lane.len()).filter(|j| lane[j / 8] >> (j % 8) & 1 == 1) {
                     let s = i + (j << pad_log);
                     bits[s / 64] |= 1 << (s % 64);
+                    j_bits[i * width + j] = true;
                 }
             }
             let root = AuxRoot::planned(&levels, &version).unwrap();
             let source = AuxSource::new(&levels, root.as_ref()).unwrap();
             let x = packed_bits(&layout, &witness).unwrap();
             let tables = BitzWitness::with_pads(&input, (&x, &bits), source.as_ref()).unwrap();
-            let proof = exponent::prove(&input, &tables, prover).unwrap();
+            let rows = tables.rows().unwrap();
+            let (commitment, committed) = commit(source.clone().unwrap(), rows, prover).unwrap();
+            let opened = commit_session(source, Some(&commitment), verifier).unwrap();
+            let proof = exponent::prove(&input, &tables, &mut *prover).unwrap();
             let partials = tables.terminal_partials();
             let claims = binary_jolt_verifier::bitz::exponent::verify(
                 &input,
                 partials,
                 &proof.bytes,
-                verifier,
+                &mut *verifier,
             )
             .unwrap();
             assert_eq!(partials, []);
             assert_eq!(claims, proof.claims);
-            let on_bits = |claim: &BitClaim, flip| claimed(claim, &tables, flip) == claim.value;
+            let on_bits =
+                |claim: &BitClaim, flip| claimed(&claim.terms, &tables, flip) == claim.value;
             assert!(claims.iter().all(|claim| on_bits(claim, None)));
             let (quotient, digits) = levels.quotient().unwrap();
             for digit in 0..usize::from(digits) {
@@ -366,6 +385,50 @@ fn prime_rows_hold_at_the_pads() {
                 let expected = [Some((ClaimKind::LeftLeaf, terminal)), parity];
                 assert!(refused.eq(expected.into_iter().flatten()));
             }
+            let (mut endpoints, mut read) = (Vec::new(), 0);
+            for piece in (compile(&layout, &levels, &claims).unwrap().claims().iter())
+                .flat_map(CompiledClaim::pieces)
+            {
+                let PieceWeight::Auxiliary(terms) = &piece.weight else {
+                    continue;
+                };
+                let value = claimed(terms, &tables, None);
+                if piece.class == PieceClass::Pads {
+                    let weights = shape9.bit_weights(terms).unwrap().into_iter();
+                    let sum = weights
+                        .zip(&j_bits)
+                        .filter_map(|(w, &bit)| bit.then_some(w));
+                    assert_eq!(sum.sum::<F128>(), value);
+                    read += 1;
+                } else {
+                    let terms = terms.clone();
+                    endpoints.push(AuxiliaryEndpoint { terms, value });
+                }
+            }
+            assert_eq!(read, 2);
+            let member = committed.member(&endpoints, &mut *prover).unwrap();
+            let schedule = HostSchedule::standalone(&[member.degrees()]).unwrap();
+            let schedule = schedule.into_schedule();
+            let (recorded, members) =
+                prove_standalone(vec![member], schedule, &mut *prover).unwrap();
+            let endpoint: [F128; PARTIALS] = members[0].output_claims[..].try_into().unwrap();
+            let (column, row) = members[0].point.split_at(LOG_SHEET_COLUMNS);
+            let claim = ColumnsClaim::new(column.to_vec(), row.to_vec(), endpoint);
+            let opening = open(committed.into_pending(claim), &mut *prover).unwrap();
+            let opened = opened.unwrap();
+            let draw = AuxDraw::new(opened.source(), &endpoints, &mut *verifier).unwrap();
+            let schedule = HostSchedule::standalone(&[draw.degrees()]).unwrap();
+            let schedule = schedule.into_schedule();
+            let host = AuxHost {
+                draw: &draw,
+                index: 0,
+            };
+            let members = vec![(&host as Member<_>, draw.input_in(&ClearDomain), PARTIALS)];
+            let hosted = HostedOnly::new("pad-block", &schedule, members);
+            let points =
+                (hosted.verify(&mut *verifier, &recorded.proof, endpoint.to_vec())).unwrap();
+            let pending = opened.into_pending(&points[0].point, endpoint).unwrap();
+            auxiliary::open(pending, &opening, &mut *verifier).unwrap();
 
             let replay = |events: &[(PiopSend, usize)]| {
                 let mut recording = PrimeRecording::new(fq, &shape9).unwrap();

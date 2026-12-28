@@ -6,7 +6,7 @@ import BinaryJoltQed.Piop.Stages.OracleStageSeq
 
 The integer front of RV64IM, from the claims before the prime choice to the normalized claims
 that `spartan.outer` and the later stages consume, is three oracle stages in sequence
-(`crates/binary-jolt-verifier/src/bitz/front.rs:365-411`):
+(`crates/binary-jolt-verifier/src/bitz/front.rs:367-413`):
 
 ```
 bitzPrefixOStage    (prime choice and PIOP over F_q, front.rs:380-388, 439)

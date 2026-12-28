@@ -16,7 +16,7 @@ for `k_i ≥ w`, as at the positions `32 ≤ k < 64` of `REMW`, both pieces are 
 closes them in `spartan.outer`, in two steps.
 
 * **The draw.** In the sparse prologue the verifier draws one coefficient per piece, `c_Q` then
-  `c_G` (`crates/binary-jolt-verifier/src/bitz/sparse.rs:771-787`), and the member's input claim
+  `c_G` (`crates/binary-jolt-verifier/src/bitz/sparse.rs:772-789`), and the member's input claim
   is `c_Q v_Q + c_G v_G` (lines 776-778, `decoder_claim` at lines 142-151).
 * **The member.** The outer batch hosts a Sum-check over the bit point `t` (`log w` variables, 5
   for `REMW` and 6 for `REM`), the position point `k` (6 variables) and the record point `i`
@@ -37,8 +37,8 @@ may exceed the native `6 + t`; nothing here subtracts rounds.
 In Rust the prologue is one phase: one grinding check priced by the largest loss of the phase,
 then, for each reserved M block in opcode order, the comparison draws `τ, ξ, α, β`, the decoder
 coefficients and the sign-extension draws `τ, ξ`
-(`crates/binary-jolt-verifier/src/bitz/sparse.rs:677-823`), then the auxiliary coefficients
-(`crates/binary-jolt-verifier/src/verifier/commitments/stream.rs:396-425`). The decoder part of
+(`crates/binary-jolt-verifier/src/bitz/sparse.rs:677-825`), then the auxiliary coefficients
+(`crates/binary-jolt-verifier/src/verifier/commitments/stream.rs:396-431`). The decoder part of
 the loss is `1` (`SparseGeometry::new`, `sparse.rs:391`). Here the decoder draw is its own stage,
 `decoderDrawStage`, with error `1 / |F|`.
 
@@ -75,7 +75,7 @@ open scoped ENNReal
 
 /-- **A decoder block**: a reserved `REM` or `REMW` block with `2 ^ logCapacity` slots, and its
 records as read from the committed data. Rust visits each decoder block of the layout once, in
-opcode order (`crates/binary-jolt-verifier/src/bitz/sparse.rs:713-800`). -/
+opcode order (`crates/binary-jolt-verifier/src/bitz/sparse.rs:713-802`). -/
 structure DecoderBlock (O : OracleBundle) where
   /-- The opcode, `REM` or `REMW`. -/
   op : MOpcode
@@ -121,12 +121,12 @@ namespace DecoderBlock
 
 /-- **The pieces with their coefficients**: the quotient piece, then the gap piece, each with its
 coefficient `c_j` and claimed value `v_j`, in Rust's order of draws
-(`crates/binary-jolt-verifier/src/bitz/sparse.rs:775-787`). -/
+(`crates/binary-jolt-verifier/src/bitz/sparse.rs:776-789`). -/
 def pieces (x : WithValue DecoderInput (Fin 2 → F128)) : List (DecoderPiece × F128 × F128) :=
   [0, 1].map fun j => (B.piece x.claims j, x.value j, x.claims.value j)
 
 /-- **The member's input claim** `c_Q v_Q + c_G v_G`
-(`crates/binary-jolt-verifier/src/bitz/sparse.rs:776-778`). -/
+(`crates/binary-jolt-verifier/src/bitz/sparse.rs:777-779`). -/
 def claim (x : WithValue DecoderInput (Fin 2 → F128)) : F128 :=
   ((B.pieces x).map fun p => p.2.1 * p.2.2).sum
 
@@ -182,7 +182,7 @@ structure DecoderOutput where
 /-- **The endpoint values are true**: they are the extensions, at the member's point, of the
 truncated advice bits `W̄_i[t]` and of the two one-hot chunks of the position. The verifier
 registers them as pending claims on the committed advice and position cells
-(`crates/binary-jolt-verifier/src/bitz/sparse.rs:830-858`). -/
+(`crates/binary-jolt-verifier/src/bitz/sparse.rs:832-860`). -/
 def DecoderBlock.EndpointsHold (y : DecoderOutput B) (d : O.Data) : Prop :=
   y.values = (B.member y.input d).endpoints y.point
 
@@ -190,7 +190,7 @@ def DecoderBlock.EndpointsHold (y : DecoderOutput B) (d : O.Data) : Prop :=
 `proj` reads, and claims `Q` that the draw does not touch. The claim after the draw is the
 member's input claim. From false pieces the draw makes it true with probability at most
 `1 / |F|`: the gap `∑_j c_j (v_j − p_j)` is affine in `c`.
-`crates/binary-jolt-verifier/src/bitz/sparse.rs:771-787` -/
+`crates/binary-jolt-verifier/src/bitz/sparse.rs:772-789` -/
 def decoderDrawStage {I : Type} (proj : I → DecoderInput) (Q : I → O.Data → Prop) :
     Stage O I (WithValue I (Fin 2 → F128)) :=
   drawStage (Fin 2 → F128) (fun x d => (proj x).Holds B d ∧ Q x d)
@@ -226,7 +226,7 @@ all hold exactly when every block's pieces hold on its records. The records laye
 handoff on its sparse plan (`Records.ExponentHandoff`, `Records.ExponentWeights`); the transport
 to the configured front `IntegerStage` is open.
 `crates/binary-jolt-verifier/src/bitz/leaves.rs::BoundLeaves::split_decoder`,
-`crates/binary-jolt-verifier/src/bitz/sparse.rs:713-735` -/
+`crates/binary-jolt-verifier/src/bitz/sparse.rs:713-736` -/
 def DecoderHandoff (ctx : Rv64imContext) {ι : Type} (blocks : ι → DecoderBlock ctx.front.extended)
     (inputOf : ι → ctx.front.Split → DecoderInput) : Prop :=
   ∀ split d, (∀ claim ∈ (ctx.front.claims split).decoder, claim.Holds (ctx.front.bits d.1)) ↔

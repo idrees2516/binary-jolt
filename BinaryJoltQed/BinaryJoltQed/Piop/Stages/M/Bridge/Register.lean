@@ -18,7 +18,7 @@ verifier registers them in two draws
 2. it draws one gather coefficient per endpoint and per membership claim and sums the weighted
    claims of each source into one gather per source
    (`crates/binary-jolt-verifier/src/bitz/bridge/verify.rs:69-90`, `combine_gathers`).
-The arithmetic claims (`crates/binary-jolt-verifier/src/bitz/front.rs:98`, `advice_claims`)
+The arithmetic claims (`crates/binary-jolt-verifier/src/bitz/front.rs:100`, `advice_claims`)
 are computed from the front's leaves before either draw and pass through both unchanged.
 
 The stages read the registration through `RegisterView`, which holds only the public shape of the

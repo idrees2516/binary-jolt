@@ -412,12 +412,15 @@ impl<'a> Batch<'a> {
                     }
                 },
             );
-            let quotient = level.has_quotient();
-            let quotient = quotient.then(|| quotient_rows(prime.modulus().value(), level.r()));
-            for (base, odd) in quotient.into_iter().flatten() {
-                let entry = entries.next().ok_or(BitzError::PointShape)?;
-                let parity = if odd { parity } else { F128::from_raw(0) };
-                *entry = horner_step(*entry, base + ONE, parity);
+            if level.has_quotient() {
+                for (base, odd) in quotient_rows(prime.modulus().value(), level.r()) {
+                    let entry = entries.next().ok_or(BitzError::PointShape)?;
+                    let parity = if odd { parity } else { F128::from_raw(0) };
+                    *entry = horner_step(*entry, base + ONE, parity);
+                }
+                entries
+                    .by_ref()
+                    .for_each(|entry| *entry = F128::from_raw(0));
             }
             if !complete || entries.next().is_some() {
                 return Err(BitzError::PointShape);

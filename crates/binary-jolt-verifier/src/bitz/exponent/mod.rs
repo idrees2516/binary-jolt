@@ -230,6 +230,8 @@ impl<'q> PublicInput<'_, 'q> {
                         rows.bases.push(base);
                         rows.parities.push(parity);
                     }
+                    rows.bases.resize(2 << level.r(), F128::from_raw(1));
+                    rows.parities.resize(2 << level.r(), false);
                 }
                 rows
             })
@@ -278,7 +280,6 @@ impl Terminal<'_> {
         }
     }
 
-    /// The terminal parity claim's value at the column weights.
     pub(super) fn parity(self, column_weights: &[F128]) -> F128 {
         match self {
             Self::Disclosed(partials) => claims::disclosed_parity(partials, column_weights),

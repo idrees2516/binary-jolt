@@ -5,7 +5,7 @@ import BinaryJoltQed.Piop.Integer.Proofs.Bigint.OnHost
 # A stage on the host's bundle, run beside an added oracle
 
 The BitZ front commits the auxiliary payload after its prime and bit query
-(`crates/binary-jolt-verifier/src/bitz/front.rs:451`). Every later stage then runs on the host's
+(`crates/binary-jolt-verifier/src/bitz/front.rs:455`). Every later stage then runs on the host's
 committed oracles `B` with the payload `E` beside them, the bundle `B.sum E`. A stage that does
 not read the payload is the stage at `B`, run on the left part of the data, and it hands the
 payload on unchanged.

@@ -96,12 +96,8 @@ impl<'x> BitzWitness<'x> {
                 let _ = level_partials(&input.prime, tensor, *level, &merged, output);
                 let quotient = quotient(input, total[0], level.r())?;
                 store.write_quotient(quotient)?;
-                let start = level.rows();
-                merged.resize((start + usize::from(level.r())).div_ceil(64), 0);
-                for digit in (0..level.r()).filter(|&digit| quotient >> digit & 1 == 1) {
-                    let at = start + usize::from(digit);
-                    merged[at / 64] |= 1 << (at % 64);
-                }
+                merged.resize(level.rows() / 64, 0);
+                merged.push(quotient);
             } else if level.is_terminal() {
                 let (source, partials) = store.terminal_io(bits)?;
                 let source = &source[..live_words[table]];
@@ -230,17 +226,16 @@ fn merge_tables<'t>(
 
 /// The committed quotient `k = (T - lift(u_*)) / q` of the merged terminal's partial `T`,
 /// which must be exact and below `2^r`.
-fn quotient(input: &PublicInput<'_, '_>, total: u128, r: u8) -> Result<u128, BitzProveError> {
+fn quotient(input: &PublicInput<'_, '_>, total: u128, r: u8) -> Result<u64, BitzProveError> {
     let q = input.prime.modulus().value();
     let excess = total
         .checked_sub(input.prime.to_canonical(input.target))
         .filter(|excess| excess % q == 0)
         .ok_or(BitzProveError::Quotient)?;
     let quotient = excess / q;
-    if quotient >> r != 0 {
-        return Err(BitzProveError::QuotientRange { quotient });
-    }
-    Ok(quotient)
+    (u64::try_from(quotient).ok())
+        .filter(|&k| k.checked_shr(r.into()) == Some(0))
+        .ok_or(BitzProveError::QuotientRange { quotient })
 }
 
 fn nonzero_prefix_len(words: &[u64]) -> usize {

@@ -5,7 +5,7 @@ import BinaryJoltQed.Piop.Composition.Full.Defs.Schedule.Addons
 # Stages run beside an added oracle ignore the route
 
 After the BitZ front commits the auxiliary payload
-(`crates/binary-jolt-verifier/src/bitz/front.rs:451`), the stages that do not read it run on the
+(`crates/binary-jolt-verifier/src/bitz/front.rs:455`), the stages that do not read it run on the
 host's oracles `B` with the payload `E` beside them (`Step.liftAux`). The route steers only the
 honest prover, so the lifted stages must have the same public part at every route
 (`Step.RouteFree` at `B.sum E`).

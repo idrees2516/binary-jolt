@@ -7,7 +7,7 @@ import BinaryJoltQed.Piop.Integer.Proofs.Single
 After the PIOP over $\mathbb{F}_q$ the prover commits the auxiliary oracle, the bits of the
 nonterminal partial sums of the exponent forest, and the verifier checks the pending query
 through the forest over $\mathbb{F}_{2^{128}}$
-(`crates/binary-jolt-verifier/src/bitz/front.rs:439-469`):
+(`crates/binary-jolt-verifier/src/bitz/front.rs:443-478`):
 
 * the commitment, `auxiliary::commit_stream` (`front.rs:451`): the verifier reads a WHIR
   commitment and binds it to the transcript, and reads nothing when the schedule has one level
@@ -70,7 +70,7 @@ theorem payload_subsingleton (single : ctx.front.levels.nonterminalCount = 0) :
 pass on unchanged. For soundness the output claim is the pending query on the original data,
 whatever the payload (`IntegerStage.sentLanguage`). For completeness it is also that the payload
 is the honest one (`IntegerStage.honestLanguage`). The verifier draws and checks nothing.
-`crates/binary-jolt-verifier/src/bitz/front.rs:451` -/
+`crates/binary-jolt-verifier/src/bitz/front.rs:455` -/
 def auxCommitOStage :
     OStage ctx.Bundle ctx.front.extended (ctx.front.Stage × BitQuery ctx.front.plan.system)
       (ctx.front.Stage × BitQuery ctx.front.plan.system) :=
@@ -97,7 +97,7 @@ the input claim is the true query whatever the payload (`IntegerStage.sentLangua
 completeness it is also that the payload is honest (`IntegerStage.honestLanguage`). The output
 claim is that the carried claims and the normalized claims hold (`IntegerStage.outputLanguage`).
 The committed data does not change.
-`crates/binary-jolt-verifier/src/bitz/front.rs:452-460`, `front.rs:469` (`verify_exponent`) -/
+`crates/binary-jolt-verifier/src/bitz/front.rs:456-464`, `front.rs:469` (`verify_exponent`) -/
 def exponentOStage :
     OStage ctx.front.extended ctx.front.extended (ctx.front.Stage × BitQuery ctx.front.plan.system)
       (ctx.front.Stage × ctx.front.Split) where

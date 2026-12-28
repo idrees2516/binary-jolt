@@ -89,7 +89,9 @@ pub fn fq_duplex_bound(
 /// The compact geometry that fixes the exponent draw schedule and framing.
 pub fn exponent_geometry(levels: &Levels) -> [usize; 5] {
     let batch = Batch::new(levels);
-    let columns = levels.terminal().map_or(0, |level| level.columns());
+    let columns = levels
+        .terminal()
+        .map_or(0, |level| level.disclosed_columns());
     let claims = planned_claim_tables(levels).len();
     // Pad the partials, roots and leaves separately.
     let overhead = if levels.is_empty() {
