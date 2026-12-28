@@ -8,11 +8,9 @@
 #
 # The fork model (see FORK.md): origin is this fork, upstream is
 # https://github.com/a16z/binary-jolt. Their changes flow in as merge commits on
-# main; our changes flow out through origin, which is public. The scheduled
-# upstream-sync.yml workflow runs the same merge on GitHub Actions and pushes
-# with the repository's GITHUB_TOKEN, so upstream commits land here even when
-# nobody runs this script. A conflicting merge stops here (or fails red in the
-# workflow) and waits for a human resolution; it is never forced.
+# main, but ONLY when this script is run by hand: there is no scheduled
+# workflow and nothing merges upstream on its own. A conflicting merge stops
+# here and waits for a human resolution; it is never forced.
 set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 
@@ -60,7 +58,7 @@ else
 fi
 
 # A quick compile gate over the crates the syncs touch most; skip silently
-# when no toolchain is present (the upstream-sync workflow runs CI separately).
+# when no toolchain is present (GitHub CI runs the full matrix separately).
 if command -v cargo >/dev/null 2>&1; then
     cargo check -q --locked -p binary-jolt-planner -p binary-jolt-verifier \
         -p binary-jolt-keccak

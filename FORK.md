@@ -14,19 +14,19 @@ release lands here as a merge commit on `main`. Nothing is rebased and nothing i
 
 ## How their changes come in
 
-Two mechanisms, both merge-based, both non-destructive:
+**No automatic sync.** Nothing merges a16z's changes into this fork on a schedule —
+there is no sync workflow and no bot. Upstream changes are integrated only when we
+explicitly decide to take them, one picked change at a time, by hand. The fork is
+therefore expected to sit some commits behind upstream's `main` at any time; the
+behind-count in the branch banner is the pending backlog we choose from, not a fault.
 
-1. **The scheduled workflow** `.github/workflows/upstream-sync.yml` runs every six hours
-   on GitHub Actions, merges `upstream/main` into `main` and pushes with the
-   repository's `GITHUB_TOKEN`. When nothing new is upstream the run is a no-op; when
-   the merge conflicts, the run fails red and waits for a human resolution.
-2. **The local driver** `scripts/sync-upstream.sh`:
+The manual driver `scripts/sync-upstream.sh` is used only on demand:
 
-   ```sh
-   bash scripts/sync-upstream.sh           # fetch, merge, quick check, push
-   bash scripts/sync-upstream.sh --no-push # merge and keep the result local
-   bash scripts/sync-upstream.sh --status   # how far ahead is upstream?
-   ```
+```sh
+bash scripts/sync-upstream.sh --status   # how far ahead/behind is upstream? (read-only)
+bash scripts/sync-upstream.sh             # fetch, merge, quick check, push — run by hand only
+bash scripts/sync-upstream.sh --no-push # merge and keep the result local
+```
 
 After a sync, the generated admission artifacts (the family-level inputs and the
 soundness certificate) must be regenerated against the merged sources on a full host —

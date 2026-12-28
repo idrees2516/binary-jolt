@@ -1,10 +1,10 @@
 # Binary Jolt
 
-> This repository is a fork of a16z/binary-jolt that tracks upstream `main` (the
-> `upstream-sync` workflow merges it in every six hours) and adds our research lanes on
-> top. See [FORK.md](FORK.md) for the fork model and how changes flow both ways, and
-> [REPRODUCING.md](REPRODUCING.md) for the pinned-toolchain reproduction of this fork's
-> builds and benchmarks.
+> This repository is a fork of a16z/binary-jolt that adds our research lanes on top of
+> upstream `main`; it is **not** auto-synced — upstream changes are merged in only when
+> we pick them by hand (see [FORK.md](FORK.md) for the fork model and how changes flow
+> both ways, and [REPRODUCING.md](REPRODUCING.md) for the pinned-toolchain reproduction
+> of this fork's builds and benchmarks).
 
 Binary Jolt is a post-quantum proof system for 64-bit RISC-V programs. It proves that an RV64I
 program ran from its public input to its public output, with optional RISC-V extensions (such as M
