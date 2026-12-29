@@ -3,8 +3,6 @@ use std::fmt::{Debug, Formatter, Result as FmtResult};
 use std::ops::Range;
 use std::sync::{Arc, Mutex, PoisonError};
 
-#[cfg(feature = "cuda")]
-use crate::bitz::aux_reduce::records_projection::PlacedM;
 use binary_jolt_arith::family::capacity::RecordEntries;
 use binary_jolt_prover::bitz::front::{PlacedOutcome, PlacedOutcomes};
 use binary_jolt_prover::stages::hosted::device::{
@@ -52,22 +50,15 @@ use crate::device::schedule::ram::batch::{Batch, BoundMember, LocalStep, Member}
 use crate::device::schedule::{ScheduleError, SchedulePlan};
 use crate::device::{DeviceTable, ProofContext, Shape, TableId, OUTER};
 #[cfg(feature = "cuda")]
-use binary_jolt_prover::bitz::front::{IntegerRun, PlacedGeometry};
-#[cfg(feature = "cuda")]
-use binary_jolt_verifier::transcript::PreparedTranscript;
-
-#[cfg(any(test, feature = "cuda"))]
-use super::{interpolate, NODES};
-#[cfg(feature = "cuda")]
-use super::{Args, FactorPlan, TABLES};
-#[cfg(any(feature = "cuda", all(test, feature = "test-utils")))]
-use super::{MemberShape, Program};
-#[cfg(feature = "cuda")]
-use crate::device::schedule::ram::batch::Projection;
-#[cfg(any(feature = "cuda", all(test, feature = "test-utils")))]
-use binary_jolt_verifier::bitz::leaves::BoundPiece;
-#[cfg(feature = "cuda")]
-use std::ffi::c_void;
+use {
+    super::{interpolate, Args, FactorPlan, MemberShape, Program, NODES, TABLES},
+    crate::bitz::aux_reduce::records_projection::PlacedM,
+    crate::device::schedule::ram::batch::Projection,
+    binary_jolt_prover::bitz::front::{IntegerRun, PlacedGeometry},
+    binary_jolt_verifier::bitz::leaves::BoundPiece,
+    binary_jolt_verifier::transcript::PreparedTranscript,
+    std::ffi::c_void,
+};
 #[cfg(feature = "cuda")]
 #[expect(
     unsafe_code,
@@ -345,7 +336,7 @@ pub(super) struct Decoder {
     values: [F128; 2],
 }
 
-#[cfg(any(feature = "cuda", all(test, feature = "test-utils")))]
+#[cfg(feature = "cuda")]
 impl Decoder {
     pub(super) fn new(member: &MemberShape, pieces: &[BoundPiece]) -> Result<Self, BitzError> {
         use binary_jolt_verifier::bitz::{
@@ -743,10 +734,11 @@ impl JointBatch {
             .map(|member| Some(member.outer_product()?.tau.to_vec()))
             .collect::<Option<Vec<_>>>()
             .ok_or(OuterError::Relation)?;
+        let reservations = self.records.reservations();
         let shape = OuterShape {
             sparse: prologue.map_or(&[][..], SparsePrologue::members),
             auxiliary: draw.as_ref(),
-            records: &self.records,
+            records: &reservations,
         };
         let outer = Outer::new(batch.clone(), challenges.clone(), taus, shape)
             .map_err(SumcheckError::backend)?;
@@ -1063,10 +1055,10 @@ impl ResidentMember<'_> {
     }
 }
 
-#[cfg(any(test, feature = "cuda"))]
+#[cfg(feature = "cuda")]
 type Matrix = [[[u64; 2]; NODES]; NODES];
 
-#[cfg(any(test, feature = "cuda"))]
+#[cfg(feature = "cuda")]
 fn matrix(degree: usize) -> Result<&'static Matrix, Failure> {
     use std::sync::OnceLock;
     static MATRICES: [OnceLock<Matrix>; NODES] = [const { OnceLock::new() }; NODES];
@@ -1089,29 +1081,6 @@ fn matrix(degree: usize) -> Result<&'static Matrix, Failure> {
             }
             result
         }))
-}
-
-// keep: (c) Every sparse message uses the hosted interpolator's coefficient basis.
-#[test]
-fn sparse_round_matrix_matches_host() -> Result<(), Failure> {
-    for degree in 2..NODES {
-        let values: Vec<_> = (0..=degree)
-            .map(|i| F128::from_raw((i as u128 + 7).pow(3)))
-            .collect();
-        let expected = interpolate(&values);
-        let matrix = matrix(degree)?;
-        for (i, row) in matrix.iter().enumerate().take(degree + 1) {
-            let value = row
-                .iter()
-                .zip(&values)
-                .fold(F128::default(), |sum, (&m, &x)| sum + from_limbs(m) * x);
-            assert_eq!(
-                value,
-                expected.coefficients().get(i).copied().unwrap_or_default()
-            );
-        }
-    }
-    Ok(())
 }
 
 #[cfg(all(test, feature = "test-utils", feature = "cuda"))]

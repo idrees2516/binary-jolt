@@ -2,11 +2,7 @@
 #include "prime.cuh"
 #include "round/recipe_fields.cuh"
 
-#ifdef __CUDACC__
 #define BITZ_STEP __device__ inline
-#else
-#define BITZ_STEP inline
-#endif
 
 namespace bjc_bitz {
 enum class Phase { Outer, Lambdas, Inner, Done, Failed };
@@ -25,19 +21,6 @@ struct AbsorbedClaims {
   uint64_t generation, sequence;
   unsigned count;
   PrimeWord canonical[3 * MaxEquations];
-};
-
-template<class Writer>
-struct DirectGrind {
-  Writer& writer;
-  BITZ_STEP Status operator()(Site site) const { return writer.grind(site); }
-};
-
-template<class Writer, class Search>
-struct SearchGrind {
-  Writer& writer;
-  Search& search;
-  BITZ_STEP Status operator()(Site site) const { return writer.grind(site,search); }
 };
 
 // All working fields are Montgomery residues. Only statistics, terminals and
@@ -147,11 +130,11 @@ struct Rounds {
     return Status::Ok;
   }
 
-  template<class Writer, class Grind>
-  BITZ_STEP Status start_inner_impl(uint64_t epoch, Writer& writer, Grind grind_fn,
-                                    PrimeWord* lambdas, unsigned length,
-                                    const FormConstant* constants, unsigned entries,
-                                    unsigned bits) {
+  template<class Writer, class Search>
+  BITZ_STEP Status start_inner(uint64_t epoch, Writer& writer, Search& search,
+                               PrimeWord* lambdas, unsigned length,
+                               const FormConstant* constants, unsigned entries,
+                               unsigned bits) {
     if (epoch != generation) return Status::Stale;
     if (phase != Phase::Lambdas) return Status::Order;
     if (!current(writer)) { phase = Phase::Failed; return Status::Stale; }
@@ -165,7 +148,7 @@ struct Rounds {
     if (!lambda.bits) return Status::BadPlan;
     // A failed draw may already have advanced the writer. Never replay it.
     phase = Phase::Failed;
-    auto status = grind_fn(lambda);
+    auto status = writer.grind(lambda,search);
     if (status == Status::Ok) status = writer.challenge_vector(lambdas,length,p);
     if (status != Status::Ok) return status;
 
@@ -186,20 +169,6 @@ struct Rounds {
     polynomial[0] = claim;
     polynomial[1] = polynomial[2] = {};
     return Status::Ok;
-  }
-
-  template<class Writer>
-  BITZ_STEP Status start_inner(uint64_t epoch, Writer& writer, PrimeWord* lambdas,
-                               unsigned length, const FormConstant* constants,
-                               unsigned entries, unsigned bits) {
-    return start_inner_impl(epoch,writer,DirectGrind<Writer>{writer},lambdas,length,constants,entries,bits);
-  }
-
-  template<class Writer, class Search>
-  BITZ_STEP Status start_inner(uint64_t epoch, Writer& writer, Search& search, PrimeWord* lambdas,
-                               unsigned length, const FormConstant* constants,
-                               unsigned entries, unsigned bits) {
-    return start_inner_impl(epoch,writer,SearchGrind<Writer,Search>{writer,search},lambdas,length,constants,entries,bits);
   }
 
   BITZ_STEP Status inner(uint64_t epoch, const PrimeWord* last, PrimeWord weight,

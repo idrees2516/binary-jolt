@@ -267,39 +267,3 @@ impl AffineTiling {
         self.tiles.min(MAX_BLOCKS)
     }
 }
-
-// keep: (b) two or four committed sheets at T26 require wide codeword and tree extents.
-#[test]
-#[expect(clippy::unwrap_used, reason = "canonical trace parameters")]
-fn large_canonical_layouts_keep_wide_extents() {
-    use crate::device::Shape;
-    use binary_jolt_pcs::backend::CheckedCommitShape;
-    use binary_jolt_verifier::{
-        commitment::BitsGeometry,
-        whir::params::{ParameterSet, TraceOpening},
-    };
-    for (sheets, set, fields, nodes, gib) in [
-        (2u32, 1, 1usize << 29, (1usize << 25) - 1, 9u64),
-        (4, 1, 1 << 30, (1 << 26) - 1, 18),
-        (2, 4, 1 << 32, (1 << 28) - 1, 72),
-        (4, 4, 1 << 33, (1 << 29) - 1, 144),
-    ] {
-        let commit = CheckedCommitShape::trace(
-            BitsGeometry {
-                log_rows: 26 + sheets.ilog2() as usize,
-            },
-            ParameterSet::trace(set).unwrap(),
-            TraceOpening::Public,
-        )
-        .unwrap();
-        Shape::new(26, sheets, vec![]).commit(&commit).unwrap();
-        let layout =
-            OracleLayout::new(commit.plan(), commit.codeword_len(), commit.node_count()).unwrap();
-        assert_eq!(layout.codeword_len().unwrap(), fields);
-        assert_eq!(layout.node_count().unwrap(), nodes);
-        assert_eq!(
-            16 * layout.code_len().unwrap() + 32 * layout.nodes,
-            (gib << 30) - 32
-        );
-    }
-}

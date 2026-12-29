@@ -87,9 +87,11 @@ impl FragmentExpander {
     {
         let mut replay = self.begin::<false>(state, fragment, None)?;
         while replay.rows_left() != 0 {
-            let step = replay
-                .step_expand(&self.program, &self.replay, records.as_deref_mut())?
-                .ok_or(SegmentError::Geometry)?;
+            let Some(step) =
+                replay.step_expand(&self.program, &self.replay, records.as_deref_mut())?
+            else {
+                return Err(SegmentError::Geometry.into());
+            };
             let event = if step.has_event {
                 replay.take_event()
             } else {
@@ -106,19 +108,34 @@ impl FragmentExpander {
     pub fn visit<E>(
         &self,
         fragment: Fragment<'_>,
+        records: Option<&mut ExecutionRecords>,
+        write: impl FnMut(BoundaryRow, u64) -> Result<(), E>,
+    ) -> Result<(), E>
+    where
+        E: From<SegmentError>,
+    {
+        let mut state = ReplayState::new();
+        self.visit_with_state(&mut state, fragment, records, write)
+    }
+
+    /// Replays one fragment using a reusable worker state.
+    pub fn visit_with_state<E>(
+        &self,
+        state: &mut ReplayState,
+        fragment: Fragment<'_>,
         mut records: Option<&mut ExecutionRecords>,
         mut write: impl FnMut(BoundaryRow, u64) -> Result<(), E>,
     ) -> Result<(), E>
     where
         E: From<SegmentError>,
     {
-        let mut state = ReplayState::new();
-        let mut replay = self.begin::<false>(&mut state, fragment, None)?;
+        let mut replay = self.begin::<false>(state, fragment, None)?;
         while replay.rows_left() != 0 {
             let word_zero = replay.word_zero();
-            let row = replay
-                .step(&self.program, &self.replay, records.as_deref_mut())?
-                .ok_or(SegmentError::Geometry)?;
+            let Some(row) = replay.step(&self.program, &self.replay, records.as_deref_mut())?
+            else {
+                return Err(SegmentError::Geometry.into());
+            };
             write(row, word_zero)?;
         }
         replay.finish()?;

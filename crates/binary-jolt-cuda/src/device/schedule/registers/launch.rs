@@ -5,7 +5,7 @@ use std::ffi::c_void;
 
 #[cfg(not(feature = "cuda"))]
 use crate::device::ffi::ERROR_NO_DEVICE;
-use crate::device::ffi::{Handle, Status, SUCCESS};
+use crate::device::ffi::{Handle, Status};
 #[cfg(feature = "cuda")]
 use crate::device::telemetry;
 
@@ -379,48 +379,18 @@ const _: () = assert!(size_of::<PairedValueDecodeArgs>() == 176);
 const _: () = assert!(size_of::<PairedValueRoundArgs>() == 144);
 const _: () = assert!(size_of::<PairedValueTerminalArgs>() == 72);
 
-/// One kernel launch of a register step.
-#[derive(Clone, Copy)]
-pub(crate) enum Launch<'a> {
-    Deltas(&'a DeltasArgs),
-    Prefix(&'a PrefixArgs),
-    Scan(&'a ScanArgs),
-    AddressMessage(&'a AddressMessageArgs),
-    PackedAddressMessage(&'a PackedAddressMessageArgs),
-    Decode(&'a DecodeArgs),
-    Round(&'a RoundArgs),
-    CycleMessage(&'a CycleMessageArgs),
-    Point(&'a PointArgs),
-    Claims(&'a ClaimsArgs),
-    Finish(&'a FinishArgs),
-    Copy(&'a CopyArgs),
-    ValueDecode(&'a ValueDecodeArgs),
-    ValueRound(&'a ValueRoundArgs),
-    ValueMessage(&'a ValueMessageArgs),
-    ValueTerminal(&'a ValueTerminalArgs),
-    PairedDeltas(&'a PairedDeltasArgs),
-    PairedScan(&'a PairedScanArgs),
-    PairedScanPacked(&'a PairedScanArgs),
-    PairedDecode(&'a PairedDecodeArgs),
-    PairedRound(&'a PairedRoundArgs),
-    PairedCycleMessage(&'a CycleMessageArgs),
-    PairedClaims(&'a ClaimsArgs),
-    PairedFinish(&'a FinishArgs),
-    PairedCopy(&'a CopyArgs),
-    PairedValueDecode(&'a PairedValueDecodeArgs),
-    PairedValueRound(&'a PairedValueRoundArgs),
-    PairedValueTerminal(&'a PairedValueTerminalArgs),
+macro_rules! launch_seq {
+    ($($call:expr),+ $(,)?) => {'seq: {
+        $(
+            let status = $call;
+            if status != $crate::device::ffi::SUCCESS {
+                break 'seq status;
+            }
+        )+
+        $crate::device::ffi::SUCCESS
+    }};
 }
-
-/// The only device calls a register step makes: kernel launches. None waits.
-pub(crate) trait Kernels {
-    /// Enqueues `launch` on `stream` and returns its launch status.
-    ///
-    /// # Safety
-    /// Every address in the arguments is live device memory of the length the
-    /// kernel reads or writes, and stays so until the kernel completes.
-    unsafe fn launch(&self, launch: Launch<'_>, stream: Handle) -> Status;
-}
+pub(super) use launch_seq;
 
 macro_rules! launchers {
     ($($name:ident($args:ty);)*) => {
@@ -433,13 +403,13 @@ macro_rules! launchers {
         }
         $(
             #[cfg(feature = "cuda")]
-            unsafe fn $name(args: &$args, stream: Handle) -> Status {
+            pub(super) unsafe fn $name(args: &$args, stream: Handle) -> Status {
                 telemetry::called(stringify!($name));
                 // SAFETY: forwarded from the caller; the launcher copies `args` by value.
                 unsafe { raw::$name(args, stream) }
             }
             #[cfg(not(feature = "cuda"))]
-            unsafe fn $name(_: &$args, _: Handle) -> Status {
+            pub(super) unsafe fn $name(_: &$args, _: Handle) -> Status {
                 ERROR_NO_DEVICE
             }
         )*
@@ -475,70 +445,4 @@ launchers! {
     bjg_registers_paired_value_decode(PairedValueDecodeArgs);
     bjg_registers_paired_value_round(PairedValueRoundArgs);
     bjg_registers_paired_value_terminal(PairedValueTerminalArgs);
-}
-
-/// The CUDA launchers of `cuda/device/registers.cu`.
-pub(crate) struct Cuda;
-
-impl Kernels for Cuda {
-    unsafe fn launch(&self, launch: Launch<'_>, stream: Handle) -> Status {
-        // SAFETY: forwarded from this function's contract.
-        unsafe {
-            match launch {
-                Launch::Deltas(args) => bjg_registers_deltas(args, stream),
-                Launch::Prefix(args) => bjg_registers_prefix(args, stream),
-                Launch::Scan(args) => bjg_registers_scan(args, stream),
-                Launch::AddressMessage(args) => bjg_registers_address_message(args, stream),
-                Launch::PackedAddressMessage(args) => {
-                    bjg_registers_packed_address_message(args, stream)
-                }
-                Launch::Decode(args) => bjg_registers_decode(args, stream),
-                Launch::Round(args) => bjg_registers_round(args, stream),
-                Launch::CycleMessage(args) => bjg_registers_cycle_message(args, stream),
-                Launch::Point(args) => bjg_registers_point(args, stream),
-                Launch::Claims(args) => bjg_registers_claims(args, stream),
-                Launch::Finish(args) => bjg_registers_finish(args, stream),
-                Launch::Copy(args) => bjg_registers_copy(args, stream),
-                Launch::ValueDecode(args) => bjg_registers_value_decode(args, stream),
-                Launch::ValueRound(args) => bjg_registers_value_round(args, stream),
-                Launch::ValueMessage(args) => bjg_registers_value_message(args, stream),
-                Launch::ValueTerminal(args) => bjg_registers_value_terminal(args, stream),
-                Launch::PairedDeltas(args) => bjg_registers_paired_deltas(args, stream),
-                Launch::PairedScan(args) => bjg_registers_paired_scan(args, stream),
-                Launch::PairedScanPacked(args) => bjg_registers_paired_scan_packed(args, stream),
-                Launch::PairedDecode(args) => bjg_registers_paired_decode(args, stream),
-                Launch::PairedRound(args) => bjg_registers_paired_round(args, stream),
-                Launch::PairedCycleMessage(args) => {
-                    bjg_registers_paired_cycle_message(args, stream)
-                }
-                Launch::PairedClaims(args) => bjg_registers_paired_claims(args, stream),
-                Launch::PairedFinish(args) => bjg_registers_paired_finish(args, stream),
-                Launch::PairedCopy(args) => bjg_registers_paired_copy(args, stream),
-                Launch::PairedValueDecode(args) => bjg_registers_paired_value_decode(args, stream),
-                Launch::PairedValueRound(args) => bjg_registers_paired_value_round(args, stream),
-                Launch::PairedValueTerminal(args) => {
-                    bjg_registers_paired_value_terminal(args, stream)
-                }
-            }
-        }
-    }
-}
-
-/// Enqueues `launches` in order and returns the first failing status.
-///
-/// # Safety
-/// As for [`Kernels::launch`], for every launch.
-pub(crate) unsafe fn launch_all(
-    kernels: &impl Kernels,
-    stream: Handle,
-    launches: &[Launch<'_>],
-) -> Status {
-    for &launch in launches {
-        // SAFETY: forwarded from this function's contract.
-        let status = unsafe { kernels.launch(launch, stream) };
-        if status != SUCCESS {
-            return status;
-        }
-    }
-    SUCCESS
 }

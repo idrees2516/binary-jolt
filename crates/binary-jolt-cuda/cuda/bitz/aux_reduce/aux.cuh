@@ -1,11 +1,7 @@
 #pragma once
 #include "round/recipe_fields.cuh"
 
-#ifdef __CUDACC__
 #define BJC_AUX_INLINE __host__ __device__ __forceinline__
-#else
-#define BJC_AUX_INLINE inline
-#endif
 
 namespace bjc_aux {
 using bjc::F128;

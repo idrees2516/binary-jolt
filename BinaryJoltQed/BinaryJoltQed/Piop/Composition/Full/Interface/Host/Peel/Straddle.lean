@@ -8,9 +8,9 @@ A crossing family registers in two steps
 step draws the value point
 (`crates/binary-jolt-verifier/src/bitz/bridge/straddle.rs::ValuePoint::draw`), reads the
 values, checks that they sum to zero and appends them
-(`crates/binary-jolt-verifier/src/bitz/bridge/straddle.rs:185-189`, `ValuePoint::register`).
+(`crates/binary-jolt-verifier/src/bitz/bridge/straddle.rs:191-197`, `ValuePoint::register`).
 Only then does the gather step draw the coefficients $(\lambda, \ell, h)$
-(`crates/binary-jolt-verifier/src/bitz/bridge/straddle.rs:214-217`, `ValuePoint::register`).
+(`crates/binary-jolt-verifier/src/bitz/bridge/straddle.rs:222-225`, `ValuePoint::register`).
 So the errors of the family's three claims, and the residual of the providers registered before
 it, are fixed before its coefficients.
 
@@ -76,7 +76,7 @@ it, the residual through the family is `before` plus $\lambda e_0 + \ell e_1 + h
 (`through_store`). From "the residual before is zero and the claims are true" the step is
 certified to "the residual through the family is zero" at the family's `StraddleGather` row, one
 loss (`prEvent_affine_eq_zero_le`).
-`crates/binary-jolt-verifier/src/bitz/bridge/straddle.rs:187-190` (`gather_lambdas::<3>`),
+`crates/binary-jolt-verifier/src/bitz/bridge/straddle.rs:222-225` (`gather_lambdas::<3>`),
 `crates/binary-jolt-verifier/src/grinding/phase.rs::PhaseGroups::straddle_gather` -/
 theorem straddlePeel_checkedAt (family : StraddleFamily) (store : σ → (Fin 3 → F128) → σ)
     (i : I) (data : B.Data) (before through : σ → F128) (errors : σ → Fin 3 → F128)

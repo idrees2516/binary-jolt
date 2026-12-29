@@ -173,6 +173,7 @@ fn try_run(case: &Case, tamper: Option<Tamper<'_>>) -> Result<Run, BitzProveErro
             tensor: &tensor,
             target: prime.reduce_u128(truth.target),
             levels: &levels,
+            pads: None,
         };
         let root = AuxRoot::planned(&levels, &BitzVersion::DEFAULT).unwrap();
         let source = AuxSource::new(&levels, root.as_ref()).unwrap();
@@ -235,6 +236,7 @@ fn verify_run(
             tensor: &tensor,
             target: prime.reduce_u128(target),
             levels: &levels,
+            pads: None,
         };
         let mut transcript = verifier_transcript::<Keccak>(&protocol_tag(SESSION), b"", &[]);
         verify(&input, partials, bytes, &mut transcript)
@@ -461,6 +463,7 @@ fn planned_witness_shares_its_rows_with_the_auxiliary_commit_path() {
             tensor: &CoefficientTensor::new(vec![[prime.one(); 2]; n]),
             target: prime.zero(),
             levels: &schedule.levels,
+            pads: None,
         };
         assert!(BitzWitness::new_with_source(&input, &zeros, None).is_err());
         let witness = BitzWitness::new_with_source(&input, &zeros, Some(&source)).unwrap();

@@ -3,17 +3,14 @@
 
 use std::ffi::c_void;
 use std::ptr;
-use std::sync::Arc;
 
 use binary_jolt_arith::{BitsRow, SHEET_COLUMNS};
 use binary_jolt_pcs::backend::{
-    AffineLevelInput, GrindSearch, LevelZeroFold, LevelZeroFolds, LevelZeroOracle,
-    LevelZeroQueries, OracleBinding, TerminalFold,
+    AffineLevelInput, GrindSearch, LevelZeroFold, LevelZeroOracle, LevelZeroQueries, OracleBinding,
+    TerminalFold,
 };
 use binary_jolt_pcs::commit::StaticProverState;
-use binary_jolt_pcs::levels::{
-    JoinEncode, JoinTail, JoinedLevels, LevelEncode, LevelInduction, LevelSamples,
-};
+use binary_jolt_pcs::levels::{JoinEncode, JoinedLevels, LevelEncode, LevelSamples};
 use binary_jolt_pcs::opening_search::GrindSite;
 use binary_jolt_pcs::query::{LevelZeroQueryRequest, QueryReadback, QueryReply};
 use binary_jolt_transcript::schedule::{EndState, Run, Schedule as TranscriptSchedule};
@@ -23,18 +20,16 @@ use binary_jolt_verifier::whir::params::Schedule;
 use jolt_field::F128;
 use tracing::{span::EnteredSpan, Span};
 
-use super::fold::{record, ScalarFold};
+use super::fold::ScalarFold;
 use super::levels::{KeptLevels, StoredOracle};
 use super::static_rows::StaticSpans;
 use super::stream::{QueryQueue, QueryReads};
 use super::{
     backend, geometry, grind_on, refuse, rows_offset, run, ArenaLaunch, DeviceFold, Failure,
-    FoldedWhirError, RowsClaim, WhirArena, WhirStream, LEAF_BYTES, LEAF_WORDS, LOW_BITS,
-    REGENERATE_BLOCKS, REGENERATE_GROUP,
+    FoldedWhirError, RowsClaim, Stream, WhirArena,
 };
 use super::{StaticCache, StaticKey, DIGEST_BYTES};
 use crate::device::context::lock;
-use crate::device::launch::blocks_for;
 use crate::device::{telemetry, ProofContext};
 
 /// Read-only view of the packed committed trace as F128 fields. The borrower
@@ -127,7 +122,7 @@ impl<'a> ResidentTraceRows<'a> {
 /// The rows and tree that survive COMMIT, level 0's fold while it runs and
 /// the kept later levels. Opening needs nothing else.
 pub(super) struct ResidentLevelZero {
-    stream: Arc<dyn WhirStream>,
+    stream: Stream,
     arena: WhirArena,
     binding: OracleBinding,
     fold: Option<OpeningFold>,
@@ -140,19 +135,13 @@ pub(super) struct ResidentLevelZero {
 enum OpeningFold {
     Affine(DeviceFold),
     KeptOverflow(Vec<F128>),
-    Scalar(ScalarFold),
-    Closing(ScalarFold),
+    Scalar(ScalarFold, Vec<ArenaLaunch>),
+    Closing(ScalarFold, Vec<ArenaLaunch>),
 }
 
 impl ResidentLevelZero {
-    pub(super) fn new(
-        stream: Arc<dyn WhirStream>,
-        arena: WhirArena,
-        binding: OracleBinding,
-    ) -> Self {
-        if let Some(ctx) = stream.context() {
-            StaticCache::reconcile_plan(ctx);
-        }
+    pub(super) fn new(stream: Stream, arena: WhirArena, binding: OracleBinding) -> Self {
+        StaticCache::reconcile_plan(stream.context());
         Self {
             stream,
             arena,
@@ -172,7 +161,7 @@ impl ResidentLevelZero {
         if self.fold.is_some() {
             return refuse(FoldedWhirError::Binding);
         }
-        let stream = &*self.stream;
+        let stream = &self.stream;
         match input {
             AffineLevelInput::Zero(request) if request.is_for(&self.binding) => {
                 ScalarFold::prepare_zero(stream, &self.arena, &request)
@@ -189,9 +178,7 @@ impl ResidentLevelZero {
                     .as_mut()
                     .ok_or_else(|| backend(FoldedWhirError::Binding))?
                     .prepare_scalar_join(stream, &self.arena, &request)?;
-                if stream.context().is_some() {
-                    telemetry::whir_interleaves(1);
-                }
+                telemetry::whir_interleaves(1);
                 Ok(fold)
             }
         }
@@ -226,10 +213,8 @@ impl ResidentLevelZero {
             tracing::info_span!("cuda.whir.open.queries")
         } else if self.static_active {
             tracing::info_span!("cuda.whir.static_gather")
-        } else if self.arena.retain_codeword {
-            tracing::info_span!("cuda.whir.open.retained_level_zero")
         } else {
-            tracing::info_span!("cuda.whir.open.regen")
+            tracing::info_span!("cuda.whir.open.retained_level_zero")
         }
     }
 
@@ -238,89 +223,18 @@ impl ResidentLevelZero {
             let kept = self
                 .levels
                 .as_ref()
-                .and_then(|levels| levels.gather(&*self.stream, &self.arena, request));
+                .and_then(|levels| levels.gather(&self.stream, &self.arena, request));
             return kept.unwrap_or_else(|| refuse(FoldedWhirError::Binding));
         }
-        if self.arena.retain_codeword {
-            let arena = &self.arena;
-            return StoredOracle {
-                leaves: arena.layout.leaves().map_err(geometry)?,
-                leaf_words: arena.leaf_words,
-                codeword: arena.codeword.offset,
-                tree: arena.tree.offset,
-                capacity: arena.capacity,
-            }
-            .gather(&*self.stream, arena, request, |bank| bank);
-        }
         let arena = &self.arena;
-        let (queries, siblings) = (request.queries(), request.siblings());
-        let indices = request.indices();
-        let leaves = arena.layout.leaves().map_err(geometry)?;
-        let nodes = 2 * leaves - 1;
-        let (positions, digests) = indices.split_at(queries.min(indices.len()));
-        if queries == 0
-            || queries > arena.capacity.queries()
-            || siblings > arena.capacity.siblings()
-            || indices.len() != queries + siblings
-            || request.leaf_words() != LEAF_WORDS as usize
-            || request.output_words() != queries * LEAF_WORDS as usize + siblings * 4
-            || positions.iter().any(|&position| position >= leaves)
-            || digests.iter().any(|&node| node >= nodes)
-        {
-            return refuse(FoldedWhirError::Bounds);
+        StoredOracle {
+            leaves: arena.layout.leaves().map_err(geometry)?,
+            leaf_words: arena.leaf_words,
+            codeword: arena.codeword.offset,
+            tree: arena.tree.offset,
+            capacity: arena.capacity,
         }
-        let (index_at, steps_at, digests_at) = (
-            arena.open_indices.offset,
-            arena.open_steps.offset,
-            arena.open_digests.offset,
-        );
-        let log_positions = arena.layout.logs().0;
-        let highs = 1_u64 << (log_positions - log_positions.min(LOW_BITS));
-        let launch_queries = u32::try_from(queries).map_err(geometry)?;
-        let groups = u64::from(launch_queries.div_ceil(REGENERATE_GROUP));
-        let target = (REGENERATE_BLOCKS / groups).clamp(1, highs);
-        let mut launches = vec![ArenaLaunch::Regenerate {
-            message: arena.rows.offset,
-            tables: arena.banks.tables,
-            steps: steps_at,
-            positions: index_at,
-            leaves: arena.groups.offset,
-            domain: leaves,
-            log_positions,
-            queries: launch_queries,
-            slabs: 1 << target.ilog2(),
-        }];
-        if siblings > 0 {
-            let count = siblings as u64;
-            launches.push(ArenaLaunch::Digests {
-                nodes: arena.tree.offset,
-                nodes_len: nodes,
-                indices: index_at,
-                indices_len: indices.len() as u64,
-                output: digests_at,
-                first: queries as u64,
-                count,
-                blocks: blocks_for(count * 4).map_err(geometry)?,
-            });
-        }
-        arena.admit(&launches).map_err(backend)?;
-        let stream = &*self.stream;
-        stream.upload(index_at, indices).map_err(backend)?;
-        let steps = if arena.steps.is_empty() {
-            &[0, 0][..]
-        } else {
-            &arena.steps
-        };
-        stream.upload(steps_at, steps).map_err(backend)?;
-        let group_bytes = queries as u64 * LEAF_BYTES;
-        stream
-            .zero(arena.groups.offset, group_bytes)
-            .map_err(backend)?;
-        run(stream, &launches)?;
-        Ok(QueryReads([
-            (arena.groups.offset, queries * LEAF_WORDS as usize),
-            (digests_at, siblings * 4),
-        ]))
+        .gather(&self.stream, arena, request, |bank| bank)
     }
 }
 
@@ -376,20 +290,18 @@ impl LevelZeroQueries for ResidentLevelZero {
             tree: arena.tree,
         };
         let mut cache = lock(&layout.cache);
-        if let Some(ctx) = self.stream.context() {
-            let _ = StaticCache::try_reuse(
-                &mut cache,
-                &*self.stream,
-                &ctx.device().plan,
-                &key,
-                state.rows(),
-                arena.rows.offset,
-                Some(spans),
-            );
-        }
+        let _ = StaticCache::try_reuse(
+            &mut cache,
+            &self.stream,
+            &self.stream.context().device().plan,
+            &key,
+            state.rows(),
+            arena.rows.offset,
+            Some(spans),
+        );
         StaticCache::stage(
             &mut cache,
-            &*self.stream,
+            &self.stream,
             arena.rows.offset,
             &key,
             state.rows(),
@@ -404,7 +316,7 @@ impl LevelZeroQueries for ResidentLevelZero {
             self.stream
                 .upload(arena.scratch.offset, &layout.bases)
                 .map_err(backend)?;
-            run(&*self.stream, &launches)?;
+            run(&self.stream, &launches)?;
             let mut root = [0; 4];
             self.stream
                 .download(arena.tree.end() - DIGEST_BYTES, &mut root)
@@ -414,13 +326,13 @@ impl LevelZeroQueries for ResidentLevelZero {
                 StaticCache::invalidate_context(self.stream.context());
                 return refuse(FoldedWhirError::Binding);
             }
-            StaticCache::record_authenticated(&*self.stream, spans, &key);
+            StaticCache::record_authenticated(&self.stream, spans, &key);
             *cache = Some(StaticCache::Authenticated(key));
         }
         let binding = layout.binding.clone();
         self.other = Some(Box::new(Self {
             static_active: true,
-            ..Self::new(Arc::clone(&self.stream), arena.clone(), binding.clone())
+            ..Self::new(self.stream.clone(), arena.clone(), binding.clone())
         }));
         Ok(Some(binding))
     }
@@ -438,16 +350,16 @@ impl LevelZeroQueries for ResidentLevelZero {
     }
 
     fn compact_bridges(&self) -> bool {
-        self.keeps_scalar_levels()
+        true
     }
 
     fn keeps_scalar_levels(&self) -> bool {
-        self.other.is_some() || self.stream.context().is_some()
+        true
     }
 
     fn gather(&mut self, request: LevelZeroQueryRequest) -> Result<QueryReadback, Failure> {
         let _span = self.query_span(&request).entered();
-        self.submit_query(&request)?.download(&*self.stream)
+        self.submit_query(&request)?.download(&self.stream)
     }
 
     fn enqueue_gather(&mut self, request: LevelZeroQueryRequest) -> Result<QueryReply, Failure> {
@@ -463,7 +375,7 @@ impl LevelZeroQueries for ResidentLevelZero {
         {
             Ok(QueryReply::Deferred(index))
         } else {
-            Ok(QueryReply::Ready(reads.download(&*self.stream)?))
+            Ok(QueryReply::Ready(reads.download(&self.stream)?))
         }
     }
 
@@ -496,7 +408,7 @@ impl LevelZeroQueries for ResidentLevelZero {
             self.stream.sync_compute().map_err(backend)?;
         }
         let _span = span.entered();
-        grind_on(&*self.stream, &self.arena, site, snapshot).map(GrindSearch::Answered)
+        grind_on(&self.stream, &self.arena, site, snapshot).map(GrindSearch::Answered)
     }
 
     fn folds_level_zero(&self) -> bool {
@@ -508,9 +420,7 @@ impl LevelZeroQueries for ResidentLevelZero {
     }
 
     fn batches_affine_levels(&self) -> bool {
-        self.stream
-            .context()
-            .is_some_and(|ctx| ctx.device().plan.whir_schedule.is_some())
+        self.stream.context().device().plan.whir_schedule.is_some()
     }
 
     fn run_affine_level(
@@ -519,27 +429,28 @@ impl LevelZeroQueries for ResidentLevelZero {
         schedule: &TranscriptSchedule,
         start: &EndState,
     ) -> Result<Run, Failure> {
-        let Some(ctx) = self.stream.context().filter(|_| self.fold.is_none()) else {
+        if self.fold.is_some() {
             return refuse(FoldedWhirError::Binding);
-        };
+        }
+        let ctx = self.stream.context();
         let joined = matches!(&input, AffineLevelInput::Joined(_));
         let zero = matches!(&input, AffineLevelInput::Zero(_));
         let _span = self.window_span(zero);
         let (fold, launches) = match input {
             AffineLevelInput::Zero(request) if request.is_for(&self.binding) => {
-                DeviceFold::prepare_zero(&*self.stream, &self.arena, &request)?
+                DeviceFold::prepare_zero(&self.stream, &self.arena, &request)?
             }
             AffineLevelInput::Induced(request) => {
                 let Some(levels) = self.levels.as_mut() else {
                     return refuse(FoldedWhirError::Binding);
                 };
-                levels.prepare(&*self.stream, &self.arena, &request)?
+                levels.prepare(&self.stream, &self.arena, &request)?
             }
             AffineLevelInput::Joined(request) => {
                 let Some(levels) = self.levels.as_mut() else {
                     return refuse(FoldedWhirError::Binding);
                 };
-                levels.prepare_join(&*self.stream, &self.arena, &request)?
+                levels.prepare_join(&self.stream, &self.arena, &request)?
             }
             AffineLevelInput::Zero(_) => return refuse(FoldedWhirError::Binding),
         };
@@ -592,18 +503,15 @@ impl LevelZeroQueries for ResidentLevelZero {
         let (fold, setup) = if let Some(input) = input {
             self.scalar_setup(input)?
         } else {
-            let Some(OpeningFold::Closing(fold)) = self.fold.take() else {
+            let Some(OpeningFold::Closing(fold, setup)) = self.fold.take() else {
                 return refuse(FoldedWhirError::Binding);
             };
-            (fold, Vec::new())
+            (fold, setup)
         };
         if closing != fold.closing_window() {
             return refuse(FoldedWhirError::Geometry);
         }
-        let ctx = self
-            .stream
-            .context()
-            .ok_or_else(|| backend(FoldedWhirError::Binding))?;
+        let ctx = self.stream.context();
         let rounds = fold.rounds();
         self.stream.fence_into_compute().map_err(backend)?;
         let _batch = (zero && !self.static_active)
@@ -616,7 +524,7 @@ impl LevelZeroQueries for ResidentLevelZero {
                     return Err(err);
                 }
             };
-        self.fold = (!closing).then_some(OpeningFold::Scalar(fold));
+        self.fold = (!closing).then_some(OpeningFold::Scalar(fold, Vec::new()));
         telemetry::whir_scalar_windows(1);
         if zero && !self.static_active {
             telemetry::whir_level_zero_rounds(rounds as u64);
@@ -624,68 +532,22 @@ impl LevelZeroQueries for ResidentLevelZero {
         Ok(receipt)
     }
 
-    /// Writes the bridge weight into the fold parts and reduces the first
-    /// round's record; the rows stay read-only. Span `cuda.whir.open.fold`
-    /// times each of the fold's calls.
-    fn begin_level_zero(&mut self, request: LevelZeroFold) -> Result<[F128; 4], Failure> {
-        let _span = tracing::info_span!("cuda.whir.open.fold").entered();
-        if !request.is_for(&self.binding) || self.fold.is_some() {
-            return refuse(FoldedWhirError::Binding);
-        }
-        let (fold, record) = DeviceFold::begin(&*self.stream, &self.arena, &request)?;
-        self.fold = Some(OpeningFold::Affine(fold));
-        Ok(record)
-    }
-
-    fn bind_level_zero(&mut self, challenges: [F128; 2]) -> Result<Option<[F128; 4]>, Failure> {
-        let _span = self.fold_span();
-        let Some(OpeningFold::Affine(fold)) = self.fold.as_mut() else {
-            return refuse(FoldedWhirError::Binding);
-        };
-        fold.bind(&*self.stream, &self.arena, challenges)
-    }
-
     fn folds_level_zero_scalar(&self) -> bool {
         true
     }
 
-    fn begin_scalar_level(
-        &mut self,
-        input: AffineLevelInput,
-    ) -> Result<Option<[F128; 2]>, Failure> {
-        let _span = tracing::info_span!("cuda.whir.open.fold_levels").entered();
-        let (fold, launches) = self.scalar_setup(input)?;
-        let (fold, record) = fold.begin_prepared(&*self.stream, &self.arena, &launches)?;
-        self.fold = Some(OpeningFold::Scalar(fold));
-        Ok(record)
-    }
-
+    /// Defers a zero-round scalar level's bridge weight into the closing window.
     fn begin_level_zero_scalar(
         &mut self,
         request: LevelZeroFold,
     ) -> Result<Option<[F128; 2]>, Failure> {
         let _span = self.fold_span();
-        if !request.is_for(&self.binding) || self.fold.is_some() {
+        if request.rounds() != 0 || !request.is_for(&self.binding) || self.fold.is_some() {
             return refuse(FoldedWhirError::Binding);
         }
-        let (fold, record) = ScalarFold::begin(&*self.stream, &self.arena, &request)?;
-        self.fold = Some(OpeningFold::Scalar(fold));
-        Ok(record)
-    }
-
-    fn bind_level_zero_scalar(&mut self, challenge: F128) -> Result<Option<[F128; 2]>, Failure> {
-        let _span = self.fold_span();
-        match self.fold.as_mut() {
-            Some(OpeningFold::Scalar(fold)) => fold.bind(&*self.stream, &self.arena, challenge),
-            Some(OpeningFold::Closing(fold)) => {
-                let next = fold.bind(&*self.stream, &self.arena, challenge)?;
-                if next.is_none() {
-                    self.fold = None;
-                }
-                Ok(next)
-            }
-            _ => refuse(FoldedWhirError::Binding),
-        }
+        let (fold, setup) = ScalarFold::prepare_zero(&self.stream, &self.arena, &request)?;
+        self.fold = Some(OpeningFold::Scalar(fold, setup));
+        Ok(None)
     }
 
     fn finish_terminal(
@@ -693,8 +555,8 @@ impl LevelZeroQueries for ResidentLevelZero {
         rounds: usize,
         scheduled: bool,
     ) -> Result<Option<TerminalFold>, Failure> {
-        if !self.keeps_scalar_levels() {
-            return Ok(None);
+        if !scheduled {
+            return refuse(FoldedWhirError::Binding);
         }
         let _span = self.fold_span();
         if self
@@ -704,40 +566,20 @@ impl LevelZeroQueries for ResidentLevelZero {
         {
             return refuse(FoldedWhirError::Binding);
         }
-        let (fold, terminal) = match self.fold.take() {
+        let (fold, terminal, setup) = match self.fold.take() {
             Some(OpeningFold::Affine(fold)) => {
-                fold.finish_terminal(&*self.stream, &self.arena, rounds, scheduled)?
+                let (fold, terminal) = fold.finish_terminal(&self.stream, &self.arena, rounds)?;
+                (fold, terminal, Vec::new())
             }
-            Some(OpeningFold::Scalar(fold)) => {
-                fold.finish_terminal(&*self.stream, &self.arena, rounds, scheduled)?
+            Some(OpeningFold::Scalar(fold, setup)) => {
+                let (fold, terminal) = fold.finish_terminal(&self.stream, &self.arena, rounds)?;
+                (fold, terminal, setup)
             }
             _ => return refuse(FoldedWhirError::Binding),
         };
-        if self.stream.context().is_some() {
-            telemetry::whir_terminal_d2h(size_of_val(terminal.message.as_slice()) as u64);
-        }
-        self.fold = Some(OpeningFold::Closing(fold));
+        telemetry::whir_terminal_d2h(size_of_val(terminal.message.as_slice()) as u64);
+        self.fold = Some(OpeningFold::Closing(fold, setup));
         Ok(Some(terminal))
-    }
-
-    fn finish_level_zero(&mut self) -> Result<LevelZeroFolds, Failure> {
-        let _span = self.fold_span();
-        let level = self.levels.as_ref().map_or(0, KeptLevels::level);
-        if self
-            .levels
-            .as_ref()
-            .is_some_and(|levels| levels.keeps(level))
-        {
-            return refuse(FoldedWhirError::Binding);
-        }
-        if self.keeps_scalar_levels() {
-            return refuse(FoldedWhirError::Binding);
-        }
-        match self.fold.take() {
-            Some(OpeningFold::Affine(fold)) => fold.finish(&*self.stream, &self.arena),
-            Some(OpeningFold::Scalar(fold)) => fold.finish(&*self.stream, &self.arena),
-            _ => refuse(FoldedWhirError::Binding),
-        }
     }
 
     /// Plans the later levels in the fold part once, before level 0's fold.
@@ -777,11 +619,9 @@ impl LevelZeroQueries for ResidentLevelZero {
     }
 
     fn induces_static_join(&self) -> bool {
-        self.stream.context().is_some()
-            && self
-                .levels
-                .as_ref()
-                .is_some_and(KeptLevels::induces_static_join)
+        self.levels
+            .as_ref()
+            .is_some_and(KeptLevels::induces_static_join)
     }
 
     /// Interleaves and encodes the joined message. Span
@@ -797,24 +637,7 @@ impl LevelZeroQueries for ResidentLevelZero {
             .filter(|other| other.static_active && other.fold.is_none())
             .and_then(|other| other.levels.as_ref())
             .and_then(KeptLevels::entrance);
-        levels.encode_join(&*self.stream, &self.arena, &request)
-    }
-
-    /// Builds the joined weight and reduces the tail's first record. Span
-    /// `cuda.whir.open.fold_levels`.
-    fn begin_join(&mut self, request: JoinTail) -> Result<[F128; 4], Failure> {
-        let _span = tracing::info_span!("cuda.whir.open.fold_levels").entered();
-        let Some(levels) = self.levels.as_mut().filter(|_| self.fold.is_none()) else {
-            return refuse(FoldedWhirError::Binding);
-        };
-        let (fold, launches) = levels.prepare_join(&*self.stream, &self.arena, &request)?;
-        run(&*self.stream, &launches)?;
-        if self.stream.context().is_some() {
-            telemetry::whir_interleaves(1);
-        }
-        let record = record(&*self.stream, &self.arena.banks)?;
-        self.fold = Some(OpeningFold::Affine(fold));
-        Ok(record)
+        levels.encode_join(&self.stream, &self.arena, &request)
     }
 
     fn finish_kept_level(&mut self) -> Result<Vec<F128>, Failure> {
@@ -825,8 +648,7 @@ impl LevelZeroQueries for ResidentLevelZero {
         }
         match self.fold.take() {
             Some(OpeningFold::KeptOverflow(values)) => Ok(values),
-            Some(OpeningFold::Affine(fold)) => fold.finish_kept(&*self.stream, &self.arena),
-            Some(OpeningFold::Scalar(fold)) => {
+            Some(OpeningFold::Scalar(fold, _)) => {
                 let _ = fold.finish_kept(&self.arena)?;
                 Ok(Vec::new())
             }
@@ -842,7 +664,7 @@ impl LevelZeroQueries for ResidentLevelZero {
         let Some(levels) = self.levels.as_mut().filter(|_| self.fold.is_none()) else {
             return refuse(FoldedWhirError::Binding);
         };
-        levels.encode(&*self.stream, &self.arena, &request)
+        levels.encode(&self.stream, &self.arena, &request)
     }
 
     fn level_samples(&mut self, request: LevelSamples) -> Result<Vec<F128>, Failure> {
@@ -850,18 +672,6 @@ impl LevelZeroQueries for ResidentLevelZero {
         let Some(levels) = self.levels.as_ref().filter(|_| self.fold.is_none()) else {
             return refuse(FoldedWhirError::Binding);
         };
-        levels.samples(&*self.stream, &self.arena, &request)
-    }
-
-    /// Induces the next weight in place and reduces the level's first record.
-    /// Span `cuda.whir.open.fold_levels` times each kept level's fold calls.
-    fn begin_level(&mut self, request: LevelInduction) -> Result<[F128; 4], Failure> {
-        let _span = tracing::info_span!("cuda.whir.open.fold_levels").entered();
-        let Some(levels) = self.levels.as_mut().filter(|_| self.fold.is_none()) else {
-            return refuse(FoldedWhirError::Binding);
-        };
-        let (fold, record) = levels.begin(&*self.stream, &self.arena, &request)?;
-        self.fold = Some(OpeningFold::Affine(fold));
-        Ok(record)
+        levels.samples(&self.stream, &self.arena, &request)
     }
 }

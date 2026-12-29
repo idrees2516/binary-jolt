@@ -6,7 +6,7 @@ import BinaryJoltQed.Piop.Composition.Full.Proofs.Schedule.Lifting
 # Certificates of the handoff at the head of the schedule
 
 A handoff ends with other committed oracles than it starts with: the BitZ front commits the
-auxiliary payload (`crates/binary-jolt-verifier/src/bitz/front.rs:439`). So its certificate
+auxiliary payload (`crates/binary-jolt-verifier/src/bitz/front.rs:463`). So its certificate
 cannot fix the data, as `Step.CheckedAt` does. It asks for a rest that is sound at every data of
 the new oracles, from an end condition that may read that data (`Handoff.CheckedAt`). A false
 claim about the payload is then a false end condition, which the rest must catch.
@@ -52,7 +52,7 @@ Precisely: take any rest `k` over `B'` on any wire `q`, priced by any rows `rest
 each value `y` at each data `d'` with start condition `post y d'`. Then the handoff followed by
 the rest is sound from `x` at `d`, with start condition `pre x`, at the errors of
 `rows ++ rest`. The rest is needed at every data, since the prover chooses the new oracles.
-`crates/binary-jolt-verifier/src/bitz/front.rs:439` (the auxiliary commitment) -/
+`crates/binary-jolt-verifier/src/bitz/front.rs:463` (the auxiliary commitment) -/
 def Handoff.CheckedAt (h : Handoff I B B' σ) (rows : List Ledger.Full.Event) (i : I)
     (d : B.Data) (pre : σ → Prop) (post : σ → B'.Data → Prop) : Prop :=
   ∀ (q : OracleProtocolSpec) (hq : Choreo.HasUniformChallenges q)
@@ -124,7 +124,7 @@ end Handoff
 `Step.SpanCheckedAt` for a handoff: the handoff's wire is the protocols of `segs`, then the rest
 (`wire`), and against a rest over `B'` priced at any span map and sound at every data of `B'`,
 the handoff followed by the rest is sound at the span map of `segs` then the rest's (`sound`).
-`crates/binary-jolt-verifier/src/bitz/front.rs:439` (the auxiliary commitment),
+`crates/binary-jolt-verifier/src/bitz/front.rs:463` (the auxiliary commitment),
 `crates/binary-jolt-verifier/src/grinding/phase.rs::loss` -/
 structure Handoff.SpanCheckedAt (h : Handoff I B B' σ) (rows : List Ledger.Full.Event)
     (segs : List (Σ p : OracleProtocolSpec, SpanMap p)) (i : I) (d : B.Data)

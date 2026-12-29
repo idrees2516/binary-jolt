@@ -236,7 +236,6 @@ pub struct FamilyProgram {
     work_fields: usize,
     rounds: Vec<[JobRange; 4]>,
     row_fields: usize,
-    row_reads: usize,
 }
 
 /// Per-bank offsets the job builder threads through the rounds.
@@ -425,7 +424,6 @@ impl FamilyProgram {
             row_fields: row_end
                 .checked_mul(ROW_WORDS / 2)
                 .ok_or(ProgramError::Overflow)?,
-            row_reads: 0,
         };
         program.build()?;
         Ok(program)
@@ -611,7 +609,6 @@ impl FamilyProgram {
                         (8, layout.g[0]),
                     ]),
                 );
-                self.row_reads += 1 << lr;
             }
             if j > s && j <= lr {
                 bind.push(Job::new(Kind::Fold, 0, 1 << (lr - j)).with(&[
@@ -635,7 +632,6 @@ impl FamilyProgram {
                     (7, window.hi),
                     (8, layout.state + SLOT_SUMS),
                 ]));
-                self.row_reads += 1 << lr;
                 finish
                     .push(Job::new(Kind::FinishSlots, 0, 1).with(&[(8, layout.state + SLOT_SUMS)]));
             } else if j < lr {
@@ -662,7 +658,6 @@ impl FamilyProgram {
                         (4, phi_s),
                         (8, layout.state + SIBLING),
                     ]));
-                    self.row_reads += 1 << j;
                 } else {
                     let basis = bases[bank.source][(j - source.cut) % 2];
                     tables.push(Job::new(Kind::Dot, phi_s_flags, 64).with(&[
@@ -698,7 +693,6 @@ impl FamilyProgram {
                     (2, source.cut),
                     (8, basis[0]),
                 ]));
-                self.row_reads += 1 << log_t;
             } else if j > source.cut {
                 let src = basis[(j - 1 - source.cut) % 2];
                 let dst = basis[(j - source.cut) % 2];
@@ -774,22 +768,6 @@ impl FamilyProgram {
     /// Whether `kernel` runs in a round with `range`: every round finishes.
     pub fn launches(kernel: Kernel, range: &JobRange) -> bool {
         matches!(kernel, Kernel::Finish) || !range.is_empty()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn footprint(&self) -> Footprint {
-        let launches = self
-            .rounds
-            .iter()
-            .flat_map(|ranges| KERNELS.iter().zip(ranges))
-            .filter(|(kernel, range)| Self::launches(**kernel, range))
-            .count();
-        Footprint {
-            work_fields: self.work_fields(),
-            const_fields: self.consts.len(),
-            row_reads: self.row_reads,
-            launches: launches + usize::from(self.generated_end.is_some()),
-        }
     }
 }
 

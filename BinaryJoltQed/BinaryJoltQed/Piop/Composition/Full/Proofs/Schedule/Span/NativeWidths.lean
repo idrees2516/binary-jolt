@@ -20,9 +20,9 @@ native layout of `check_layout`. Rust keeps it when no record placement replaces
 Keccak family is live
 (`crates/binary-jolt-verifier/src/statement.rs::FamilyDescriptor::with_retained_layout`), and the M
 placement runs only under M without Xbigint
-(`crates/binary-jolt-verifier/src/statement/integer.rs:57`). Otherwise the retained search
+(`crates/binary-jolt-verifier/src/statement/integer.rs:59`). Otherwise the retained search
 (`crates/binary-jolt-verifier/src/stages/link/binary/descriptor.rs:741`) or the M placement
-(`crates/binary-jolt-verifier/src/statement/integer.rs:65`) may select other chunk counts. The
+(`crates/binary-jolt-verifier/src/statement/integer.rs:67`) may select other chunk counts. The
 placement's widths still pass the layout facts for every admitted header whose M and Xbigint
 placement keeps its base layout or takes a chunk-count candidate
 (`Shape.HeaderAdmitted.placementLayoutFacts`).
@@ -79,8 +79,8 @@ placement is `with_retained_layout`'s clone of the native layout, so its widths 
 `check_layout`. With M or Xbigint, or with a retained family, the M placement, the Xbigint
 placement or the retained search may select other chunk counts, and this statement says
 nothing.
-`crates/binary-jolt-verifier/src/statement.rs:370-380` (the retained families),
-`crates/binary-jolt-verifier/src/statement.rs:384-385` (`FamilyDescriptor::with_retained_layout`),
+`crates/binary-jolt-verifier/src/statement.rs:387-397` (the retained families),
+`crates/binary-jolt-verifier/src/statement.rs:401-402` (`FamilyDescriptor::with_retained_layout`),
 `crates/binary-jolt-verifier/src/statement/integer.rs::FamilyDescriptor::with_integer_capacities` -/
 theorem Shape.HeaderAdmitted.keepsNativeLayout {mirrors : _root_.BinaryJoltQed.Full.Epoch1.Mirrors}
     {s : Shape} (admitted : s.HeaderAdmitted mirrors)
@@ -130,7 +130,7 @@ reduction (`runs`) at the placed context of a full statement. The context has th
 exponent and placement widths (`Instance.placedContext_logT`), so this is
 `HostBatches.reduceCycles_spanCheckedAt_of_widths` at the shape's ledger with no width or trace
 premise.
-`crates/binary-jolt-verifier/src/verifier/openings.rs:101` (`reduce::verify_stream`) -/
+`crates/binary-jolt-verifier/src/verifier/openings.rs:119` (`reduce::verify_stream`) -/
 theorem HostBatches.reduceCycles_spanCheckedAt_placed (placed : PlacementLayoutFacts s)
     (view : TableView (x.placedContext program at_ placed commitment) B)
     (shape : BatchShape (x.placedContext program at_ placed commitment)) (inputs : LedgerInputs)

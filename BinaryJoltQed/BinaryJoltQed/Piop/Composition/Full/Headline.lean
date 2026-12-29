@@ -125,8 +125,8 @@ structure FullProtocolParts where
   member coefficients of the cycle reduction take the native row and one row per family group
   with a claim, since Rust draws them with no prover message between them, and every other
   priced challenge takes one row (`unitSpan`). The node error grows only at such a joint draw.
-  `crates/binary-jolt-verifier/src/stages/reduce/cycles/verify.rs::draw_family`, `:301` (the native
-  draw), `:306-317` (the family call), `:371` (`verify_in`: the native draw with no family),
+  `crates/binary-jolt-verifier/src/stages/reduce/cycles/verify.rs::draw_family`, `:310` (the native
+  draw), `:315-326` (the family call), `:380` (`verify_in`: the native draw with no family),
   `crates/binary-jolt-verifier/src/stages/reduce/cycles/family/hosted.rs:124-131` (the family
   draws) -/
   wireSpan : (s : Shape) → SpanMap (fullWire s.derivedFacts s (batches s) (extensions s))
@@ -216,7 +216,7 @@ def spanNodeError (w : SpanMap (P.wire s)) : ChallengeNode oracleRoles (P.spec s
 later challenge takes the errors of its run of ledger nodes at the parts' span map: one node,
 except at a joint draw such as the member coefficients of the cycle reduction.
 `crates/binary-jolt-verifier/src/grinding/phase.rs::loss`,
-`crates/binary-jolt-verifier/src/stages/reduce/cycles/verify.rs:301`, `:306-317` (the joint draw) -/
+`crates/binary-jolt-verifier/src/stages/reduce/cycles/verify.rs:310`, `:315-326` (the joint draw) -/
 def nodeError : ChallengeNode oracleRoles (P.spec s) → ENNReal :=
   P.spanNodeError s (P.wireSpan s)
 

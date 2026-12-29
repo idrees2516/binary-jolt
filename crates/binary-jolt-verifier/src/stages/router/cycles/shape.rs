@@ -272,7 +272,8 @@ impl GatherReads {
                 integer.read_plan().len(),
             ]))
         });
-        let products = rounds(checked.records()?).map(|(family, _)| {
+        let capacities = checked.declared_capacities()?;
+        let products = rounds(capacities.as_ref()).map(|(family, _)| {
             let plan = ReadPlan::new(sources(family).iter().copied(), checked.layout())?;
             Ok(Self::product_reads(family, sources(family).len(), &plan))
         });

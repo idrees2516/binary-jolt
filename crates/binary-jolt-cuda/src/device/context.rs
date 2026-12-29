@@ -11,7 +11,7 @@ use std::mem::{size_of, MaybeUninit};
 use std::ops::Range;
 use std::ptr;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 use jolt_field::F128;
 
@@ -19,13 +19,14 @@ use crate::device::error::{CudaFault, GpuError, OpError};
 #[cfg(feature = "cuda")]
 use crate::device::ffi::MEMCPY_DEVICE_TO_DEVICE;
 use crate::device::ffi::{
-    cuda_event_record, cuda_event_synchronize, cuda_graph_exec_destroy, cuda_memcpy,
-    cuda_memcpy_async, cuda_memset_async, cuda_set_device, cuda_stream_synchronize,
+    cuda_event_record, cuda_event_synchronize, cuda_graph_exec_destroy, cuda_graph_launch,
+    cuda_memcpy, cuda_memcpy_async, cuda_memset_async, cuda_set_device, cuda_stream_synchronize,
     cuda_stream_wait_event, Handle, Status, ERROR_NO_DEVICE, MEMCPY_DEVICE_TO_HOST,
     MEMCPY_HOST_TO_DEVICE, SUCCESS,
 };
 use crate::device::plan::{Placement, TableId, WhirReadbackOracle, SCRATCH_PARTIALS};
 use crate::device::table::{byte_len, bytes_of, DeviceCopy, DeviceTable};
+use crate::device::telemetry;
 use crate::device::whir::WhirWorkspace;
 use crate::device::DeviceInner;
 
@@ -46,6 +47,107 @@ struct ContextInner {
 /// Upper bound on deferred graph executables held before forcing a compute
 /// sync and flush, bounding out-of-arena driver memory across long sessions.
 const MAX_DEFERRED_GRAPHS: usize = 64;
+
+/// Upper bound on cached graph executables kept per live device arena.
+const MAX_CACHED_GRAPHS: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CachedStep {
+    Interpret(Option<u32>),
+    Grind(u32),
+    DenseRound,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct GraphCacheKey {
+    pub(crate) commands_addr: usize,
+    pub(crate) data_addr: usize,
+    pub(crate) round_at: u32,
+    pub(crate) multiprocessors: u32,
+    pub(crate) spans: Vec<(u32, u32, CachedStep)>,
+    pub(crate) dense: Option<(u64, [usize; 7])>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DeviceOwner {
+    ordinal: i32,
+    device_addr: usize,
+    arena_addr: usize,
+    compute_addr: usize,
+    copy_addr: usize,
+    before_copy_addr: usize,
+    #[cfg(feature = "cuda")]
+    arena_generation: u64,
+}
+
+impl DeviceOwner {
+    fn of(device: &DeviceInner) -> Self {
+        Self {
+            ordinal: device.ordinal,
+            device_addr: ptr::from_ref(device).addr(),
+            arena_addr: device.arena.addr(),
+            compute_addr: device.compute.addr(),
+            copy_addr: device.copy.addr(),
+            before_copy_addr: device.before_copy.addr(),
+            #[cfg(feature = "cuda")]
+            arena_generation: device.arena_generation(),
+        }
+    }
+
+    // Two simultaneously live devices on the same ordinal cannot share a live
+    // `DeviceInner` allocation or any non-null CUDA handle; a mismatch with any
+    // shared address proves the older bucket is either an idle replaced arena
+    // or a previously released device.
+    fn conflicts_live_resource(&self, other: &Self) -> bool {
+        self.ordinal == other.ordinal
+            && (self.device_addr == other.device_addr
+                || (self.arena_addr != 0 && self.arena_addr == other.arena_addr)
+                || (self.compute_addr != 0 && self.compute_addr == other.compute_addr)
+                || (self.copy_addr != 0 && self.copy_addr == other.copy_addr)
+                || (self.before_copy_addr != 0 && self.before_copy_addr == other.before_copy_addr))
+    }
+}
+
+struct CachedGraph {
+    key: GraphCacheKey,
+    exec: usize,
+    captured_launches: u64,
+}
+
+struct DeviceGraphBucket {
+    owner: DeviceOwner,
+    entries: Vec<CachedGraph>,
+}
+
+static GRAPH_CACHE: OnceLock<Mutex<Vec<DeviceGraphBucket>>> = OnceLock::new();
+
+fn graph_cache() -> MutexGuard<'static, Vec<DeviceGraphBucket>> {
+    lock(GRAPH_CACHE.get_or_init(|| Mutex::new(Vec::new())))
+}
+
+fn purge_graphs(ordinal: i32, mut should_drop: impl FnMut(&DeviceOwner) -> bool) {
+    let mut retired = Vec::new();
+    graph_cache().retain_mut(|bucket| {
+        if should_drop(&bucket.owner) {
+            retired.extend(bucket.entries.drain(..).map(|entry| entry.exec));
+            false
+        } else {
+            true
+        }
+    });
+    if retired.is_empty() {
+        return;
+    }
+    // SAFETY: caller proved every handle in `retired` belongs to `ordinal` and
+    // is idle (either arena replaced while idle or device streams drained).
+    unsafe {
+        if cuda_set_device(ordinal) == SUCCESS {
+            for exec in retired {
+                let _ = cuda_graph_exec_destroy(ptr::with_exposed_provenance_mut(exec));
+            }
+        }
+    }
+}
 
 #[derive(Debug)]
 struct Submission {
@@ -400,6 +502,14 @@ impl Submission {
         Ok(())
     }
 
+    fn compute_drained(&self) -> bool {
+        self.compute_complete == self.compute_tail
+            && !self.copy_unfenced
+            && self.compute_waited_copy <= self.copy_complete
+            && self.whir_staged == 0
+            && !self.whir_readbacks_pending
+    }
+
     fn sync_compute(&mut self, device: &DeviceInner) -> Result<(), GpuError> {
         // SAFETY: a context owns this stream until it has drained.
         self.check("cudaStreamSynchronize", unsafe {
@@ -408,7 +518,16 @@ impl Submission {
         self.whir_staged = 0;
         self.whir_readbacks_pending = false;
         self.compute_complete = self.compute_tail;
+        self.copy_complete = self.copy_complete.max(self.compute_waited_copy);
         Ok(())
+    }
+
+    fn sync_compute_if_needed(&mut self, device: &DeviceInner) -> Result<(), GpuError> {
+        if self.compute_drained() {
+            Ok(())
+        } else {
+            self.sync_compute(device)
+        }
     }
 
     fn whir_staging(&mut self, device: &DeviceInner, bytes: usize) -> Result<Handle, GpuError> {
@@ -471,6 +590,10 @@ impl ProofContext {
                 ordinal: device.ordinal as usize,
             });
         }
+        let owner = DeviceOwner::of(&device);
+        purge_graphs(owner.ordinal, |candidate| {
+            *candidate != owner && candidate.conflicts_live_resource(&owner)
+        });
         let ctx = Self {
             inner: Arc::new(ContextInner {
                 state: Arc::new(Mutex::new(Submission::new(device.plan.tables.len()))),
@@ -485,7 +608,9 @@ impl ProofContext {
                 let counter = device.arena.wrapping_add(SCRATCH_PARTIALS as usize * 16);
                 cuda_memset_async(counter, 0, size_of::<u32>(), device.compute)
             };
-            state.check("cudaMemsetAsync", status)
+            state.check("cudaMemsetAsync", status)?;
+            state.compute_tail = 1;
+            Ok(())
         })?;
         Ok(ctx)
     }
@@ -534,21 +659,6 @@ impl ProofContext {
         let index = writable_index(table)?;
         let bytes = byte_len::<T>(table.len())?;
         if bytes == 0 {
-            return Ok(());
-        }
-        #[cfg(all(test, feature = "test-utils", not(feature = "cuda")))]
-        if !self.device().host_arena.is_empty() {
-            let state = lock(&self.inner.state);
-            state.healthy()?;
-            let offset = table
-                .device_mut()
-                .addr()
-                .checked_sub(self.device().arena.addr())
-                .ok_or(OpError::Address)?;
-            let arena = self.arena_address(offset as u64, bytes)?;
-            // SAFETY: recover the allocation's provenance from the checked arena
-            // offset; `table` owns `bytes` writable bytes under the submission lock.
-            unsafe { ptr::write_bytes(arena.cast::<u8>(), 0, bytes) };
             return Ok(());
         }
         self.selected(|device, state| {
@@ -638,6 +748,62 @@ impl ProofContext {
         Ok(self.device().arena.wrapping_byte_add(offset))
     }
 
+    pub(crate) fn try_launch_cached_graph(
+        &self,
+        key: &GraphCacheKey,
+        stream: Handle,
+    ) -> Option<Status> {
+        let owner = DeviceOwner::of(self.device());
+        let mut cache = graph_cache();
+        let bucket = cache.iter_mut().find(|bucket| bucket.owner == owner)?;
+        let pos = bucket.entries.iter().position(|entry| entry.key == *key)?;
+        let entry = bucket.entries.remove(pos);
+        let exec: Handle = ptr::with_exposed_provenance_mut(entry.exec);
+        let captured_launches = entry.captured_launches;
+        bucket.entries.push(entry);
+        #[cfg(all(feature = "test-utils", feature = "cuda"))]
+        super::ffi::vram::mark("reuse", stream.addr(), exec.addr(), 0);
+        // SAFETY: holding `cache` keeps `exec` alive in this device's bucket
+        // through `cudaGraphLaunch`; caller holds exclusive stream submission.
+        let status = unsafe { cuda_graph_launch(exec, stream) };
+        if status == SUCCESS {
+            telemetry::graph_executed(captured_launches);
+        }
+        Some(status)
+    }
+
+    pub(crate) fn store_cached_graph(
+        &self,
+        key: GraphCacheKey,
+        exec: Handle,
+        captured_launches: u64,
+    ) -> Option<Handle> {
+        let owner = DeviceOwner::of(self.device());
+        let mut cache = graph_cache();
+        let pos = if let Some(pos) = cache.iter().position(|bucket| bucket.owner == owner) {
+            pos
+        } else {
+            cache.push(DeviceGraphBucket {
+                owner,
+                entries: Vec::new(),
+            });
+            cache.len() - 1
+        };
+        let entries = &mut cache[pos].entries;
+        let evicted_pos = entries
+            .iter()
+            .position(|entry| entry.key == key)
+            .or_else(|| (entries.len() >= MAX_CACHED_GRAPHS).then_some(0));
+        let evicted =
+            evicted_pos.map(|pos| ptr::with_exposed_provenance_mut(entries.remove(pos).exec));
+        entries.push(CachedGraph {
+            key,
+            exec: exec.expose_provenance(),
+            captured_launches,
+        });
+        evicted
+    }
+
     pub(crate) fn destroy_graph(&self, graph: Handle) {
         let mut state = lock(&self.inner.state);
         state.pending_graphs.push(graph.addr());
@@ -680,7 +846,7 @@ impl ProofContext {
                 )
             };
             state.check("cudaStreamWaitEvent", status)?;
-            state.compute_waited_copy = copy.serial;
+            state.compute_waited_copy = state.compute_waited_copy.max(copy.serial);
         }
 
         Ok(())
@@ -932,7 +1098,7 @@ impl ProofContext {
             return Ok(Vec::new());
         }
         self.selected(|device, state| {
-            state.sync_compute(device)?;
+            state.sync_compute_if_needed(device)?;
             super::telemetry::whir_query_waits(1);
             reads
                 .iter()
@@ -961,7 +1127,7 @@ impl ProofContext {
     }
 
     pub(super) fn sync_whir_compute(&self) -> Result<(), GpuError> {
-        self.selected(|device, state| state.sync_compute(device))
+        self.selected(|device, state| state.sync_compute_if_needed(device))
     }
 
     fn host_copy(
@@ -975,31 +1141,9 @@ impl ProofContext {
         if bytes == 0 {
             return lock(&self.inner.state).healthy();
         }
-        #[cfg(all(test, feature = "test-utils", not(feature = "cuda")))]
-        if !self.device().host_arena.is_empty() {
-            let state = lock(&self.inner.state);
-            state.healthy()?;
-            let upload = direction == MEMCPY_HOST_TO_DEVICE;
-            let address = if upload { dest.addr() } else { source.addr() };
-            let offset = address
-                .checked_sub(self.device().arena.addr())
-                .ok_or(OpError::Address)?;
-            let arena = self.arena_address(offset as u64, bytes)?;
-            // SAFETY: recover the allocation's provenance from the checked arena
-            // offset. The slice and lease span these bytes under the submission lock.
-            unsafe {
-                if upload {
-                    ptr::copy_nonoverlapping(source.cast::<u8>(), arena.cast::<u8>(), bytes);
-                } else {
-                    ptr::copy_nonoverlapping(arena.cast::<u8>(), dest.cast::<u8>(), bytes);
-                }
-            }
-            super::telemetry::copied(direction, bytes);
-            return Ok(());
-        }
         self.selected(|device, state| {
             self.wait_for_copy(state, std::iter::once(index))?;
-            state.sync_compute(device)?;
+            state.sync_compute_if_needed(device)?;
             // SAFETY: the caller's slice and table both span bytes. The stream
             // sync above orders this blocking copy after prior region access.
             let status = unsafe { cuda_memcpy(dest, source, bytes, direction) };
@@ -1056,6 +1200,7 @@ impl ProofContext {
 
     pub(crate) fn finish_owned_device(self) -> Result<(), GpuError> {
         let device = Arc::clone(&self.inner.device);
+        let owner = DeviceOwner::of(&device);
         let state = Arc::clone(&self.inner.state);
         drop(self);
         let healthy = lock(&state).healthy();
@@ -1068,6 +1213,7 @@ impl ProofContext {
                 return Err(GpuError::Busy { ordinal });
             }
         };
+        purge_graphs(owner.ordinal, |candidate| *candidate == owner);
         let released = inner.release_resources();
         healthy?;
         released
@@ -1104,10 +1250,14 @@ impl ContextInner {
         unsafe {
             let selected = state.check("cudaSetDevice", cuda_set_device(self.device.ordinal));
             let compute = state.sync_compute(&self.device);
-            let copy = state.check(
-                "cudaStreamSynchronize",
-                cuda_stream_synchronize(self.device.copy),
-            );
+            let copy = if selected.is_ok() && state.fault.is_none() && state.copy_drained() {
+                Ok(())
+            } else {
+                state.check(
+                    "cudaStreamSynchronize",
+                    cuda_stream_synchronize(self.device.copy),
+                )
+            };
             if selected.is_ok() && copy.is_ok() {
                 state.copy_complete = state.copy_tail;
             } else if state.copy_complete < state.copy_tail {
@@ -1123,6 +1273,10 @@ impl Drop for ContextInner {
         let mut state = lock(&self.state);
         let fenced = self.drain_locked(&mut state);
         self.flush_graphs_locked(&mut state, !fenced);
+        if fenced && state.fault.is_some() {
+            let owner = DeviceOwner::of(&self.device);
+            purge_graphs(owner.ordinal, |candidate| *candidate == owner);
+        }
         let whir_idle = state.whir_staged == 0 && !state.whir_readbacks_pending;
         if let Err(error) = state.healthy() {
             self.device.record_fault(error);
@@ -1139,35 +1293,16 @@ impl Drop for ContextInner {
 
 #[cfg(all(test, feature = "test-utils", not(feature = "cuda")))]
 mod unsubmitted {
-    use super::{Arc, ContextInner, Mutex, ProofContext, Submission};
-    use crate::device::budget::Refusal;
-    use crate::device::{Device, Shape};
-    use std::cell::UnsafeCell;
+    use super::{Arc, ContextInner, DeviceInner, Mutex, ProofContext, Submission};
+    use crate::device::budget::{fits, Refusal};
+    use crate::device::Shape;
 
     impl ProofContext {
-        /// A poisoned arena for synchronous host fixtures of the leased CUDA packets.
-        pub(crate) fn backed(shape: &Shape) -> Result<Self, Refusal> {
-            let mut ctx = Self::unsubmitted(shape)?;
-            let inner = Arc::get_mut(&mut ctx.inner).ok_or(Refusal::Overflow)?;
-            let device = Arc::get_mut(&mut inner.device).ok_or(Refusal::Overflow)?;
-            let bytes = usize::try_from(device.plan.bytes()).map_err(|_| Refusal::Overflow)?;
-            let words = bytes.div_ceil(8) + 32;
-            device
-                .host_arena
-                .try_reserve_exact(words)
-                .map_err(|_| Refusal::Overflow)?;
-            device
-                .host_arena
-                .resize_with(words, || UnsafeCell::new(u64::MAX));
-            let base = device.host_arena.as_mut_ptr();
-            device.arena = base.wrapping_add(base.align_offset(256)).cast();
-            Ok(ctx)
-        }
-
-        /// A context on [`Device::unallocated`] that leases `shape`'s regions
-        /// and submits nothing, for host tests of checks before submission.
+        /// A context over an unallocated device plan that leases `shape`'s
+        /// regions and submits nothing, for host tests of checks before
+        /// submission.
         pub(crate) fn unsubmitted(shape: &Shape) -> Result<Self, Refusal> {
-            let device = Device::unallocated(shape)?.inner;
+            let device = Arc::new(DeviceInner::empty(0, 0, fits(shape)?));
             Ok(Self {
                 inner: Arc::new(ContextInner {
                     state: Arc::new(Mutex::new(Submission::new(device.plan.tables.len()))),

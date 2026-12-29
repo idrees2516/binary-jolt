@@ -71,6 +71,19 @@ impl PositionRounds {
         }
     }
 
+    pub(crate) fn from_terminals(
+        terminals: [F128; 3],
+        point: [F128; LOCAL_VARS],
+        kappa: F128,
+    ) -> Self {
+        Self {
+            w: Vec::new(),
+            t: terminals.map(|v| vec![v]),
+            kappa,
+            point: point.to_vec(),
+        }
+    }
+
     pub(crate) fn coefficients(&self) -> [F128; 4] {
         local_round(&self.w, &self.t, self.kappa)
     }

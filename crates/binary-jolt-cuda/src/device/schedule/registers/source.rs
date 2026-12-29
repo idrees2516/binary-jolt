@@ -1,10 +1,8 @@
 use std::ffi::c_void;
 
-use binary_jolt_arith::BitLinearMap;
 use binary_jolt_transcript::schedule::Failure;
 use jolt_field::F128;
 
-use super::equality;
 #[cfg(not(feature = "cuda"))]
 use crate::device::ffi::ERROR_NO_DEVICE;
 use crate::device::ffi::{Handle, Status};
@@ -12,27 +10,6 @@ use crate::device::schedule::ScheduleError;
 use crate::device::{DeviceTable, ProofContext, TableId};
 
 pub(crate) const INC_MAP_FIELDS: usize = 8 * 256;
-
-/// Byte lookup table (`8 * 256` fields) lifting a 64-bit word at `r_bit`.
-pub fn inc_map_table(r_bit: &[F128]) -> Result<Vec<F128>, ScheduleError> {
-    let weights: [F128; 64] = equality(r_bit)
-        .try_into()
-        .map_err(|_| ScheduleError::at(0, Failure::TableShape))?;
-    Ok(BitLinearMap::new(&weights).tables().as_flattened().to_vec())
-}
-
-/// Packs G1's 32-cycle binary directory (`lo = gf_mask | (cl_mask << 32)`,
-/// `hi = gf_base | (cl_base << 32)`). Rejects unsorted, out-of-range, or overlapping calls.
-pub fn pack_directory(
-    cycles: usize,
-    gf_cycles: &[usize],
-    cl_cycles: &[usize],
-) -> Result<Vec<F128>, ScheduleError> {
-    directory_from(
-        cycles,
-        [gf_cycles.iter().copied(), cl_cycles.iter().copied()],
-    )
-}
 
 pub(crate) fn directory_from(
     cycles: usize,
@@ -112,11 +89,6 @@ pub fn validate_directory_live_gf(
         return Err(invalid());
     }
     Ok(())
-}
-
-/// Packs compact 64-bit high increments two per `F128` (low word first).
-pub fn pack_inc_hi(words: &[u64]) -> Vec<F128> {
-    increments_from(words.iter().copied())
 }
 
 pub(crate) fn increments_from(mut words: impl ExactSizeIterator<Item = u64>) -> Vec<F128> {

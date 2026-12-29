@@ -38,24 +38,40 @@ pub enum HidingError {
     Unconcluded,
 }
 
-/// The pads of one proof and what its residual needs.
-pub struct Hiding<'p, R> {
+/// The pads of one proof and what its residual needs. Only tests set `after`,
+/// which changes the sends the proof writes and binds; the proof is otherwise
+/// honest.
+pub struct Hiding<'p, R, S = ClearSends> {
     padding: Padding<'p>,
     private: (&'p [F128], &'p [F128]),
     record: R,
     opening: Claims,
+    after: S,
 }
 
 impl<'p, R: FnMut(&[u8]) -> Result<Recorded, RecordError>> Hiding<'p, R> {
     /// `pads` comes from [`crate::pads`] on `plan`, `cells` from
     /// [`crate::residual::cells`], and `record` records the stage rows of a
     /// proof's bytes against `plan`.
-    pub fn new(record: R, plan: &'p Plan, (pads, cells): (&'p [F128], &'p [F128])) -> Self {
+    pub fn new(record: R, plan: &'p Plan, private: (&'p [F128], &'p [F128])) -> Self {
+        Hiding::with(record, plan, private, ClearSends)
+    }
+}
+
+impl<'p, R: FnMut(&[u8]) -> Result<Recorded, RecordError>, S: Sends<F128>> Hiding<'p, R, S> {
+    /// [`Self::new`], with `after` changing each padded send.
+    pub(crate) fn with(
+        record: R,
+        plan: &'p Plan,
+        (pads, cells): (&'p [F128], &'p [F128]),
+        after: S,
+    ) -> Self {
         Self {
             padding: Padding::new(plan, pads),
             private: (pads, cells),
             record,
             opening: Arc::default(),
+            after,
         }
     }
 
@@ -80,8 +96,8 @@ impl<'p, R: FnMut(&[u8]) -> Result<Recorded, RecordError>> Hiding<'p, R> {
     ) -> Result<(), RecordError> {
         let recorded = (self.record)(wire.bytes())?;
         let (pads, cells) = self.private;
-        // The residual's fields are hidden already, so they go out unchanged.
-        let sends = &mut ClearSends;
+        // The residual's fields are hidden already, so they take no pad.
+        let sends = &mut self.after;
         let grinds = Grinds::of(recorded.shape())?;
         let (proof, opening) = prove(&recorded, pads, cells, &grinds, transcript, sends)?;
         wire.send("binary-residual", &proof.to_bytes(&recorded, &grinds)?);
@@ -93,9 +109,14 @@ impl<'p, R: FnMut(&[u8]) -> Result<Recorded, RecordError>> Hiding<'p, R> {
     }
 }
 
-impl<R> Sends<F128> for Hiding<'_, R> {
+impl<R, S: Sends<F128>> Sends<F128> for Hiding<'_, R, S> {
     fn send<'f>(&mut self, event: &EventId<'_>, fields: &'f [F128]) -> Cow<'f, [F128]> {
-        self.padding.send(event, fields)
+        let padded = self.padding.send(event, fields);
+        // A sink that leaves a send unchanged borrows it.
+        if let Cow::Owned(changed) = self.after.send(event, &padded) {
+            return Cow::Owned(changed);
+        }
+        padded
     }
     fn absorb(&mut self, event: &EventId<'_>) {
         self.padding.absorb(event);
@@ -105,7 +126,9 @@ impl<R> Sends<F128> for Hiding<'_, R> {
     }
 }
 
-impl<R: FnMut(&[u8]) -> Result<Recorded, RecordError>> StageSink for Hiding<'_, R> {
+impl<R: FnMut(&[u8]) -> Result<Recorded, RecordError>, S: Sends<F128>> StageSink
+    for Hiding<'_, R, S>
+{
     fn conclude<T: PreparedTranscript>(
         &mut self,
         transcript: &mut T,

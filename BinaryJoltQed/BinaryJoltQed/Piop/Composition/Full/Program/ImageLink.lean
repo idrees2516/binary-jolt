@@ -67,7 +67,7 @@ $2^{m-2}$ rows of four words, the rows of the image face. The RAM has $2^{\matht
 
 Why `fits` is there: the image batch needs the image inside the RAM. Rust's statement check
 rejects a key whose image leaves the RAM.
-`crates/binary-jolt-verifier/src/statement.rs:114-116` (`ImageOutsideRam` check) -/
+`crates/binary-jolt-verifier/src/statement.rs:116-118` (`ImageOutsideRam` check) -/
 def committedImageShape (key : ValidMetadata cfg) (logKRam : ℕ)
     (fits : key.imageStart.toNat + 2 ^ key.logImageWords ≤ 2 ^ logKRam) : ImageShape where
   logKRam := logKRam

@@ -1,5 +1,6 @@
 //! Linear bit claims that the exponent and parity reductions emit.
 
+use super::Terminal;
 use crate::{
     bitz::plan::{Level, Levels, PARTIAL_ROW_LOG},
     points::{equality_table, PointsError},
@@ -8,7 +9,9 @@ use jolt_field::F128;
 
 /// A bit table of the recursion. Table 0 is the input bits x; table k >= 1
 /// holds the partial bits `t` of level k-1, in the auxiliary payload, and is
-/// level k's input.
+/// level k's input. A zero-knowledge chain routes its inputs by
+/// [`Levels::input_table`] and [`Levels::merged`], and its quotient digits to
+/// [`Levels::quotient`].
 pub type TableIndex = usize;
 
 /// `sum_s rows[s mod |rows|] eq(columns, s / |rows|) bit_table(s)`: a tensor
@@ -73,7 +76,7 @@ pub fn schedule_equation_count(levels: u8) -> u64 {
 
 /// Field products to scale the row tables at the combination boundary.
 pub(crate) fn planned_row_scalings(level: Level) -> u64 {
-    let rows = level.rows() as u64;
+    let rows = 1u64 << level.left().row_log();
     let partial_rows = 1 << PARTIAL_ROW_LOG;
     level_claim_kinds(level)
         .iter()
@@ -93,7 +96,11 @@ pub fn planned_claim_tables(levels: &Levels) -> Vec<ClaimTables> {
         .enumerate()
         .flat_map(|(index, level)| {
             level_claim_kinds(*level).iter().copied().map(move |kind| {
-                let mut tables = vec![kind.table(index)];
+                let mut tables = if kind == ClaimKind::RightLeaf {
+                    vec![kind.table(index)]
+                } else {
+                    input_tables(levels, index)
+                };
                 if kind == ClaimKind::Parity && !level.is_terminal() {
                     tables.push(ClaimKind::RightLeaf.table(index));
                 }
@@ -105,6 +112,60 @@ pub fn planned_claim_tables(levels: &Levels) -> Vec<ClaimTables> {
             })
         })
         .collect()
+}
+
+fn input_tables(levels: &Levels, index: usize) -> Vec<TableIndex> {
+    match levels.merged() {
+        Some(merged) if index + 1 == levels.len() => (merged.map(|(table, _)| table).into_iter())
+            .chain(levels.quotient().map(|(table, _)| table))
+            .collect(),
+        _ => vec![levels.input_table(index)],
+    }
+}
+
+/// Points the terms of level `level` on its input, written as table `level`,
+/// at the tables that `levels` routes it to. The merged terminal's `2^r` rows
+/// split into the witness block's terms, then the pad block's; the rows past
+/// both are virtual zeros with no term. The quotient's digits follow at row
+/// `2^r`, padded with identity rows to a power of two.
+pub(super) fn route_term(
+    levels: &Levels,
+    level: usize,
+    mut term: TensorTerm,
+    routed: &mut Vec<TensorTerm>,
+) -> Option<()> {
+    match levels.merged() {
+        Some(merged) if term.table == level && level + 1 == levels.len() => {
+            let mut start = 0usize;
+            for (table, log) in merged {
+                let end = start.checked_add(1usize.checked_shl(log.into())?)?;
+                let rows = term.rows.get(start..end)?.to_vec();
+                let columns = term.columns.clone();
+                routed.push(TensorTerm {
+                    table,
+                    rows,
+                    columns,
+                });
+                start = end;
+            }
+            let (table, digits) = levels.quotient()?;
+            let start = levels.terminal()?.rows();
+            let end = start.checked_add(usize::from(digits).next_power_of_two())?;
+            let rows = term.rows.get(start..end)?.to_vec();
+            routed.push(TensorTerm {
+                table,
+                rows,
+                columns: term.columns,
+            });
+        }
+        _ => {
+            if term.table == level {
+                term.table = levels.input_table(level);
+            }
+            routed.push(term);
+        }
+    }
+    Some(())
 }
 
 /// `sum of terms = value`. Each claim is a fixed polynomial before its
@@ -158,15 +219,16 @@ pub struct LeafPoint {
 pub enum PartialParity<'a> {
     /// A nonterminal level: bit position 0 of table `level + 1`.
     Committed,
-    /// The terminal level: the disclosed partials, with `eq(ell, .)`.
-    Disclosed {
-        partials: &'a [u128],
+    Terminal {
+        terminal: Terminal<'a>,
         column_weights: &'a [F128],
     },
 }
 
 /// `0 = sum_j eq(ell,j) [sum_i par_i x_ij + t_0j]` at the final left leaf's
-/// column point. A disclosed `t_0j` moves to the value side explicitly.
+/// column point. A disclosed `t_0j` moves to the value side explicitly, and
+/// the merged terminal's value is the low bit of `lift(u_*)`, with the
+/// quotient's `k_0` among its rows.
 pub fn parity_claim(
     level: usize,
     parities: &[bool],
@@ -195,10 +257,10 @@ pub fn parity_claim(
             });
             F128::from_raw(0)
         }
-        PartialParity::Disclosed {
-            partials,
+        PartialParity::Terminal {
+            terminal,
             column_weights,
-        } => disclosed_parity(partials, column_weights),
+        } => terminal.parity(column_weights),
     };
     BitClaim {
         kind: ClaimKind::Parity,
@@ -217,19 +279,19 @@ pub(super) fn disclosed_parity(partials: &[u128], column_weights: &[F128]) -> F1
         .sum()
 }
 
-/// Forms the parity equation at the final left leaf, using the disclosed
-/// terminal partials or the next committed table.
+/// Forms the parity equation at the final left leaf, using the terminal side
+/// or the next committed table.
 pub fn level_parity(
     level: usize,
     parities: &[bool],
     point: &LeafPoint,
-    terminal: Option<&[u128]>,
+    terminal: Option<Terminal<'_>>,
 ) -> Result<BitClaim, PointsError> {
     let weights;
-    let partial = if let Some(partials) = terminal {
+    let partial = if let Some(terminal) = terminal {
         weights = equality_table(&point.columns)?;
-        PartialParity::Disclosed {
-            partials,
+        PartialParity::Terminal {
+            terminal,
             column_weights: &weights,
         }
     } else {

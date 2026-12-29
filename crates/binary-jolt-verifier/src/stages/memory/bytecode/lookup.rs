@@ -2,12 +2,15 @@
 //! "Private halt and advice"), after the last column reduction:
 //! `Σ_k E(h,k) [λV(k) + μW(k) + νH(k)] = λ + μ pack(f) + ν`.
 
+use super::stall;
+use crate::stages::memory::cut;
 use super::verify::{endpoint_width, HaltEndpoint};
-use crate::commitment::BitsCommitmentScheme;
-use crate::domain::{Factor, StageDomain, Sum};
+use crate::commitment::{BitsCommitmentScheme, Face};
+use crate::domain::{Factor, StageDomain, Sum, TraceRead};
 use crate::error::BinaryJoltVerifierError;
 use crate::proof::stream::{Channel, Source};
-use crate::public::bytecode::{endpoint_target, HaltTables};
+use crate::public::bytecode::{endpoint_target, HaltSuccessor, HaltTables};
+use crate::stages::memory::records;
 use crate::statement::CheckedInputs;
 use crate::transcript::absorb_send;
 use binary_jolt_arith::{BitsRow, Grid};
@@ -23,12 +26,16 @@ type Read<T> = Result<T, BinaryJoltVerifierError>;
 pub const STAGE: &str = "memory.lookup";
 pub const DEGREE: usize = 2;
 
-/// The most bytes that a zero-knowledge row's endpoint vector and lookup send,
-/// with every round's nonce and a committed program's `H(r)`.
+/// The most bytes that a zero-knowledge row's endpoint vector, lookup, stall,
+/// cut and records hosts send, with every nonce and a committed program's `H(r)`.
 pub fn wire_allowance<S: BitsCommitmentScheme>(checked: &CheckedInputs<'_, S>) -> Read<Option<usize>> {
     let vector = endpoint_width(checked)?.checked_mul(16);
     let rounds = checked.bytecode_view()?.log_K().checked_mul(16 * DEGREE + 8);
-    Ok(vector.zip(rounds).and_then(|(v, r)| v.checked_add(r)?.checked_add(16)))
+    let cut = cut::host(checked).map_or(0, cut::wire_allowance);
+    let records = records::wire_allowance(checked.log_T(), &records::classes(checked)?);
+    let cycles = records.and_then(|r| r.checked_add(stall::wire_allowance(checked.trace_exponent()) + cut));
+    let lookup = vector.zip(rounds).and_then(|(v, r)| v.checked_add(r)?.checked_add(16));
+    Ok(lookup.zip(cycles).and_then(|(lookup, cycles)| lookup.checked_add(cycles)))
 }
 
 /// The lookup tables of `checked`, with `H` from the public rows or else from
@@ -65,22 +72,30 @@ pub(crate) fn verify_stream<'a, S: BitsCommitmentScheme, D: StageDomain>(
     channel: &mut Channel<'a, impl Source<'a>, impl FieldTranscript<F128>>,
     domain: &mut D,
 ) -> Read<()> {
-    let Some(HaltEndpoint { f, h }) = endpoint else {
+    let Some(HaltEndpoint { f, h, .. }) = endpoint else {
         return Ok(());
     };
     let (tables, _) = tables(checked, None)?;
     let coefficients = draw(&mut channel.transcript)?;
     let target = endpoint_target(domain, &f, coefficients);
     let schedule = DegreeSchedule::binary_uniform(h.len(), DEGREE);
-    let (r, claim) = channel.reduce_framed_in(STAGE, true, &schedule, target, domain)?;
+    let (r, claim) = channel.reduce_framed_in(STAGE, Some(0), &schedule, target, domain)?;
     let (public, halt) = tables.at(&r).map_err(failure)?;
     let halt = if let Some(halt) = halt {
         Factor::Public(halt)
     } else {
+        let geometry = checked.static_geometry().ok_or_else(|| failure("no static table"))?;
         let [sent] = channel.stream.values()?;
         absorb_send(&mut channel.transcript, &[sent]);
         domain.receive(&Numbered::new(STAGE).next(Message::Output, Encoding::Vector, 1));
-        Factor::Private(domain.private(sent)?)
+        let halt = domain.private(sent)?;
+        let panic = checked.statement().device.panic;
+        let weights = HaltSuccessor::weights(checked.bytecode_view()?.configuration(), panic);
+        let start = geometry.face_offset(Face::Bytecode);
+        let row_point = r.clone();
+        let read = TraceRead::Face { start, row_point, weights };
+        domain.oblige_trace(|_| (halt.clone(), read));
+        Factor::Private(halt)
     };
     check(domain, (&h, &r), coefficients, (public, halt), &claim)
 }

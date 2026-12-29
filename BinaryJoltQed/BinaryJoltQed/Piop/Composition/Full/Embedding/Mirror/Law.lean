@@ -33,7 +33,7 @@ header whose entries it enables, if the mirror's retained placement of the capac
 
 Both sides model Rust's retained search
 (`stages/link/binary/descriptor.rs::RetainedChoices::choose`) and, with no retained family, the
-default layout (`crates/binary-jolt-verifier/src/statement.rs:384-385`). -/
+default layout (`crates/binary-jolt-verifier/src/statement.rs:401-402`). -/
 def RetainedSelection (mirrors : _root_.BinaryJoltQed.Full.Epoch1.Mirrors) : Prop :=
   ∀ (cfg : Configuration) (logT logKBytecode : ℕ) (header : Spec.Epoch1.Header cfg logT)
     (base : _root_.BinaryJoltQed.Full.Placement),

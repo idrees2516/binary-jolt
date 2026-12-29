@@ -22,8 +22,6 @@ pub use projection::{
     pushed_view_count, PortProjectionCapacities, PortProjectionPlan, PortSourceBinding,
     ResidentPortProjection,
 };
-#[cfg(all(test, feature = "test-utils"))]
-pub(crate) use projection::{HostMirrorSession, HostPortSource};
 
 use binary_jolt_verifier::stages::reduce::ports::PortFamily;
 use jolt_field::{Field, F128};

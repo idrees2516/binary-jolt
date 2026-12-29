@@ -14,7 +14,7 @@ use crate::bitz::bridge::records::RecordRelation;
 use crate::claims::bytecode_read::FamilyOccupancy;
 use crate::commitment::{BitsCommitmentScheme, Face, FaceClaim};
 use crate::continuation::Continuation;
-use crate::domain::{clear_ref, StageDomain, Sum};
+use crate::domain::{clear_ref, StageDomain, Sum, TraceRead};
 use crate::error::{BinaryJoltVerifierError, ProofDecodeError};
 use crate::grinding::RoundBatch;
 use crate::hosting::{bigint_record_bits, Hosting};
@@ -58,11 +58,12 @@ pub struct Output<V = F128> {
     pub column_point: Option<Vec<F128>>,
 }
 
-/// The five bytecode folds: coefficients of a public program's rows, or
-/// domain values, the affine folds of a committed program's sent columns.
+/// The five bytecode folds: coefficients of a public program's rows, with a
+/// zero-knowledge row's private stall term `ω·E(h, r)` added to the router fold,
+/// or domain values, the affine folds of a committed program's sent columns.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BytecodeFolds<V> {
-    Public([F128; 5]),
+    Public { folds: [F128; 5], router: Option<V> },
     Sent([V; 5]),
 }
 
@@ -70,15 +71,21 @@ impl<V: Clone> BytecodeFolds<V> {
     /// The folds as domain values.
     pub fn values(&self, domain: &impl ClaimDomain<F128, Value = V>) -> [V; 5] {
         match self {
-            Self::Public(folds) => folds.map(|fold| domain.constant(fold)),
+            Self::Public { folds, router } => {
+                let mut values = folds.map(|fold| domain.constant(fold));
+                if let ([first, ..], Some(router)) = (&mut values, router) {
+                    *first = domain.add(first, router);
+                }
+                values
+            }
             Self::Sent(folds) => folds.clone(),
         }
     }
 }
 
-impl Output {
+impl<V> Output<V> {
     /// Borrows a committed program's checked bytecode face for the joint opening request.
-    pub fn face_claim(&self) -> Option<FaceClaim<'_>> {
+    pub fn face_claim(&self) -> Option<FaceClaim<'_, V>> {
         self.column_point.as_ref().map(|column_point| FaceClaim {
             row_point: &self.points.bytecode_read_address.address_claim,
             column_point,
@@ -363,14 +370,16 @@ pub fn draw_host_challenges<S: BitsCommitmentScheme>(
 }
 
 /// The endpoint of a zero-knowledge row: the final PC bits `f` and the bits `h` of its
-/// bytecode index, each low first. The prover derives both from its final PC, and the
-/// endpoint lookup binds them.
+/// bytecode index, each low first, which the prover derives from its final PC and the
+/// endpoint lookup binds, then the stall column's evaluation `p(r_3)`, which the address
+/// batch binds to `E(h, x)`.
 pub struct HaltEndpoint<V> {
     pub f: [V; 64],
     pub h: Vec<V>,
+    pub p: V,
 }
 
-/// The endpoint vector of a zero-knowledge row, `64 + n` fields; a clear row sends none.
+/// The endpoint vector of a zero-knowledge row, `64 + n + 1` fields; a clear row sends none.
 fn endpoint_event<S: BitsCommitmentScheme>(
     checked: &CheckedInputs<'_, S>,
 ) -> Result<Option<EventId<'static>>, BinaryJoltVerifierError> {
@@ -387,33 +396,41 @@ fn endpoint_event<S: BitsCommitmentScheme>(
     }))
 }
 
-/// The width `64 + n` of a zero-knowledge row's endpoint vector.
+/// The width `64 + n + 1` of a zero-knowledge row's endpoint vector.
 pub(super) fn endpoint_width<S: BitsCommitmentScheme>(
     checked: &CheckedInputs<'_, S>,
 ) -> Read<usize> {
-    Ok(64 + checked.bytecode_view()?.log_K())
+    Ok(64 + checked.bytecode_view()?.log_K() + 1)
 }
 
-/// The prover's clear endpoint lanes: the bits of its final PC, then the bits of its
-/// bytecode index.
+/// The prover's clear endpoint bits: those of its final PC, then those of its bytecode
+/// index, which the stall read `p(r_3)` follows on the wire.
 pub fn endpoint_bits<S: BitsCommitmentScheme>(
     checked: &CheckedInputs<'_, S>,
 ) -> Result<Vec<F128>, BinaryJoltVerifierError> {
-    let (final_pc, view) = (checked.final_pc(), checked.bytecode_view()?);
-    let grid = Grid::for_configuration(view.pc_base(), view.extent(), view.configuration());
-    let index = check_final_pc(&grid, view.log_K(), final_pc)? as u64;
+    let (index, log_K) = (final_index(checked)?, checked.bytecode_view()?.log_K());
     let bits = |word: u64, width| (0..width).map(move |l| F128::from_raw(u128::from(word >> l & 1)));
-    Ok(bits(final_pc, 64).chain(bits(index, view.log_K())).collect())
+    Ok(bits(checked.final_pc(), 64).chain(bits(index, log_K)).collect())
+}
+
+/// The bytecode index `h` of the prover's final PC.
+pub fn final_index<S: BitsCommitmentScheme>(
+    checked: &CheckedInputs<'_, S>,
+) -> Result<u64, BinaryJoltVerifierError> {
+    let view = checked.bytecode_view()?;
+    let grid = Grid::for_configuration(view.pc_base(), view.extent(), view.configuration());
+    Ok(check_final_pc(&grid, view.log_K(), checked.final_pc())? as u64)
 }
 
 /// The verifier's [`exchange_endpoint`], which decodes the wire fields through its domain.
 pub(crate) fn receive_endpoint<'a, S: BitsCommitmentScheme, D: StageDomain>(
     checked: &CheckedInputs<'_, S>,
+    r_3: &[F128],
     channel: &mut Channel<'a, impl Source<'a>, impl FieldTranscript<F128>>,
     domain: &mut D,
 ) -> Result<Option<HaltEndpoint<D::Value>>, BinaryJoltVerifierError> {
     let stream = &mut channel.stream;
-    exchange_endpoint(checked, &mut channel.transcript, domain, |event| {
+    exchange_endpoint(checked, r_3, &mut channel.transcript, domain, |event| {
         let sent = stream.vector(event.width)?;
         Ok((sent.clone(), sent))
     })
@@ -422,9 +439,11 @@ pub(crate) fn receive_endpoint<'a, S: BitsCommitmentScheme, D: StageDomain>(
 /// Exchanges a zero-knowledge row's endpoint vector before the `memory.bytecode` inputs.
 /// `exchange` returns the lanes that `domain` reads and the wire fields, which the transcript
 /// binds as `Tag(shape)` then `New(stage-send, V)`; the prover passes its clear lanes, the
-/// verifier the wire fields. Checks `v(v + 1) = 0` on each lane in order.
+/// verifier the wire fields. Checks `v(v + 1) = 0` on each lane in order but the last,
+/// `p(r_3)`, which it obliges to the stall column at the router cycle point `r_3`.
 pub fn exchange_endpoint<S: BitsCommitmentScheme, D: StageDomain>(
     checked: &CheckedInputs<'_, S>,
+    r_3: &[F128],
     transcript: &mut impl FieldTranscript<F128>,
     domain: &mut D,
     exchange: impl FnOnce(
@@ -442,6 +461,13 @@ pub fn exchange_endpoint<S: BitsCommitmentScheme, D: StageDomain>(
     absorb_send(transcript, &sent);
     domain.receive(&event);
     let mut f = domain.private_vector(lanes)?.values;
+    let p = f.pop().ok_or(ProofDecodeError::ProofShape)?;
+    let read = TraceRead::Cycle {
+        column: 0,
+        point: r_3.to_vec(),
+        shift: false,
+    };
+    domain.oblige_trace(|_| (p.clone(), read));
     let (zero, one) = (domain.constant(F128::zero()), domain.constant(F128::one()));
     for lane in &f {
         let flipped = domain.add(lane, &one);
@@ -459,7 +485,7 @@ pub fn exchange_endpoint<S: BitsCommitmentScheme, D: StageDomain>(
     }
     let h = f.split_off(64);
     let f = f.try_into().map_err(|_| ProofDecodeError::ProofShape)?;
-    Ok(Some(HaltEndpoint { f, h }))
+    Ok(Some(HaltEndpoint { f, h, p }))
 }
 
 /// Computes the public folds after an accepted address batch. The verifier and
@@ -487,7 +513,10 @@ pub fn finish<S: BitsCommitmentScheme, D: ClaimDomain<F128, Value: 'static>>(
                 Cow::Owned(columns.map_err(term_error)?)
             };
         let folds = weights.fold_columns_in(&ClearDomain, &columns, view.codec(), point);
-        BytecodeFolds::Public(folds.map_err(term_error)?)
+        BytecodeFolds::Public {
+            folds: folds.map_err(term_error)?,
+            router: None,
+        }
     } else {
         let folds = weights.fold_columns_in(domain, &claims.columns, view.codec(), point);
         BytecodeFolds::Sent(folds.map_err(term_error)?)
@@ -1116,7 +1145,7 @@ pub fn verify<'h, S: BitsCommitmentScheme, D: StageDomain, E: Evidence<D>>(
     let column_point = (checked.preprocessing().program().key())
         .map(|_| static_columns(evidence.transcript(), Face::Bytecode))
         .transpose()?;
-    let output = finish(
+    let mut output = finish(
         domain,
         checked,
         inputs.batch,
@@ -1124,5 +1153,38 @@ pub fn verify<'h, S: BitsCommitmentScheme, D: StageDomain, E: Evidence<D>>(
         challenges,
         column_point,
     )?;
+    if let Some(endpoint) = inputs.endpoint {
+        add_stall(&mut output, &endpoint.h, challenges, domain)?;
+    }
     Ok((output, spans, endpoints))
+}
+
+/// Adds a zero-knowledge row's stall term `ω·E(h, r)` at the address point `r` to
+/// the router fold. The factors of `E` fold from the left in increasing bit order.
+pub fn add_stall<D: StageDomain>(
+    output: &mut Output<D::Value>,
+    h: &[D::Value],
+    challenges: &MemoryBytecodeBatchChallenges<F128>,
+    domain: &mut D,
+) -> Read<()> {
+    let weight = (challenges.bytecode_read_address.stall).ok_or(ProofDecodeError::ProofShape)?;
+    let point = &output.points.bytecode_read_address.address_claim;
+    if h.len() != point.len() {
+        return Err(ProofDecodeError::ProofShape.into());
+    }
+    let factors = h.iter().zip(point);
+    let factors: Vec<_> = factors.map(|(h, r)| domain.add(h, &domain.constant(*r + F128::one()))).collect();
+    let mut factors = factors.into_iter();
+    let mut eq = factors.next().ok_or(ProofDecodeError::ProofShape)?;
+    for factor in factors {
+        let product = domain.product(eq, factor);
+        eq = product.map_err(|error| D::error(error, || ProofDecodeError::ProofShape.into()))?;
+    }
+    let term = domain.scale(&eq, weight);
+    match &mut output.bytecode_folds {
+        BytecodeFolds::Public { router, .. } if router.is_none() => *router = Some(term),
+        BytecodeFolds::Public { .. } => return Err(ProofDecodeError::ProofShape.into()),
+        BytecodeFolds::Sent([first, ..]) => *first = domain.add(first, &term),
+    }
+    Ok(())
 }

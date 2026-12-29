@@ -32,6 +32,7 @@ pub mod rows;
 pub use binary_jolt_transcript::event::{
     domain, Action, ClearSends, Encoding, EventId, Message, Sends,
 };
+pub use binary_jolt_transcript::LANE_RATE_BYTES;
 pub use catalogue::{projection, CatalogueError, Profile, ZkSet, CATALOGUE, ZK_BACKEND};
 pub use codes::{CutObject, Object, Role, Side, Stream, SEED_LABEL};
 pub use jolt_field::F128;

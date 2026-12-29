@@ -149,7 +149,9 @@ fn source_word(class: PieceClass, record: &Record) -> u64 {
         PieceClass::Gap(op) => {
             ViewKind::GapWithZero.value(op.width(), record) & (op.width().mask() >> 1)
         }
-        PieceClass::Auxiliary(_) => panic!("auxiliary table has no architectural record"),
+        PieceClass::Auxiliary(_) | PieceClass::Pads => {
+            panic!("auxiliary table has no architectural record")
+        }
     }
 }
 
@@ -169,7 +171,9 @@ fn piece_value(
                 PieceClass::BigintAdvice { .. } | PieceClass::BigintNative { .. } => {
                     panic!("M fixture has no bigint records")
                 }
-                PieceClass::Auxiliary(_) => panic!("auxiliary piece has original weight"),
+                PieceClass::Auxiliary(_) | PieceClass::Pads => {
+                    panic!("auxiliary piece has original weight")
+                }
             };
             let (_, block) = layout.m_blocks().find(|&(op, _)| op == opcode).unwrap();
             (0..1usize << block.log_capacity)
@@ -254,6 +258,7 @@ fn arithmetic(
                 tensor: &tensor.tensor,
                 target: tensor.target,
                 levels: &plan.schedule.levels,
+                pads: None,
             };
             let words = bits(&layout, witness);
             let tables = BitzWitness::new(&input, &words).unwrap();
@@ -384,6 +389,7 @@ fn verify_arithmetic(
                 tensor: &query.tensor,
                 target: query.target,
                 levels: &plan.schedule.levels,
+                pads: None,
             };
             let source = AuxSource::new(&plan.schedule.levels, plan.schedule.aux.as_ref()).unwrap();
             let committed = auxiliary::commit_session(

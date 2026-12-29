@@ -12,7 +12,7 @@ pub use crate::bitz::front::{
     AuxiliaryCommitted, BitzAuxiliaryState, FrontTicket, FrontTicketKey, FrontTicketMeta,
     IntegerRun, IntegerSlot,
 };
-use crate::bitz::piop::BigintRows;
+use crate::bitz::piop::{BigintRows, IntegerMask};
 use crate::commitment::{
     driver::BitsCommitmentDriver, unsupported, BitsCommitmentProver, CommitExecution,
     PcsDispatchError,
@@ -136,6 +136,11 @@ pub trait ProvingBackend {
 
     /// Provides snapshot commitment and column evaluation for a continuation stream.
     fn continuation_snapshots(&self) -> Option<&dyn ContinuationSnapshots> {
+        None
+    }
+
+    /// The pads of a zero-knowledge proof's prime sends.
+    fn integer_mask(&self) -> Option<&dyn IntegerMask> {
         None
     }
 
@@ -1012,27 +1017,38 @@ impl ProvingBackend for CpuBackend {
     }
 }
 
-/// The CPU proof session with every sent element passed through a sink `E`.
-pub struct SinkBackend<E>(PhantomData<fn() -> E>);
+/// The CPU proof session with every sent element passed through a sink `E`,
+/// and the pads of its prime sends if it hides them.
+pub struct SinkBackend<'m, E>(PhantomData<fn() -> E>, Option<&'m dyn IntegerMask>);
 
-impl<E> Default for SinkBackend<E> {
-    fn default() -> Self {
-        Self(PhantomData)
+impl<'m, E> SinkBackend<'m, E> {
+    pub fn masked(mask: &'m dyn IntegerMask) -> Self {
+        Self(PhantomData, Some(mask))
     }
 }
 
-impl<E> Clone for SinkBackend<E> {
+impl<E> Default for SinkBackend<'_, E> {
+    fn default() -> Self {
+        Self(PhantomData, None)
+    }
+}
+
+impl<E> Clone for SinkBackend<'_, E> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<E> Copy for SinkBackend<E> {}
+impl<E> Copy for SinkBackend<'_, E> {}
 
-impl<E: StageSink> ProvingBackend for SinkBackend<E> {
+impl<E: StageSink> ProvingBackend for SinkBackend<'_, E> {
     type Oracle<S: BitsCommitmentProver> = S::DispatchState;
     type Resident = ();
     type Sink = E;
+
+    fn integer_mask(&self) -> Option<&dyn IntegerMask> {
+        self.1
+    }
 
     fn from_host_state<S: BitsCommitmentProver>(state: S::DispatchState) -> S::DispatchState {
         state

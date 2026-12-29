@@ -117,7 +117,8 @@ fn node_rebinding_checks_replayed_counts() {
     ));
 }
 
-// keep: (d) native and full scoped Node cache hits preserve uncached geometry and schedules
+// keep: (d) native and full scoped Node cache hits preserve uncached geometry and schedules,
+// and a ZK schedule replaces the rebuilt BitZ version's work budget with its cap
 #[test]
 fn node_populations_and_occupied_families_match_uncached_admission() {
     use binary_jolt_arith::FamilyKind;
@@ -226,6 +227,22 @@ fn node_populations_and_occupied_families_match_uncached_admission() {
             (shape.plan.clone(), shape.layout.clone())
         };
         assert_eq!(arithmetic(&actual), arithmetic(&expected));
+    }
+    #[cfg(feature = "test-utils")]
+    {
+        use crate::bitz::plan::{zk_schedule, BitzVersion, IntegerClass, IntegerShape, ZkInputs};
+        let version = BitzVersion::XBIGINT;
+        let mut counts = [0; IntegerClass::COUNT];
+        counts[IntegerClass::Mul as usize] = 1;
+        let shape = IntegerShape {
+            counts,
+            log_T: log_T.get(),
+        };
+        let selected = zk_schedule(&shape, &version, &ZkInputs::provisional(&version));
+        let zk = cached(&left, 1).with_zk_schedule(&selected.unwrap().unwrap());
+        let rebuilt = zk.unwrap().bigint_arithmetic().unwrap().version(&version);
+        assert_eq!(rebuilt.work_budget, version.zk_work_cap());
+        assert_ne!(version.work_budget, version.zk_work_cap());
     }
 }
 

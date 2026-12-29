@@ -52,6 +52,23 @@ fn check_device_snapshot_certificates(max_log_words: u8, lens: &[u64]) -> TestRe
             check()?;
         }
     }
+    // keep: (e) identical-root snapshots fail ambiguous lookup and respect cut, side and cancel.
+    if max_log_words == 10 {
+        use binary_jolt_prover::continuation::SnapshotSlotSide;
+        let (words, row) = (vec![1_u64; 1 << 8], [F128::from_raw(7); 6]);
+        let a = session.commit_for_cut(0, &words, words.len())?;
+        let b = session.commit_for_cut(1, &words, words.len())?;
+        let id = a.identity();
+        let cols = |cut, side| session.columns_for_cut(cut, side, id, &row);
+        assert!(session.columns(id, &row).is_err());
+        assert!(cols(0, SnapshotSlotSide::Outgoing)?.is_some());
+        a.promote_to_incoming();
+        b.cancel();
+        assert!(cols(1, SnapshotSlotSide::Incoming)?.is_some());
+        assert!(cols(1, SnapshotSlotSide::Outgoing).is_err());
+        b.promote_to_incoming();
+        assert!(cols(2, SnapshotSlotSide::Incoming).is_err());
+    }
     Ok(())
 }
 

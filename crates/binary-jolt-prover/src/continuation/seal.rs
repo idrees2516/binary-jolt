@@ -1,8 +1,13 @@
 use super::{
     advice::ChunkAdvice,
     certificate::{CertificateInput, ChunkReceipt, PendingCertificate},
-    resources, AssembledChunk, BuiltChunk, CertificateWorker, ChunkWitness, ChunkingError,
-    PendingChunk, ProvenChunk, SkippedChunk,
+    resources,
+    scout::{
+        ExpandInputScratch, MAX_RECYCLE_EXPAND_CHECKPOINTS, MAX_RECYCLE_EXPAND_EXPLICIT,
+        MAX_RECYCLE_EXPAND_PATCHES, MAX_RECYCLE_EXPAND_TAPE,
+    },
+    AssembledChunk, BuiltChunk, CertificateWorker, ChunkWitness, ChunkingError, PendingChunk,
+    PrecomputedExpandInput, ProvenChunk, SkippedChunk,
 };
 use crate::{
     backend::BinaryJoltBackend,
@@ -112,12 +117,6 @@ pub trait ResidentSnapshot: Send {
 
 /// Snapshot support shared by the witness producer and the proving session.
 pub trait ContinuationSnapshots: Sync {
-    /// Lets the producer start host trace prebuild as soon as trace expansion completes.
-    fn on_trace_expanded(&self, _index: usize, _witness: &BinaryJoltWitness) {}
-
-    /// Lets the producer prepare host trace inputs while the preceding chunk seals.
-    fn prebuild_expansion(&self, _index: usize, _witness: &BinaryJoltWitness) {}
-
     /// Commits the canonical snapshot of a dense RAM image. `used_words` is
     /// the extent through its last nonzero word.
     fn commit(
@@ -272,25 +271,31 @@ pub(super) struct RecycledChunkBuffers {
     pub(super) port_starts: Vec<(usize, usize)>,
     pub(super) port_words: Vec<RamPortWord>,
     pub(super) precompile_records: Option<ExecutionRecords>,
+    pub(super) expand_scratch: ExpandInputScratch,
 }
 
 struct RetiredWitness {
     chunk: usize,
     buffers: Option<(WitnessAdmission, BinaryJoltWitness)>,
+    expand_input: Option<Arc<PrecomputedExpandInput>>,
 }
 
 impl Drop for RetiredWitness {
     fn drop(&mut self) {
-        if let Some(buffers) = self.buffers.take() {
+        let buffers = self.buffers.take();
+        let expand_input = self.expand_input.take();
+        if buffers.is_some() || expand_input.is_some() {
             tracing::info_span!("rv64i.witness_drop", chunk = self.chunk)
-                .in_scope(|| drop(buffers));
+                .in_scope(|| drop((buffers, expand_input)));
         }
     }
 }
 
 fn release_retired_witness(mut retired: Box<RetiredWitness>) {
     let _span = tracing::info_span!("rv64i.witness_drop", chunk = retired.chunk).entered();
+    let expand_input = retired.expand_input.take();
     let Some((admission, witness)) = retired.buffers.take() else {
+        drop(expand_input);
         return;
     };
     let columns = match &witness.trace {
@@ -302,7 +307,8 @@ fn release_retired_witness(mut retired: Box<RetiredWitness>) {
     drop(admission);
     drop(witness);
     let mut cols = columns.and_then(|c| Arc::try_unwrap(c).ok());
-    let mut u64_slabs: Vec<&mut [u64]> = Vec::with_capacity(8);
+    let mut owned_expand = expand_input.and_then(|input| Arc::try_unwrap(input).ok());
+    let mut u64_slabs: Vec<&mut [u64]> = Vec::with_capacity(12);
     if let Some(cols) = &mut cols {
         for word in &mut cols.words {
             u64_slabs.push(word.as_mut_slice());
@@ -312,13 +318,19 @@ fn release_retired_witness(mut retired: Box<RetiredWitness>) {
     if let Some(ram) = Arc::get_mut(&mut final_ram) {
         u64_slabs.push(ram.as_mut_slice());
     }
+    if let Some(expand) = &mut owned_expand {
+        u64_slabs.push(expand.checkpoints.as_mut_slice());
+        u64_slabs.push(expand.explicit.as_mut_slice());
+        u64_slabs.push(expand.tape.as_mut_slice());
+        u64_slabs.push(expand.patches.as_mut_slice());
+    }
     let mut row_slabs: Vec<&mut [BitsRow]> = Vec::with_capacity(1);
     if let Some(rows) = Arc::get_mut(&mut bits) {
         row_slabs.push(rows);
     }
     release_large_slabs(&mut u64_slabs, &mut row_slabs);
     drop((u64_slabs, row_slabs));
-    drop((cols, bits, final_ram));
+    drop((cols, bits, final_ram, owned_expand));
 }
 
 /// Request-scoped background worker that releases unrecycled terminal/abandoned
@@ -405,7 +417,8 @@ impl RetirementSlot {
     }
 
     pub(super) fn recycle(&self) -> Option<RecycledChunkBuffers> {
-        let retired = self.take()?;
+        let mut retired = self.take()?;
+        let expand_input = retired.expand_input.take();
         let (_, witness) = retired.buffers.as_ref()?;
         let WitnessTrace::Narrow(packed) = &witness.trace else {
             return None;
@@ -418,6 +431,18 @@ impl RetirementSlot {
         let precompile_records = witness.precompile_records.clone();
         // Admission and its family witnesses can share these allocations.
         drop(retired);
+        let expand_scratch = expand_input
+            .and_then(|input| Arc::try_unwrap(input).ok())
+            .map(|input| {
+                ExpandInputScratch::from_precomputed(
+                    input,
+                    MAX_RECYCLE_EXPAND_CHECKPOINTS,
+                    MAX_RECYCLE_EXPAND_EXPLICIT,
+                    MAX_RECYCLE_EXPAND_TAPE,
+                    MAX_RECYCLE_EXPAND_PATCHES,
+                )
+            })
+            .unwrap_or_default();
         let columns = Arc::try_unwrap(columns).ok()?;
         let final_ram = Arc::try_unwrap(final_ram)
             .ok()
@@ -469,6 +494,7 @@ impl RetirementSlot {
             port_starts,
             port_words,
             precompile_records,
+            expand_scratch,
         })
     }
 }
@@ -485,10 +511,12 @@ impl RetiredWitness {
         chunk: usize,
         admission: WitnessAdmission,
         witness: BinaryJoltWitness,
+        expand_input: Option<Arc<PrecomputedExpandInput>>,
     ) {
         let mut retired = Self {
             chunk,
             buffers: Some((admission, witness)),
+            expand_input,
         };
         if let Some(slot) = slot.and_then(Weak::upgrade) {
             let Some(overflow) = slot.push(retired) else {
@@ -513,7 +541,7 @@ fn retired_witness_is_bounded_and_released_on_disconnect() -> Result<(), BinaryJ
         let (statement, pp, witness) = program_fixture(Program::CountingLoop, 6);
         let (_, admission) = WitnessAdmission::new(&pp, &statement, &witness)?;
         let ram = Arc::downgrade(&witness.final_ram);
-        RetiredWitness::release(target, None, chunk, admission, witness);
+        RetiredWitness::release(target, None, chunk, admission, witness, None);
         Ok::<_, BinaryJoltProverError>(ram)
     };
     let first = release(Some(&slot), 0)?;
@@ -626,7 +654,6 @@ impl<'a, S: BitsCommitmentProver, B: ProvingBackend<Sink = ClearSends>> ChunkSea
 
     /// Borrow the ordered seal state for one cut. The working backend must
     /// share the original advice and snapshot provider.
-    #[cfg(feature = "test-utils")]
     pub fn with_cut_backend<C: ProvingBackend<Sink = ClearSends>, T>(
         &mut self,
         proving: &C,
@@ -767,6 +794,7 @@ impl<'a, S: BitsCommitmentProver, B: ProvingBackend<Sink = ClearSends>> ChunkSea
             mut snapshot_out,
             witness,
             admission,
+            expand_input: _,
         } = chunk;
         drop(pending);
         if let Some(snapshot) = &mut snapshot_out {
@@ -882,6 +910,7 @@ impl<'a, S: BitsCommitmentProver, B: ProvingBackend<Sink = ClearSends>> ChunkSea
             witness,
             snapshot_out,
             admission,
+            expand_input,
         } = chunk;
         let preprocessing = self.preprocessing;
         let backend = self.backend;
@@ -890,7 +919,7 @@ impl<'a, S: BitsCommitmentProver, B: ProvingBackend<Sink = ClearSends>> ChunkSea
         let slot = resident.then_some(&self.retirement);
         let dropper = self.dropper.as_ref();
         let retire = |admission, witness| {
-            RetiredWitness::release(slot, dropper, index, admission, witness);
+            RetiredWitness::release(slot, dropper, index, admission, witness, expand_input);
         };
         let proof = match &mut self.advice {
             Some(advice) => {
@@ -991,6 +1020,7 @@ mod tests {
         let empty = |chunk| RetiredWitness {
             chunk,
             buffers: None,
+            expand_input: None,
         };
         let default_slot = RetirementSlot::default();
         assert!(default_slot.push(empty(0)).is_none());

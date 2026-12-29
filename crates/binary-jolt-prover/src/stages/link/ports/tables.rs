@@ -9,11 +9,13 @@ mod scalar;
 mod symbolic;
 
 use super::engine::{FactorInput, PortFamilyEngine};
-use super::pointer::PointerTable;
+use super::pointer::{PointerCache, PointerTable};
 use super::weights::FactoredPortWeights;
-use super::{port, port_error, PortProver, PortRecord, PortWitness};
+use super::{lane_point, port, port_error, PortProver, PortRecord, PortWitness};
 use crate::stages::hosted::device::{PortTableSpec, SymbolicPortFamily};
 use crate::stages::link::RecordPrepareError;
+use binary_jolt_arith::family::capacity::RecordType;
+use binary_jolt_arith::family::dyadic_tiles::DyadicTile;
 use binary_jolt_arith::BitLinearMap;
 use binary_jolt_kernels::link::{FamilyFactor, FamilyMember, FamilyShape, ProductTerm};
 use binary_jolt_kernels::round::eq::eq_table;
@@ -21,7 +23,7 @@ use binary_jolt_verifier::bitz::bridge::ports::PortView;
 use binary_jolt_verifier::points::equality_table;
 use binary_jolt_verifier::stages::reduce::ports::{
     ClassId, Functional, Pointer, PortColumn, PortError, PortMember, PortReads, Selector,
-    TileTable, WordForm,
+    StraddleRead, TileTable, WordForm,
 };
 use jolt_field::{One, Zero, F128};
 use jolt_utils::unsafe_allocate_zero_vec;
@@ -55,10 +57,10 @@ impl TableKey {
         let slots = geometry.slots();
         (member.columns().iter().enumerate())
             .map(|(index, &column)| {
-                let lanes: Vec<_> = (0..slots).filter(|&r| check.depends(index, r)).collect();
-                let lanes = match (lanes.first(), lanes.last()) {
-                    (Some(&first), Some(&last)) => (first, last + 1),
-                    _ => (0, 0),
+                let mut dep = (0..slots).filter(|&r| check.depends(index, r));
+                let lanes = match dep.next() {
+                    Some(first) => (first, dep.next_back().unwrap_or(first) + 1),
+                    None => (0, 0),
                 };
                 let pointed = matches!(column, PortColumn::Equality | PortColumn::JointTile { .. });
                 let indexed = matches!(column, PortColumn::Pushed { .. });
@@ -117,6 +119,10 @@ impl TableKey {
 /// How one record fills a table's lanes.
 enum Cell<'a> {
     Tile(Option<(&'a TileTable, ClassId)>),
+    /// A straddle record's activity: whether it is live rather than neutral.
+    Active,
+    /// Each straddle tile's code on its records.
+    Codes(Vec<(DyadicTile<RecordType>, F128)>),
     Mask(usize),
     Pushed(usize, PortView),
     Flag(usize),
@@ -125,6 +131,22 @@ enum Cell<'a> {
         pointer: Pointer,
         table: PointerTable,
     },
+}
+
+impl Cell<'_> {
+    /// Whether a flag or activity cell is one on `record`.
+    fn selects(&self, record: &PortRecord) -> bool {
+        match self {
+            Self::Flag(flavour) => record.flavour == Some(*flavour),
+            Self::Active => record.flavour.is_some(),
+            Self::Tile(_)
+            | Self::Codes(_)
+            | Self::Mask(_)
+            | Self::Pushed(..)
+            | Self::Word(_)
+            | Self::Pointer { .. } => false,
+        }
+    }
 }
 
 /// A record table's rows from the first record of the range it is filled
@@ -164,7 +186,8 @@ impl PortWitness<'_> {
     /// the family's lane variables, so some member must have as many lane
     /// bits as the family; `FamilyKernel::build` rejects a set without one.
     pub fn family(&self, members: &[&PortMember]) -> Result<FamilyTables, RecordPrepareError> {
-        self.family_inner(members, None)
+        let _span = tracing::info_span!("mext.record_check.setup.kernel").entered();
+        self.family_inner(members, None, None)
     }
 
     /// Like [`Self::family`], preserving virtual `PortColumn::Pushed` weights in
@@ -174,7 +197,8 @@ impl PortWitness<'_> {
         members: &[&PortMember],
         factored: Option<&FactoredPortWeights>,
     ) -> Result<FamilyTables, RecordPrepareError> {
-        self.family_inner(members, factored)
+        let _span = tracing::info_span!("mext.record_check.setup.kernel").entered();
+        self.family_inner(members, factored, None)
     }
 
     /// Device-only symbolic lowering of `members` before tensor expansion and
@@ -187,43 +211,50 @@ impl PortWitness<'_> {
         members: &[&PortMember],
         live: usize,
     ) -> Result<SymbolicFamilyTables, RecordPrepareError> {
-        self.family_symbolic_inner(members, live)
+        let _span = tracing::info_span!("mext.record_check.setup.symbolic").entered();
+        self.family_symbolic_inner(members, live, None)
+    }
+
+    pub(super) fn compile_lane0(&self) -> Result<PortReads, RecordPrepareError> {
+        let lane = lane_point(self.family.lane_bits(), 0);
+        PortReads::compile(self.family, self.points, &lane, self.mirror).map_err(port)
     }
 
     pub(super) fn collect_keys(
         &self,
         members: &[&PortMember],
+        reads: &PortReads,
     ) -> Result<(Vec<Vec<TableKey>>, Vec<TableKey>), RecordPrepareError> {
         let lanes = self.family.lane_bits();
         let keys: Vec<_> = members.iter().map(|member| TableKey::of(member)).collect();
-        let read: BTreeSet<Functional> = (keys.iter().flatten())
+        let mut read: Vec<Functional> = (keys.iter().flatten())
             .filter_map(|key| match key.column {
                 PortColumn::Read(functional) => Some(functional),
                 _ => None,
             })
             .collect();
-        let reads = PortReads::compile(
-            self.family,
-            self.points,
-            &vec![F128::zero(); lanes],
-            self.mirror,
-        );
-        let sent: Vec<_> = (self.family.fields(&reads.map_err(port)?).map_err(port)?)
+        read.sort_unstable();
+        read.dedup();
+        let sent: Vec<_> = (self.family.fields(reads).map_err(port)?)
             .into_iter()
-            .filter(|field| !field.iter().any(|functional| read.contains(functional)))
+            .filter(|field| !field.iter().any(|f| read.binary_search(f).is_ok()))
             .filter_map(|field| field.first().map(|&first| TableKey::sent(first, lanes)))
             .collect();
         Ok((keys, sent))
     }
 
-    fn family_inner(
+    pub(super) fn family_inner(
         &self,
         members: &[&PortMember],
         factored: Option<&FactoredPortWeights>,
+        lane0: Option<&PortReads>,
     ) -> Result<FamilyTables, RecordPrepareError> {
-        let _span = tracing::info_span!("mext.record_check.setup.kernel").entered();
+        let compiled = lane0.is_none().then(|| self.compile_lane0()).transpose()?;
+        let lane0 = lane0
+            .or(compiled.as_ref())
+            .ok_or_else(|| port_error("missing lane-0 reads"))?;
         let lanes = self.family.lane_bits();
-        let (keys, sent) = self.collect_keys(members)?;
+        let (keys, sent) = self.collect_keys(members, lane0)?;
         let all_keys: Vec<&TableKey> = (keys.iter().flatten().chain(&sent))
             .collect::<BTreeSet<_>>()
             .into_iter()
@@ -249,7 +280,8 @@ impl PortWitness<'_> {
             .map(|(index, &key)| (key, index))
             .collect();
         let live = self.live();
-        let (mut factors, mut tables) = self.build(&normal_keys, Some(live), factored)?;
+        let (mut factors, mut tables) =
+            self.build_with_reads(&normal_keys, Some(live), factored, Some(lane0))?;
         let mut table_specs: Vec<PortTableSpec> = normal_keys
             .iter()
             .map(|key| PortTableSpec {
@@ -416,11 +448,22 @@ impl PortWitness<'_> {
 
     /// Every table of `keys`, in key order, as its factors' indices in the
     /// returned factors.
+    #[cfg(test)]
     fn build(
         &self,
         keys: &[&TableKey],
         live: Option<usize>,
         factored: Option<&FactoredPortWeights>,
+    ) -> Result<(Vec<FactorInput>, Vec<Vec<usize>>), RecordPrepareError> {
+        self.build_with_reads(keys, live, factored, None)
+    }
+
+    fn build_with_reads(
+        &self,
+        keys: &[&TableKey],
+        live: Option<usize>,
+        factored: Option<&FactoredPortWeights>,
+        lane0: Option<&PortReads>,
     ) -> Result<(Vec<FactorInput>, Vec<Vec<usize>>), RecordPrepareError> {
         let family = self.family;
         let calls = 1usize << family.records;
@@ -442,7 +485,7 @@ impl PortWitness<'_> {
             .try_into()
             .map_err(|_| port_error("r_bit must have 6 coordinates"))?;
         let lift = BitLinearMap::new(&bit_weights);
-        let reads = self.lane_reads(keys)?;
+        let mut cache = PointerCache::default();
         let mut equalities = Vec::new();
         let mut filled = Vec::new();
         let mut factors = Vec::with_capacity(keys.len());
@@ -465,8 +508,9 @@ impl PortWitness<'_> {
         }
         let lanes = family.lane_bits();
         let records = lanes..lanes + family.records;
+        let mut compiled_lane0: Option<PortReads> = None;
         let cells = (filled.iter())
-            .map(|&(_, key)| self.cell(key, &reads))
+            .map(|&(_, key)| self.cell(key, lane0, &mut compiled_lane0, &mut cache))
             .collect::<Result<Vec<_>, _>>()?;
         let empty = PortRecord {
             flavour: None,
@@ -586,13 +630,7 @@ impl PortWitness<'_> {
         live: usize,
     ) -> Result<(), RecordPrepareError> {
         let slice = &self.records[..live.min(self.records.len())];
-        let bad = |record: &PortRecord| {
-            let value = match pointer {
-                Pointer::Cycle => record.cycle,
-                Pointer::Base(port) => record.bases.get(port).copied().unwrap_or(0),
-            };
-            value >> bits != 0
-        };
+        let bad = |record: &PortRecord| pointer_value(record, pointer) >> bits != 0;
         let invalid = if slice.len() <= RECORDS_PER_TASK {
             slice.iter().any(bad)
         } else {
@@ -615,11 +653,7 @@ impl PortWitness<'_> {
         let present = live.min(self.records.len());
         let mut out = vec![0u8; live];
         let extract = |record: &PortRecord| -> u8 {
-            let value = match pointer {
-                Pointer::Cycle => record.cycle,
-                Pointer::Base(port) => record.bases.get(port).copied().unwrap_or(0),
-            };
-            ((value >> shift) & mask) as u8
+            ((pointer_value(record, pointer) >> shift) & mask) as u8
         };
         if present <= RECORDS_PER_TASK {
             for (dst, record) in out[..present].iter_mut().zip(&self.records[..present]) {
@@ -702,6 +736,11 @@ impl PortWitness<'_> {
                     }
                 }
             }
+            Cell::Codes(codes) => {
+                for (offset, lanes) in rows.chunks_exact_mut(width).enumerate() {
+                    lanes.fill(code(codes, start + offset));
+                }
+            }
             Cell::Mask(words) => {
                 for lanes in rows.chunks_exact_mut(width) {
                     for (index, cell) in lanes.iter_mut().enumerate() {
@@ -719,11 +758,10 @@ impl PortWitness<'_> {
                     }
                 }
             }
-            Cell::Flag(flavour) => {
-                let target = Some(*flavour);
+            Cell::Flag(_) | Cell::Active => {
                 for (offset, lanes) in rows.chunks_exact_mut(width).enumerate() {
                     let record = self.records.get(start + offset).unwrap_or(empty);
-                    if record.flavour == target {
+                    if cell.selects(record) {
                         lanes.fill(F128::one());
                     }
                 }
@@ -755,49 +793,23 @@ impl PortWitness<'_> {
                     }
                 }
             }
-            Cell::Pointer { pointer, table } => match pointer {
-                Pointer::Cycle => {
-                    for (offset, lanes) in rows.chunks_exact_mut(width).enumerate().take(count) {
-                        let record = self.records.get(start + offset).unwrap_or(empty);
-                        table.fill(record.cycle, lanes)?;
-                    }
+            Cell::Pointer { pointer, table } => {
+                for (offset, lanes) in rows.chunks_exact_mut(width).enumerate().take(count) {
+                    let record = self.records.get(start + offset).unwrap_or(empty);
+                    table.fill(pointer_value(record, *pointer), lanes)?;
                 }
-                Pointer::Base(port) => {
-                    let port = *port;
-                    for (offset, lanes) in rows.chunks_exact_mut(width).enumerate().take(count) {
-                        let record = self.records.get(start + offset).unwrap_or(empty);
-                        let value = record.bases.get(port).copied().unwrap_or(0);
-                        table.fill(value, lanes)?;
-                    }
-                }
-            },
+            }
         }
         Ok(())
-    }
-
-    /// The compiled reads at each member lane a pointer table reads.
-    fn lane_reads(
-        &self,
-        keys: &[&TableKey],
-    ) -> Result<BTreeMap<usize, PortReads>, RecordPrepareError> {
-        let lanes: BTreeSet<usize> = (keys.iter())
-            .filter(|key| matches!(key.column, PortColumn::Read(f) if f.pointer().is_some()))
-            .flat_map(|key| (0..1usize << key.width()).map(|index| key.lane(index)))
-            .collect();
-        (lanes.into_par_iter())
-            .map(|lane| {
-                let point = super::lane_point(self.family.lane_bits(), lane);
-                let reads = PortReads::compile(self.family, self.points, &point, self.mirror);
-                Ok((lane, reads.map_err(port)?))
-            })
-            .collect()
     }
 
     /// The record fill of `key`, which is no equality.
     fn cell<'a>(
         &'a self,
         key: &TableKey,
-        reads: &BTreeMap<usize, PortReads>,
+        lane0: Option<&PortReads>,
+        compiled_lane0: &mut Option<PortReads>,
+        cache: &mut PointerCache,
     ) -> Result<Cell<'a>, RecordPrepareError> {
         let family = self.family;
         let tiles = |class| match &family.selector {
@@ -806,6 +818,11 @@ impl PortWitness<'_> {
         };
         Ok(match key.column {
             PortColumn::Tile { class } => Cell::Tile(tiles(class)),
+            PortColumn::Read(Functional::Straddle(StraddleRead::Activity)) => Cell::Active,
+            PortColumn::Codes => {
+                let reads = self.lane0(lane0, compiled_lane0)?;
+                Cell::Codes(reads.straddle_codes().map_err(port)?.to_vec())
+            }
             PortColumn::JointTile { .. } | PortColumn::TraceWeight => {
                 return Err(port_error("missing scalar table"))
             }
@@ -824,10 +841,28 @@ impl PortWitness<'_> {
                     Pointer::Base(port) => (family.bases.get(port))
                         .ok_or_else(|| port_error("a read of an absent pointer"))?,
                 };
-                let table = PointerTable::new(layout, key, family, functional, reads)?;
+                let reads = self.lane0(lane0, compiled_lane0)?;
+                let table =
+                    PointerTable::new(layout, key, family, self.points, functional, reads, cache)?;
                 Cell::Pointer { pointer, table }
             }
         })
+    }
+
+    fn lane0<'r>(
+        &self,
+        lane0: Option<&'r PortReads>,
+        compiled: &'r mut Option<PortReads>,
+    ) -> Result<&'r PortReads, RecordPrepareError> {
+        if let Some(reads) = lane0 {
+            return Ok(reads);
+        }
+        if compiled.is_none() {
+            *compiled = Some(self.compile_lane0()?);
+        }
+        compiled
+            .as_ref()
+            .ok_or_else(|| port_error("missing lane-0 reads"))
     }
 
     /// Equalities at one record point share two half tables.
@@ -908,6 +943,7 @@ impl PortWitness<'_> {
                     lanes.fill(F128::one());
                 }
             }
+            Cell::Codes(codes) => lanes.fill(code(codes, call)),
             Cell::Mask(words) => {
                 for (_, cell) in key.cells(lanes).filter(|(lane, _)| lane < words) {
                     *cell = F128::one();
@@ -918,8 +954,8 @@ impl PortWitness<'_> {
                     *cell = (self.pushed)(*port, *view, (call << key.slots) + lane);
                 }
             }
-            Cell::Flag(flavour) => {
-                if record.flavour == Some(*flavour) {
+            Cell::Flag(_) | Cell::Active => {
+                if cell.selects(record) {
                     lanes.fill(F128::one());
                 }
             }
@@ -936,14 +972,27 @@ impl PortWitness<'_> {
                 }
             }
             Cell::Pointer { pointer, table } => {
-                let value = match pointer {
-                    Pointer::Cycle => record.cycle,
-                    Pointer::Base(port) => record.bases.get(*port).copied().unwrap_or(0),
-                };
-                table.fill(value, lanes)?;
+                table.fill(pointer_value(record, *pointer), lanes)?;
             }
         }
         Ok(())
+    }
+}
+
+/// The code of the tile that holds record `g`, zero outside the tiles.
+fn code(codes: &[(DyadicTile<RecordType>, F128)], g: usize) -> F128 {
+    let inside = |tile: &DyadicTile<RecordType>| {
+        (g as u64).wrapping_sub(tile.global_start) >> tile.log_size == 0
+    };
+    (codes.iter())
+        .find(|(tile, _)| inside(tile))
+        .map_or(F128::zero(), |&(_, code)| code)
+}
+
+fn pointer_value(record: &PortRecord, pointer: Pointer) -> usize {
+    match pointer {
+        Pointer::Cycle => record.cycle,
+        Pointer::Base(port) => record.bases.get(port).copied().unwrap_or(0),
     }
 }
 

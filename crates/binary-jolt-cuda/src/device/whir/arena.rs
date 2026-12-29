@@ -6,19 +6,16 @@ use binary_jolt_arith::BitsRow;
 use binary_jolt_pcs::backend::{CheckedCommitShape, OracleBinding};
 use binary_jolt_pcs::query::LevelZeroQueryCapacity;
 use binary_jolt_verifier::commitment::StaticGeometry;
-use binary_jolt_verifier::whir::sample::sample_coordinates;
-use jolt_field::{Field, F128};
+use jolt_field::F128;
 
 use super::fold::{FoldBanks, OpenLayout};
 use super::levels::{encode_launches, sample_parts, EncodeAt, OpeningPlan};
 use super::{
     backend, refuse, ArenaLaunch, Bank, Failure, FoldedWhirError, StaticCache, StaticKey,
     AUX_CODEWORD, AUX_GROUPS, AUX_OPEN, AUX_TREE, CODEWORD, COMMIT_SAMPLES, DIGEST_BYTES, GROUPS,
-    LANES, MAX_POSITION_BITS, OOD_SAMPLES, OPEN, ROWS, STATIC_CODEWORD, STATIC_GROUPS, STATIC_OPEN,
-    STATIC_ROWS, STATIC_TREE, TREE,
+    LANES, OOD_SAMPLES, OPEN, ROWS, STATIC_CODEWORD, STATIC_GROUPS, STATIC_OPEN, STATIC_ROWS,
+    STATIC_TREE, TREE,
 };
-use crate::device::budget::OPEN as OPEN_STAGE;
-use crate::device::encoding::limbs;
 use crate::device::plan::{WhirReadbackOracle, SCRATCH_PARTIALS};
 use crate::device::whir::layout::OracleLayout;
 use crate::device::ArenaPlan;
@@ -26,13 +23,6 @@ use crate::device::ArenaPlan;
 /// Whether `plan` holds `shape`'s WHIR regions.
 pub fn admits(plan: &ArenaPlan, shape: &CheckedCommitShape) -> bool {
     WhirArena::new(plan, shape).is_ok()
-}
-
-/// Whether the trace's level-zero codeword remains live through opening.
-pub fn trace_retains_codeword(plan: &ArenaPlan) -> bool {
-    plan.regions()
-        .iter()
-        .any(|(region, _)| region.name == CODEWORD && region.last >= OPEN_STAGE)
 }
 
 /// The arena offset at which the plan admits `rows` committed rows.
@@ -112,13 +102,11 @@ pub(super) struct WhirArena {
     pub(super) entrance: Option<[Span; 2]>,
     pub(super) rows: Span,
     pub(super) codeword: Span,
-    pub(super) retain_codeword: bool,
     pub(super) commit_samples: Option<Span>,
     pub(super) tree: Span,
     pub(super) groups: Span,
     /// The three parts of the "WHIR open" region.
     pub(super) open_indices: Span,
-    pub(super) open_steps: Span,
     pub(super) open_digests: Span,
     pub(super) open_grind: Span,
     pub(super) banks: FoldBanks,
@@ -127,12 +115,10 @@ pub(super) struct WhirArena {
     pub(super) row_count: usize,
     pub(super) capacity: LevelZeroQueryCapacity,
     pub(super) readback_oracle: Option<WhirReadbackOracle>,
-    pub(super) steps: Vec<u64>,
     pub(super) leaf_words: u64,
 }
 
 struct LevelZeroStorage {
-    retain_codeword: bool,
     commit_samples: Option<Span>,
     readback_oracle: Option<WhirReadbackOracle>,
 }
@@ -227,8 +213,7 @@ impl WhirArena {
             [CODEWORD, TREE, GROUPS, OPEN]
         };
         let codeword = region(codeword_name, bytes(shape.codeword_len(), 16)?, exact)?;
-        let retain_codeword = auxiliary || trace_retains_codeword(plan);
-        let commit_samples = if retain_codeword && commit.commit_samples() != 0 {
+        let commit_samples = if commit.commit_samples() != 0 {
             let needed = commit_sample_bytes(shape).ok_or(FoldedWhirError::Geometry)?;
             Some(region(COMMIT_SAMPLES, needed, false)?)
         } else {
@@ -270,7 +255,6 @@ impl WhirArena {
             },
             opening,
             LevelZeroStorage {
-                retain_codeword,
                 commit_samples,
                 readback_oracle: Some(oracle),
             },
@@ -300,7 +284,6 @@ impl WhirArena {
                 regions,
                 opening,
                 LevelZeroStorage {
-                    retain_codeword: true,
                     commit_samples: None,
                     readback_oracle: Some(WhirReadbackOracle::Static),
                 },
@@ -344,7 +327,6 @@ impl WhirArena {
             LevelZeroStorage {
                 // Dedicated continuation and advice slots keep their level-0
                 // codeword intact and place commit sample scratch in `scratch`.
-                retain_codeword: true,
                 commit_samples: None,
                 readback_oracle: None,
             },
@@ -358,7 +340,6 @@ impl WhirArena {
         storage: LevelZeroStorage,
     ) -> Result<Self, FoldedWhirError> {
         let LevelZeroStorage {
-            retain_codeword,
             commit_samples,
             readback_oracle,
         } = storage;
@@ -397,26 +378,19 @@ impl WhirArena {
                 needed: bases,
             });
         }
-        if retain_codeword && commit_samples.is_none() && commit.commit_samples() != 0 {
+        if commit_samples.is_none() && commit.commit_samples() != 0 {
             let _ = sample_parts(scratch, 2 * row_count as u64)?;
         }
-        let steps = if retain_codeword {
-            Vec::new()
-        } else {
-            coordinate_steps(layout.logs().0)?
-        };
         Ok(Self {
             opening,
             static_layout: None,
             entrance: None,
             rows,
             codeword,
-            retain_codeword,
             commit_samples,
             tree,
             groups,
-            open_indices: part(0, parts.steps),
-            open_steps: part(parts.steps, parts.digests),
+            open_indices: part(0, parts.digests),
             open_digests: part(parts.digests, parts.grind),
             open_grind: part(parts.grind, parts.fold_start),
             banks: parts.banks,
@@ -425,7 +399,6 @@ impl WhirArena {
             row_count,
             capacity,
             readback_oracle,
-            steps,
             leaf_words: commit.leaf_bytes() as u64 / 8,
         })
     }
@@ -438,7 +411,6 @@ impl WhirArena {
             Bank::Tree => self.tree,
             Bank::Groups => self.groups,
             Bank::OpenIndices => self.open_indices,
-            Bank::OpenSteps => self.open_steps,
             Bank::OpenDigests => self.open_digests,
             Bank::OpenGrind => self.open_grind,
             Bank::OpenTables => self.banks.tables,
@@ -501,22 +473,4 @@ impl WhirArena {
         };
         encode_launches(&self.layout, &at, self.layout.forward_passes())
     }
-}
-
-/// `κ_l` for `l + 1 < position_bits` as limb pairs: `Ŵ_{l+1}(β_{l+1}) = 1`, so
-/// `κ_l = 1/(Ŵ_l(β_{l+1})^2 + Ŵ_l(β_{l+1}))` with `β_i = 2^i`.
-fn coordinate_steps(position_bits: u32) -> Result<Vec<u64>, FoldedWhirError> {
-    if !(1..=MAX_POSITION_BITS).contains(&position_bits) {
-        return Err(FoldedWhirError::Geometry);
-    }
-    let mut words = Vec::new();
-    let mut coordinates = [F128::from_raw(0); MAX_POSITION_BITS as usize];
-    for level in 1..position_bits as usize {
-        let ys = &mut coordinates[..level];
-        sample_coordinates(F128::from_raw(1 << level), ys);
-        let y = ys[level - 1];
-        let step = (y * y + y).inverse().ok_or(FoldedWhirError::Geometry)?;
-        words.extend(limbs(step));
-    }
-    Ok(words)
 }

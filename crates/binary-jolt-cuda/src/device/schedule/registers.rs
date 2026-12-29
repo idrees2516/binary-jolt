@@ -1,12 +1,8 @@
-//! The register members of `memory.read` and `memory.value` as standalone device
-//! producers over `cuda/device/registers.cu`: the read check of [`RegistersRead`]
-//! and the value evaluation of [`RegistersValue`]. Every bound challenge is a device
-//! read of the schedule's own draw, so a run enqueues the whole member without a host
-//! wait.
-//!
-//! A producer runs only on a [`MemberSchedule`], which checks and lowers one
-//! [`Schedule`]. Neither producer implements [`Producer`], so a caller cannot pair
-//! one with a lowering of a schedule that was not checked.
+//! The register members of `memory.read` and `memory.value` over
+//! `cuda/device/registers.cu`: the read check of [`RegistersRead`] /
+//! [`PairedRegistersRead`] and the value evaluation of [`RegistersValue`] /
+//! [`PairedRegistersValue`]. Every bound challenge is a device read of the
+//! schedule's own draw, so a run enqueues the whole member without a host wait.
 //!
 //! A member scales its round messages by the schedule's draw 0, the batching
 //! coefficient, so a batch producer may add members' messages. No round writes a
@@ -24,26 +20,24 @@ mod source;
 mod value;
 
 pub use read::{
-    pack_operands, pack_paired_operands, paired_read_constants, read_constants, read_equality,
-    PairedReadSizes, PairedReadTables, PairedRegistersRead, ReadSizes, ReadTables, RegistersRead,
+    pack_paired_operands, paired_read_constants, read_constants, read_equality, PairedReadSizes,
+    PairedReadTables, PairedRegistersRead, ReadSizes, ReadTables, RegistersRead,
 };
+pub use source::validate_directory_live_gf;
 pub(crate) use source::{
     directory_from, gather_operands, increments_from, lift_inc, INC_MAP_FIELDS,
 };
-pub use source::{inc_map_table, pack_directory, pack_inc_hi, validate_directory_live_gf};
 pub use value::{
-    value_constants, value_less_than, PairedRegistersValue, PairedValueSizes, PairedValueTables,
-    RegistersValue, ValueSizes, ValueTables,
+    value_constants, PairedRegistersValue, PairedValueSizes, PairedValueTables, RegistersValue,
+    ValueSizes, ValueTables,
 };
 
-use binary_jolt_transcript::schedule::{
-    EndState, Failure, FieldSource, Op, RoundForm, Run, Schedule, Values,
-};
+use binary_jolt_transcript::schedule::Failure;
 use jolt_field::F128;
 
 use super::outer::{disjoint, equality, Slots, Table};
-use super::{PreparedSchedule, Producer, ProducerStep, ScheduleError, SchedulePlan, TailMode};
-use crate::device::{DeviceTable, ProofContext, Shape};
+use super::ScheduleError;
+use crate::device::DeviceTable;
 use launch::{MAX_ADDRESS_BITS, MAX_CYCLE_BITS};
 
 const THREADS: usize = 256;
@@ -100,169 +94,12 @@ pub enum MemberStep {
     Terminal { first: usize, len: usize, slot: u32 },
 }
 
-/// The value-independent map from a register member's schedule ops to its steps.
-///
-/// Equality of two plans is a structural compatibility check. It compares the member,
-/// the dimensions, and the producer ops (rounds and computed absorbs) with their
-/// indices. It does not identify a protocol schedule. Schedules that differ elsewhere,
-/// such as in a label at the same index or in their slot counts, can have equal plans.
-/// The caller is responsible for choosing the protocol schedule.
+/// The member kind and dimensions of a batched register producer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MemberPlan {
     member: Member,
     log_t: usize,
     bits: usize,
-    steps: Vec<(usize, MemberStep)>,
-    ops: Vec<Op>,
-}
-
-impl MemberPlan {
-    /// Checks that `schedule` is `member` at `log_t` cycle bits over a file of
-    /// `2^bits` registers (`Configuration::log_register_count`, 5 or 6), and that
-    /// it draws exactly what the producer reads. Draw 0 is the only draw before
-    /// round 0, one field into the batch claim's coefficient slot. Round `k`
-    /// follows draw `k` with the member's degree, and one draw follows each round.
-    /// Nothing is drawn after the last round's draw. The computed absorbs carry
-    /// exactly the outputs after that draw. The schedule may not squeeze indices
-    /// or filtered fields, or set or restart a claim.
-    pub fn new(
-        schedule: &Schedule,
-        member: Member,
-        log_t: usize,
-        bits: usize,
-    ) -> Result<Self, ScheduleError> {
-        if !(1..=MAX_CYCLE_BITS).contains(&log_t) || !(5..=MAX_ADDRESS_BITS).contains(&bits) {
-            return Err(ScheduleError::at(0, Failure::TableShape));
-        }
-        let address = match member {
-            Member::Read | Member::ReadPaired => bits,
-            Member::Value | Member::ValuePaired => 0,
-        };
-        let total = address + log_t;
-        let claim = schedule.batch_claim();
-        let (mut draws, mut rounds, mut outputs) = (0, 0, 0);
-        let (mut steps, mut ops) = (Vec::new(), Vec::new());
-        for (index, op) in schedule.ops().iter().copied().enumerate() {
-            let shape = |ok: bool| {
-                ok.then_some(())
-                    .ok_or(ScheduleError::at(index, Failure::TableShape))
-            };
-            match op {
-                Op::Squeeze { into } if into.len == 0 => {}
-                Op::Squeeze { into } => {
-                    // Draw 0 fills the claim's one coefficient slot, apart from its
-                    // input; every later draw binds the round absorbed just before it.
-                    let coefficient = claim.is_some_and(|claim| {
-                        claim.coefficients == into
-                            && claim.inputs.len == 1
-                            && claim.inputs.start != into.start
-                    });
-                    let binds_round = draws != 0 && draws == rounds;
-                    shape(into.len == 1 && (if draws == 0 { coefficient } else { binds_round }))?;
-                    draws += 1;
-                }
-                Op::SqueezeIndices { .. }
-                | Op::SqueezeFiltered { .. }
-                | Op::InitClaim { .. }
-                | Op::RestartClaim { .. }
-                | Op::Compute { .. } => shape(false)?,
-                Op::AbsorbRound { round, form, .. } => {
-                    shape(
-                        matches!(form, RoundForm::Plain { degree: d } if d == usize::from(member.degree(rounds, bits)))
-                            && round as usize == rounds
-                            && rounds < total
-                            && draws == rounds + 1,
-                    )?;
-                    steps.push((index, MemberStep::Round { round: rounds }));
-                    ops.push(op);
-                    rounds += 1;
-                }
-                Op::Absorb {
-                    values,
-                    source: FieldSource::Computed,
-                    ..
-                } if values.len != 0 => {
-                    let len = values.len as usize;
-                    shape(
-                        rounds == total && draws == rounds + 1 && outputs + len <= member.outputs(),
-                    )?;
-                    let (first, slot) = (outputs, values.start);
-                    steps.push((index, MemberStep::Terminal { first, len, slot }));
-                    ops.push(op);
-                    outputs += len;
-                }
-                _ => {}
-            }
-        }
-        let end = schedule.ops().len();
-        let complete = rounds == total && draws == total + 1 && outputs == member.outputs();
-        complete
-            .then_some(Self {
-                member,
-                log_t,
-                bits,
-                steps,
-                ops,
-            })
-            .ok_or(ScheduleError::at(end, Failure::TableShape))
-    }
-
-    /// The plan's step at `step`'s op, checked against the lowered schedule before
-    /// any launch. The lowered schedule must hold the same op at that index, so the
-    /// executor, which sizes a computed destination from the op's field count,
-    /// bounds every terminal write. The step must also hold exactly the plan's
-    /// draws before it: draw 0 and one per earlier round. Draws are positional, so
-    /// an extra or missing draw would bind a round to the wrong challenge.
-    pub(crate) fn step_for<T>(&self, step: &impl Slots<T>) -> Result<MemberStep, Failure> {
-        let at = self
-            .steps
-            .binary_search_by_key(&step.index(), |(op, _)| *op)
-            .map_err(|_| Failure::Sink)?;
-        let planned = match (self.steps.get(at), self.ops.get(at)) {
-            (Some(&(_, planned)), Some(&op)) if op == step.op() => planned,
-            _ => return Err(Failure::TableShape),
-        };
-        let drawn = match planned {
-            MemberStep::Round { round } => round + 1,
-            MemberStep::Terminal { .. } => self.rounds() + 1,
-        };
-        (step.draw(drawn - 1).is_ok() && step.draw(drawn).is_err())
-            .then_some(planned)
-            .ok_or(Failure::RoundChallenge)
-    }
-
-    /// Each scheduled op with its step, in op order.
-    pub fn steps(&self) -> &[(usize, MemberStep)] {
-        &self.steps
-    }
-
-    pub fn member(&self) -> Member {
-        self.member
-    }
-
-    pub fn log_t(&self) -> usize {
-        self.log_t
-    }
-
-    pub fn bits(&self) -> usize {
-        self.bits
-    }
-
-    /// The address rounds, if any, then the cycle rounds.
-    fn rounds(&self) -> usize {
-        match self.member {
-            Member::Read | Member::ReadPaired => self.bits + self.log_t,
-            Member::Value | Member::ValuePaired => self.log_t,
-        }
-    }
-
-    fn registers(&self) -> usize {
-        1 << self.bits
-    }
-
-    fn cycles(&self) -> usize {
-        1 << self.log_t
-    }
 }
 
 impl MemberPlan {
@@ -278,98 +115,27 @@ impl MemberPlan {
             member,
             log_t,
             bits,
-            steps: Vec::new(),
-            ops: Vec::new(),
-        })
-    }
-}
-
-/// A register member's [`MemberPlan`] and device lowering, both made from one
-/// [`Schedule`]. The plan checks the whole schedule, including its batch claim and
-/// every draw, which a producer step cannot see.
-#[derive(Debug)]
-pub struct MemberSchedule {
-    plan: MemberPlan,
-    lowered: SchedulePlan,
-}
-
-impl MemberSchedule {
-    /// Checks `schedule` as [`MemberPlan::new`] does, then lowers that schedule
-    /// into `shape`. A refused schedule declares nothing in `shape`.
-    pub fn new(
-        shape: &mut Shape,
-        schedule: &Schedule,
-        member: Member,
-        log_t: usize,
-        bits: usize,
-    ) -> Result<Self, ScheduleError> {
-        let plan = MemberPlan::new(schedule, member, log_t, bits)?;
-        let lowered = SchedulePlan::new(shape, schedule.clone())?;
-        Ok(Self { plan, lowered })
-    }
-
-    /// The plan to build this schedule's producer from.
-    pub fn plan(&self) -> &MemberPlan {
-        &self.plan
-    }
-
-    /// Uploads the commands, for any number of runs in `ctx`.
-    pub fn prepare(&self, ctx: &ProofContext) -> Result<PreparedMember<'_>, ScheduleError> {
-        Ok(PreparedMember {
-            schedule: self,
-            lowered: self.lowered.prepare(ctx)?,
         })
     }
 
-    /// Refuses a producer whose plan is not structurally compatible with this
-    /// schedule's: its member, dimensions or indexed producer ops differ.
-    fn admit(&self, plan: &MemberPlan) -> Result<(), ScheduleError> {
-        (*plan == self.plan)
-            .then_some(())
-            .ok_or(ScheduleError::at(0, Failure::TableShape))
-    }
-}
-
-/// A [`MemberSchedule`] uploaded to a context. [`RegistersRead::run`] and
-/// [`RegistersValue::run`] take it.
-pub struct PreparedMember<'a> {
-    schedule: &'a MemberSchedule,
-    lowered: PreparedSchedule<'a>,
-}
-
-impl PreparedMember<'_> {
-    /// Runs `producer`, built from `plan`, if `plan` equals this schedule's plan
-    /// ([`MemberPlan`] equality is structural). The check comes before any launch.
-    fn run(
-        &self,
-        plan: &MemberPlan,
-        producer: &impl Producer,
-        start: &EndState,
-        values: &Values,
-        mode: TailMode,
-    ) -> Result<Run, ScheduleError> {
-        self.schedule.admit(plan)?;
-        self.lowered.run(start, values, producer, mode)
-    }
-}
-
-/// A register core as a schedule producer. It is private so that a core runs only
-/// through [`PreparedMember::run`].
-struct Adapter<'a, F> {
-    inputs: &'a [&'a DeviceTable<F128>],
-    enqueue: F,
-}
-
-impl<F> Producer for Adapter<'_, F>
-where
-    F: Fn(ProducerStep<'_>) -> Result<(i32, u8), Failure>,
-{
-    fn inputs(&self) -> &[&DeviceTable<F128>] {
-        self.inputs
+    pub fn member(&self) -> Member {
+        self.member
     }
 
-    fn enqueue(&self, step: ProducerStep<'_>) -> Result<(i32, u8), Failure> {
-        (self.enqueue)(step)
+    pub fn log_t(&self) -> usize {
+        self.log_t
+    }
+
+    pub fn bits(&self) -> usize {
+        self.bits
+    }
+
+    fn registers(&self) -> usize {
+        1 << self.bits
+    }
+
+    fn cycles(&self) -> usize {
+        1 << self.log_t
     }
 }
 
@@ -444,7 +210,7 @@ fn draws<const N: usize, T>(
 }
 
 /// Checks each `(table, minimum fields, written)` and their disjointness.
-fn admit<T: Table>(tables: &[(T, usize, bool)]) -> Result<(), ScheduleError> {
+fn admit(tables: &[(&DeviceTable<F128>, usize, bool)]) -> Result<(), ScheduleError> {
     let valid = tables.iter().all(|&(table, len, written)| {
         let region = table.region();
         region.fields >= len && !(written && region.read_only)
@@ -453,6 +219,3 @@ fn admit<T: Table>(tables: &[(T, usize, bool)]) -> Result<(), ScheduleError> {
         .then_some(())
         .ok_or(ScheduleError::at(0, Failure::TableShape))
 }
-
-#[cfg(test)]
-mod tests;

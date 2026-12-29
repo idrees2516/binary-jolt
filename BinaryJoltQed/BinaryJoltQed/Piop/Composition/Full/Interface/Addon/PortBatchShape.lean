@@ -14,23 +14,23 @@ The full shape fixes four things, as the Rust verifier computes them.
 
 * The native claim: one claim over the bytecode address, quadratic in each round, with one
   reported value, the address claim (`bytecodeNativeShape`).
-  `crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs::Bytecode::new`, `:889-891` (the
+  `crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs::Bytecode::new`, `:918-920` (the
   one input), then `crates/binary-jolt-verifier/src/stages/engine.rs::verify`, `:724-728` and
   `:735` (the coefficients and the rounds), then
   `crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs::Bytecode::outputs`,
-  `:1002-1010` (the address claim, then the static columns).
+  `:1031-1039` (the address claim, then the static columns).
 * Whether the stage draws the static column point: exactly for a committed program.
-  `crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs:1116-1118`
+  `crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs:1145-1147`
   (`static_columns` when the program has a key).
 * The members before the ports: the Keccak early members, the M record member, the product
   members and the Xbigint record members, in host order (`addonMembers`).
-  `crates/binary-jolt-verifier/src/verifier/memory/stream.rs::verify`, `:191-195` (the senders
-  before the ports, the Xbigint records last), `:208` (the batch).
+  `crates/binary-jolt-verifier/src/verifier/memory/stream.rs::verify`, `:190-194` (the senders
+  before the ports, the Xbigint records last), `:207` (the batch).
 * Per port family, in key order: its parameter draws and its members (`portFamilyRows`): the
   Keccak partitions and the Xbigint classes, then the crossing families.
   `crates/binary-jolt-verifier/src/stages/reduce/ports/batch/pipeline.rs:225-230`
   (`draw_parameters`, one slice per family),
-  `crates/binary-jolt-verifier/src/verifier/memory/stream.rs::verify`, `:196` (the held port
+  `crates/binary-jolt-verifier/src/verifier/memory/stream.rs::verify`, `:195` (the held port
   families last).
 
 A port batch of the full shape (`FullPortBatch`) carries the claims of `Schedule.PortBatchStage`
@@ -81,7 +81,7 @@ open Schedule (AddonClaims BytecodeStatement ScheduledPortBatchOutput)
 variables, of degree two in each, and one reported value, the address claim. The address window
 is nonempty: the program table has at least two rows.
 `crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs::Bytecode::new` (one input),
-`crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs:1002-1003` (the address claim) -/
+`crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs:1031-1032` (the address claim) -/
 def bytecodeNativeShape (full : FullShape) (bytecode : 0 < full.base.logKBytecode) :
     Hosted.NativeShape where
   claimCount := 1
@@ -312,7 +312,7 @@ theorem portBatchHasShape : PortBatchHasShape full d.toStage where
 parameters and the batch, for both kinds of program, with no shape premise.
 `crates/binary-jolt-verifier/src/stages/reduce/ports/batch/pipeline.rs:225-230`
 (`draw_parameters`),
-`crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs:1116-1118` (`static_columns`) -/
+`crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs:1145-1147` (`static_columns`) -/
 theorem scheduledPortBatch_exactlyPricedBy :
     ExactlyPricedBy (FullShape.stageRows full .portParameters ++
         FullShape.stageRows full .memoryBytecode)

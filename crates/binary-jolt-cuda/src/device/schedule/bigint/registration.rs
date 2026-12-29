@@ -203,24 +203,6 @@ impl CursorToken {
         }
         Ok(())
     }
-
-    #[cfg(all(test, feature = "test-utils"))]
-    pub(crate) fn duplicate_for_negative_test(&self) -> Self {
-        Self {
-            token_id: self.token_id,
-            proof: self.proof,
-            cut: self.cut,
-            generation: self.generation,
-            route: self.route,
-            phase: self.phase,
-            duplex: self.duplex.clone(),
-            vector_cursor: self.vector_cursor,
-            proof_offset: self.proof_offset,
-            keccak_split: self.keccak_split.clone(),
-            skipped_empty: self.skipped_empty,
-            fault: self.fault.clone(),
-        }
-    }
 }
 
 /// Per-generation gate enforcing single consumption, pre-bound route, pre-bound placement

@@ -198,7 +198,7 @@ variable {L : StageLayout} {O : OracleBundle} (view : TableView L O)
 multiplies one factor per bytecode chunk with a cycle weight, the RAM address member one factor
 per RAM chunk with a cycle weight; the family member has degree two, the bits reduction two and
 the chunk mirror three. The member degrees are
-`crates/binary-jolt-verifier/src/claims/bytecode_read.rs:759-761` (`chunks + 1`),
+`crates/binary-jolt-verifier/src/claims/bytecode_read.rs:763-765` (`chunks + 1`),
 `crates/binary-jolt-verifier/src/claims/ram/ra_product.rs:63-65` (`chunks + 1`),
 `crates/binary-jolt-verifier/src/claims/bits_reduction.rs:198-200` (2),
 `crates/binary-jolt-verifier/src/claims/chunk_mirror.rs:101-103` (3) and

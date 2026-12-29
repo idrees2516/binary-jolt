@@ -1,8 +1,14 @@
 #[cfg(any(test, feature = "test-utils"))]
-use super::component_map::{covers, ComponentMapError};
+use super::component_map::{carry_mode, covers, joins};
+#[cfg(any(test, feature = "test-utils"))]
+use super::contains;
 use super::{rows, ContinuationScope, DescriptorFields, RegistrationDescriptor, ZK_BACKEND};
 #[cfg(any(test, feature = "test-utils"))]
-use binary_jolt_arith::Configuration;
+use crate::admission::AdmissionError;
+#[cfg(any(test, feature = "test-utils"))]
+use crate::bitz::plan::{zk_schedule, BitzVersion, IntegerShape, ZkInputs, ZkSchedule};
+#[cfg(any(test, feature = "test-utils"))]
+use crate::whir::lanes::PRICED_ADVICE_BYTES;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Route {
@@ -67,26 +73,43 @@ impl DescriptorFields {
         }
     }
 
-    /// The Single route of a public single RV64I row of the scheduled ZK set whose trace
-    /// exponents all have a checked schedule row.
+    /// Whether the row is a committed ZK row, whose trace opens joined with the static
+    /// table.
+    pub(super) fn joins_static(&self) -> bool {
+        self.commitment_backend == ZK_BACKEND && self.program_modes & 2 != 0
+    }
+
+    /// The route of a single ZK row of the scheduled set whose trace exponents all have a
+    /// checked schedule row: Single, or, outside BitZ (no M or Xbigint), the advice route of
+    /// a committed program whose advice cap the trace rows price. With M or Xbigint each
+    /// proof's BitZ schedule comes from [`RegistrationDescriptor::bitz_zk_schedule`].
     #[cfg(any(test, feature = "test-utils"))]
-    pub(super) fn scheduled_zk_route(&self) -> Result<Option<Route>, ComponentMapError> {
+    pub(super) fn scheduled_zk_route(&self) -> Result<Option<Route>, AdmissionError> {
         let Ok(set) = u8::try_from(self.parameter_set) else {
             return Ok(None);
         };
-        if self.commitment_backend != ZK_BACKEND
-            || self.continuation_scope != ContinuationScope::SingleOnly
-            || self.program_modes != 1
-            || self.configuration != Configuration::RV64I
-        {
+        let bitz = self.bitz();
+        let route = match (self.continuation_scope, self.program_modes) {
+            (ContinuationScope::SingleOnly, 1 | 2) => Route::Single,
+            (ContinuationScope::SingleAdvised, 2) if !bitz => Route::SingleAdvice,
+            _ => return Ok(None),
+        };
+        if self.commitment_backend != ZK_BACKEND {
             return Ok(None);
         }
-        Ok(covers(set, self.hash_suite, self.sizes.trace_bits)?.then_some(Route::Single))
+        let cap = self.statement_caps.advice_bytes_max;
+        if route == Route::SingleAdvice && cap > PRICED_ADVICE_BYTES {
+            let limit = PRICED_ADVICE_BYTES;
+            return Err(AdmissionError::AdviceUnpriced { cap, limit });
+        }
+        let trace_bits = self.sizes.trace_bits;
+        let mode = carry_mode(route, self.program_modes, bitz);
+        let joined = !self.joins_static() || joins(mode, trace_bits);
+        Ok((covers((mode, 0), set, self.hash_suite, trace_bits)? && joined).then_some(route))
     }
 }
 
 impl RegistrationDescriptor {
-    #[cfg(feature = "test-utils")]
     pub fn route(&self) -> Option<Route> {
         self.route
     }
@@ -121,22 +144,51 @@ impl RegistrationDescriptor {
         self.fields.permits_chunk_roles()
     }
 
-    pub(crate) fn is_zero_knowledge(&self) -> bool {
+    pub fn is_zero_knowledge(&self) -> bool {
         self.fields.commitment_backend == ZK_BACKEND
+    }
+
+    /// The BitZ schedule of one proof of this admitted ZK row at a trace exponent it admits:
+    /// the row's record law on `shape`, then [`zk_schedule`] under the provisional inputs.
+    /// `None` without records.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn bitz_zk_schedule(
+        &self,
+        shape: &IntegerShape,
+    ) -> Result<Option<ZkSchedule>, AdmissionError> {
+        let log_T = usize::from(shape.log_T);
+        let scheduled =
+            self.route == Some(Route::Single) && contains(self.fields.sizes.trace_bits, log_T);
+        if !self.is_zero_knowledge() || !scheduled {
+            return Err(AdmissionError::RouteUndefined);
+        }
+        self.validate_reserved_counts(&shape.counts, shape.log_T)?;
+        let version = if self.fields.configuration.xbigint() {
+            BitzVersion::XBIGINT
+        } else {
+            BitzVersion::DEFAULT
+        };
+        Ok(zk_schedule(
+            shape,
+            &version,
+            &ZkInputs::provisional(&version),
+        )?)
     }
 }
 
 impl DescriptorFields {
+    /// Whether the configuration has M or Xbigint, whose integer arithmetic takes BitZ.
+    pub(super) fn bitz(&self) -> bool {
+        self.configuration.m() || self.configuration.xbigint()
+    }
+
     pub(super) fn permits_chunk_roles(&self) -> bool {
         match self.continuation_scope {
             #[cfg(any(test, feature = "test-utils"))]
             ContinuationScope::TestChunks => true,
             ContinuationScope::Advised => true,
             // The M and Xbigint chunk exception belongs to clear rows only.
-            ContinuationScope::SingleOnly => {
-                self.commitment_backend != ZK_BACKEND
-                    && (self.configuration.m() || self.configuration.xbigint())
-            }
+            ContinuationScope::SingleOnly => self.commitment_backend != ZK_BACKEND && self.bitz(),
             ContinuationScope::SingleAdvised => false,
         }
     }

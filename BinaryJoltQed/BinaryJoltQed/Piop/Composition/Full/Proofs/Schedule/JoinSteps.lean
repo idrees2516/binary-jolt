@@ -22,8 +22,8 @@ the rows of `router.cycles` and those of the memory stream.
 
 The step after the join is the memory stream: the read batch, the image, the advice reduction
 and `memory.value` (`BinaryHost.CycleJoin.StreamAfter`). Rust runs it as one call under the
-stage mark `memory.read` (`crates/binary-jolt-verifier/src/verifier.rs:141`,
-`crates/binary-jolt-verifier/src/verifier.rs:142`). So the host runs it as one step at
+stage mark `memory.read` (`crates/binary-jolt-verifier/src/verifier.rs:144`,
+`crates/binary-jolt-verifier/src/verifier.rs:145`). So the host runs it as one step at
 `memory.read`, priced by the rows of all four (`FullShape.memoryStreamRows`). The stages
 `memory.image`, the advice reduction and `memory.value` are the empty step, so no stage runs a
 batch of the stream a second time. The image and the advice reduction are extension stages, so
@@ -38,7 +38,7 @@ after the join is the pair read batch followed by that script. This is Rust's or
 `memory::stream::verify`, `memory_image::verify::verify_stream` runs when the program is
 committed and the role has no input, and `advice::reduction::verify_stream` runs when the chunk
 has an advice binding and a genesis
-(`crates/binary-jolt-verifier/src/verifier/memory/stream.rs::verify`, `:57`, `:65`). The verifier
+(`crates/binary-jolt-verifier/src/verifier/memory/stream.rs::verify`, `:57`, `:64`). The verifier
 calls the two checks nowhere else, so running the extension steps as well would run them twice.
 
 The five stages between the join and `memory.read` (the crossing weights, the Xbigint records,
@@ -187,7 +187,7 @@ def HostBatches.withJoinSteps (hb : HostBatches I B σ) (d : CycleJoinStage I B 
 the join runs the image and the advice reduction (`MemoryStream.memoryStream`), so those two
 extension stages are the empty step. Every other extension is that of `ext`.
 `crates/binary-jolt-verifier/src/verifier/memory/stream.rs::verify`, `:57` (`memory.image`) and
-`:65` (the advice reduction) -/
+`:64` (the advice reduction) -/
 def Extensions.withJoinSteps (ext : Extensions I B σ) : Extensions I B σ := fun st =>
   if st = .memoryImage ∨ st = .adviceReduction then Step.pass else ext st
 

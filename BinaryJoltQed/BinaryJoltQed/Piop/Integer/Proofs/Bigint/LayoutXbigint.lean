@@ -209,7 +209,7 @@ def pullback (weight : Fin (2 ^ logBits) → ConcreteBF128Ghash) (ordinal first 
 
 /-- **A class's piece with the compiled weights**: the pulled-back weight of an advice chunk, or
 one pulled-back weight per word offset `wordOffsets` of a native class, in order.
-`crates/binary-jolt-verifier/src/bitz/leaves/compile.rs:645-687` (`bigint_original`) -/
+`crates/binary-jolt-verifier/src/bitz/leaves/compile.rs:644-686` (`bigint_original`) -/
 def compiledPiece (weight : Fin (2 ^ logBits) → ConcreteBF128Ghash)
     (wordOffsets : ℕ → XbigintRamSide → List ℕ) (value : ConcreteBF128Ghash) :
     XbigintLeafClass → XbigintBoundLeaf
@@ -294,7 +294,7 @@ theorem planChunkOffsets_eq (widenMask : ℕ) :
 /-- **Every class's compiled piece binds it** (`XbigintLayout.Binds`) in Rust's layout of the
 plan: the piece has the class and the value, its weights pull back the query weight along the
 placement, and a native piece's weights sit at the side's RAM offsets.
-`crates/binary-jolt-verifier/src/bitz/leaves/compile.rs:645-687` (`bigint_original`) -/
+`crates/binary-jolt-verifier/src/bitz/leaves/compile.rs:644-686` (`bigint_original`) -/
 theorem planXbigintLayout_binds (capacities counts : CatalogueClass → ℕ)
     (widenMask logBits : ℕ) (weight : Fin (2 ^ logBits) → ConcreteBF128Ghash)
     (cls : XbigintLeafClass) (value : ConcreteBF128Ghash) :

@@ -6,9 +6,7 @@ use crate::support::{equalities, point, rng, ZERO};
 use binary_jolt_arith::column::{CONTROL_RESIDUAL, CONTROL_RESIDUAL_BITS, LESS_THAN};
 use binary_jolt_arith::rows::{LaneValues, LANE_ROWS};
 use binary_jolt_kernels::outer::f2::OuterError;
-use binary_jolt_kernels::outer::lane_rows::{
-    LaneSplit, LaneSplitError, OuterLaneRowsCore, LANE_ROW_VARIABLES,
-};
+use binary_jolt_kernels::outer::lane_rows::{LaneSplit, OuterLaneRowsCore, LANE_ROW_VARIABLES};
 use jolt_field::F128;
 use rand_chacha::rand_core::RngCore;
 use rand_chacha::ChaCha20Rng;
@@ -174,51 +172,4 @@ fn constructor_rejects_dimensions_and_inconsistent_irregular_cycles() {
     let mut split = collect(&cycles(3, Mix::Random, 3));
     let _dropped = split.irregular.pop().unwrap();
     assert!(member(split, &point(LANE_ROW_VARIABLES + 3, &mut rng(4))).is_err());
-}
-
-// keep: (a) splitting the cycles slot by slot, as the device staging does, gives the words, flags and irregular rows of one whole split, and a failing slot reports its lowest failing cycle, and a range past `usize::MAX` is refused before any read
-#[test]
-fn slot_splits_match_one_split() {
-    let lanes = cycles(9, Mix::Sparse, 5);
-    let whole = collect(&lanes);
-    let mut words = vec![[u64::MAX; 3]; lanes.len()];
-    let mut flags = vec![u8::MAX; lanes.len()];
-    let mut irregular = Vec::new();
-    let mut first = 0;
-    for len in [13, 1, 200, 0, 298] {
-        let end = first + len;
-        irregular.extend(
-            LaneSplit::split_into(
-                first,
-                &mut words[first..end],
-                &mut flags[first..end],
-                |cycle| Ok::<_, Infallible>(lanes[cycle]),
-            )
-            .unwrap(),
-        );
-        first = end;
-    }
-    assert_eq!(first, lanes.len());
-    assert_eq!(words, whole.words);
-    assert_eq!(flags, whole.flags);
-    assert_eq!(irregular, whole.irregular);
-    assert_ne!(irregular.len(), 0);
-
-    let failing = |cycle: usize| {
-        if cycle == 70 || cycle == 300 {
-            Err(cycle)
-        } else {
-            Ok(lanes[cycle])
-        }
-    };
-    let (mut words, mut flags) = (vec![[0; 3]; 400], vec![0; 400]);
-    assert_eq!(
-        LaneSplit::split_into(50, &mut words, &mut flags, failing),
-        Err(LaneSplitError::Lane(70))
-    );
-    let (first, len) = (usize::MAX, words.len());
-    assert_eq!(
-        LaneSplit::split_into(first, &mut words, &mut flags, failing),
-        Err(LaneSplitError::Range { first, len })
-    );
 }

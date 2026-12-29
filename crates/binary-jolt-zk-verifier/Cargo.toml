@@ -8,6 +8,9 @@ description = "Zero-knowledge verifier for Binary Jolt"
 [lints]
 workspace = true
 
+[features]
+test-utils = ["binary-jolt-verifier/test-utils"]
+
 [dependencies]
 binary-jolt-arith.workspace = true
 binary-jolt-integer.workspace = true

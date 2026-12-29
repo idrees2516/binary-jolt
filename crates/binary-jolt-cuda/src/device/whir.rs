@@ -3,13 +3,12 @@
 //!
 //! The commit encodes the resident "committed rows" region into the "WHIR commit
 //! codeword" region and hashes it into the "level-0 Merkle tree" region. The
-//! opening gathers from the codeword when the arena can preserve it through
-//! OPEN. In tighter arenas it regenerates just the queried groups from the
-//! resident rows. Both paths read back only the queried leaves and digests.
+//! arena retains the codeword through OPEN, and opening gathers only the queried
+//! leaves and sibling digests.
 //!
 //! The commit and the opening never copy committed rows to the host. Level 0's
 //! scalar and affine folds run on the device
-//! ([`LevelZeroQueries::begin_level_zero`](binary_jolt_pcs::backend::LevelZeroQueries::begin_level_zero)):
+//! ([`LevelZeroQueries::run_affine_level`](binary_jolt_pcs::backend::LevelZeroQueries::run_affine_level)):
 //! the bridge weight and every fold live in the "WHIR open" region's fold parts.
 //! Admission places the complete opening chain ([`levels`]). At each later level
 //! the device encodes and hashes the folded message, answers its samples,
@@ -41,25 +40,21 @@ use binary_jolt_pcs::backend::{
 use binary_jolt_pcs::commit::{
     commit_backend_oracle_with_input, BackendProverState, StaticProverState,
 };
-use binary_jolt_pcs::open::{
-    open_backend_oracle, open_backend_oracle_stream, open_committed_backend_oracle,
-    open_committed_backend_oracle_stream,
-};
+use binary_jolt_pcs::open::{open_backend_oracle_stream, open_committed_backend_oracle_stream};
 use binary_jolt_transcript::schedule::Output as WireOutput;
 use binary_jolt_verifier::commitment::{BitsOpening, StaticGeometry, StaticOpening};
 use binary_jolt_verifier::hash_suite::HashSuite;
 use binary_jolt_verifier::transcript::PreparedTranscript;
-use binary_jolt_verifier::whir::join::CommittedOpeningProof;
 use binary_jolt_verifier::whir::merkle::Digest;
 use binary_jolt_verifier::whir::params::OOD_SAMPLES;
-use binary_jolt_verifier::whir::wire::{WhirCommitment, WhirOpeningProof};
+use binary_jolt_verifier::whir::wire::WhirCommitment;
 use jolt_field::F128;
 use jolt_transcript::FieldTranscript;
 use thiserror::Error;
 
+pub use self::arena::admits;
 pub(super) use self::arena::commit_sample_bytes;
 pub(crate) use self::arena::rows_offset;
-pub use self::arena::{admits, trace_retains_codeword};
 use self::arena::{bytes, Span, WhirArena, WhirRegions};
 use self::fold::DeviceFold;
 use self::grind::grind_on;
@@ -73,7 +68,7 @@ use self::launch::{ArenaLaunch, Bank};
 use self::levels::sample_parts;
 pub(super) use self::levels::OpeningPlan;
 use self::resident::ResidentLevelZero;
-use self::stream::{run, ArenaStream, WhirStream};
+use self::stream::{run, Stream};
 use crate::device::context::lock;
 use crate::device::encoding::limbs;
 use crate::device::expand::Prebuilt;
@@ -81,8 +76,7 @@ use crate::device::expand::Prebuilt;
 use crate::device::ffi::vram::{self, ENABLED as VRAM_ENABLED};
 #[cfg(all(feature = "test-utils", any(feature = "cuda", test)))]
 use crate::device::ffi::vram::{oracle as audit_oracle, OracleEvent};
-use crate::device::plan::WhirReadbackOracle;
-use crate::device::{ArenaPlan, ExpandedTrace, GpuError, ProofContext};
+use crate::device::{ExpandedTrace, GpuError, ProofContext};
 
 pub(super) use self::auxiliary::auxiliary_shape;
 pub use self::auxiliary::{
@@ -110,19 +104,9 @@ pub(super) const AUX_TREE: &str = "auxiliary WHIR Merkle tree";
 pub(super) const AUX_GROUPS: &str = "auxiliary WHIR opening leaves";
 pub(super) const AUX_OPEN: &str = "auxiliary WHIR open";
 
-/// Lanes of one level-zero leaf, and so of one regenerated lane group.
+/// Lanes of one level-zero leaf.
 const LANES: usize = 32;
-const LEAF_BYTES: u64 = 512;
-const LEAF_WORDS: u64 = LEAF_BYTES / 8;
 const DIGEST_BYTES: u64 = 32;
-/// Low position bits tabulated per block in the direct regeneration sum.
-const LOW_BITS: u32 = 8;
-/// The most coordinates `sample_coordinates` forms, and so the most position bits.
-const MAX_POSITION_BITS: u32 = 33;
-/// Target block count across query groups and slabs in the direct sum.
-const REGENERATE_BLOCKS: u64 = 2048;
-/// Queries per direct sum block (8 warps of 4 queries each).
-const REGENERATE_GROUP: u32 = 32;
 /// Below 16,384 cycles (512 KiB of `BitsRow`s), raw H2D is faster than pipelining.
 const MIN_COMPACT_CYCLES: usize = 1 << 14;
 /// Maximum rows per compact tile (16 MiB compact input, 32 MiB expanded output).
@@ -221,13 +205,6 @@ impl WhirWorkspace {
             return Err(FoldedWhirError::Binding);
         }
         Ok(())
-    }
-
-    fn resident_rows(self: &Arc<Self>, rows: usize) -> ResidentRows {
-        ResidentRows {
-            rows,
-            workspace: Arc::clone(self),
-        }
     }
 
     fn claim(self: &Arc<Self>) -> Result<WhirClaim, FoldedWhirError> {
@@ -505,22 +482,6 @@ pub fn compact_ingress_tiles(cycles: usize, upload_bytes: usize) -> Option<usize
     tile_rows_for(cycles, upload_bytes).map(|tile_rows| cycles / tile_rows)
 }
 
-/// Rows resident in the "committed rows" region of the proof context that issued
-/// this handle ([`ProofContext::resident_rows`]).
-#[derive(Clone, Debug)]
-pub struct ResidentRows {
-    rows: usize,
-    workspace: Arc<WhirWorkspace>,
-}
-
-impl ProofContext {
-    /// The handle for `rows` rows that this proof's expansion wrote into the
-    /// "committed rows" region. Only this context and its clones accept it.
-    pub fn resident_rows(&self, rows: usize) -> ResidentRows {
-        self.whir_workspace().resident_rows(rows)
-    }
-}
-
 /// The level-zero oracle of a folded commit and the PCS state that opening continues.
 pub struct FoldedWhirOracle {
     state: BackendProverState<ResidentLevelZero>,
@@ -529,21 +490,6 @@ pub struct FoldedWhirOracle {
     claim: OracleClaim,
     pub(crate) prebuilt: Option<Arc<Mutex<Option<Prebuilt>>>>,
     record_rows: Option<RecordRowsLease>,
-}
-
-/// Commits the resident rows under `shape` on `ctx`'s arena. Before any device
-/// work, refuses rows that another context issued, a plan without the WHIR
-/// regions for `shape`, a row count different from the shape's, and a commit
-/// while another commit or oracle of `ctx` is outstanding.
-pub fn commit<T: FieldTranscript<F128>>(
-    ctx: &ProofContext,
-    rows: ResidentRows,
-    shape: CheckedCommitShape,
-    transcript: &mut T,
-) -> Result<(WhirCommitment, FoldedWhirOracle), PcsExecutionError<FoldedWhirError>> {
-    let stream = Arc::new(ArenaStream(ctx.clone()));
-    let plan = &ctx.device().plan;
-    commit_on(stream, plan, ctx.whir_workspace(), rows, shape, transcript)
 }
 
 /// Commits staged rows and runs `after_encode` on the host after level-0
@@ -555,109 +501,33 @@ pub(crate) fn commit_claimed_with<T: FieldTranscript<F128>>(
     transcript: &mut T,
     after_encode: Option<&mut dyn FnMut()>,
 ) -> Result<(WhirCommitment, FoldedWhirOracle), PcsExecutionError<FoldedWhirError>> {
-    let stream = Arc::new(ArenaStream(ctx.clone()));
-    let plan = &ctx.device().plan;
-    commit_claimed_on_with(
-        stream,
-        plan,
-        ctx.whir_workspace(),
-        rows,
-        shape,
-        transcript,
-        after_encode,
-    )
-}
-
-fn commit_on<T: FieldTranscript<F128>>(
-    stream: Arc<dyn WhirStream>,
-    plan: &ArenaPlan,
-    workspace: &Arc<WhirWorkspace>,
-    rows: ResidentRows,
-    shape: CheckedCommitShape,
-    transcript: &mut T,
-) -> Result<(WhirCommitment, FoldedWhirOracle), Failure> {
-    if !Arc::ptr_eq(&rows.workspace, workspace) {
+    if !rows.belongs_to(ctx.whir_workspace()) {
         return refuse(FoldedWhirError::Binding);
     }
-    let arena = checked_arena(plan, &shape, rows.rows)?;
-    let claim = Arc::new(workspace.claim().map_err(backend)?);
-    commit_held(stream, arena, rows.rows, claim, shape, transcript, None)
-}
-
-#[cfg(test)]
-fn commit_claimed_on<T: FieldTranscript<F128>>(
-    stream: Arc<dyn WhirStream>,
-    plan: &ArenaPlan,
-    workspace: &Arc<WhirWorkspace>,
-    rows: ClaimedRows,
-    shape: CheckedCommitShape,
-    transcript: &mut T,
-) -> Result<(WhirCommitment, FoldedWhirOracle), Failure> {
-    commit_claimed_on_with(stream, plan, workspace, rows, shape, transcript, None)
-}
-
-fn commit_claimed_on_with<T: FieldTranscript<F128>>(
-    stream: Arc<dyn WhirStream>,
-    plan: &ArenaPlan,
-    workspace: &Arc<WhirWorkspace>,
-    rows: ClaimedRows,
-    shape: CheckedCommitShape,
-    transcript: &mut T,
-    after_encode: Option<&mut dyn FnMut()>,
-) -> Result<(WhirCommitment, FoldedWhirOracle), Failure> {
-    if !rows.belongs_to(workspace) {
-        return refuse(FoldedWhirError::Binding);
-    }
-    let arena = checked_arena(plan, &shape, rows.rows)?;
-    commit_held(
-        stream,
-        arena,
-        rows.rows,
-        rows.claim,
-        shape,
-        transcript,
-        after_encode,
-    )
-}
-
-/// The arena of `shape` on `plan`, refusing rows other than the shape's.
-fn checked_arena(
-    plan: &ArenaPlan,
-    shape: &CheckedCommitShape,
-    rows: usize,
-) -> Result<WhirArena, Failure> {
-    let arena = WhirArena::new(plan, shape).map_err(backend)?;
-    if rows != arena.row_count {
+    let mut arena = WhirArena::new(&ctx.device().plan, &shape).map_err(backend)?;
+    if rows.rows != arena.row_count {
         return refuse(FoldedWhirError::Rows {
-            rows,
+            rows: rows.rows,
             expected: arena.row_count,
         });
     }
-    Ok(arena)
-}
-
-/// Commits `rows` resident rows under `claim`, which moves into the oracle.
-fn commit_held<T: FieldTranscript<F128>>(
-    stream: Arc<dyn WhirStream>,
-    arena: WhirArena,
-    rows: usize,
-    claim: Arc<WhirClaim>,
-    shape: CheckedCommitShape,
-    transcript: &mut T,
-    after_encode: Option<&mut dyn FnMut()>,
-) -> Result<(WhirCommitment, FoldedWhirOracle), Failure> {
-    let mut arena = arena;
     if let Some(layout) = &mut arena.static_layout {
-        layout.cache = Arc::clone(&claim.workspace.static_cache);
-        layout.expected = claim.workspace.program.get().map(|(_, key)| key.clone());
+        layout.cache = Arc::clone(&rows.claim.workspace.static_cache);
+        layout.expected = rows
+            .claim
+            .workspace
+            .program
+            .get()
+            .map(|(_, key)| key.clone());
     }
-    let (commitment, state) = commit_state(stream, arena, rows, shape, transcript, after_encode)?;
-    let claim = OracleClaim(claim);
+    let stream = Stream::Arena(ctx.clone());
+    let (commitment, state) =
+        commit_state(stream, arena, rows.rows, shape, transcript, after_encode)?;
     Ok((
         commitment,
         FoldedWhirOracle {
             state,
-            claim,
+            claim: OracleClaim(rows.claim),
             prebuilt: None,
             record_rows: None,
         },
@@ -665,7 +535,7 @@ fn commit_held<T: FieldTranscript<F128>>(
 }
 
 fn commit_state<T: FieldTranscript<F128>>(
-    stream: Arc<dyn WhirStream>,
+    stream: Stream,
     arena: WhirArena,
     rows: usize,
     shape: CheckedCommitShape,
@@ -696,21 +566,6 @@ impl FoldedWhirOracle {
         self.claim.0.holds(workspace)
     }
 
-    /// The public WHIR opening, byte-identical to the CPU prover's. The claim
-    /// holds through the opening and is released after it.
-    ///
-    /// Before it writes, the opening waits for any
-    /// [`CudaSession::with_expanded_trace`](crate::CudaSession::with_expanded_trace)
-    /// reader of this context and drops the expanded trace, so opening from
-    /// inside a reader deadlocks.
-    pub fn open<T: PreparedTranscript>(
-        self,
-        opening: &BitsOpening<'_>,
-        transcript: &mut T,
-    ) -> Result<WhirOpeningProof, PcsExecutionError<FoldedWhirError>> {
-        self.with_open(|state| open_backend_oracle(state, opening, transcript))
-    }
-
     pub(crate) fn open_stream<T: PreparedTranscript>(
         self,
         opening: &BitsOpening<'_>,
@@ -718,21 +573,6 @@ impl FoldedWhirOracle {
         wire: &mut WireOutput,
     ) -> Result<(), Failure> {
         self.with_open(|state| open_backend_oracle_stream(state, opening, transcript, wire))
-    }
-
-    /// The committed-program opening of the trace with the program's static
-    /// faces, byte-identical to the CPU prover's. It excludes readers of the
-    /// expanded trace as [`Self::open`] does.
-    pub fn open_committed<T: PreparedTranscript>(
-        self,
-        static_state: &StaticProverState,
-        opening: &BitsOpening<'_>,
-        statics: &StaticOpening<'_>,
-        transcript: &mut T,
-    ) -> Result<CommittedOpeningProof, PcsExecutionError<FoldedWhirError>> {
-        self.with_open(|state| {
-            open_committed_backend_oracle(state, static_state, opening, statics, transcript)
-        })
     }
 
     pub(crate) fn open_committed_stream<T: PreparedTranscript>(
@@ -772,9 +612,6 @@ impl FoldedWhirOracle {
     }
 }
 
-/// The telemetry span for submitting one level-zero challenge fold.
-pub const LEVEL_ZERO_CHALLENGE_FOLD: &str = "cuda.whir.open.challenge_fold";
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct StaticKey {
     geometry: StaticGeometry,
@@ -784,7 +621,7 @@ struct StaticKey {
 
 /// The commit's backend commands: one encode, then any commit samples.
 struct FoldedCommit<'a> {
-    stream: Arc<dyn WhirStream>,
+    stream: Stream,
     arena: WhirArena,
     source: Arc<()>,
     binding: Option<CommitBinding>,
@@ -829,10 +666,8 @@ impl CommitCommands for FoldedCommit<'_> {
         }
         let (slot, bank) = if let Some(slot) = self.arena.commit_samples {
             (slot, Bank::CommitSamples)
-        } else if self.arena.retain_codeword {
-            (self.arena.scratch, Bank::Scratch)
         } else {
-            (self.arena.codeword, Bank::Codeword)
+            (self.arena.scratch, Bank::Scratch)
         };
         let ([at, partials, answers], blocks) = sample_parts(slot, len).map_err(backend)?;
         let mut words: Vec<u64> = samples
@@ -896,7 +731,7 @@ impl CommitCommands for FoldedCommit<'_> {
                 .upload(partials, &factor_words)
                 .map_err(backend)?;
         }
-        run(&*self.stream, &launches)?;
+        run(&self.stream, &launches)?;
         let mut values = [0; 2 * OOD_SAMPLES];
         self.stream
             .download(answers, &mut values)
@@ -939,7 +774,7 @@ impl BackendCommitCommands for FoldedCommit<'_> {
         self.stream
             .upload(self.arena.scratch.offset, &bases)
             .map_err(backend)?;
-        run(&*self.stream, &launches)?;
+        run(&self.stream, &launches)?;
         if let Some(after_encode) = self.after_encode.take() {
             after_encode();
         }
@@ -953,7 +788,7 @@ impl BackendCommitCommands for FoldedCommit<'_> {
             *bytes = word.to_le_bytes();
         }
         let oracle = ResidentLevelZero::new(
-            Arc::clone(&self.stream),
+            self.stream.clone(),
             self.arena.clone(),
             binding.oracle_binding(),
         );
@@ -970,8 +805,6 @@ mod auxiliary;
 mod batch;
 mod fold;
 mod grind;
-#[cfg(all(test, feature = "test-utils"))]
-mod grind_vectors;
 #[cfg(any(feature = "cuda", test))]
 mod ingress;
 #[cfg(feature = "cuda")]
@@ -979,7 +812,6 @@ mod kernels;
 mod launch;
 mod layout;
 mod levels;
-mod nonce_search;
 mod resident;
 pub(crate) mod snapshot;
 pub(in crate::device) mod static_rows;

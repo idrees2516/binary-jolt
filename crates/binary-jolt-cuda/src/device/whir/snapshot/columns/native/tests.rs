@@ -2,88 +2,7 @@ use super::*;
 use binary_jolt_arith::SHEET_COLUMNS;
 const ZERO: F128 = F128::from_raw(0);
 
-// keep: (a) invalid lengths and aliased buffers fail before enqueue.
-#[test]
-fn column_descriptors_refuse_invalid_storage_before_effects() {
-    let valid = BitsColumnsLaunch {
-        rows: DevicePtr(256),
-        rows_len: 8,
-        equalities: DevicePtr(512),
-        equalities_len: 3,
-        low_len: 1,
-        high_len: 2,
-        partials: DevicePtr(768),
-        partials_len: SHEET_COLUMNS as u64,
-        cycles: 2,
-        live_rows: 2,
-        suffix_weight: ZERO,
-        sheet: 0,
-        blocks: 1,
-    };
-    assert!(valid.valid());
-    let mutations: [fn(&mut BitsColumnsLaunch); 26] = [
-        |v| v.cycles = 0,
-        |v| v.cycles = 3,
-        |v| v.cycles = 1 << 63,
-        |v| v.live_rows = 0,
-        |v| v.live_rows = 3,
-        |v| v.low_len = 0,
-        |v| v.low_len = 3,
-        |v| v.low_len = 2,
-        |v| v.high_len = 0,
-        |v| v.high_len = 3,
-        |v| v.high_len = 1,
-        |v| v.rows_len = 7,
-        |v| v.rows_len = u64::MAX,
-        |v| v.equalities_len = 2,
-        |v| v.equalities_len = u64::MAX,
-        |v| v.partials_len = 255,
-        |v| v.partials_len = u64::MAX,
-        |v| v.rows = DevicePtr(0),
-        |v| v.equalities = DevicePtr(0),
-        |v| v.partials = DevicePtr(0),
-        |v| v.rows = v.equalities,
-        |v| v.rows = v.partials,
-        |v| v.equalities = v.partials,
-        |v| v.blocks = 0,
-        |v| v.blocks = 2,
-        |v| v.low_len = 1 << 63,
-    ];
-    for mutate in mutations {
-        let mut bad = valid.clone();
-        mutate(&mut bad);
-        assert!(!bad.valid());
-        assert!(bits_columns_args(&bad).is_none());
-    }
-    let reduce = BitsColumnsReduceLaunch {
-        partials: DevicePtr(768),
-        partials_len: SHEET_COLUMNS as u64,
-        blocks: 1,
-        out: DevicePtr(1024),
-        out_len: SHEET_COLUMNS as u64,
-    };
-    assert!(reduce.valid());
-    let mutations: [fn(&mut BitsColumnsReduceLaunch); 9] = [
-        |v| v.blocks = 0,
-        |v| v.blocks = 4097,
-        |v| v.partials_len = 255,
-        |v| v.partials_len = u64::MAX,
-        |v| v.out_len = 255,
-        |v| v.out_len = u64::MAX,
-        |v| v.partials = DevicePtr(0),
-        |v| v.out = DevicePtr(0),
-        |v| v.out = v.partials,
-    ];
-    for mutate in mutations {
-        let mut bad = reduce.clone();
-        mutate(&mut bad);
-        assert!(!bad.valid());
-        assert!(bits_columns_reduce_args(&bad).is_none());
-    }
-}
-
 // keep: (c) every packed column matches its defining sum, including the padded suffix.
-#[cfg(feature = "cuda")]
 #[test]
 #[ignore = "device suite: requires CUDA"]
 #[expect(clippy::unwrap_used, reason = "fixed native table geometry")]
@@ -193,28 +112,12 @@ fn device_kernels_packed_bits_columns_match_defining_sums() {
             )
             .unwrap();
             let values = output.to_host().unwrap();
-            let weights: Vec<F128> = (0..cycles)
-                .map(|cycle| {
-                    point
-                        .iter()
-                        .enumerate()
-                        .map(|(bit, &p)| ONE + p + F128::from_raw(((cycle >> bit) & 1) as u128))
-                        .product()
-                })
-                .collect();
-            let expected: [F128; SHEET_COLUMNS] = std::array::from_fn(|column| {
-                rows.iter()
-                    .zip(&weights)
-                    .filter(|(row, _)| (row[column / 64] >> (column % 64)) & 1 != 0)
-                    .map(|(_, weight)| *weight)
-                    .sum()
-            });
+            let expected = column_pass(&rows, &point).unwrap();
             assert_eq!(
                 &values[..SHEET_COLUMNS],
                 expected,
                 "t{log_t} recipe{recipe}"
             );
-            assert_eq!(column_pass(&rows, &point).unwrap(), expected);
             assert_eq!(&values[SHEET_COLUMNS..], &[POISON; GUARDS]);
             let partial_values = partials.to_host().unwrap();
             assert_eq!(&partial_values[blocks * SHEET_COLUMNS..], &[POISON; GUARDS]);

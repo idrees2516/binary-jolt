@@ -336,6 +336,7 @@ fn nonhalt_stages<S: BitsCommitmentProver, D: DigitWord>(
             memory_read: &read,
             memory_value: &value,
             bigint_lanes: None,
+            stall: None,
         },
         |_, _, _, _| Ok(()),
     )

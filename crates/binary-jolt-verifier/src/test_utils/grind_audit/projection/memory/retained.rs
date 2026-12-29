@@ -154,7 +154,7 @@ pub(in crate::test_utils::grind_audit) fn project_ports(
             trace,
             layout,
             Vec::new(),
-            TileTable::straddle(&entries, family)?,
+            TileTable::straddle(&entries, family, false)?,
         )?);
     }
     let ports = PortSchedule::project(&families, &plan, &links)?;

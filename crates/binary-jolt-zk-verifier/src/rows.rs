@@ -13,9 +13,10 @@
 //! error, and `finish` reports it.
 
 use crate::residual::Shape;
-use binary_jolt_verifier::{domain::StageDomain, error::BinaryJoltVerifierError, ClaimDomain};
-use binary_jolt_zk_common::residual::{eq_table, variables, Cells};
-use binary_jolt_zk_common::rows::{combine, operand, Counter, Event, ObligationId, RowError};
+use binary_jolt_verifier::domain::{PrimeWork, StageDomain, TraceRead};
+use binary_jolt_verifier::{error::BinaryJoltVerifierError, ClaimDomain};
+use binary_jolt_zk_common::residual::{variables, Cells};
+use binary_jolt_zk_common::rows::{operand, Counter, Event, ObligationId, RowError};
 use binary_jolt_zk_common::{
     Action, AffineRow, EventId, PadIndex, PadLayout, ProductPair, ProductRow, ResidualRelation,
     ResidualVar, F128,
@@ -34,6 +35,9 @@ mod tests;
 
 type Read<T> = Result<T, BinaryJoltVerifierError>;
 type Pair = (AffineRow<F128>, AffineRow<F128>);
+
+/// A deferred opening claim: its identity, its value and the trace read it names.
+pub type Obligation = (ObligationId, AffineRow<F128>, TraceRead);
 
 /// What the counting pass fixes before the first challenge: the tape of
 /// events with their actions, the product row that defines each slot, the
@@ -68,6 +72,16 @@ impl Plan {
     pub fn layout(&self) -> Result<PadLayout, RowError> {
         let sends = (self.steps()).try_fold(0, |_, step| step.map(|step| step.pads.end))?;
         PadLayout::new(sends, self.definitions.len()).map_err(|_| RowError::Overflow)
+    }
+
+    /// The `G + I` pads and the residual cells, which level 0 carries after
+    /// the shape cells.
+    pub fn private(&self) -> Result<usize, RowError> {
+        let cells = Cells {
+            base: 0,
+            k: self.rounds(),
+        };
+        Ok(self.layout()?.num_pads + cells.count())
     }
 
     /// The stage obligations, in list order.
@@ -262,7 +276,7 @@ impl StageDomain for Counting {
         self.event(event, Action::Send);
     }
 
-    fn oblige_trace(&mut self, _: &[()], _: &[F128]) {
+    fn oblige_trace(&mut self, _: impl FnOnce(&Self) -> ((), TraceRead)) {
         let last = self.plan.tape.last().map(|(event, _)| event.clone());
         if let Some(event) = last {
             self.oblige(&event.id());
@@ -271,6 +285,10 @@ impl StageDomain for Counting {
 
     fn step(&mut self, event: &EventId<'_>, action: Action) {
         self.event(event, action);
+    }
+
+    fn prime<'q, W: PrimeWork<'q>>(&mut self, work: W) -> Read<W::Output> {
+        crate::prime::record(work)
     }
 }
 
@@ -286,7 +304,7 @@ pub struct Recording<'p> {
     affine: Vec<AffineRow<F128>>,
     products: Vec<ProductRow<F128>>,
     definitions: Vec<usize>,
-    obligations: Vec<(ObligationId, AffineRow<F128>)>,
+    obligations: Vec<Obligation>,
     error: Option<RowError>,
 }
 
@@ -342,11 +360,13 @@ impl<'p> Recording<'p> {
         Ok(AffineRow::masked(sent, pad))
     }
 
-    /// Registers `value` as the next deferred opening claim of `producer`.
+    /// Registers `value`, which `read` names, as the next deferred opening
+    /// claim of `producer`.
     pub fn oblige(
         &mut self,
         producer: &EventId<'_>,
         value: AffineRow<F128>,
+        read: TraceRead,
     ) -> Result<ObligationId, RowError> {
         self.defined(&value)?;
         let tape = self.plan.tape.get(..self.tape).unwrap_or_default();
@@ -361,7 +381,7 @@ impl<'p> Recording<'p> {
                 return Err(count(Counter::Obligations, planned, planned + 1));
             }
         }
-        self.obligations.push((id.clone(), value));
+        self.obligations.push((id.clone(), value, read));
         Ok(id)
     }
 
@@ -542,11 +562,11 @@ impl StageDomain for Recording<'_> {
             .unwrap_or_else(|_| AffineRow::constant(wire)))
     }
 
-    fn oblige_trace(&mut self, columns: &[AffineRow<F128>], column_point: &[F128]) {
-        let claim = combine(eq_table(column_point).into_iter().zip(columns));
+    fn oblige_trace(&mut self, obligation: impl FnOnce(&Self) -> (AffineRow<F128>, TraceRead)) {
+        let (claim, read) = obligation(self);
         let last = self.tape.checked_sub(1).and_then(|i| self.plan.tape.get(i));
         if let Some((event, _)) = last.cloned() {
-            if let Err(error) = self.oblige(&event.id(), claim) {
+            if let Err(error) = self.oblige(&event.id(), claim, read) {
                 self.error = self.error.take().or(Some(error));
             }
         }
@@ -568,6 +588,10 @@ impl StageDomain for Recording<'_> {
             self.error = self.error.take().or(Some(error));
         }
     }
+
+    fn prime<'q, W: PrimeWork<'q>>(&mut self, work: W) -> Read<W::Output> {
+        crate::prime::record(work)
+    }
 }
 
 /// The rows of one recording pass, built only by [`Recording::finish`]. Its
@@ -577,7 +601,7 @@ impl StageDomain for Recording<'_> {
 pub struct Recorded {
     relation: ResidualRelation<F128>,
     definitions: Vec<usize>,
-    obligations: Vec<(ObligationId, AffineRow<F128>)>,
+    obligations: Vec<Obligation>,
     cells: Cells,
     shape: Shape,
 }
@@ -644,7 +668,7 @@ impl Recorded {
             obligations: self
                 .obligations
                 .iter()
-                .map(|(id, value)| Ok((id.clone(), form(value)?)))
+                .map(|(id, value, read)| Ok((id.clone(), form(value)?, read.clone())))
                 .collect::<Result<_, RowError>>()?,
         })
     }
@@ -654,7 +678,7 @@ impl Recorded {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Resolved {
     pub relation: ResidualRelation<F128>,
-    pub obligations: Vec<(ObligationId, AffineRow<F128>)>,
+    pub obligations: Vec<Obligation>,
 }
 
 fn count(counter: Counter, planned: usize, recorded: usize) -> RowError {

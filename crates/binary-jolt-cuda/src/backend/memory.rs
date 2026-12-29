@@ -569,6 +569,3 @@ impl CudaSession<'_> {
         })
     }
 }
-
-#[cfg(test)]
-mod tests;

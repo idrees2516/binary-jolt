@@ -225,7 +225,7 @@ pub enum CommitExecution {
 #[derive(Debug, Error)]
 pub enum PcsDispatchError {
     /// The scheme's own commit or opening failed.
-    #[error("commitment scheme failed")]
+    #[error("commitment scheme failed: {0}")]
     Scheme(#[source] Box<dyn StdError + Send + Sync>),
     /// The scheme has no device commit.
     #[error("the commitment scheme has no device commit")]

@@ -14,10 +14,10 @@ use crate::device::context::WhirReadback;
 use crate::device::ffi::ERROR_NO_DEVICE;
 use crate::device::ffi::{
     cuda_event_create_with_flags, cuda_event_destroy, cuda_event_record, cuda_free_host,
-    cuda_host_alloc, cuda_memcpy_async, cuda_memset_async, cuda_set_device,
-    cuda_stream_create_with_flags, cuda_stream_destroy, cuda_stream_synchronize,
-    cuda_stream_wait_event, Handle, Status, EVENT_DISABLE_TIMING, HOST_ALLOC_DEFAULT,
-    MEMCPY_DEVICE_TO_HOST, MEMCPY_HOST_TO_DEVICE, STREAM_NON_BLOCKING, SUCCESS,
+    cuda_host_alloc, cuda_memcpy_async, cuda_set_device, cuda_stream_create_with_flags,
+    cuda_stream_destroy, cuda_stream_synchronize, cuda_stream_wait_event, Handle, Status,
+    EVENT_DISABLE_TIMING, HOST_ALLOC_DEFAULT, MEMCPY_DEVICE_TO_HOST, MEMCPY_HOST_TO_DEVICE,
+    STREAM_NON_BLOCKING, SUCCESS,
 };
 use crate::device::plan::WhirReadbackOracle;
 use crate::device::table::bytes_of;
@@ -27,171 +27,156 @@ use crate::device::{DeviceTable, GpuError, OpError, ProofContext};
 #[derive(Default)]
 pub(super) struct QueryQueue {
     pinned: Vec<WhirReadback>,
-    #[cfg(test)]
-    pub(super) modeled: Vec<Vec<u64>>,
 }
 
-/// Copies and launches on one proof's arena, addressed by byte offset.
-pub(super) trait WhirStream: Send + Sync {
-    fn upload(&self, offset: u64, words: &[u64]) -> Result<(), GpuError>;
-    fn download(&self, offset: u64, words: &mut [u64]) -> Result<(), GpuError>;
-    fn download_many(&self, reads: &mut [(u64, &mut [u64])]) -> Result<(), GpuError> {
-        for (offset, words) in reads.iter_mut().filter(|(_, words)| !words.is_empty()) {
-            self.download(*offset, words)?;
+/// Copies and launches on one proof's arena, addressed by byte offset:
+/// either the proof context's compute stream or an isolated worker stream.
+#[derive(Clone)]
+pub(super) enum Stream {
+    Arena(ProofContext),
+    Worker(Arc<WorkerStream>),
+}
+
+impl Stream {
+    pub(super) fn context(&self) -> &ProofContext {
+        match self {
+            Self::Arena(ctx) => ctx,
+            Self::Worker(worker) => &worker.ctx,
         }
-        Ok(())
     }
-    fn defer_download(
+
+    pub(super) fn upload(&self, offset: u64, words: &[u64]) -> Result<(), GpuError> {
+        match self {
+            Self::Arena(ctx) => ctx.whir_upload(offset, words),
+            Self::Worker(worker) => worker.upload(offset, words),
+        }
+    }
+
+    pub(super) fn download(&self, offset: u64, words: &mut [u64]) -> Result<(), GpuError> {
+        self.download_many(&mut [(offset, words)])
+    }
+
+    pub(super) fn download_many(&self, reads: &mut [(u64, &mut [u64])]) -> Result<(), GpuError> {
+        match self {
+            Self::Arena(ctx) => ctx.whir_download(reads),
+            Self::Worker(worker) => worker.download_many(reads),
+        }
+    }
+
+    pub(super) fn defer_download(
         &self,
-        _: &mut QueryQueue,
-        _: WhirReadbackOracle,
-        _: [(u64, usize); 2],
+        queue: &mut QueryQueue,
+        oracle: WhirReadbackOracle,
+        reads: [(u64, usize); 2],
     ) -> Result<Option<usize>, GpuError> {
-        Ok(None)
-    }
-    fn collect_downloads(&self, reads: &QueryQueue) -> Result<Vec<Vec<u64>>, GpuError> {
-        if reads.pinned.is_empty() {
-            Ok(Vec::new())
-        } else {
-            Err(OpError::ForeignTable.into())
+        match self {
+            Self::Arena(ctx) => {
+                let reply = ctx.defer_whir_download(oracle, reads)?;
+                telemetry::whir_query_d2h((reads[0].1 + reads[1].1) as u64 * 8);
+                let index = queue.pinned.len();
+                queue.pinned.push(reply);
+                Ok(Some(index))
+            }
+            Self::Worker(_) => Ok(None),
         }
     }
-    fn sync_compute(&self) -> Result<(), GpuError> {
-        Ok(())
+
+    pub(super) fn collect_downloads(&self, reads: &QueryQueue) -> Result<Vec<Vec<u64>>, GpuError> {
+        match self {
+            Self::Arena(ctx) => ctx.collect_whir_downloads(&reads.pinned),
+            Self::Worker(_) => {
+                if reads.pinned.is_empty() {
+                    Ok(Vec::new())
+                } else {
+                    Err(OpError::ForeignTable.into())
+                }
+            }
+        }
     }
+
+    pub(super) fn sync_compute(&self) -> Result<(), GpuError> {
+        match self {
+            Self::Arena(ctx) => ctx.sync_whir_compute(),
+            Self::Worker(worker) => worker.sync_compute(),
+        }
+    }
+
     /// Event-orders `device.compute` after prior work on this stream before
     /// submitting a batched schedule onto `ProofContext`'s compute stream.
-    fn fence_into_compute(&self) -> Result<(), GpuError> {
-        Ok(())
-    }
-    fn zero(&self, offset: u64, bytes: u64) -> Result<(), GpuError>;
-    fn launch(&self, launch: &ArenaLaunch) -> Result<(), GpuError>;
-    fn launch_all(&self, launches: &[ArenaLaunch]) -> Result<(), GpuError> {
-        for launch in launches {
-            self.launch(launch)?;
+    pub(super) fn fence_into_compute(&self) -> Result<(), GpuError> {
+        match self {
+            Self::Arena(_) => Ok(()),
+            Self::Worker(worker) => worker.fence_into_compute(),
         }
-        Ok(())
     }
-    fn context(&self) -> Option<&ProofContext> {
-        None
+
+    #[cfg(feature = "cuda")]
+    pub(super) fn launch_all(&self, launches: &[ArenaLaunch]) -> Result<(), GpuError> {
+        match self {
+            Self::Arena(ctx) => {
+                let base = ctx.device().arena.addr() as u64;
+                submit_batch(base, launches, |call, enqueue| {
+                    ctx.launch(call, iter::empty::<&DeviceTable<F128>>(), enqueue)
+                })
+            }
+            Self::Worker(worker) => worker.launch_all(launches),
+        }
+    }
+
+    /// The featureless build has no kernels, as the runtime reports without a GPU.
+    #[cfg(not(feature = "cuda"))]
+    pub(super) fn launch_all(&self, launches: &[ArenaLaunch]) -> Result<(), GpuError> {
+        let Some(first) = launches.first() else {
+            return Ok(());
+        };
+        match self {
+            Self::Arena(_) => Err(GpuError::from_status(first.name(), ERROR_NO_DEVICE)),
+            Self::Worker(worker) => {
+                worker.check_active()?;
+                worker.check(first.name(), ERROR_NO_DEVICE)
+            }
+        }
     }
 }
 
 pub(super) struct QueryReads(pub(super) [(u64, usize); 2]);
 
 impl QueryReads {
-    pub(super) fn download(&self, stream: &dyn WhirStream) -> Result<QueryReadback, Failure> {
+    pub(super) fn download(&self, stream: &Stream) -> Result<QueryReadback, Failure> {
         let [(leaf_at, leaves), (digest_at, digests)] = self.0;
         let mut words = vec![0; leaves + digests];
         let (leaves, digests) = words.split_at_mut(leaves);
         stream
             .download_many(&mut [(leaf_at, leaves), (digest_at, digests)])
             .map_err(backend)?;
-        if stream.context().is_some() {
-            telemetry::whir_query_d2h(size_of_val(words.as_slice()) as u64);
-        }
+        telemetry::whir_query_d2h(size_of_val(words.as_slice()) as u64);
         Ok(QueryReadback::new(words))
     }
 }
 
-/// The proof context's compute stream. The pinned WHIR slab holds uploads until
-/// a readback fences the compute stream.
-pub(super) struct ArenaStream(pub(super) ProofContext);
+#[cfg(feature = "cuda")]
+fn submit_batch(
+    base: u64,
+    launches: &[ArenaLaunch],
+    submit: impl FnOnce(&'static str, &mut dyn FnMut(Handle) -> Status) -> Result<(), GpuError>,
+) -> Result<(), GpuError> {
+    use super::kernels::{coefficient_pair, enqueue, enqueue_prefix, BRIDGE_COEFFICIENTS};
 
-impl ArenaStream {
-    fn submit(
-        &self,
-        call: &'static str,
-        kernel: impl FnOnce(Handle) -> i32,
-    ) -> Result<(), GpuError> {
-        self.0
-            .launch(call, iter::empty::<&DeviceTable<F128>>(), kernel)
-    }
-}
-
-impl WhirStream for ArenaStream {
-    fn context(&self) -> Option<&ProofContext> {
-        cfg!(feature = "cuda").then_some(&self.0)
-    }
-
-    fn upload(&self, offset: u64, words: &[u64]) -> Result<(), GpuError> {
-        self.0.whir_upload(offset, words)
-    }
-
-    fn download(&self, offset: u64, words: &mut [u64]) -> Result<(), GpuError> {
-        self.download_many(&mut [(offset, words)])
-    }
-
-    fn download_many(&self, reads: &mut [(u64, &mut [u64])]) -> Result<(), GpuError> {
-        self.0.whir_download(reads)
-    }
-
-    fn defer_download(
-        &self,
-        queue: &mut QueryQueue,
-        oracle: WhirReadbackOracle,
-        reads: [(u64, usize); 2],
-    ) -> Result<Option<usize>, GpuError> {
-        let reply = self.0.defer_whir_download(oracle, reads)?;
-        telemetry::whir_query_d2h((reads[0].1 + reads[1].1) as u64 * 8);
-        let index = queue.pinned.len();
-        queue.pinned.push(reply);
-        Ok(Some(index))
-    }
-
-    fn collect_downloads(&self, reads: &QueryQueue) -> Result<Vec<Vec<u64>>, GpuError> {
-        self.0.collect_whir_downloads(&reads.pinned)
-    }
-
-    fn sync_compute(&self) -> Result<(), GpuError> {
-        self.0.sync_whir_compute()
-    }
-
-    fn zero(&self, offset: u64, bytes: u64) -> Result<(), GpuError> {
-        let bytes = usize::try_from(bytes).map_err(|_| OpError::Address)?;
-        let device = self.0.arena_address(offset, bytes)?;
-        self.submit("cudaMemsetAsync", |stream| {
-            // SAFETY: the plan holds `bytes` at the offset.
-            unsafe { cuda_memset_async(device, 0, bytes, stream) }
-        })
-    }
-
-    #[cfg(feature = "cuda")]
-    fn launch(&self, launch: &ArenaLaunch) -> Result<(), GpuError> {
-        let base = self.0.device().arena.addr() as u64;
-        self.submit(launch.name(), |stream| {
-            super::kernels::enqueue(base, launch, stream)
-        })
-    }
-
-    #[cfg(feature = "cuda")]
-    fn launch_all(&self, launches: &[ArenaLaunch]) -> Result<(), GpuError> {
-        use super::kernels::{coefficient_pair, enqueue_prefix, BRIDGE_COEFFICIENTS};
-        use crate::device::schedule::submit_graph;
-
-        let base = self.0.device().arena.addr() as u64;
-        match launches {
-            [] => Ok(()),
-            [launch] => self.launch(launch),
-            [weight @ ArenaLaunch::BridgeWeight { .. }, last] if coefficient_pair(weight, last) => {
-                self.submit(BRIDGE_COEFFICIENTS, |stream| {
-                    enqueue_prefix(base, &launches[..1], last, stream)
-                })
-            }
-            [setup @ .., last] => self.submit("WHIR graph", |stream| {
-                submit_graph(stream, || enqueue_prefix(base, setup, last, stream))
-            }),
+    match launches {
+        [] => Ok(()),
+        [launch] => submit(launch.name(), &mut |stream| enqueue(base, launch, stream)),
+        [weight @ ArenaLaunch::BridgeWeight { .. }, last] if coefficient_pair(weight, last) => {
+            submit(BRIDGE_COEFFICIENTS, &mut |stream| {
+                enqueue_prefix(base, &launches[..1], last, stream)
+            })
         }
-    }
-
-    /// The featureless build has no kernels, as the runtime reports without a GPU.
-    #[cfg(not(feature = "cuda"))]
-    fn launch(&self, launch: &ArenaLaunch) -> Result<(), GpuError> {
-        Err(GpuError::from_status(launch.name(), ERROR_NO_DEVICE))
+        [setup @ .., last] => submit("WHIR batch", &mut |stream| {
+            enqueue_prefix(base, setup, last, stream)
+        }),
     }
 }
 
-pub(super) fn run(stream: &dyn WhirStream, launches: &[ArenaLaunch]) -> Result<(), Failure> {
+pub(super) fn run(stream: &Stream, launches: &[ArenaLaunch]) -> Result<(), Failure> {
     stream.launch_all(launches).map_err(backend)
 }
 
@@ -213,14 +198,14 @@ unsafe impl Send for WorkerResources {}
 /// stream, handoff event (fencing after `device.compute`), and private pinned
 /// host buffer so async certificate work never shares `ProofContext`'s compute
 /// stream or WHIR transfer slab.
-pub(super) struct WorkerWhirStream {
+pub(super) struct WorkerStream {
     ctx: ProofContext,
     ordinal: i32,
     resources: Mutex<WorkerResources>,
     cancelled: Arc<AtomicBool>,
 }
 
-impl WorkerWhirStream {
+impl WorkerStream {
     pub(super) fn new(ctx: ProofContext, cancelled: Arc<AtomicBool>) -> Result<Self, GpuError> {
         ctx.device().check_healthy()?;
         let ordinal = ctx.device().ordinal;
@@ -390,7 +375,7 @@ impl WorkerWhirStream {
             || !resources.handoff.is_null()
             || !resources.pinned.is_null();
         if has_handles {
-            // SAFETY: non-null handles were created by this `WorkerWhirStream` on `ordinal`.
+            // SAFETY: non-null handles were created by this `WorkerStream` on `ordinal`.
             unsafe {
                 let selected = cuda_set_device(ordinal);
                 if selected != SUCCESS {
@@ -447,7 +432,7 @@ impl WorkerWhirStream {
     }
 }
 
-impl Drop for WorkerWhirStream {
+impl Drop for WorkerStream {
     fn drop(&mut self) {
         let resources = self
             .resources
@@ -457,11 +442,7 @@ impl Drop for WorkerWhirStream {
     }
 }
 
-impl WhirStream for WorkerWhirStream {
-    fn context(&self) -> Option<&ProofContext> {
-        cfg!(feature = "cuda").then_some(&self.ctx)
-    }
-
+impl WorkerStream {
     fn upload(&self, offset: u64, words: &[u64]) -> Result<(), GpuError> {
         self.check_active()?;
         let total = size_of_val(words);
@@ -499,10 +480,6 @@ impl WhirStream for WorkerWhirStream {
             at += len;
         }
         Ok(())
-    }
-
-    fn download(&self, offset: u64, words: &mut [u64]) -> Result<(), GpuError> {
-        self.download_many(&mut [(offset, words)])
     }
 
     fn download_many(&self, reads: &mut [(u64, &mut [u64])]) -> Result<(), GpuError> {
@@ -600,40 +577,8 @@ impl WhirStream for WorkerWhirStream {
         )
     }
 
-    fn zero(&self, offset: u64, bytes: u64) -> Result<(), GpuError> {
-        self.check_active()?;
-        let bytes = usize::try_from(bytes).map_err(|_| OpError::Address)?;
-        let device = self.ctx.arena_address(offset, bytes)?;
-        let guard = self
-            .resources
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        self.select_device()?;
-        // SAFETY: `device` covers `bytes` inside the arena.
-        let status = unsafe { cuda_memset_async(device, 0, bytes, guard.stream) };
-        self.check("cudaMemsetAsync", status)
-    }
-
-    #[cfg(feature = "cuda")]
-    fn launch(&self, launch: &ArenaLaunch) -> Result<(), GpuError> {
-        self.check_active()?;
-        let base = self.ctx.device().arena.addr() as u64;
-        let guard = self
-            .resources
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        self.select_device()?;
-        self.check(
-            launch.name(),
-            super::kernels::enqueue(base, launch, guard.stream),
-        )
-    }
-
     #[cfg(feature = "cuda")]
     fn launch_all(&self, launches: &[ArenaLaunch]) -> Result<(), GpuError> {
-        use super::kernels::{coefficient_pair, enqueue_prefix, BRIDGE_COEFFICIENTS};
-        use crate::device::schedule::submit_graph;
-
         self.check_active()?;
         let base = self.ctx.device().arena.addr() as u64;
         let guard = self
@@ -641,115 +586,8 @@ impl WhirStream for WorkerWhirStream {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         self.select_device()?;
-        match launches {
-            [] => Ok(()),
-            [launch] => self.check(
-                launch.name(),
-                super::kernels::enqueue(base, launch, guard.stream),
-            ),
-            [weight @ ArenaLaunch::BridgeWeight { .. }, last] if coefficient_pair(weight, last) => {
-                self.check(
-                    BRIDGE_COEFFICIENTS,
-                    enqueue_prefix(base, &launches[..1], last, guard.stream),
-                )
-            }
-            [setup @ .., last] => self.check(
-                "WHIR graph",
-                submit_graph(guard.stream, || {
-                    enqueue_prefix(base, setup, last, guard.stream)
-                }),
-            ),
-        }
-    }
-
-    #[cfg(not(feature = "cuda"))]
-    fn launch(&self, launch: &ArenaLaunch) -> Result<(), GpuError> {
-        self.check_active()?;
-        self.check(launch.name(), ERROR_NO_DEVICE)
-    }
-}
-
-#[cfg(all(test, not(feature = "cuda")))]
-mod tests {
-    use super::{WhirStream, WorkerResources, WorkerWhirStream};
-    use crate::device::{ffi, Device, GpuError, Shape};
-    use std::ffi::c_void;
-    use std::ptr::NonNull;
-    use std::sync::atomic::AtomicBool;
-    use std::sync::{Arc, Mutex};
-
-    // keep: (b) snapshot worker teardown failures poison parent context and device while skipping unfenced scrub
-    #[test]
-    #[expect(clippy::unwrap_used, reason = "emulated device setup must succeed")]
-    fn worker_stream_teardown_fault_poisons_context_and_device() {
-        let shape = Shape::new(8, 2, Vec::new());
-        let device = Device::emulated(&shape).unwrap();
-        let ctx = device.begin().unwrap();
-
-        let mut backing = vec![0xAB_u8; 64];
-        let worker = WorkerWhirStream {
-            ctx: ctx.clone(),
-            ordinal: 0,
-            resources: Mutex::new(WorkerResources {
-                stream: NonNull::<c_void>::dangling().as_ptr(),
-                handoff: NonNull::<c_void>::dangling().as_ptr(),
-                pinned: backing.as_mut_ptr().cast(),
-                pinned_bytes: backing.len(),
-                unfenced: false,
-            }),
-            cancelled: Arc::new(AtomicBool::new(false)),
-        };
-
-        // Disable emulation so select/sync/free/destroy fail with ERROR_NO_DEVICE.
-        ffi::emulation::disable();
-        worker.cancel();
-        assert!(backing.iter().all(|&byte| byte == 0xAB));
-        ffi::emulation::enable();
-        assert!(matches!(ctx.sync(), Err(GpuError::Device(_))));
-        ffi::emulation::disable();
-        drop(worker);
-        assert!(backing.iter().all(|&byte| byte == 0xAB));
-        ffi::emulation::enable();
-        drop(ctx);
-        assert!(matches!(
-            device.finish_idle(),
-            Err(GpuError::NoDevice(_) | GpuError::Device(_))
-        ));
-    }
-
-    // keep: (b) failed worker CUDA submissions latch the owning device, block new work, and allow drain
-    #[test]
-    #[expect(clippy::unwrap_used, reason = "emulated device setup must succeed")]
-    fn worker_stream_submission_fault_latches_device_and_allows_drain() {
-        let shape = Shape::new(8, 2, Vec::new());
-        let device = Device::emulated(&shape).unwrap();
-        let ctx = device.begin().unwrap();
-
-        let mut backing = vec![0_u8; 64];
-        let worker = WorkerWhirStream {
-            ctx: ctx.clone(),
-            ordinal: 0,
-            resources: Mutex::new(WorkerResources {
-                stream: NonNull::<c_void>::dangling().as_ptr(),
-                handoff: NonNull::<c_void>::dangling().as_ptr(),
-                pinned: backing.as_mut_ptr().cast(),
-                pinned_bytes: backing.len(),
-                unfenced: false,
-            }),
-            cancelled: Arc::new(AtomicBool::new(false)),
-        };
-
-        ffi::emulation::disable();
-        assert!(matches!(worker.zero(0, 8), Err(GpuError::NoDevice(_))));
-
-        ffi::emulation::enable();
-        assert!(matches!(worker.zero(0, 8), Err(GpuError::NoDevice(_))));
-        assert_eq!(ffi::emulation::calls(), Some(0));
-
-        worker.drain();
-        assert_eq!(ffi::emulation::calls(), Some(2));
-        drop(worker);
-        drop(ctx);
-        assert!(matches!(device.finish_idle(), Err(GpuError::NoDevice(_))));
+        submit_batch(base, launches, |call, enqueue| {
+            self.check(call, enqueue(guard.stream))
+        })
     }
 }

@@ -106,10 +106,10 @@ class BinaryProofTests(unittest.TestCase):
         incomplete = subprocess.run(check, cwd=self.directory, capture_output=True, text=True)
         self.assertNotEqual(incomplete.returncode, 0)
         self.assertIn("unknown stale tests with no discovered match", incomplete.stderr)
-        result = self.run_suite(["all()"], [cpu, gpu], base="epoch/1", suite_name="mock-cuda",
+        result = self.run_suite(["all()"], [cpu, gpu], base="epoch/1", suite_name="cuda",
                                 features="test-utils,cuda")
         self.assertEqual(result.returncode, 0, result.stderr)
-        gpu_receipt = self.directory / "proof-results/mock-cuda/receipts.jsonl"
+        gpu_receipt = self.directory / "proof-results/cuda/receipts.jsonl"
         complete = subprocess.run([*check, str(gpu_receipt)], cwd=self.directory, capture_output=True, text=True)
         self.assertEqual(complete.returncode, 0, complete.stderr)
 

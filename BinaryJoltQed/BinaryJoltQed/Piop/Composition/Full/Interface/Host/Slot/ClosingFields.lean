@@ -86,7 +86,7 @@ error of the $k$-th claim and the rest of the sum, `rest`, is fixed before the d
 is false, uniform coefficients make `rest` plus the share vanish with chance at most one loss.
 The gathered part reads this share at the state after registration
 (`SlotHandoff.KeyedClosing`).
-`crates/binary-jolt-verifier/src/bitz/bridge/straddle.rs:189` (`gather_lambdas::<3>`),
+`crates/binary-jolt-verifier/src/bitz/bridge/straddle.rs:190` (`gather_lambdas::<3>`),
 `crates/binary-jolt-verifier/src/grinding/phase.rs::PhaseGroups::straddle_gather` -/
 theorem crossing_share_coefficients {n : ℕ} (rest : F128) (errors : Fin n → F128)
     (false_claims : errors ≠ 0) :

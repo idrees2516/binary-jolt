@@ -1,12 +1,30 @@
-//! Keep the grouping, not the old frames, when a parent consumes its children.
+//! Dynamic recursion tree state and budget-retry transitions. Keep the grouping,
+//! not the old frames, when a parent consumes its children.
+
+use std::cmp::Reverse;
 
 use binary_jolt_verifier::join::union::MAX_NODE_CHILDREN;
 
-use super::{budget_midpoint, over_budget, NodeProof, PipelineResult, PlanError, Range, WidePlan};
+use super::{
+    attempt::{AdviceLookup, ChildAdvice},
+    budget_midpoint, over_budget, Error, NodeProof, PipelineResult, Plan, PlanError, Range,
+    WidePlan,
+};
+
+pub(super) type NodeId = usize;
 
 pub(super) struct Output {
     pub(super) proof: NodeProof,
     shape: Shape,
+    pub(super) advice: Option<ChildAdvice>,
+}
+
+impl Output {
+    pub(super) fn resolve_advice(&mut self) -> AdviceLookup {
+        self.advice
+            .as_mut()
+            .map_or(AdviceLookup::NotQueued, ChildAdvice::resolve)
+    }
 }
 
 enum Shape {
@@ -50,87 +68,161 @@ impl Shape {
         }
         Ok(true)
     }
+}
 
-    fn prove(self, driver: &mut impl Retry) -> PipelineResult<Output> {
-        match self {
-            Self::Base(range) => driver.base(range, true),
-            Self::Join(children) => {
-                let outputs = children
-                    .into_iter()
-                    .map(|child| child.prove(driver))
-                    .collect::<PipelineResult<_>>()?;
-                driver.join(outputs, true)
-            }
+pub(super) struct DagJob {
+    pub(super) interval: Range<usize>,
+    pub(super) retry: bool,
+    pub(super) children: Vec<Output>,
+    pub(super) can_split: bool,
+}
+
+enum DagKind {
+    Base { collect_into_parent: bool },
+    Join { children: Vec<NodeId> },
+}
+
+enum DagState {
+    Waiting { remaining: usize },
+    Ready,
+    InFlight,
+    Done(Option<Output>),
+    Retired,
+}
+
+struct DagNode {
+    interval: Range<usize>,
+    parent: Option<NodeId>,
+    kind: DagKind,
+    retry: bool,
+    state: DagState,
+}
+
+impl DagNode {
+    fn base(
+        interval: Range<usize>,
+        parent: Option<NodeId>,
+        retry: bool,
+        collect_into_parent: bool,
+    ) -> Self {
+        Self {
+            interval,
+            parent,
+            kind: DagKind::Base {
+                collect_into_parent,
+            },
+            retry,
+            state: DagState::Ready,
+        }
+    }
+
+    fn done(output: Output, parent: Option<NodeId>) -> Self {
+        Self {
+            interval: output.proof.interval.clone(),
+            parent,
+            kind: DagKind::Base {
+                collect_into_parent: false,
+            },
+            retry: false,
+            state: DagState::Done(Some(output)),
+        }
+    }
+
+    fn join(
+        interval: Range<usize>,
+        parent: Option<NodeId>,
+        children: Vec<NodeId>,
+        retry: bool,
+        state: DagState,
+    ) -> Self {
+        Self {
+            interval,
+            parent,
+            kind: DagKind::Join { children },
+            retry,
+            state,
         }
     }
 }
 
-pub(super) trait Retry: Sized {
-    fn attempt(
-        &mut self,
-        interval: Range<usize>,
-        children: &[Output],
-        retry: bool,
-    ) -> PipelineResult<NodeProof>;
+/// Explicit recursion DAG tracking pending joins, ready leaves, and budget splits.
+pub(super) struct TreeDag {
+    nodes: Vec<DagNode>,
+    root: Option<NodeId>,
+}
 
-    fn wide_root(&mut self, plan: WidePlan) -> PipelineResult<Output> {
-        let intervals = plan.intervals();
-        let planned = intervals.len();
-        let mut leaves = Vec::with_capacity(planned);
-        for interval in intervals {
-            self.collect_leaves(interval, false, &mut leaves)?;
-        }
-        let retry = leaves.len() > planned;
-        self.join(leaves, retry)
-    }
-
-    // Defer the join so a pair that splits does not need its own intermediate seal.
-    fn collect_leaves(
-        &mut self,
-        interval: Range<usize>,
-        retry: bool,
-        leaves: &mut Vec<Output>,
-    ) -> PipelineResult<()> {
-        match self.try_base(interval.clone(), retry) {
-            Ok(leaf) => leaves.push(leaf),
-            Err(error) => {
-                let mid = budget_midpoint(&interval, error.as_ref()).ok_or(error)?;
-                self.collect_leaves(interval.start..mid, true, leaves)?;
-                self.collect_leaves(mid..interval.end, true, leaves)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn try_base(&mut self, interval: Range<usize>, retry: bool) -> PipelineResult<Output> {
-        Ok(Output {
-            proof: self.attempt(interval.clone(), &[], retry)?,
-            shape: Shape::Base(interval),
-        })
-    }
-
-    fn base(&mut self, interval: Range<usize>, retry: bool) -> PipelineResult<Output> {
-        match self.try_base(interval.clone(), retry) {
-            Ok(leaf) => Ok(leaf),
-            Err(error) => {
-                let mid = budget_midpoint(&interval, error.as_ref()).ok_or(error)?;
-                // All split leaves can share one parent if even singletons fit its arity.
-                if interval.len() <= MAX_NODE_CHILDREN {
-                    let mut leaves = Vec::with_capacity(interval.len());
-                    self.collect_leaves(interval.start..mid, true, &mut leaves)?;
-                    self.collect_leaves(mid..interval.end, true, &mut leaves)?;
-                    return self.join(leaves, true);
+impl TreeDag {
+    pub(super) fn from_plan(plan: Plan) -> Self {
+        let nodes = plan
+            .into_nodes()
+            .into_iter()
+            .map(|node| {
+                if node.children.is_empty() {
+                    DagNode::base(node.interval, node.parent, false, false)
+                } else {
+                    let remaining = node.children.len();
+                    DagNode::join(
+                        node.interval,
+                        node.parent,
+                        node.children,
+                        false,
+                        DagState::Waiting { remaining },
+                    )
                 }
-                let left = self.base(interval.start..mid, true)?;
-                let right = self.base(mid..interval.end, true)?;
-                self.join(vec![left, right], true)
-            }
+            })
+            .collect();
+        Self { nodes, root: None }
+    }
+
+    pub(super) fn from_wide(plan: WidePlan) -> PipelineResult<Self> {
+        let intervals: Vec<_> = plan.intervals().collect();
+        let planned = intervals.len();
+        if planned == 0 {
+            return Err(PlanError::Shape.into());
+        }
+        if planned == 1 {
+            let interval = intervals.into_iter().next().ok_or(PlanError::Shape)?;
+            return Ok(Self {
+                nodes: vec![DagNode::base(interval, None, false, true)],
+                root: None,
+            });
+        }
+        let start = intervals.first().ok_or(PlanError::Shape)?.start;
+        let end = intervals.last().ok_or(PlanError::Shape)?.end;
+        let mut nodes: Vec<_> = intervals
+            .into_iter()
+            .map(|interval| DagNode::base(interval, Some(planned), false, true))
+            .collect();
+        nodes.push(DagNode::join(
+            start..end,
+            None,
+            (0..planned).collect(),
+            false,
+            DagState::Waiting { remaining: planned },
+        ));
+        Ok(Self { nodes, root: None })
+    }
+
+    #[cfg(test)]
+    pub(super) fn from_base(interval: Range<usize>, retry: bool) -> Self {
+        Self {
+            nodes: vec![DagNode::base(interval, None, retry, false)],
+            root: None,
         }
     }
 
-    fn join(&mut self, mut children: Vec<Output>, mut retry: bool) -> PipelineResult<Output> {
+    #[cfg(test)]
+    pub(super) fn from_join(mut children: Vec<Output>, retry: bool) -> PipelineResult<Self> {
+        if children.is_empty() {
+            return Err(PlanError::Shape.into());
+        }
         if children.len() == 1 {
-            return Ok(children.pop().ok_or(PlanError::Shape)?);
+            let mut node = DagNode::done(children.pop().ok_or(PlanError::Shape)?, None);
+            node.retry = retry;
+            return Ok(Self {
+                nodes: vec![node],
+                root: Some(0),
+            });
         }
         let start = children
             .first()
@@ -145,53 +237,351 @@ pub(super) trait Retry: Sized {
         {
             return Err(PlanError::Shape.into());
         }
-        loop {
-            match self.attempt(start..end, &children, retry) {
-                Ok(proof) => {
-                    return Ok(Output {
-                        proof,
-                        shape: Shape::Join(children.into_iter().map(|child| child.shape).collect()),
-                    })
+        let root_id = children.len();
+        let mut nodes: Vec<_> = children
+            .into_iter()
+            .map(|child| DagNode::done(child, Some(root_id)))
+            .collect();
+        nodes.push(DagNode::join(
+            start..end,
+            None,
+            (0..root_id).collect(),
+            retry,
+            DagState::Ready,
+        ));
+        Ok(Self { nodes, root: None })
+    }
+
+    pub(super) fn interval(&self, id: NodeId) -> &Range<usize> {
+        &self.nodes[id].interval
+    }
+
+    pub(super) fn is_root_candidate(&self, id: NodeId) -> bool {
+        self.nodes[id].parent.is_none()
+    }
+
+    pub(super) fn is_complete(&self) -> bool {
+        self.root.is_some()
+    }
+
+    fn depth(&self, mut id: NodeId) -> usize {
+        let mut depth = 0;
+        while let Some(parent) = self.nodes[id].parent {
+            depth += 1;
+            id = parent;
+        }
+        depth
+    }
+
+    /// Picks the highest-priority ready node: merges before leaves, deeper
+    /// subtrees before shallower ones, and leftmost intervals first.
+    pub(super) fn pick_next_ready(&self) -> Option<NodeId> {
+        self.nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, node)| matches!(node.state, DagState::Ready))
+            .max_by_key(|&(id, node)| {
+                (
+                    matches!(node.kind, DagKind::Join { .. }),
+                    self.depth(id),
+                    Reverse(node.interval.start),
+                )
+            })
+            .map(|(id, _)| id)
+    }
+
+    pub(super) fn take_job(&mut self, id: NodeId) -> PipelineResult<DagJob> {
+        if !matches!(self.nodes[id].state, DagState::Ready) {
+            return Err(PlanError::Order.into());
+        }
+        self.nodes[id].state = DagState::InFlight;
+        let interval = self.nodes[id].interval.clone();
+        let retry = self.nodes[id].retry;
+        let (children, can_split) = match &self.nodes[id].kind {
+            DagKind::Base { .. } => (Vec::new(), interval.len() >= 2),
+            DagKind::Join { children } => {
+                let ids = children.clone();
+                let mut outputs = Vec::with_capacity(ids.len());
+                for child_id in ids {
+                    let output = match &mut self.nodes[child_id].state {
+                        DagState::Done(slot) => slot.take().ok_or(PlanError::Order)?,
+                        _ => return Err(PlanError::Order.into()),
+                    };
+                    outputs.push(output);
                 }
-                Err(error) if !over_budget(error.as_ref()) => return Err(error),
-                Err(_) if children.len() > 2 => {
-                    let right = children.split_off(children.len() / 2);
-                    let left = self.join(children, true)?;
-                    let right = self.join(right, true)?;
-                    children = vec![left, right];
+                (outputs, true)
+            }
+        };
+        Ok(DagJob {
+            interval,
+            retry,
+            children,
+            can_split,
+        })
+    }
+
+    pub(super) fn restore_job(&mut self, id: NodeId, children: Vec<Output>) {
+        if let DagKind::Join { children: ids } = &self.nodes[id].kind {
+            let ids = ids.clone();
+            for (child_id, output) in ids.into_iter().zip(children) {
+                self.nodes[child_id].state = DagState::Done(Some(output));
+            }
+        }
+        self.nodes[id].state = DagState::Ready;
+    }
+
+    pub(super) fn complete(
+        &mut self,
+        id: NodeId,
+        proof: NodeProof,
+        children: Vec<Output>,
+        advice: Option<ChildAdvice>,
+    ) -> PipelineResult<()> {
+        let interval = self.nodes[id].interval.clone();
+        let shape = match &self.nodes[id].kind {
+            DagKind::Base { .. } => Shape::Base(interval),
+            DagKind::Join { .. } => {
+                Shape::Join(children.into_iter().map(|child| child.shape).collect())
+            }
+        };
+        self.nodes[id].state = DagState::Done(Some(Output {
+            proof,
+            shape,
+            advice,
+        }));
+        match self.nodes[id].parent {
+            None => self.root = Some(id),
+            Some(parent) => match &mut self.nodes[parent].state {
+                DagState::Waiting { remaining } if *remaining > 0 => {
+                    *remaining -= 1;
+                    if *remaining == 0 {
+                        self.nodes[parent].state = DagState::Ready;
+                    }
                 }
-                Err(error) => {
-                    let mut changed = false;
-                    let mut plan = Vec::with_capacity(children.len());
-                    for mut child in children {
-                        if child.shape.refine()? {
-                            changed = true;
-                            drop(child.proof);
-                            plan.push(Err(child.shape));
+                _ => return Err(PlanError::Order.into()),
+            },
+        }
+        Ok(())
+    }
+
+    pub(super) fn fail_and_retry(
+        &mut self,
+        id: NodeId,
+        mut children: Vec<Output>,
+        error: Box<dyn Error>,
+    ) -> PipelineResult<()> {
+        let interval = self.nodes[id].interval.clone();
+        match self.nodes[id].kind {
+            DagKind::Base {
+                collect_into_parent,
+            } => {
+                let mid = budget_midpoint(&interval, error.as_ref()).ok_or(error)?;
+                let left_range = interval.start..mid;
+                let right_range = mid..interval.end;
+                if collect_into_parent {
+                    if let Some(parent_id) = self.nodes[id].parent {
+                        self.nodes[id].state = DagState::Retired;
+                        let left_id = self.push_base(left_range, Some(parent_id), true, true);
+                        let right_id = self.push_base(right_range, Some(parent_id), true, true);
+                        if let DagKind::Join {
+                            children: parent_children,
+                        } = &mut self.nodes[parent_id].kind
+                        {
+                            let position = parent_children
+                                .iter()
+                                .position(|&child| child == id)
+                                .ok_or(PlanError::Order)?;
+                            let _ =
+                                parent_children.splice(position..=position, [left_id, right_id]);
                         } else {
-                            plan.push(Ok(child));
+                            return Err(PlanError::Order.into());
+                        }
+                        self.nodes[parent_id].retry = true;
+                        match &mut self.nodes[parent_id].state {
+                            DagState::Waiting { remaining } => *remaining += 1,
+                            _ => return Err(PlanError::Order.into()),
+                        }
+                        return Ok(());
+                    }
+                }
+                // All split leaves can share one parent if even singletons fit its arity.
+                let collect_children = interval.len() <= MAX_NODE_CHILDREN;
+                let left_id = self.push_base(left_range, Some(id), true, collect_children);
+                let right_id = self.push_base(right_range, Some(id), true, collect_children);
+                self.nodes[id].kind = DagKind::Join {
+                    children: vec![left_id, right_id],
+                };
+                self.nodes[id].retry = true;
+                self.nodes[id].state = DagState::Waiting { remaining: 2 };
+                Ok(())
+            }
+            DagKind::Join { .. } => {
+                if !over_budget(error.as_ref()) {
+                    return Err(error);
+                }
+                if children.len() > 2 {
+                    let right = children.split_off(children.len() / 2);
+                    let (left_id, left_wait) = self.install_group(children, id)?;
+                    let (right_id, right_wait) = self.install_group(right, id)?;
+                    self.nodes[id].kind = DagKind::Join {
+                        children: vec![left_id, right_id],
+                    };
+                    self.nodes[id].retry = true;
+                    self.nodes[id].state = DagState::Waiting {
+                        remaining: left_wait + right_wait,
+                    };
+                    return Ok(());
+                }
+                let mut changed = false;
+                let mut plan = Vec::with_capacity(children.len());
+                for mut child in children {
+                    if child.shape.refine()? {
+                        changed = true;
+                        drop(child.proof);
+                        plan.push(Err(child.shape));
+                    } else {
+                        plan.push(Ok(child));
+                    }
+                }
+                if !changed {
+                    let mut outputs = plan.into_iter().filter_map(Result::ok);
+                    let left = outputs.next().ok_or(PlanError::Shape)?;
+                    let right = outputs.next().ok_or(PlanError::Shape)?;
+                    return Err(format!(
+                        "irreducible node overflow joining {:?} and {:?}: {error}",
+                        left.proof.interval, right.proof.interval
+                    )
+                    .into());
+                }
+                let mut child_ids = Vec::with_capacity(plan.len());
+                let mut remaining = 0;
+                for entry in plan {
+                    match entry {
+                        Ok(output) => child_ids.push(self.push_done(output, Some(id))),
+                        Err(shape) => {
+                            child_ids.push(self.install_shape(shape, Some(id))?);
+                            remaining += 1;
                         }
                     }
-                    children = plan
-                        .into_iter()
-                        .map(|entry| match entry {
-                            Ok(child) => Ok(child),
-                            Err(shape) => shape.prove(self),
-                        })
-                        .collect::<PipelineResult<_>>()?;
-                    if !changed {
-                        return Err(format!(
-                            "irreducible node overflow joining {:?} and {:?}: {error}",
-                            children[0].proof.interval, children[1].proof.interval
-                        )
-                        .into());
-                    }
                 }
+                self.nodes[id].kind = DagKind::Join {
+                    children: child_ids,
+                };
+                self.nodes[id].retry = true;
+                self.nodes[id].state = DagState::Waiting { remaining };
+                Ok(())
             }
-            retry = true;
         }
     }
+
+    pub(super) fn root(mut self) -> PipelineResult<Output> {
+        let root = self.root.ok_or(PlanError::Order)?;
+        match &mut self.nodes[root].state {
+            DagState::Done(output) => output.take().ok_or_else(|| PlanError::Order.into()),
+            _ => Err(PlanError::Order.into()),
+        }
+    }
+
+    fn push_node(&mut self, node: DagNode) -> NodeId {
+        let id = self.nodes.len();
+        self.nodes.push(node);
+        id
+    }
+
+    fn push_base(
+        &mut self,
+        interval: Range<usize>,
+        parent: Option<NodeId>,
+        retry: bool,
+        collect_into_parent: bool,
+    ) -> NodeId {
+        self.push_node(DagNode::base(interval, parent, retry, collect_into_parent))
+    }
+
+    fn push_done(&mut self, output: Output, parent: Option<NodeId>) -> NodeId {
+        self.push_node(DagNode::done(output, parent))
+    }
+
+    fn install_group(
+        &mut self,
+        mut group: Vec<Output>,
+        parent: NodeId,
+    ) -> PipelineResult<(NodeId, usize)> {
+        if group.len() == 1 {
+            let output = group.pop().ok_or(PlanError::Shape)?;
+            return Ok((self.push_done(output, Some(parent)), 0));
+        }
+        let start = group.first().ok_or(PlanError::Shape)?.proof.interval.start;
+        let end = group.last().ok_or(PlanError::Shape)?.proof.interval.end;
+        let join_id = self.push_node(DagNode::join(
+            start..end,
+            Some(parent),
+            Vec::new(),
+            true,
+            DagState::Ready,
+        ));
+        let child_ids = group
+            .into_iter()
+            .map(|output| self.push_done(output, Some(join_id)))
+            .collect();
+        self.nodes[join_id].kind = DagKind::Join {
+            children: child_ids,
+        };
+        Ok((join_id, 1))
+    }
+
+    fn install_shape(&mut self, shape: Shape, parent: Option<NodeId>) -> PipelineResult<NodeId> {
+        match shape {
+            Shape::Base(interval) => Ok(self.push_base(interval, parent, true, false)),
+            Shape::Join(children) => {
+                if children.len() < 2 {
+                    return Err(PlanError::Shape.into());
+                }
+                let join_id = self.push_node(DagNode::join(
+                    0..0,
+                    parent,
+                    Vec::new(),
+                    true,
+                    DagState::Waiting {
+                        remaining: children.len(),
+                    },
+                ));
+                let mut child_ids = Vec::with_capacity(children.len());
+                for child in children {
+                    child_ids.push(self.install_shape(child, Some(join_id))?);
+                }
+                let start = self.nodes[child_ids[0]].interval.start;
+                let end = self.nodes[*child_ids.last().ok_or(PlanError::Shape)?]
+                    .interval
+                    .end;
+                self.nodes[join_id].interval = start..end;
+                self.nodes[join_id].kind = DagKind::Join {
+                    children: child_ids,
+                };
+                Ok(join_id)
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn run_sync(
+        mut self,
+        mut attempt: impl FnMut(Range<usize>, &[Output], bool) -> PipelineResult<NodeProof>,
+    ) -> PipelineResult<Output> {
+        while !self.is_complete() {
+            let id = self.pick_next_ready().ok_or(PlanError::Order)?;
+            let job = self.take_job(id)?;
+            match attempt(job.interval, &job.children, job.retry) {
+                Ok(proof) => self.complete(id, proof, job.children, None)?,
+                Err(error) => self.fail_and_retry(id, job.children, error)?,
+            }
+        }
+        self.root()
+    }
 }
+
+#[cfg(test)]
+pub(super) use tests::ValidChildFrame;
 
 #[cfg(test)]
 mod tests {
@@ -202,14 +592,14 @@ mod tests {
         *,
     };
     use crate::{
-        aggregator::{NodeScopes, PackError},
+        aggregator::PackError,
         guest::GuestImage,
         node::{NodeImage, NodeProver, NodeResult},
         node_rows::{host_row_cap, node_exponent, ram_exponent, NodeRowsError},
         recursion_union::{encode_child, Child},
     };
-    use binary_jolt_arith::{Layout, TraceExponent};
-    use binary_jolt_arith_test_support::{asm, harness, replay::State};
+    use binary_jolt_arith::TraceExponent;
+    use binary_jolt_arith_test_support::{asm, harness, interp::Machine};
     use binary_jolt_isa::DecodeMode;
     use binary_jolt_prover::{
         backend::BinaryJoltBackend,
@@ -224,7 +614,7 @@ mod tests {
         advice::AdviceRegion,
         join::{
             group::{IntervalReceipt, NodeKind, Port},
-            union::{encode_output, ChildKind, NodeChildren},
+            union::{encode_output, ChildKind, NodeChildren, NODE_OUTPUT_BYTES},
         },
         statement::{CheckedInputs, Statement},
         whir::WhirBits,
@@ -245,7 +635,7 @@ mod tests {
         malformed: bool,
     }
 
-    impl Retry for Budget {
+    impl Budget {
         fn attempt(
             &mut self,
             interval: Range<usize>,
@@ -274,6 +664,21 @@ mod tests {
                 context: Vec::new(),
                 expanded_rows: 1,
             })
+        }
+
+        fn wide_root(&mut self, plan: WidePlan) -> PipelineResult<Output> {
+            TreeDag::from_wide(plan)?
+                .run_sync(|interval, children, retry| self.attempt(interval, children, retry))
+        }
+
+        fn base(&mut self, interval: Range<usize>, retry: bool) -> PipelineResult<Output> {
+            TreeDag::from_base(interval, retry)
+                .run_sync(|interval, children, retry| self.attempt(interval, children, retry))
+        }
+
+        fn join(&mut self, children: Vec<Output>, retry: bool) -> PipelineResult<Output> {
+            TreeDag::from_join(children, retry)?
+                .run_sync(|interval, children, retry| self.attempt(interval, children, retry))
         }
     }
 
@@ -413,142 +818,184 @@ mod tests {
         Ok(())
     }
 
-    fn valid_node_child_frame(
-        row: &RegistrationDescriptor,
-        admission: &Admission,
-    ) -> PipelineResult<Vec<u8>> {
-        const LOG_T: u8 = 6;
-        const ADVICE: &[u8] = &[0; 8];
-        let receipt = IntervalReceipt {
-            context: vec![1; 5],
-            start: 0,
-            end: 1,
-            kind: NodeKind::Upper,
-            left: Port::Genesis {
-                entry_pc: RAM_START_ADDRESS,
-            },
-            right: Port::Completion {
-                final_pc: RAM_START_ADDRESS + 4,
-            },
-        };
-        let outputs = encode_output(&receipt)?;
-        let memory_config = MemoryConfig {
-            max_input_size: outputs.len() as u64,
-            max_output_size: outputs.len() as u64,
-            max_trusted_advice_size: 0,
-            max_untrusted_advice_size: 256,
-            stack_size: 0,
-            heap_size: 8192,
-            program_size: Some(0),
-        };
-        let pre_layout = MemoryLayout::try_new(&memory_config)?;
-        let mut words = Vec::new();
-        let mut push_addr = |reg: u8, address: u64| {
-            let pc = RAM_START_ADDRESS + 4 * words.len() as u64;
-            let offset = i32::try_from(address as i64 - pc as i64).unwrap_or(0);
-            let pages = (offset + 0x800) >> 12;
-            words.extend([
-                asm::auipc(reg, pages),
-                asm::addi(reg, reg, offset - (pages << 12)),
-            ]);
-        };
-        push_addr(19, pre_layout.input_start);
-        push_addr(20, pre_layout.output_start);
-        for offset in (0..outputs.len()).step_by(8) {
-            let off = i32::try_from(offset)?;
-            words.extend([asm::ld(7, 19, off), asm::sd(20, 7, off)]);
-        }
-        let cycles = 1_usize << LOG_T;
-        words.resize(cycles, asm::addi(0, 0, 0));
-        words.push(asm::jolt_success());
+    pub(in crate::tree) struct ValidChildFrame {
+        preprocessing: ProverPreprocessing<WhirBits>,
+        memory_layout: MemoryLayout,
+        program: Vec<(u64, u32)>,
+        log_ram: u8,
+    }
 
-        let configuration = row.fields().configuration;
-        let elf = build_elf64(&words, &[], StrtabOrder::GnuLd);
-        let (preprocessing, admitted) = ProverPreprocessing::<WhirBits>::new_advice_descriptor(
-            &elf,
-            memory_config,
-            DecodeMode::Strict,
-            (),
-            false,
-            configuration,
-            admission,
-        )?;
-        let memory_layout = MemoryLayout::try_new(&admitted.memory_config())?;
-        let key = preprocessing.key().ok_or("missing node key")?;
-        let log_ram = ram_exponent(
-            &memory_layout,
-            key.metadata(),
-            AdviceRegion::new(&memory_layout, ADVICE.len() as u64)?,
-            None,
-        )?;
-        let bytecode = preprocessing.shared_bytecode().bytecode();
-        let layout = Layout::new_with_configuration(
-            bytecode.log_K(),
-            usize::from(log_ram),
-            memory_layout.get_lowest_address(),
-            configuration,
-        )?;
-        let program: Vec<_> = words
-            .iter()
-            .enumerate()
-            .map(|(i, &word)| (RAM_START_ADDRESS + 4 * i as u64, word))
-            .collect();
-        let halt_pc = program.last().ok_or("empty program")?.0;
-        let statement = Statement {
-            device: JoltDevice {
+    impl ValidChildFrame {
+        const ADVICE: &[u8] = &[0; 8];
+
+        pub(in crate::tree) fn new(
+            row: &RegistrationDescriptor,
+            admission: &Admission,
+        ) -> PipelineResult<Self> {
+            let memory_config = MemoryConfig {
+                max_input_size: NODE_OUTPUT_BYTES as u64 + 16,
+                max_output_size: NODE_OUTPUT_BYTES as u64,
+                max_trusted_advice_size: 0,
+                max_untrusted_advice_size: 256,
+                stack_size: 0,
+                heap_size: 8192,
+                program_size: Some(0),
+            };
+            let pre_layout = MemoryLayout::try_new(&memory_config)?;
+            let mut words = Vec::new();
+            let mut push_addr = |reg: u8, address: u64| {
+                let pc = RAM_START_ADDRESS + 4 * words.len() as u64;
+                let offset = i32::try_from(address as i64 - pc as i64).unwrap_or(0);
+                let pages = (offset + 0x800) >> 12;
+                words.extend([
+                    asm::auipc(reg, pages),
+                    asm::addi(reg, reg, offset - (pages << 12)),
+                ]);
+            };
+            // 8-cycle setup (even), 6 cycles/word copy loop, 2 cycles/iter pad loop.
+            push_addr(19, pre_layout.input_start);
+            push_addr(20, pre_layout.output_start);
+            words.extend([
+                asm::ld(23, 19, 0),
+                asm::ld(22, 19, 8),
+                asm::addi(19, 19, 16),
+                asm::addi(0, 0, 0),
+                asm::ld(7, 19, 0),
+                asm::sd(20, 7, 0),
+                asm::addi(19, 19, 8),
+                asm::addi(20, 20, 8),
+                asm::addi(23, 23, -1),
+                asm::bne(23, 0, -20),
+                asm::addi(22, 22, -1),
+                asm::bne(22, 0, -4),
+                asm::jolt_success(),
+            ]);
+
+            let configuration = row.fields().configuration;
+            let elf = build_elf64(&words, &[], StrtabOrder::GnuLd);
+            let (preprocessing, admitted) = ProverPreprocessing::<WhirBits>::new_advice_descriptor(
+                &elf,
+                memory_config,
+                DecodeMode::Strict,
+                (),
+                false,
+                configuration,
+                admission,
+            )?;
+            let memory_layout = MemoryLayout::try_new(&admitted.memory_config())?;
+            let key = preprocessing.key().ok_or("missing node key")?;
+            let log_ram = ram_exponent(
+                &memory_layout,
+                key.metadata(),
+                AdviceRegion::new(&memory_layout, Self::ADVICE.len() as u64)?,
+                None,
+            )?;
+            let program = words
+                .iter()
+                .enumerate()
+                .map(|(i, &word)| (RAM_START_ADDRESS + 4 * i as u64, word))
+                .collect();
+            Ok(Self {
+                preprocessing,
                 memory_layout,
-                inputs: outputs.clone(),
-                outputs,
-                trusted_advice: Vec::new(),
-                untrusted_advice: Vec::new(),
-                panic: false,
-            },
-            continuation: None,
-        };
-        let checked = CheckedInputs::of_statement(
-            preprocessing.verifier(),
-            &statement,
-            TraceExponent::literal::<LOG_T>(),
-            log_ram,
-            halt_pc,
-        )?;
-        let initial_ram = preprocessing.initial_ram(&checked);
-        let mut initial = State::new(checked.entry_pc());
-        for &(word, value) in &initial_ram {
-            initial.set_ram_word(word, value);
-        }
-        let mut machine = harness::machine(&program, &layout, &initial);
-        let facts: Vec<_> = (0..cycles)
-            .map(|_| {
-                let record = machine.step().map_err(|err| format!("{err:?}"))?;
-                let index = bytecode
-                    .index_of_pc(record.pc)
-                    .ok_or("pc missing from bytecode")?;
-                Ok(harness::facts(&record, index))
+                program,
+                log_ram,
             })
-            .collect::<PipelineResult<_>>()?;
-        let witness = BinaryJoltWitness::from_facts_with_port_records(
-            checked.layout().clone(),
-            preprocessing.shared_bytecode().clone(),
-            &facts,
-            initial_ram,
-            &statement.device.memory_layout,
-            &[],
-            &[],
-            None,
-        )?;
-        let wire = prove_with_untrusted_advice(
-            &preprocessing,
-            &statement,
-            &witness,
-            &BinaryJoltBackend::optimized(),
-            ADVICE,
-        )?;
-        let key = key.to_bytes();
-        let frame = encode_child(&key, &statement, &wire)
-            .map_err(|code| format!("encode_child failed ({code})"))?;
-        let _ = Child::parse(&frame).map_err(|code| format!("Child::parse failed ({code})"))?;
-        Ok(frame)
+        }
+
+        pub(in crate::tree) fn frame(
+            &self,
+            interval: Range<usize>,
+            left: Port,
+        ) -> NodeResult<Vec<u8>> {
+            let outputs = encode_output(&IntervalReceipt {
+                context: vec![1; 5],
+                start: u32::try_from(interval.start)?,
+                end: u32::try_from(interval.end)?,
+                kind: NodeKind::Upper,
+                left,
+                right: Port::Completion {
+                    final_pc: RAM_START_ADDRESS + 4,
+                },
+            })?;
+            let copy_words = outputs.len().div_ceil(8);
+            let cycles = (8 + 6 * copy_words + 2).next_power_of_two().max(64);
+            let pad_iters = (cycles - 8 - 6 * copy_words) / 2;
+            let mut inputs = Vec::with_capacity(16 + outputs.len());
+            inputs.extend_from_slice(&(copy_words as u64).to_le_bytes());
+            inputs.extend_from_slice(&(pad_iters as u64).to_le_bytes());
+            inputs.extend_from_slice(&outputs);
+            let statement = Statement {
+                device: JoltDevice {
+                    memory_layout: self.memory_layout.clone(),
+                    inputs,
+                    outputs,
+                    trusted_advice: Vec::new(),
+                    untrusted_advice: Vec::new(),
+                    panic: false,
+                },
+                continuation: None,
+            };
+            let halt_pc = self.program.last().ok_or("empty program")?.0;
+            let log_t = TraceExponent::try_from(u64::from(cycles.trailing_zeros()))?;
+            let checked = CheckedInputs::of_statement(
+                self.preprocessing.verifier(),
+                &statement,
+                log_t,
+                self.log_ram,
+                halt_pc,
+            )?;
+            let initial_ram = self.preprocessing.initial_ram(&checked);
+            let mut machine = Machine::new(
+                &self.program,
+                checked.entry_pc(),
+                self.memory_layout.get_lowest_address(),
+                self.log_ram,
+                initial_ram.len() + copy_words + 64,
+            )
+            .map_err(|err| format!("{err:?}"))?;
+            for &(word, value) in &initial_ram {
+                machine
+                    .set_ram_word(word, value)
+                    .map_err(|err| format!("{err:?}"))?;
+            }
+            let bytecode = self.preprocessing.shared_bytecode().bytecode();
+            let facts: Vec<_> = (0..cycles)
+                .map(|_| {
+                    let record = machine.step().map_err(|err| format!("{err:?}"))?;
+                    let index = bytecode
+                        .index_of_pc(record.pc)
+                        .ok_or("pc missing from bytecode")?;
+                    Ok(harness::facts(&record, index))
+                })
+                .collect::<NodeResult<_>>()?;
+            let witness = BinaryJoltWitness::from_facts_with_port_records(
+                checked.layout().clone(),
+                self.preprocessing.shared_bytecode().clone(),
+                &facts,
+                initial_ram,
+                &statement.device.memory_layout,
+                &[],
+                &[],
+                None,
+            )?;
+            let wire = prove_with_untrusted_advice(
+                &self.preprocessing,
+                &statement,
+                &witness,
+                &BinaryJoltBackend::optimized(),
+                Self::ADVICE,
+            )?;
+            let key = self
+                .preprocessing
+                .key()
+                .ok_or("missing node key")?
+                .to_bytes();
+            let frame = encode_child(&key, &statement, &wire)
+                .map_err(|code| format!("encode_child failed ({code})"))?;
+            let _ = Child::parse(&frame).map_err(|code| format!("Child::parse failed ({code})"))?;
+            Ok(frame)
+        }
     }
 
     // keep: (b) post-prepare dispatch/verify budget refusals keep child frames intact for retry
@@ -627,14 +1074,19 @@ mod tests {
 
         let node_row = rows::node()?;
         let admission = Admission::admit(DescriptorPolicy::release(), &node_row.encode())?;
-        let frame = valid_node_child_frame(&node_row, &admission)?;
+        let frame = ValidChildFrame::new(&node_row, &admission)?
+            .frame(
+                0..1,
+                Port::Genesis {
+                    entry_pc: RAM_START_ADDRESS,
+                },
+            )
+            .map_err(|error| -> Box<dyn Error> { error })?;
         let context = b"retry-context";
 
         for (refuse_at, expected_phase) in
             [(RefuseAt::Dispatch, "prove"), (RefuseAt::Verify, "verify")]
         {
-            let scopes = NodeScopes::new(&admission, &node_row)
-                .map_err(|code| format!("NodeScopes::new failed ({code})"))?;
             let mut log = Vec::new();
             let mut driver = Driver {
                 prover: PostPrepareRefusal {
@@ -653,14 +1105,15 @@ mod tests {
                     Ok(())
                 },
                 chunks: Vec::new(),
-                scopes,
             };
             let mut nodes = Nodes {
                 driver: &mut driver,
                 image: &frame,
                 context,
-                next_leaf: None,
-                prefetched: None,
+                base_admission: &admission,
+                node_admission: &admission,
+                advice_worker: None,
+                chunk_shapes: &[],
             };
             let children = [0..1, 1..2, 2..3]
                 .into_iter()
@@ -672,6 +1125,7 @@ mod tests {
                         expanded_rows: 1,
                     },
                     shape: Shape::Base(interval),
+                    advice: None,
                 })
                 .collect();
             let root = nodes.join(children, false)?;

@@ -19,7 +19,7 @@ full instance's admission, and `instanceReadConfig` uses it.
 ## Not modelled
 
 The pinned continuation path passes live counts instead of capacities
-(`crates/binary-jolt-verifier/src/proof/execution_header/stream.rs:754`). Continuations are out
+(`crates/binary-jolt-verifier/src/proof/execution_header/stream.rs:767`). Continuations are out
 of scope, so the inventory here reads the capacities of the record entries.
 
 ## Where the port exit runs

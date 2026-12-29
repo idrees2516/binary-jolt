@@ -2,7 +2,7 @@
 
 use super::{words, Round, ROW, TABLE_WORDS};
 use crate::basis::carry;
-use crate::keccak::{along, BITS};
+use crate::keccak::{shifted_lanes, BITS};
 use crate::kernels::{embed, fold_group, GROUP};
 use crate::primitives::packed::FIELD_WORDS;
 use crate::witness::Extent;
@@ -27,7 +27,7 @@ impl PadSummary {
             return Self::EMPTY;
         }
         let segments = extent.shape.segments();
-        let shifted: [_; BITS / 64] = std::array::from_fn(|i| (along(64 * i, 1), along(64 * i, 2)));
+        let shifted = shifted_lanes();
         let mut wide = vec![0u64; TABLE_WORDS * BITS];
         let pad_slot = extent.live_blocks();
         let mut rows = Vec::with_capacity(segments);

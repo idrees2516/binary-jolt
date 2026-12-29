@@ -9,8 +9,9 @@ use binary_jolt_integer::{with_modulus, ProofPrime};
 use binary_jolt_transcript::{event::ClearSends, inspect_prover_lane, LaneKeccak};
 use binary_jolt_verifier::{
     bitz::{
-        exponent::{batch::BatchLayer, verify},
+        exponent::{batch::BatchLayer, bind_terminal_partials, verify},
         plan::{BitzVersion, Levels},
+        tensor::CoefficientTensor,
     },
     transcript::BinaryJoltTranscript,
 };
@@ -42,6 +43,7 @@ fn single_level(
             tensor: &tensor,
             target,
             levels: &levels,
+            pads: None,
         };
         let witness = BitzWitness::new(&input, &words).unwrap();
         let batch = Batch::new(&levels);
@@ -104,8 +106,8 @@ fn changed_children_are_rejected_before_the_child_draw() {
 fn prover_refuses_a_changed_layer_claim_before_sending_children() {
     single_level(12, |input, witness, _, layer| {
         assert_eq!(layer.parent_vars(), 0);
-        let partials = witness.terminal_partials();
-        let rows = row_bases(input, &input.level_tensors().unwrap());
+        let partials = Terminal::Disclosed(witness.terminal_partials());
+        let rows = input.row_bases(&input.level_tensors().unwrap());
         let mut transcript = transcript();
         let mut head = forest_head(
             input,

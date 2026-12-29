@@ -34,7 +34,8 @@ mod sheet_fold;
 #[cfg(all(target_os = "zkvm", feature = "node-row-profile"))]
 use crate::node_row_profile::{RowPhase, Span};
 use crate::{
-    advice::{AdvisedExecutionBinding, CheckedAdvisedExecution},
+    advice::{AdviceRegion, AdvisedExecutionBinding, CheckedAdvisedExecution},
+    bitz::auxiliary::AuxPending,
     commitment::BitsCommitmentScheme,
     domain::StageDomain,
     error::BinaryJoltVerifierError,
@@ -95,7 +96,8 @@ fn verify_body<S: BitsCommitmentScheme, T: SessionTranscript, D: StageDomain<Val
     let _phase = Span::enter(RowPhase::SumcheckGkr);
     let (geometry, advice) = (checked.keccak_link_geometry()?, body.advice);
     let router = commitments::stream::read_execution(checked, body, common, &geometry, domain)?;
-    let (router, cycles, memory, integer) = verify_stages(checked, advice, router, domain)?;
+    let genesis = genesis(advice, &router);
+    let (router, cycles, memory, integer) = verify_stages(checked, genesis, router, domain)?;
     openings::verify_stream(checked, router, cycles, memory, integer, scratch, domain)
 }
 
@@ -108,7 +110,8 @@ fn verify_stages_in<'wire, S: BitsCommitmentScheme, T: SessionTranscript, D: Sta
 ) -> Result<(T, Stream<'wire>), BinaryJoltVerifierError> {
     let (geometry, advice) = (checked.keccak_link_geometry()?, body.advice);
     let router = commitments::stream::read_execution(checked, body, None, &geometry, domain)?;
-    let (router, cycles, memory, integer) = verify_stages(checked, advice, router, domain)?;
+    let genesis = genesis(advice, &router);
+    let (router, cycles, memory, integer) = verify_stages(checked, genesis, router, domain)?;
     let stages = openings::finish_stages(checked, router, cycles, memory, integer, domain)?;
     let replayed = stages.into_parts();
     Ok((replayed.transcript, replayed.stream))
@@ -122,7 +125,7 @@ fn verify_stages_in<'wire, S: BitsCommitmentScheme, T: SessionTranscript, D: Sta
 )]
 fn verify_stages<'a, 'wire, S: BitsCommitmentScheme, T: SessionTranscript, D: StageDomain>(
     checked: &CheckedInputs<'_, S>,
-    advice: Option<AdvisedExecutionBinding<'_>>,
+    genesis: Option<AdviceRegion>,
     mut router: RouterSession<'a, 'wire, T, S::VerifierState, D::Value>,
     domain: &mut D,
 ) -> Result<
@@ -139,38 +142,48 @@ fn verify_stages<'a, 'wire, S: BitsCommitmentScheme, T: SessionTranscript, D: St
     record!(sync(&router.channel.transcript));
     let cycles = cycles?;
     record!(stage("memory.read"));
-    let result = memory::stream::verify(checked, advice, &mut router, &cycles, domain);
+    let result = memory::stream::verify(checked, genesis, &mut router, &cycles, domain);
     record!(sync(&router.channel.transcript));
     let (memory, integer) = result?;
     Ok((router, cycles, memory, integer))
 }
 
+/// The region of an advised genesis whose advice commitment `router` read.
+fn genesis<T, St, V>(
+    advice: Option<AdvisedExecutionBinding<'_>>,
+    router: &RouterSession<'_, '_, T, St, V>,
+) -> Option<AdviceRegion> {
+    advice
+        .filter(|_| router.genesis.is_some())
+        .map(|advice| advice.identity.region())
+}
+
 /// What the stages leave a private opening: the transcript through the last
 /// draw before the openings, the stream at the first byte after the stages,
-/// the trace commitment's state and the trace claim's points.
-pub struct Replayed<'w, T, St> {
+/// the trace commitment's state and the auxiliary claim, if any.
+pub struct Replayed<'w, T, St, V = F128> {
     pub transcript: T,
     pub stream: Stream<'w>,
     pub trace: St,
-    pub row_point: Vec<F128>,
-    pub column_point: Vec<F128>,
+    pub auxiliary: Option<AuxPending<V>>,
 }
 
 /// The stages after a bound trace commitment, from the first byte of `stream`
-/// after it, over `domain`, through the last draw before the openings. It
+/// after it, over `domain`, through the last draw before the openings, with the
+/// advice reduction of a `genesis` region whose commitment the caller binds. It
 /// accepts nothing by itself.
 #[cfg(any(test, feature = "shape-replay"))]
 pub fn replay_bound_stages_in<'w, S: BitsCommitmentScheme, T: SessionTranscript, D: StageDomain>(
     checked: &CheckedInputs<'_, S>,
-    trace: TraceCommitment<T, S::VerifierState>,
+    (trace, genesis): (TraceCommitment<T, S::VerifierState>, Option<AdviceRegion>),
     stream: Stream<'w>,
     domain: &mut D,
-) -> Result<Replayed<'w, T, S::VerifierState>, BinaryJoltVerifierError> {
+) -> Result<Replayed<'w, T, S::VerifierState, D::Value>, BinaryJoltVerifierError> {
     let geometry = checked.keccak_link_geometry()?;
     let log_rows = commitments::commitment_geometry(checked)?;
     let read = commitments::stream::read_body;
     let router = read(checked, trace, stream, log_rows, &geometry, domain)?;
-    let (router, cycles, memory, integer) = verify_stages(checked, None, router, domain)?;
+    let (router, cycles, memory, integer) = verify_stages(checked, genesis, router, domain)?;
     let stages = openings::finish_stages(checked, router, cycles, memory, integer, domain)?;
     Ok(stages.into_parts())
 }

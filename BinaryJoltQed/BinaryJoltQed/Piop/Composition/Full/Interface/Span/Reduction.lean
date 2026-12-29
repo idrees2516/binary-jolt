@@ -71,10 +71,10 @@ runs the host batch of the native part and the family members (`reduceCyclesProt
 nothing else (`wire`). Its trace length is the ledger shape's (`logT`).
 
 This is not proved: the host's batches are a field of the parts, and no module builds the stage
-from the shape yet. Rust's stage: `crates/binary-jolt-verifier/src/verifier/openings.rs:101`
+from the shape yet. Rust's stage: `crates/binary-jolt-verifier/src/verifier/openings.rs:119`
 (`reduce::verify_stream`); the native draw
-`crates/binary-jolt-verifier/src/stages/reduce/cycles/verify.rs::draw_family`, `:301`, then the
-family draws (`:306-317`,
+`crates/binary-jolt-verifier/src/stages/reduce/cycles/verify.rs::draw_family`, `:310`, then the
+family draws (`:315-326`,
 `crates/binary-jolt-verifier/src/stages/reduce/cycles/family/hosted.rs:124-131`), with no prover
 message between them. -/
 structure ReductionBatchHasShape (view : TableView admitted O) (shape : BatchShape admitted)
@@ -179,8 +179,8 @@ theorem validSpan_reductionWireSpan (facts : DerivedFacts) (s : Shape)
 Then every challenge's run of rows lies inside the ledger, so on every path the challenge errors
 sum to at most the ledger total (`sum_spanLedgerError_le`). The reduction's rows price its segment
 exactly at the joint span with no premise beyond `batch` (`reductionEvents_spanExactlyPricedBy`).
-`crates/binary-jolt-verifier/src/stages/reduce/cycles/verify.rs::draw_family`, `:301` (the native
-draw), `:306-317` (the family call), `:371` (`verify_in`: the native draw with no family),
+`crates/binary-jolt-verifier/src/stages/reduce/cycles/verify.rs::draw_family`, `:310` (the native
+draw), `:315-326` (the family call), `:380` (`verify_in`: the native draw with no family),
 `crates/binary-jolt-verifier/src/stages/reduce/cycles/family/hosted.rs:124-131`
 (the family draws) -/
 theorem spanPricedBy_of_reduction (facts : DerivedFacts) (s : Shape) (host : HostBatches I B σ)
@@ -269,7 +269,7 @@ shape's trace exponent, which the ledger reads from the shape. A public shape wi
 advice and trace exponent 33 is supported at every support, and no admitted descriptor has a
 trace exponent above 32 (`ExponentRange.trace`). The admission guards of the conclusion do not
 restrict `batch`.
-`crates/binary-jolt-verifier/src/stages/reduce/cycles/verify.rs:301`, `:306-317`,
+`crates/binary-jolt-verifier/src/stages/reduce/cycles/verify.rs:310`, `:315-326`,
 `crates/binary-jolt-verifier/src/grinding/phase.rs::loss` -/
 theorem fullPathErrorLe_of_reduction {admitted : Shape → Verifier.Admitted}
     {O : Shape → OracleBundle} (view : ∀ s, TableView (admitted s) (O s))

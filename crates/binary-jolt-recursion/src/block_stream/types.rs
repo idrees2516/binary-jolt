@@ -16,7 +16,14 @@ use binary_jolt_verifier::{
     whir::{params::ParameterSet, WhirBits},
 };
 use common::jolt_device::MemoryConfig;
-use std::time::Duration;
+use std::{
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        OnceLock,
+    },
+    time::{Duration, Instant},
+};
+use tracing::span::EnteredSpan;
 
 use crate::{
     guest::{fixture::FixtureExecution, AcceptedChunk},
@@ -170,18 +177,59 @@ pub(crate) enum StreamPurpose<'a> {
     Profiled(&'a ChunkProfile),
 }
 
+pub(crate) struct BaseCounters {
+    entry: Instant,
+    execution_starts: AtomicU64,
+    executed_rows: AtomicU64,
+    first_cut_ready: OnceLock<Duration>,
+    first_seal_start: OnceLock<Duration>,
+}
+
+impl BaseCounters {
+    pub(crate) fn new(entry: Instant) -> Self {
+        Self {
+            entry,
+            execution_starts: AtomicU64::new(0),
+            executed_rows: AtomicU64::new(0),
+            first_cut_ready: OnceLock::new(),
+            first_seal_start: OnceLock::new(),
+        }
+    }
+
+    pub(crate) fn record_execution_start(&self) {
+        let _ = self.execution_starts.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_cut_ready(&self, rows: u64) {
+        let _ = self.first_cut_ready.set(self.entry.elapsed());
+        let _ = self.executed_rows.fetch_add(rows, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_seal_start(&self) {
+        let _ = self.first_seal_start.set(self.entry.elapsed());
+    }
+
+    pub(crate) fn record_on_span(&self, span: &EnteredSpan, mode: &'static str) {
+        let _ = span.record("base_mode", mode);
+        let _ = span.record(
+            "execution_starts",
+            self.execution_starts.load(Ordering::Relaxed),
+        );
+        let _ = span.record("executed_rows", self.executed_rows.load(Ordering::Relaxed));
+        if let Some(d) = self.first_cut_ready.get() {
+            let _ = span.record("first_cut_ready_ms", d.as_secs_f64() * 1e3);
+        }
+        if let Some(d) = self.first_seal_start.get() {
+            let _ = span.record("first_seal_start_ms", d.as_secs_f64() * 1e3);
+        }
+    }
+}
+
 pub(super) trait CutPlanner: Sync {
     type Plan: Send;
     const BUFFERED_CUTS: usize = 0;
 
     fn prepare(&self, _plan: &Self::Plan, _chunk: &AssembledChunk) {}
-
-    fn plan(
-        &self,
-        preprocessing: &ProverPreprocessing<WhirBits>,
-        genesis: &Statement,
-        cut: &PlannedChunk,
-    ) -> StreamResult<Self::Plan>;
 
     fn plan_and_assemble(
         &self,
@@ -189,11 +237,7 @@ pub(super) trait CutPlanner: Sync {
         genesis: &Statement,
         cut: PlannedChunk,
         assemble: impl FnOnce(PlannedChunk) -> StreamResult<AssembledChunk>,
-    ) -> StreamResult<(Self::Plan, AssembledChunk)> {
-        let plan = self.plan(preprocessing, genesis, &cut)?;
-        let witness = assemble(cut)?;
-        Ok((plan, witness))
-    }
+    ) -> StreamResult<(Self::Plan, AssembledChunk)>;
 
     fn push(
         &self,
@@ -202,6 +246,7 @@ pub(super) trait CutPlanner: Sync {
         stream: &mut OverlappedStream,
         sealer: &mut ChunkSealer<'_, WhirBits, impl ProvingBackend<Sink = ClearSends>>,
         witness: AssembledChunk,
+        counters: Option<&BaseCounters>,
     ) -> StreamResult<Option<StreamChunk>>;
 }
 
@@ -210,13 +255,14 @@ pub(super) struct Fixed;
 impl CutPlanner for Fixed {
     type Plan = ();
 
-    fn plan(
+    fn plan_and_assemble(
         &self,
         _: &ProverPreprocessing<WhirBits>,
         _: &Statement,
-        _: &PlannedChunk,
-    ) -> StreamResult<()> {
-        Ok(())
+        cut: PlannedChunk,
+        assemble: impl FnOnce(PlannedChunk) -> StreamResult<AssembledChunk>,
+    ) -> StreamResult<((), AssembledChunk)> {
+        Ok(((), assemble(cut)?))
     }
 
     fn push(
@@ -226,7 +272,11 @@ impl CutPlanner for Fixed {
         stream: &mut OverlappedStream,
         sealer: &mut ChunkSealer<'_, WhirBits, impl ProvingBackend<Sink = ClearSends>>,
         witness: AssembledChunk,
+        counters: Option<&BaseCounters>,
     ) -> StreamResult<Option<StreamChunk>> {
+        if let Some(counters) = counters {
+            counters.record_seal_start();
+        }
         Ok(stream.push(sealer, witness)?)
     }
 }

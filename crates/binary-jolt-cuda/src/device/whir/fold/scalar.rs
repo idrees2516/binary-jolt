@@ -1,11 +1,9 @@
 use binary_jolt_pcs::backend::TerminalFold;
 
 use super::super::launch::ScalarPass;
-use super::super::WhirReadbackOracle;
 use super::{
-    backend, blocks_for, bridge, bytes, element, fields, geometry, limbs, read_folds, refuse, run,
-    ArenaLaunch, Failure, FoldPlace, FoldedWhirError, LevelZeroFold, LevelZeroFolds, WhirArena,
-    WhirStream, F128,
+    backend, blocks_for, bridge, bytes, fields, geometry, refuse, ArenaLaunch, Failure, FoldPlace,
+    FoldedWhirError, LevelZeroFold, Stream, WhirArena,
 };
 
 /// Scalar folds of a bridge, an induced level or the terminal proof values.
@@ -17,17 +15,8 @@ pub(in crate::device::whir) struct ScalarFold {
 }
 
 impl ScalarFold {
-    pub(in crate::device::whir) fn begin(
-        stream: &dyn WhirStream,
-        arena: &WhirArena,
-        request: &LevelZeroFold,
-    ) -> Result<(Self, Option<[F128; 2]>), Failure> {
-        let (fold, setup) = Self::prepare_zero(stream, arena, request)?;
-        fold.begin_prepared(stream, arena, &setup)
-    }
-
     pub(in crate::device::whir) fn prepare_zero(
-        stream: &dyn WhirStream,
+        stream: &Stream,
         arena: &WhirArena,
         request: &LevelZeroFold,
     ) -> Result<(Self, Vec<ArenaLaunch>), Failure> {
@@ -54,21 +43,6 @@ impl ScalarFold {
         })
     }
 
-    pub(in crate::device::whir) fn begin_prepared(
-        self,
-        stream: &dyn WhirStream,
-        arena: &WhirArena,
-        setup: &[ArenaLaunch],
-    ) -> Result<(Self, Option<[F128; 2]>), Failure> {
-        run(stream, setup)?;
-        let record = if self.rounds == 0 {
-            None
-        } else {
-            self.step(stream, arena, None)?
-        };
-        Ok((self, record))
-    }
-
     pub(in crate::device::whir) fn rounds(&self) -> usize {
         self.rounds
     }
@@ -81,40 +55,6 @@ impl ScalarFold {
         self.completed
             .checked_sub(1)
             .map_or(self.place.first, |at| self.place.targets[at % 2])
-    }
-
-    pub(in crate::device::whir) fn bind(
-        &mut self,
-        stream: &dyn WhirStream,
-        arena: &WhirArena,
-        challenge: F128,
-    ) -> Result<Option<[F128; 2]>, Failure> {
-        if self.completed >= self.rounds {
-            return refuse(FoldedWhirError::Geometry);
-        }
-        if self.closing_window() && self.completed + 1 == self.rounds {
-            self.completed += 1;
-            return Ok(None);
-        }
-        let record = self.step(stream, arena, Some(challenge))?;
-        self.completed += 1;
-        Ok(record)
-    }
-
-    fn step(
-        &self,
-        stream: &dyn WhirStream,
-        arena: &WhirArena,
-        challenge: Option<F128>,
-    ) -> Result<Option<[F128; 2]>, Failure> {
-        if !self.submit(stream, arena, challenge)? {
-            return Ok(None);
-        }
-        let mut words = [0; 4];
-        stream
-            .download(arena.banks.record, &mut words)
-            .map_err(backend)?;
-        Ok(Some(coefficients(words)))
     }
 
     pub(in crate::device::whir) fn passes(
@@ -175,34 +115,6 @@ impl ScalarFold {
         Ok(launches)
     }
 
-    fn submit(
-        &self,
-        stream: &dyn WhirStream,
-        arena: &WhirArena,
-        challenge: Option<F128>,
-    ) -> Result<bool, Failure> {
-        let launches = self.passes(arena, challenge.is_some())?;
-        let launch = launches[0];
-        let records = matches!(launch, ArenaLaunch::Scalar {pass, ..} if pass.partials().is_some());
-        if let Some(challenge) = challenge {
-            stream
-                .upload(arena.banks.params, &limbs(challenge))
-                .map_err(backend)?;
-            if self.place.from_rows && arena.readback_oracle == Some(WhirReadbackOracle::Static) {
-                let _span = tracing::info_span!("cuda.whir.static_bind").entered();
-                stream.launch(&launch).map_err(backend)?;
-            } else if self.rounds == self.len.ilog2() as usize {
-                stream.launch(&launch).map_err(backend)?;
-            } else {
-                self.place.submit_challenge(stream, &launch)?;
-            }
-            run(stream, &launches[1..])?;
-        } else {
-            run(stream, &launches)?;
-        }
-        Ok(records)
-    }
-
     pub(in crate::device::whir) fn finish_kept(
         &self,
         arena: &WhirArena,
@@ -225,45 +137,25 @@ impl ScalarFold {
         Ok((pair, len))
     }
 
-    pub(in crate::device::whir) fn finish(
-        self,
-        stream: &dyn WhirStream,
-        arena: &WhirArena,
-    ) -> Result<LevelZeroFolds, Failure> {
-        let (pair, len) = self.finish_kept(arena)?;
-        read_folds(stream, pair, len, None)
-    }
-
     pub(in crate::device::whir) fn finish_terminal(
         self,
-        stream: &dyn WhirStream,
+        stream: &Stream,
         arena: &WhirArena,
         rounds: usize,
-        scheduled: bool,
     ) -> Result<(Self, TerminalFold), Failure> {
         let (_, len) = self.finish_kept(arena)?;
         if len.ilog2() as usize != rounds {
             return refuse(FoldedWhirError::Geometry);
         }
-        Self::closing(
-            stream,
-            arena,
-            self.place,
-            self.completed,
-            rounds,
-            None,
-            scheduled,
-        )
+        Self::closing(stream, self.place, self.completed, rounds, None)
     }
 
     pub(super) fn closing(
-        stream: &dyn WhirStream,
-        arena: &WhirArena,
+        stream: &Stream,
         place: FoldPlace,
         completed: usize,
         rounds: usize,
         overflow: Option<(u64, usize)>,
-        scheduled: bool,
     ) -> Result<(Self, TerminalFold), Failure> {
         if rounds == 0 || rounds >= 32 {
             return refuse(FoldedWhirError::Geometry);
@@ -292,32 +184,21 @@ impl ScalarFold {
             rounds,
             completed: 0,
         };
-        if !scheduled {
-            let _ = fold.submit(stream, arena, None)?;
-        }
         let (at, count) = overflow.unwrap_or_default();
         let mut message = vec![0; 2 * len];
         let mut overflow = vec![0; 2 * count];
-        let mut record = [0; 4];
         let mut reads = [
             (place.first.0, message.as_mut_slice()),
             (at, overflow.as_mut_slice()),
-            (arena.banks.record, record.as_mut_slice()),
         ];
-        stream
-            .download_many(&mut reads[..if scheduled { 2 } else { 3 }])
-            .map_err(backend)?;
+        stream.download_many(&mut reads).map_err(backend)?;
         Ok((
             fold,
             TerminalFold {
                 message: fields(message),
                 overflow: fields(overflow),
-                record: (!scheduled).then(|| coefficients(record)),
+                record: None,
             },
         ))
     }
-}
-
-fn coefficients([a, b, c, d]: [u64; 4]) -> [F128; 2] {
-    [element([a, b]), element([c, d])]
 }

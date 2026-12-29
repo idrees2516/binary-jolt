@@ -1,23 +1,19 @@
 mod image;
-#[cfg(all(test, feature = "test-utils", not(feature = "cuda")))]
-pub(crate) use image::carryless::BinaryImageWeights;
 
 use std::ops::RangeInclusive;
 
 use binary_jolt_arith::{BitLinearMap, BytecodeRow, LOG_T_MAX, ROW_WORDS, SHEET_COLUMNS};
+use binary_jolt_kernels::router::cycle::{CycleColumnStorage, SparseCycleColumn};
 use binary_jolt_prover::stages::hosted::device::{
-    CycleTermsSpec, DeviceCompletion, DeviceMemberTerminal, NativeCyclesSpec,
+    CycleColumnSpec, CycleProjectionSpec, CycleTermsSpec, DeviceCompletion, DeviceMemberTerminal,
+    NativeCyclesSpec,
 };
 use binary_jolt_transcript::schedule::Failure;
 use binary_jolt_verifier::bitz::bridge::claims::{SourceId, SourceShape};
 use binary_jolt_verifier::bitz::bridge::reads::Read;
-#[cfg(all(test, feature = "test-utils", not(feature = "cuda")))]
-use jolt_field::Zero;
-use jolt_field::F128;
+use jolt_field::{Zero, F128};
 
 use self::image::{Builder, Image, EMBED, LIFT};
-#[cfg(all(test, feature = "test-utils", not(feature = "cuda")))]
-use self::image::{FETCHED, SPARSE_WORD, WORD};
 use super::bridge::ProjectedCycleWeights;
 use super::{RouterCyclesResident, MAX_WORDS};
 use crate::device::ffi::{Handle, Status, SUCCESS};
@@ -89,8 +85,9 @@ impl HostedCyclesCapacity {
         log_t: usize,
         bytecode: &[BytecodeRow],
     ) -> Result<Self, ScheduleError> {
-        let program =
-            HostedCyclesProgram::compile_with_projected(member, terms, log_t, bytecode, None)?;
+        let program = HostedCyclesProgram::compile_with_projected(
+            member, terms, log_t, bytecode, None, None,
+        )?;
         Ok(Self {
             columns: program.geometry.columns,
             input_fields: program.image.len(),
@@ -113,7 +110,7 @@ pub(crate) struct HostedCyclesLayout {
 }
 
 /// A compiled member. Its image borrows the member's host data until
-/// [`HostedCyclesLayout::prepare_with_weights`] uploads it.
+/// [`HostedCyclesLayout::prepare`] uploads it.
 #[derive(Debug)]
 pub struct HostedCyclesProgram<'a> {
     image: Image<'a>,
@@ -143,6 +140,7 @@ enum Relation {
     PortLink = 2,
     #[cfg(test)]
     Carryless = 3,
+    Projected = 4,
 }
 
 fn shape_error() -> ScheduleError {
@@ -157,6 +155,20 @@ fn packed(lo: u64, hi: u64) -> F128 {
     F128::from_raw(u128::from(lo) | (u128::from(hi) << 64))
 }
 
+fn weight_is_empty(weight: &SparseCycleColumn) -> bool {
+    match weight.storage() {
+        CycleColumnStorage::Sparse(support) => {
+            support.segments().all(|(indices, _)| indices.is_empty())
+        }
+        CycleColumnStorage::Dense(values) => values.iter().all(F128::is_zero),
+    }
+}
+
+pub(crate) type CycleProjections<'a> = (
+    &'a [Option<CycleProjectionSpec<'a>>],
+    &'a [(usize, &'a SparseCycleColumn)],
+);
+
 impl<'a> HostedCyclesProgram<'a> {
     pub(crate) fn compile_with_projected(
         member: NativeCyclesSpec<'a>,
@@ -164,6 +176,7 @@ impl<'a> HostedCyclesProgram<'a> {
         log_t: usize,
         bytecode: &'a [BytecodeRow],
         projected: Option<&ProjectedCycleWeights>,
+        projections: Option<CycleProjections<'a>>,
     ) -> Result<Self, ScheduleError> {
         let _span = tracing::info_span!("cuda.router.cycles.hosted.prepare").entered();
         if terms.group_key != member.group_key
@@ -173,37 +186,22 @@ impl<'a> HostedCyclesProgram<'a> {
         {
             return Err(shape_error());
         }
+        let compact = match projections {
+            Some((regs, unprojected)) => {
+                if regs.len() != 1 + member.joined.len() {
+                    return Err(shape_error());
+                }
+                regs.iter()
+                    .any(Option::is_some)
+                    .then_some((regs, unprojected))
+            }
+            None => None,
+        };
         let weights: [F128; 64] = equality(terms.r_bit)
             .try_into()
             .map_err(|_| shape_error())?;
         let lift = BitLinearMap::new(&weights).tables().as_flattened().to_vec();
         let mut image = Builder::new(1 << log_t, lift, bytecode.len());
-        let mut projections = Vec::with_capacity(terms.columns.len() * 2);
-        for (source, weight) in terms.columns.iter().zip(terms.weights) {
-            let flags = match source.source.shape() {
-                SourceShape::Word => LIFT,
-                SourceShape::Scalar if source.source == SourceId::GlobalTag => 0,
-                SourceShape::Scalar => EMBED,
-            };
-            projections.push(image.projection(source.values.device_view(), flags)?);
-            let weight_desc = match projected.and_then(|p| p.combined_addr(source.source)) {
-                Some(addr) => image::device_weight(addr),
-                None => image.weights(weight)?,
-            };
-            projections.push(Some(weight_desc));
-        }
-        // Keep scalar slots stable and reuse source descriptors for shared operands.
-        if projected.is_some() && (!member.joined.is_empty() || !terms.extra_weights.is_empty()) {
-            return Err(shape_error());
-        }
-        let columns = terms.columns.len() + terms.extra_weights.len();
-        for (slot, weight) in terms.extra_weights {
-            if *slot >= terms.columns.len() {
-                return Err(shape_error());
-            }
-            projections.push(projections[2 * slot]);
-            projections.push(Some(image.weights(weight)?));
-        }
         let mut read_projections = Vec::with_capacity(terms.read_columns.len());
         for column in terms.read_columns {
             let flags = if column.read == Read::Inc {
@@ -218,9 +216,57 @@ impl<'a> HostedCyclesProgram<'a> {
             .iter()
             .map(|&i| read_projections.get(i).copied().ok_or_else(shape_error))
             .collect::<Result<Vec<_>, _>>()?;
-        let unscaled_addrs: Vec<Option<u64>> = (0..member.first.pushed_reads.len())
-            .map(|i| projected.and_then(|p| p.unscaled_addr(i)))
-            .collect();
+
+        if let Some(compact) = compact {
+            let sources: Vec<_> = terms
+                .columns
+                .iter()
+                .map(|column| (column.source, column.values.device_view()))
+                .collect();
+            let program = Self::compile_compact(
+                image,
+                member,
+                terms.r_bit,
+                sources,
+                &reads,
+                compact,
+                bytecode,
+            )?;
+            if read_projections.iter().any(Option::is_none) {
+                return Err(unsupported("a dense hosted cycle projection"));
+            }
+            return Ok(program);
+        }
+
+        if let Some(projected) = projected {
+            let has_combined = terms
+                .columns
+                .iter()
+                .any(|source| projected.combined_addr(source.source).is_some());
+            let has_unscaled =
+                (0..member.first.pushed_reads.len()).any(|i| projected.unscaled_addr(i).is_some());
+            if has_combined || has_unscaled {
+                return Err(shape_error());
+            }
+        }
+        let mut projections = Vec::with_capacity(terms.columns.len() * 2);
+        for (source, weight) in terms.columns.iter().zip(terms.weights) {
+            let flags = match source.source.shape() {
+                SourceShape::Word => LIFT,
+                SourceShape::Scalar if source.source == SourceId::GlobalTag => 0,
+                SourceShape::Scalar => EMBED,
+            };
+            projections.push(image.projection(source.values.device_view(), flags)?);
+            projections.push(Some(image.weights(weight)?));
+        }
+        let columns = terms.columns.len() + terms.extra_weights.len();
+        for (slot, weight) in terms.extra_weights {
+            if *slot >= terms.columns.len() {
+                return Err(shape_error());
+            }
+            projections.push(projections[2 * slot]);
+            projections.push(Some(image.weights(weight)?));
+        }
         let mut endpoints = Vec::new();
         let mut cached = Vec::new();
         let mut start = 0;
@@ -231,14 +277,169 @@ impl<'a> HostedCyclesProgram<'a> {
             .iter()
             .map(|(end, _)| *end)
             .chain([reads.len()]);
-        let mut addresses = unscaled_addrs.as_slice();
         for (group, end) in groups.zip(ends) {
             let slice = reads.get(start..end).ok_or_else(shape_error)?;
             before_last = endpoints.len();
-            cached.extend(image.endpoints(group, slice, &mut endpoints, columns, addresses)?);
-            addresses = &[];
+            cached.extend(image.endpoints(group, slice, &mut endpoints, columns)?);
             start = end;
         }
+        Self::finish_program(
+            image,
+            bytecode,
+            projections,
+            endpoints,
+            cached,
+            &read_projections,
+            (log_t, columns, before_last, Relation::Link),
+        )
+    }
+
+    fn compile_compact(
+        mut image: Builder<'a>,
+        member: NativeCyclesSpec<'a>,
+        r_bit: &[F128],
+        sources: Vec<(SourceId, CycleColumnSpec<'a>)>,
+        reads: &[Option<F128>],
+        (regs, unprojected): CycleProjections<'a>,
+        bytecode: &'a [BytecodeRow],
+    ) -> Result<Self, ScheduleError> {
+        let log_t = image.cycles.trailing_zeros() as usize;
+        let columns = sources.len();
+        let source_ids: Vec<SourceId> = sources.iter().map(|(id, _)| *id).collect();
+        let empty_source: Vec<bool> = sources
+            .iter()
+            .map(|(_, view)| matches!(view, CycleColumnSpec::Sparse { entries: [], .. }))
+            .collect();
+        let mut col_has_projected = vec![false; columns];
+        let groups = std::iter::once(&member.first).chain(member.joined.iter().map(|(_, g)| g));
+        // Compile all gather tables before pushing sparse sources or cycle maps so
+        // every 26-bit folded/split-eq offset stays below `OFFSET26_LIMIT`.
+        let mut precompiled = Vec::with_capacity(regs.len());
+        for (group, reg_proj) in groups.clone().zip(regs.iter()) {
+            let Some(spec) = reg_proj else {
+                precompiled.push(None);
+                continue;
+            };
+            if spec.gathers.len() != spec.alphas.len()
+                || spec.gathers.len() != group.pushed_reads.len()
+            {
+                return Err(shape_error());
+            }
+            let live = spec.record_cycles.len();
+            let mut compiled_gathers = Vec::with_capacity(spec.gathers.len());
+            for (gather, &alpha) in spec.gathers.iter().zip(spec.alphas) {
+                let col_idx = source_ids
+                    .iter()
+                    .position(|&id| id == gather.source)
+                    .ok_or_else(shape_error)?;
+                let active_col = (!alpha.is_zero() && !empty_source[col_idx]).then_some(col_idx);
+                let compiled =
+                    image.compile_projected_gather(gather, alpha, r_bit, live, active_col)?;
+                if let Some(col) = active_col.filter(|_| compiled.contributes()) {
+                    col_has_projected[col] = true;
+                }
+                compiled_gathers.push(compiled);
+            }
+            precompiled.push(Some((spec.record_cycles, compiled_gathers)));
+        }
+        let mut source_descs = Vec::with_capacity(columns);
+        for (source_id, view) in sources {
+            let flags = match source_id.shape() {
+                SourceShape::Word => LIFT,
+                SourceShape::Scalar if source_id == SourceId::GlobalTag => 0,
+                SourceShape::Scalar => EMBED,
+            };
+            source_descs.push(image.projection(view, flags)?);
+        }
+        let mut endpoints = Vec::new();
+        let mut cached = Vec::new();
+        let mut start = 0;
+        let mut before_last = 0;
+        let ends = member
+            .joined
+            .iter()
+            .map(|(end, _)| *end)
+            .chain([reads.len()]);
+        for ((group, end), compiled_reg) in groups.zip(ends).zip(precompiled) {
+            let slice = reads.get(start..end).ok_or_else(shape_error)?;
+            before_last = endpoints.len();
+            if let Some((record_cycles, compiled_gathers)) = compiled_reg {
+                let cycles_off =
+                    image.pushed_cycles(record_cycles, vec![(0, record_cycles.len())])?;
+                for compiled in compiled_gathers {
+                    endpoints.push(Some(image.finish_projected_gather(compiled, cycles_off)?));
+                }
+                endpoints.extend_from_slice(slice);
+                for &slot in group.scalar_slots {
+                    endpoints.push(Some(image::source_endpoint(slot, columns)?));
+                }
+                for coverage in group.coverage {
+                    endpoints.push(Some(image.pushed(coverage)?));
+                }
+                if let Some(cycles) = group.cached_coverage_cycles {
+                    cached.push(image.unit_weights(cycles)?);
+                }
+            } else {
+                cached.extend(image.endpoints(group, slice, &mut endpoints, columns)?);
+            }
+            start = end;
+        }
+        let mut col_sparse: Vec<Vec<&SparseCycleColumn>> = vec![Vec::new(); columns];
+        for &(slot, weight) in unprojected {
+            if slot >= columns {
+                return Err(shape_error());
+            }
+            if !weight_is_empty(weight) {
+                col_sparse[slot].push(weight);
+            }
+        }
+        let mut projections = Vec::with_capacity(columns * 2);
+        let mut any_projected_weight = false;
+        for ((src_desc, &has_proj), sparse_weights) in source_descs
+            .into_iter()
+            .zip(&col_has_projected)
+            .zip(&col_sparse)
+        {
+            projections.push(src_desc);
+            let weight_desc = if !has_proj && sparse_weights.is_empty() {
+                image::zero_descriptor()
+            } else if !has_proj && sparse_weights.len() == 1 {
+                image.weights(sparse_weights[0])?
+            } else {
+                let mut sparse_descs = Vec::with_capacity(sparse_weights.len());
+                for &weight in sparse_weights {
+                    sparse_descs.push(image.weights(weight)?);
+                }
+                any_projected_weight = true;
+                image.projected_weight(sparse_descs)?
+            };
+            projections.push(Some(weight_desc));
+        }
+        let relation = if any_projected_weight {
+            Relation::Projected
+        } else {
+            Relation::Link
+        };
+        Self::finish_program(
+            image,
+            bytecode,
+            projections,
+            endpoints,
+            cached,
+            &[],
+            (log_t, columns, before_last, relation),
+        )
+    }
+
+    fn finish_program(
+        image: Builder<'a>,
+        bytecode: &'a [BytecodeRow],
+        projections: Vec<Option<F128>>,
+        mut endpoints: Vec<Option<F128>>,
+        cached: Vec<F128>,
+        read_projections: &[Option<F128>],
+        (log_t, columns, before_last, relation): (usize, usize, usize, Relation),
+    ) -> Result<Self, ScheduleError> {
         let wire_fields = endpoints.len();
         let coverage = cached.len();
         if coverage > MAX_COVERAGE {
@@ -250,7 +451,7 @@ impl<'a> HostedCyclesProgram<'a> {
         }
         if projections
             .iter()
-            .chain(&read_projections)
+            .chain(read_projections)
             .any(Option::is_none)
         {
             return Err(unsupported("a dense hosted cycle projection"));
@@ -263,7 +464,7 @@ impl<'a> HostedCyclesProgram<'a> {
             coverage,
             words: image.words,
             sheets: image.sheets,
-            relation: Relation::Link,
+            relation,
             wire_completion: false,
             straddle_load: false,
         };
@@ -285,98 +486,6 @@ impl<'a> HostedCyclesProgram<'a> {
 
     pub fn before_last(&self) -> usize {
         self.geometry.before_last
-    }
-
-    #[cfg(all(test, feature = "test-utils", not(feature = "cuda")))]
-    pub(crate) fn emulated_input_claim(
-        &self,
-        words: &[Vec<u64>],
-        index: &[u32],
-    ) -> Result<F128, ScheduleError> {
-        if self.geometry.relation != Relation::Carryless
-            || words.len() < self.geometry.words
-            || index.len() < (1_usize << self.geometry.log_t)
-        {
-            return Err(shape_error());
-        }
-        let mut image = vec![F128::zero(); self.image.len()];
-        self.image.fill(0, &mut image)?;
-        let fetched: Vec<F128> = self.bytecode.iter().map(image::fetched).collect();
-        let descriptors = image[0].to_raw() as usize;
-        let bytecode_rows = (image[2].to_raw() >> 64) as usize;
-        let embed = |desc: F128, mut word: u64| -> F128 {
-            let lo = desc.to_raw() as u64;
-            if lo & u64::from(EMBED) != 0 {
-                return F128::from_raw(u128::from(word & 1));
-            }
-            if lo & u64::from(LIFT) == 0 {
-                return F128::from_raw(u128::from(word));
-            }
-            let mut out = F128::zero();
-            for b in 0..8 {
-                if word == 0 {
-                    break;
-                }
-                out += image[3 + 256 * b + (word & 255) as usize];
-                word >>= 8;
-            }
-            out
-        };
-        let index_at = |desc: F128, at: usize| -> usize {
-            let start = (desc.to_raw() >> 64) as u32 as usize;
-            ((image[start + at / 4].to_raw() >> (32 * (at % 4))) as u32) as usize
-        };
-        let mut total = F128::zero();
-        for column in 0..self.geometry.columns {
-            let src = image[descriptors + 2 * column];
-            let wt = image[descriptors + 2 * column + 1];
-            let count = (wt.to_raw() >> 32) as u32 as usize;
-            let base = (wt.to_raw() >> 96) as usize;
-            let meta = image[base].to_raw();
-            let bits = meta as u32;
-            let split = 1_usize << bits;
-            let flavours = (meta >> 32) as u32 as usize;
-            let eq = (meta >> 64) as usize;
-            let src_kind = (src.to_raw() as u32) & 255;
-            let src_param = (src.to_raw() >> 32) as u32 as usize;
-            let src_start = (src.to_raw() >> 64) as usize;
-            for at in 0..count {
-                let cycle = index_at(wt, at);
-                let flavour =
-                    ((image[flavours + (at >> 6)].to_raw() >> (2 * (at & 63))) as usize) & 3;
-                let coeff = image[base + 1 + flavour];
-                if coeff.is_zero() {
-                    continue;
-                }
-                let weight =
-                    coeff * image[eq + (at & (split - 1))] * image[eq + split + (at >> bits)];
-                let word = match src_kind {
-                    WORD => words[src_param][cycle],
-                    FETCHED => {
-                        let row = index[cycle] as usize;
-                        if row < bytecode_rows {
-                            let raw = fetched[row].to_raw();
-                            if src_param == 0 {
-                                raw as u64
-                            } else {
-                                ((raw >> (64 + src_param - 1)) & 1) as u64
-                            }
-                        } else {
-                            0
-                        }
-                    }
-                    SPARSE_WORD => {
-                        let entries = &image[src_start..src_start + src_param];
-                        entries
-                            .binary_search_by_key(&(cycle as u64), |entry| entry.to_raw() as u64)
-                            .map_or(0, |pos| (entries[pos].to_raw() >> 64) as u64)
-                    }
-                    _ => return Err(shape_error()),
-                };
-                total += embed(src, word) * weight;
-            }
-        }
-        Ok(total)
     }
 }
 
@@ -432,6 +541,7 @@ impl HostedCyclesLayout {
 
     pub(crate) fn accepts(&self, program: &HostedCyclesProgram<'_>) -> bool {
         let geometry = &program.geometry;
+        // Internal-consistency check against the arena reservation bounded by `fits(&shape)`.
         self.log_t == geometry.log_t
             && self.capacity.columns >= geometry.columns
             && self.capacity.input_fields >= program.image.len()
@@ -440,12 +550,11 @@ impl HostedCyclesLayout {
 
     /// Reserves the run's tables and streams the image through the pinned
     /// upload slots, after which nothing borrows the member's host data.
-    pub(crate) fn prepare_with_weights(
+    pub(crate) fn prepare(
         &self,
         ctx: &ProofContext,
         program: &HostedCyclesProgram<'_>,
         stream: Option<&StreamInputs>,
-        projected: Option<&ProjectedCycleWeights>,
     ) -> Result<HostedCycles, ScheduleError> {
         let _span = tracing::info_span!("cuda.router_cycles.hosted_upload").entered();
         if !self.accepts(program) {
@@ -478,9 +587,6 @@ impl HostedCyclesLayout {
         let work = ctx.reserve(self.work, work_fields(geometry.wire_fields)?)?;
         let cache = ctx.reserve(self.cache, geometry.cache_fields())?;
         let eq = ctx.reserve(self.eq, equality_fields(self.log_t))?;
-        let resident_weights = projected
-            .map(|weights| vec![weights.unscaled.clone(), weights.combined.clone()])
-            .unwrap_or_default();
         Ok(HostedCycles {
             geometry: *geometry,
             input,
@@ -489,7 +595,6 @@ impl HostedCyclesLayout {
             work,
             cache,
             eq,
-            resident_weights,
         })
     }
 }
@@ -519,7 +624,6 @@ pub(crate) struct HostedCycles {
     work: DeviceTable<F128>,
     cache: DeviceTable<F128>,
     eq: DeviceTable<F128>,
-    resident_weights: Vec<DeviceTable<F128>>,
 }
 
 #[repr(C)]
@@ -608,7 +712,6 @@ impl HostedCycles {
             &self.eq,
         ]
         .into_iter()
-        .chain(&self.resident_weights)
     }
 
     fn trace(&self, resident: RouterCyclesResident) -> Result<TraceArgs, Failure> {
@@ -737,7 +840,16 @@ impl HostedCycles {
             let addr = step.input(&self.banks[i])?.addr() as u64;
             Ok::<_, Failure>((addr, bank_fields(self.geometry.log_t)[i] as u64))
         };
-        let (read, read_stride) = if decoded { (0, 0) } else { bank(round - 1)? };
+        let (read, read_stride) = if decoded {
+            if relation == Relation::Projected && first > 0 && round == first - 1 {
+                let addr = step.input(&self.banks[0])?.addr() as u64;
+                (addr, (2 * bank_fields(self.geometry.log_t)[0]) as u64)
+            } else {
+                (0, 0)
+            }
+        } else {
+            bank(round - 1)?
+        };
         let (write, write_stride) = if round < first { (0, 0) } else { bank(round)? };
         let pairs = (1_usize << self.geometry.log_t) >> (round + 1);
         let blocks = pairs.div_ceil(THREADS).min(ROUND_BLOCKS);

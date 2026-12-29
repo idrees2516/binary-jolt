@@ -98,7 +98,7 @@ def cornerCycleCell (s : Shape) (keccak : KeccakShape) (c : Fin keccak.partition
 /-- **One block of corner `c`'s cycle segment**: its first packed cell `start`, its width
 `2 ^ log`, and its lift. The correction is zero, since the cycle pointer is affine.
 
-`crates/binary-jolt-verifier/src/stages/reduce/ports/family.rs:213` (`PointerSegment`),
+`crates/binary-jolt-verifier/src/stages/reduce/ports/family.rs:217` (`PointerSegment`),
 `crates/binary-jolt-verifier/src/stages/reduce/ports/batch/claims.rs:18` (`tensor_claims_with`) -/
 def cycleBlockPlace (s : Shape) (keccak : KeccakShape) (c : Fin keccak.partitions.length)
     (recordBits logT logSheets : ℕ) (block : ℕ × ℕ) :

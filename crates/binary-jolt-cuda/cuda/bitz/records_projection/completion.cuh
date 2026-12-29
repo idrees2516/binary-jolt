@@ -25,9 +25,6 @@ BJC_BATCH unsigned completion_status(const ResidentNode& node, const unsigned* f
   return b.front == &front && batch_live(b) ? 0 : unsigned(Status::Stale);
 }
 
-#ifndef BJC_TREE_HOST
-extern "C" size_t binary_jolt_bitz_packet_bytes() { return sizeof(ResidentNode); }
-
 __global__ void finish_arithmetic(const ResidentNode* node, unsigned* fault,
                                   CompletionKey key, uint64_t* out) {
   const unsigned status = completion_status(*node,fault,key);
@@ -43,4 +40,3 @@ extern "C" int binary_jolt_bitz_complete(cudaStream_t stream, const void* node, 
   finish_arithmetic<<<1,1,0,stream>>>(static_cast<const ResidentNode*>(node),fault,key,out);
   return int(cudaGetLastError());
 }
-#endif

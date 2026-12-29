@@ -2,11 +2,7 @@
 
 #include "prime/prime.cuh"
 
-#ifdef __CUDACC__
 #define BITZ_PRIME __device__ inline
-#else
-#define BITZ_PRIME inline
-#endif
 
 namespace bjc_bitz {
 using bjc::PrimeWord;
@@ -279,34 +275,6 @@ BITZ_PRIME Status select_prime_try(Cursor& bound, PrimeMeter& meter, const Prime
   first = next.nonce + 1;
   retry = first < projection.end;
   return retry ? Status::Ok : Status::RetryExhausted;
-}
-
-// Search reads the entry snapshot. Its query count includes speculative
-// lanes. Only a successful public trial commits its cursor and work debit.
-template<class Cursor, class Search>
-BITZ_PRIME Status select_prime(Cursor& bound, PrimeMeter& meter, Search& search,
-                              const PrimePlan& plan, QueryLedger& ledger, Selection& out,
-                              Status& single_cause) {
-  ledger = {};
-  single_cause = Status::Ok;
-  bool fixed = false;
-  Site projection{};
-  const auto checked = select_prime_check(meter,plan,fixed,projection);
-  if (checked != Status::Ok) return checked;
-  uint64_t first = 0;
-  for (;;) {
-    SearchResult hit{};
-    if (projection.bits) {
-      const auto searched = search.least(static_cast<const Cursor&>(bound),first,projection,hit);
-      if (!ledger.charge(hit.queries)) return Status::SearchFailed;
-      if (searched != Status::Ok) return searched;
-    }
-    bool retry = false;
-    const auto status = select_prime_try(bound,meter,plan,fixed,projection,first,
-                                         projection.bits ? &hit : nullptr,
-                                         ledger,out,single_cause,retry);
-    if (!retry) return status;
-  }
 }
 } // namespace bjc_bitz
 #undef BITZ_PRIME

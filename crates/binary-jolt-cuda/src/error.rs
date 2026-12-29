@@ -34,6 +34,10 @@ pub enum CapabilityMiss {
     Continuation,
     #[error("the device plan cannot execute {stage}")]
     Stage { stage: &'static str },
+    /// The device prover is clear-only: its bytecode tables omit a zero-knowledge
+    /// row's stall term.
+    #[error("the device prover cannot prove a zero-knowledge row")]
+    ZeroKnowledge,
     /// The configuration has no supported device proof route.
     #[error("configuration {configuration} has no supported device proof route")]
     Configuration { configuration: Configuration },

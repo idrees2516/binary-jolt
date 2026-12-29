@@ -3,10 +3,16 @@
 //! stage send before the transcript binds it.
 
 use crate::seed::{EventOrdinal, Session, StreamError};
-use binary_jolt_integer::{ProofPrime, Residue};
-use binary_jolt_verifier::bitz::piop::{IntegerPads, PiopError};
+use binary_jolt_integer::ProofPrime;
+use binary_jolt_prover::bitz::piop::IntegerMask;
+use binary_jolt_verifier::bitz::piop::{IntegerLayout, IntegerPads};
+use binary_jolt_verifier::bitz::prepared::ArithmeticShape;
+use binary_jolt_verifier::domain::BatchedTarget;
+use binary_jolt_verifier::error::BinaryJoltVerifierError;
+use binary_jolt_verifier::transcript::BinaryJoltTranscript;
 use binary_jolt_zk_common::rows::{Event, RowError};
 use binary_jolt_zk_common::{Action, EventId, Sends, F128};
+use binary_jolt_zk_verifier::prime;
 use binary_jolt_zk_verifier::rows::{Plan, Steps};
 use std::borrow::Cow;
 
@@ -25,52 +31,70 @@ pub enum PadError {
     Row(#[from] RowError),
     #[error(transparent)]
     Stream(#[from] StreamError),
-    #[error(transparent)]
-    Piop(#[from] PiopError),
-    #[error("the integer pads take one ordinal per padded event")]
-    Events,
 }
 
 /// The pads `[0, G + I)` of `plan`: each send's `binary-send` pads at its
-/// tape ordinal, then the intermediate block's at the ordinal after the tape.
+/// tape ordinal, then the intermediate block's at [`block`].
 pub fn pads(plan: &Plan, session: &mut Session<'_>) -> Result<Vec<F128>, PadError> {
     let layout = plan.layout()?;
     let mut pads = Vec::with_capacity(layout.num_pads);
-    let mut block = 0;
     for step in plan.steps() {
         let step = step?;
-        block = step.ordinal + 1;
         if !step.pads.is_empty() {
             let event = session.event(EventOrdinal::new(step.ordinal as u64))?;
             pads.extend(event.binary_send(step.pads.len() as u64)?);
         }
     }
-    let event = session.event(EventOrdinal::new(block as u64))?;
+    let event = session.event(EventOrdinal::new(block(plan)?))?;
     pads.extend(event.intermediate(layout.auxiliary.len() as u64)?);
     Ok(pads)
 }
 
-/// The pads `P_i = p_i mod q` of `shape` in send order, each `p_i` uniform
-/// below `2^(b+136)` from the session's integer pad stream at the ordinal of
-/// its event, with its lane as the slot. Fails before any draw unless
-/// `q < 2^b`.
-pub fn integer_pads<'q>(
-    fq: &ProofPrime<'q>,
+/// The ordinal of the intermediate block, the one after the stage tape.
+fn block(plan: &Plan) -> Result<u64, PadError> {
+    let last = plan.steps().last().transpose()?;
+    Ok(last.map_or(0, |step| step.ordinal as u64 + 1))
+}
+
+/// The pads `p_i` of `shape` in send order, little-endian, each uniform below
+/// `2^(b+136)` from the session's integer pad stream, with its lane as the
+/// slot. Event `k` of the shape takes the ordinal `k + 1` after the
+/// intermediate block's.
+pub fn integer_pads(
     shape: &IntegerPads,
+    plan: &Plan,
     session: &mut Session<'_>,
-    ordinals: &[EventOrdinal],
-) -> Result<Vec<Residue<'q>>, PadError> {
-    shape.check_modulus(fq)?;
-    if ordinals.len() != shape.events().count() {
-        return Err(PadError::Events);
-    }
+) -> Result<Vec<Vec<u8>>, PadError> {
     let mut pads = Vec::with_capacity(shape.residues());
-    for (&ordinal, (_, lanes)) in ordinals.iter().zip(shape.events()) {
-        let event = session.event(ordinal)?;
-        let bits = event.integer_pads(shape.width(), lanes as u64)?;
-        pads.extend(bits.iter().map(|bits| fq.reduce_le_bytes(bits)));
+    for (ordinal, (_, lanes)) in (block(plan)? + 1..).zip(shape.events()) {
+        let event = session.event(EventOrdinal::new(ordinal))?;
+        pads.extend(event.integer_pads(shape.width(), lanes as u64)?);
     }
     Ok(pads)
+}
+
+/// The integer pads of a proof, which mask its prime sends, and the BitZ
+/// schedule of its records.
+pub struct Masks(pub Vec<Vec<u8>>, pub ArithmeticShape);
+
+impl IntegerMask for Masks {
+    fn arithmetic(&self) -> &ArithmeticShape {
+        &self.1
+    }
+
+    fn pads(&self) -> &[Vec<u8>] {
+        &self.0
+    }
+
+    fn batch<'q>(
+        &self,
+        fq: &ProofPrime<'q>,
+        shape: (&IntegerLayout, &IntegerPads),
+        body: &[u8],
+        mut transcript: BinaryJoltTranscript,
+    ) -> Result<BatchedTarget<'q>, BinaryJoltVerifierError> {
+        prime::batch(fq, shape, body, &mut transcript)
+    }
 }
 
 /// The sink that walks the plan's tape: it adds the next planned pads to each

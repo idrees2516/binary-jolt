@@ -6,13 +6,9 @@
 struct ForestGeneration { uint64_t work, representatives, spans, reserved; };
 
 BJC_BATCH bool forest_block() {
-#ifdef BJC_TREE_HOST
-  return true;
-#else
   return blockDim.x == bjc::REDUCE_THREADS && blockDim.y == 1 && blockDim.z == 1 &&
       gridDim.x <= 4096 && gridDim.y == 1 && gridDim.z == 1 &&
       cooperative_groups::this_grid().is_valid();
-#endif
 }
 
 struct ForestBank {
@@ -27,7 +23,6 @@ struct ForestBank {
   U capacity[2], base_capacity, root_capacity;
   BitzBitViewArgs bits;
   unsigned row_log, column_log, table_log;
-  bool success;
   F128 *patterns[2], *partials, *point, *equality;
   U pattern_capacity[2], partial_capacity, point_capacity, equality_capacity;
   U *stripes, stripe_words;
@@ -104,19 +99,7 @@ struct ForestBank {
     bjc_intervals::Equality eq{};
     if (!subsets(height) || !weights(b,0,0,eq)) return BatchStatus::Geometry;
     F128 sum[1]{};
-#ifdef BJC_TREE_HOST
-    bjc::BitzBitReader reader{nullptr,~U(0)};
-    for (U i = 0; i < initial.work; ++i) {
-      const auto& span = initial.find<true>(i);
-      const U col = span.first+i-span.base;
-      const F128 value = column_product(col,width,reader);
-      roots[i] = value;
-      const auto mass = eq.mass(col,span.recipe == 1 ? col+1 : span.end);
-      sum[0] = f128_add(sum[0],f128_mul(mass,f128_add(value,BatchOne)));
-    }
-#else
     start_roots_dev(eq,width,sum);
-#endif
     if (!forest_rank()) sum[0] = f128_add(sum[0],BatchOne);
     if (!forest_sum(sum,partials,partial_capacity,initial.work,out)) return BatchStatus::Geometry;
     return BatchStatus::Ok;
@@ -183,7 +166,6 @@ struct ForestBank {
     return result;
   }
 
-#ifndef BJC_TREE_HOST
   __device__ __noinline__ void start_roots_dev(const bjc_intervals::Equality& eq,
                                                unsigned width, F128 (&sum)[1]) const {
     __shared__ uint64_t staged_runs[128 * bjc::BITZ_RUN_WORDS];
@@ -211,7 +193,6 @@ struct ForestBank {
       }
     }
   }
-#endif
 
   template<unsigned A>
   struct Reader {
@@ -285,139 +266,4 @@ struct ForestBank {
         (r.stored && capacity[r.side] < r.groups*r.current.work*arity)) return BatchStatus::Geometry;
     return BatchStatus::Ok;
   }
-
-  template<unsigned A>
-  BJC_BATCH BatchStatus round(const BatchCursor& b, F128* reply) {
-    if (!forest_block()) return BatchStatus::Geometry;
-    const auto status = check_round(b,reply,A);
-    if (status != BatchStatus::Ok) return status;
-    const auto step = BatchStep{&b,b.generation,b.layer,b.next};
-    const auto [current,groups,span,height,parents,stop,k,prior,first,side,stored] = geometry(b);
-    if constexpr (A > 1) {
-      if (!k && !subsets(height)) return BatchStatus::Geometry;
-      if (!k && !height && stripe_words && !make_stripes()) return BatchStatus::Geometry;
-      if (k && k < first && !pattern_bind(height,k,b.leaf_point[prior])) return BatchStatus::Geometry;
-    }
-    if (stored) {
-      if (k == first) {
-        Reader<A> input{*this,current,nullptr,span,k ? k-1 : 0};
-        for (U i = forest_rank(); i < groups*current.work; i += forest_size()) {
-          const U rank = i%current.work;
-          const auto& run = current.find<true>(rank);
-          F128 v[A];
-          const U col = run.first+rank-run.base;
-          if (!k) {
-            for (unsigned h = 0; h < A; ++h)
-              v[h] = product((i/current.work*A+h)*span,col,span);
-          } else {
-            F128 hi[A];
-            input.read(i/current.work,2*col,v);
-            input.read(i/current.work,2*col+1,hi);
-            for (unsigned h = 0; h < A; ++h) v[h] = fold(v[h],hi[h],b.leaf_point[prior]);
-          }
-          store_row<A>(bank[side]+i*A,v);
-        }
-      } else {
-        const auto& previous = k == 1 || !column_log ? initial :
-            k > column_log ? current : maps[(k-2)%2];
-        const bjc_intervals::Bank<A> from{previous,bank[1-side]};
-        for (U i = forest_rank(); i < groups*current.work; i += forest_size()) {
-          const U group = i/current.work, rank = i%current.work;
-          const auto& run = current.find<true>(rank);
-          const U col = run.first+rank-run.base;
-          F128 lo[A], hi[A];
-          const bool row = k > column_log;
-          from.read(row ? 2*group : group,row ? col : 2*col,lo);
-          from.read(row ? 2*group+1 : group,row ? col : 2*col+1,hi);
-          for (unsigned h = 0; h < A; ++h) lo[h] = fold(lo[h],hi[h],b.leaf_point[prior]);
-          store_row<A>(bank[side]+i*A,lo);
-        }
-      }
-      forest_sync();
-    }
-    Reader<A> input{*this,current,stored ? bank[side] : nullptr,span,k};
-    U jobs = 1;
-    F128 sums[4]{};
-    if (b.next == stop) {
-      if (!forest_rank()) {
-        F128 v[A];
-        input.read(0,0,v);
-        for (unsigned h = 0; h < A; ++h) sums[h] = v[h];
-      }
-    } else {
-      const bool at_one = batch_equal(b.point[b.next],{});
-      if (!forest_rank() && A > 1) for (unsigned h = 0; h < A; ++h) sums[h] = BatchOne;
-      if (k < column_log) {
-        auto& after = maps[k%2];
-        const auto& count = plan[k+1];
-        forest_sync();
-        if (!forest_rank())
-          success = bjc_intervals::regroup(current,2,after,count.work,count.representatives);
-        forest_sync();
-        if (!success || !valid(after,k+1)) return BatchStatus::Geometry;
-        bjc_intervals::Equality eq{};
-        if (!weights(b,k+1,parents,eq)) return BatchStatus::Geometry;
-        jobs = after.work*groups;
-        for (U i = forest_rank(); i < after.work*groups; i += forest_size())
-          bjc_intervals::pair<A>(input,after,eq,U(1) << (column_log-k-1),i,at_one,sums);
-      } else {
-        jobs = groups/2;
-        for (U i = forest_rank(); i < groups/2; i += forest_size()) {
-          F128 lo[A], hi[A], raw[4];
-          input.read(2*i,0,lo);
-          input.read(2*i+1,0,hi);
-          evals<A>(at_one,lo,hi,raw);
-          const auto w = batch_weight(b.point+b.next+1,stop-b.next-1,i);
-          for (unsigned h = 0; h < A; ++h)
-            sums[h] = f128_add(sums[h],f128_mul(w,f128_add(raw[h],BatchOne)));
-        }
-      }
-    }
-    if (!forest_sum(sums,partials,partial_capacity,jobs,reply)) return BatchStatus::Geometry;
-    if (!forest_rank()) { produced = step; destination = reply; }
-    forest_sync();
-    return BatchStatus::Ok;
-  }
 };
-
-BJC_BATCH BatchStatus batch_produce(BatchCursor& b, ForestBank* banks, F128* out,
-                                    BatchReplies& replies) {
-  if (!forest_block()) return BatchStatus::Geometry;
-  if (!forest_rank()) {
-    b.producer_status = !banks || !out || !b.front || !batch_live(b) ? BatchStatus::Stale :
-        b.stage != BatchStage::Rounds || batch_current(b,b.produced) ? BatchStatus::Order :
-        BatchStatus::Ok;
-    if (b.producer_status == BatchStatus::Ok && b.next) {
-      if (!b.bound || b.next > b.bound_capacity || b.next > sizeof(b.leaf_point)/sizeof(F128) ||
-          !batch_draws(b,b.next-1) || b.bound != b.bound_source) b.producer_status = BatchStatus::Stale;
-      else b.leaf_point[b.next-1] = b.bound[b.next-1];
-    }
-  }
-  forest_sync();
-  if (b.producer_status != BatchStatus::Ok) return b.producer_status;
-  unsigned written = 0;
-  for (unsigned f = 0; f < b.forests; ++f) {
-    const unsigned arity = batch_arity(b,f);
-    const unsigned stop = b.columns+batch_parent_bits(b,f);
-    if (b.next > stop || (b.next >= b.shapes[f].columns && b.next < b.columns)) continue;
-    auto& bank = banks[f];
-    if (bank.forest != f) return BatchStatus::Geometry;
-    F128* reply = out+4*f;
-    const auto result = arity == 1 ? bank.round<1>(b,reply) :
-                        arity == 2 ? bank.round<2>(b,reply) : bank.round<4>(b,reply);
-    if (result != BatchStatus::Ok) return result;
-    if (!batch_current(b,bank.produced) || bank.destination != reply) return BatchStatus::Receipt;
-    written |= 1u << f;
-  }
-  // A slot-only suffix writes no native replies and still needs this barrier.
-  forest_sync();
-  if (!batch_live(b)) return BatchStatus::Stale;
-  if (!forest_rank()) {
-    b.produced = {&b,b.generation,b.layer,b.next};
-    b.produced_values = out;
-    b.produced_mask = written;
-    replies = {b.produced,out,written};
-  }
-  forest_sync();
-  return BatchStatus::Ok;
-}

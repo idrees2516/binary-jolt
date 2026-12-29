@@ -4,9 +4,13 @@
 //! an affine row in the pads. The sends follow the shape's events in order.
 
 use binary_jolt_integer::{ProofPrime, Residue};
-use binary_jolt_verifier::bitz::piop::{IntegerPads, PiopError, PiopSend};
-use binary_jolt_verifier::domain::PrimeDomain;
+use binary_jolt_verifier::bitz::front::FrontError;
+use binary_jolt_verifier::bitz::leaves::query_tensor;
+use binary_jolt_verifier::bitz::piop::{IntegerLayout, IntegerPads, PiopError, PiopSend};
+use binary_jolt_verifier::domain::{BatchedTarget, PrimeDomain, PrimeWork};
 use binary_jolt_verifier::error::BinaryJoltVerifierError;
+use binary_jolt_verifier::proof::stream::Stream;
+use binary_jolt_verifier::transcript::SessionTranscript;
 use binary_jolt_verifier::ClaimDomain;
 use binary_jolt_zk_common::{AffineRow, PadIndex, ResidualVar};
 
@@ -21,6 +25,48 @@ pub enum PrimeError {
     Order(usize),
     #[error("send {0} of the prime-field phase reads other than its planned lanes")]
     Width(usize),
+}
+
+/// Runs `work` over the [`PrimeRecording`] of its schedule's pads, the prime-field phase of a
+/// stage domain that hides values. Every check of the phase batches into the bit query, so it
+/// records no row (`specs/zk-bitz.md`, "From prime-field checks to the exponent circuit").
+pub(crate) fn record<'q, W: PrimeWork<'q>>(work: W) -> Result<W::Output, BinaryJoltVerifierError> {
+    let (fq, pads) = work.pads();
+    let mut recording = PrimeRecording::new(fq, pads.ok_or(FrontError::Shape)?).map_err(front)?;
+    let output = work.run(&mut recording)?;
+    let rows = recording.finish().map_err(front)?;
+    rows.is_empty()
+        .then_some(output)
+        .ok_or_else(|| FrontError::Shape.into())
+}
+
+/// The [`BatchedTarget`] of the masked PIOP body `body` over `layout` and its
+/// pads `shape`, which the verifier records on its replay from `transcript`,
+/// the state before the body. The prover's pad block reads its weights.
+pub fn batch<'q, T: SessionTranscript>(
+    fq: &ProofPrime<'q>,
+    (layout, shape): (&IntegerLayout, &IntegerPads),
+    body: &[u8],
+    transcript: &mut T,
+) -> Result<BatchedTarget<'q>, BinaryJoltVerifierError> {
+    let mut recording = PrimeRecording::new(*fq, shape).map_err(front)?;
+    let mut stream = Stream::new(body, 0);
+    let query = transcript.integer_query_stream(fq, layout, &mut stream, &mut recording)?;
+    stream.finish()?;
+    let tensor = query_tensor(fq, layout, &query).map_err(FrontError::from)?;
+    let batched = recording.batched_target(&tensor.target);
+    let rows = recording.finish().map_err(front)?;
+    batched
+        .filter(|_| rows.is_empty())
+        .ok_or_else(|| FrontError::Shape.into())
+}
+
+fn front(error: PrimeError) -> BinaryJoltVerifierError {
+    match error {
+        PrimeError::Pads(error) => FrontError::Piop(error),
+        PrimeError::Product | PrimeError::Order(_) | PrimeError::Width(_) => FrontError::Shape,
+    }
+    .into()
 }
 
 /// The rows of one prime-field phase over the pads of an [`IntegerPads`].
@@ -143,6 +189,23 @@ impl<'q> PrimeDomain<'q> for PrimeRecording<'q> {
         mismatch: impl FnOnce() -> BinaryJoltVerifierError,
     ) -> BinaryJoltVerifierError {
         mismatch()
+    }
+
+    /// The constant is `u_*`, and `lambda_i` is minus the coefficient of
+    /// pad i; any other variable leaves the value hidden.
+    fn batched_target(&self, value: &Self::Value) -> Option<BatchedTarget<'q>> {
+        let mut weights = vec![self.fq.zero(); self.free[1] + 1];
+        for &(variable, coefficient) in &value.terms {
+            let ResidualVar::Pad(PadIndex(pad)) = variable else {
+                return None;
+            };
+            let weight = weights.get_mut(pad)?;
+            *weight = self.fq.sub(*weight, coefficient);
+        }
+        Some(BatchedTarget {
+            target: value.constant,
+            weights,
+        })
     }
 
     fn free_cells(&self) -> Option<[Self::Value; 2]> {

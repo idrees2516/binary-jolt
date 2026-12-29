@@ -10,8 +10,6 @@
 #include <cstdint>
 #include <cuda_runtime.h>
 
-#include "preload.cuh"
-
 #include "f128.cuh"
 #include "merkle.cuh"
 
@@ -1089,82 +1087,4 @@ extern "C" int binary_jolt_launch_whir_interleave(cudaStream_t stream,
   }
   binary_jolt_whir_interleave<<<args->blocks, THREADS, 0, stream>>>(*args);
   return int(cudaGetLastError());
-}
-
-extern "C" int binary_jolt_preload_whir_ntt() {
-  cudaError_t status = binary_jolt_preload(
-      binary_jolt_whir_transform<1>,
-      binary_jolt_whir_transform<2>,
-      binary_jolt_whir_transform<3>,
-      binary_jolt_whir_transform<4>,
-      binary_jolt_whir_transform_tile<5>,
-      binary_jolt_whir_transform_tile<6>,
-      binary_jolt_whir_transform_tile<7>,
-      binary_jolt_whir_transform_tile<8>,
-      binary_jolt_whir_transform_tile<9>,
-      binary_jolt_whir_transform<1, true>,
-      binary_jolt_whir_transform<2, true>,
-      binary_jolt_whir_transform<3, true>,
-      binary_jolt_whir_transform<4, true>,
-      binary_jolt_whir_transform_tile<5, true>,
-      binary_jolt_whir_transform_tile<6, true>,
-      binary_jolt_whir_transform_tile<7, true>,
-      binary_jolt_whir_transform_tile<8, true>,
-      binary_jolt_whir_transform_tile<9, true>,
-      binary_jolt_whir_transform_tile<5, false, true>,
-      binary_jolt_whir_transform_tile<6, false, true>,
-      binary_jolt_whir_transform_tile<7, false, true>,
-      binary_jolt_whir_transform_tile<8, false, true>,
-      binary_jolt_whir_transform_tile<9, false, true>,
-      binary_jolt_whir_transform_tile<5, true, true>,
-      binary_jolt_whir_transform_tile<6, true, true>,
-      binary_jolt_whir_transform_tile<7, true, true>,
-      binary_jolt_whir_transform_tile<8, true, true>,
-      binary_jolt_whir_transform_tile<9, true, true>,
-      binary_jolt_whir_transform_merkle<5, 3, false>,
-      binary_jolt_whir_transform_merkle<6, 3, false>,
-      binary_jolt_whir_transform_merkle<7, 3, false>,
-      binary_jolt_whir_transform_merkle<8, 3, false>,
-      binary_jolt_whir_transform_merkle<5, 3, true>,
-      binary_jolt_whir_transform_merkle<6, 3, true>,
-      binary_jolt_whir_transform_merkle<7, 3, true>,
-      binary_jolt_whir_transform_merkle<8, 3, true>,
-      binary_jolt_whir_transform_merkle<5, 4, false>,
-      binary_jolt_whir_transform_merkle<6, 4, false>,
-      binary_jolt_whir_transform_merkle<7, 4, false>,
-      binary_jolt_whir_transform_merkle<8, 4, false>,
-      binary_jolt_whir_transform_merkle<5, 4, true>,
-      binary_jolt_whir_transform_merkle<6, 4, true>,
-      binary_jolt_whir_transform_merkle<7, 4, true>,
-      binary_jolt_whir_transform_merkle<8, 4, true>,
-      binary_jolt_whir_transform_merkle<5, 5, false>,
-      binary_jolt_whir_transform_merkle<6, 5, false>,
-      binary_jolt_whir_transform_merkle<7, 5, false>,
-      binary_jolt_whir_transform_merkle<5, 5, true>,
-      binary_jolt_whir_transform_merkle<6, 5, true>,
-      binary_jolt_whir_transform_merkle<7, 5, true>,
-      binary_jolt_whir_zero,
-      binary_jolt_whir_scatter<1>,
-      binary_jolt_whir_scatter<2>,
-      binary_jolt_whir_scatter<3>,
-      binary_jolt_whir_transpose<1>,
-      binary_jolt_whir_transpose<2>,
-      binary_jolt_whir_transpose<3>,
-      binary_jolt_whir_transpose<4>,
-      binary_jolt_whir_merge,
-      binary_jolt_whir_interleave);
-  if (status != cudaSuccess) return int(status);
-  // Opt in to >48 KiB dynamic shared memory before any graph capture.
-  status = configure_dynamic_smem<FusedTile<7, 5>::SHARED>(
-      binary_jolt_whir_transform_merkle<7, 5, false>);
-  if (status != cudaSuccess) return int(status);
-  status = configure_dynamic_smem<FusedTile<7, 5>::SHARED>(
-      binary_jolt_whir_transform_merkle<7, 5, true>);
-  if (status != cudaSuccess) return int(status);
-  status = configure_dynamic_smem<FusedTile<8, 4>::SHARED>(
-      binary_jolt_whir_transform_merkle<8, 4, false>);
-  if (status != cudaSuccess) return int(status);
-  status = configure_dynamic_smem<FusedTile<8, 4>::SHARED>(
-      binary_jolt_whir_transform_merkle<8, 4, true>);
-  return int(status);
 }

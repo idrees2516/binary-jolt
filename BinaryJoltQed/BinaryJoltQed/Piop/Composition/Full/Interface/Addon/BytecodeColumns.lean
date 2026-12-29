@@ -9,8 +9,8 @@ eight coordinates, which later binds the batch's 256 column claims to the commit
 public program it draws nothing there.
 `crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs::verify` (after the batch
 absorbs its output values: `static_columns(evidence.transcript(), Face::Bytecode)` when the
-program has a key, `verify.rs:1116-1118`); the streaming verifier calls this one entry
-(`crates/binary-jolt-verifier/src/verifier/memory/stream.rs:208`).
+program has a key, `verify.rs:1145-1147`); the streaming verifier calls this one entry
+(`crates/binary-jolt-verifier/src/verifier/memory/stream.rs:207`).
 
 The host batch alone (`Hosted.hostProtocolSpec`) and the port batch (`Schedule.portBatchSpec`)
 stop at the terminal messages. The column draw `bytecodeColumnSpec` follows them, as the image
@@ -41,7 +41,7 @@ open Ledger.Full (FullShape)
 /-- **The wire of the bytecode batch**: the host batch, then the column draw of a committed
 program (`committed`).
 `crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs::verify_batch`,
-`crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs:1116-1118` (`static_columns`) -/
+`crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs:1145-1147` (`static_columns`) -/
 abbrev bytecodeBatchSpec (committed : Bool) (shape : Hosted.NativeShape)
     (shapes : List Hosted.MemberShape) : OracleProtocolSpec :=
   FreeM.append (Hosted.hostProtocolSpec shape shapes) fun _ => bytecodeColumnSpec committed
@@ -65,7 +65,7 @@ have the ledger's degree lists in host order (`members`). The batching draw, the
 terminal messages take the ledger's batching node and one node per round. For a committed program
 the column draw takes the ledger's static column node.
 `crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs::verify_batch`,
-`crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs:1116-1118` (`static_columns`) -/
+`crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs:1145-1147` (`static_columns`) -/
 theorem memoryBytecode_exactlyPricedBy_columns (shape : Hosted.NativeShape)
     (shapes : List Hosted.MemberShape) (claims : shape.claimCount = 1)
     (rounds : shape.rounds = full.base.logKBytecode)
@@ -88,7 +88,7 @@ variable {I : Type} {B : OracleBundle} {σ : Type} (full : FullShape)
 exactly, for both kinds of program.** The port batch draws the port parameters and runs the host
 batch; the column draw of a committed program follows.
 `crates/binary-jolt-verifier/src/stages/reduce/ports/batch/pipeline.rs:205` (`draw_parameters`),
-`crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs:1116-1118` (`static_columns`) -/
+`crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs:1145-1147` (`static_columns`) -/
 theorem portBatch_exactlyPricedBy_columns (h : PortBatchHasShape full d) :
     ExactlyPricedBy (FullShape.stageRows full .portParameters ++
         FullShape.stageRows full .memoryBytecode)

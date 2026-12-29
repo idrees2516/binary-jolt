@@ -137,7 +137,7 @@ theorem not_reductionBatchHasShape_of_pass (host : HostBatches I B σ)
 
 /-- **Today's batches do not have the stage layout.** Today's script runs the cycle reduction
 inside its closing script, so its stage `reduce.cycles` is empty.
-`crates/binary-jolt-verifier/src/verifier/openings.rs:101` (`reduce::verify_stream`) -/
+`crates/binary-jolt-verifier/src/verifier/openings.rs:119` (`reduce::verify_stream`) -/
 theorem not_reductionBatchHasShape_todayBatches (s : Shape) (cursor : Integer.LaneCursor)
     (π : ℕ → ℕ)
     (ρ : Composition.Epoch1.UnreservedVerifier.Route) :
@@ -153,7 +153,7 @@ variable (P : FullProtocolParts) (L : HostLayout)
 /-- **The parts run the layout `L` at the shape `s`.** The fields are the premises of
 `fullPathErrorLe_of_reduction` at `s`; the module docstring reads them.
 `crates/binary-jolt-verifier/src/verifier.rs::verify_body`,
-`crates/binary-jolt-verifier/src/stages/reduce/cycles/verify.rs:301`, `:306-317` (the joint draw) -/
+`crates/binary-jolt-verifier/src/stages/reduce/cycles/verify.rs:310`, `:315-326` (the joint draw) -/
 structure HostedAt (s : Shape) : Prop where
   /-- The stage `reduce.cycles` is the cycle reduction at the layout's dimensions. -/
   batch : ReductionBatchHasShape (L.view s) (L.shape s) (P.ledger s) (P.batches s)

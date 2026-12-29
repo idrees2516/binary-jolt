@@ -8,16 +8,16 @@ import BinaryJoltQed.Piop.Router.Slots.Proofs.GatherSoundness
 Under Xbigint the verifier runs the BitZ front before `spartan.outer`, where the shape has an
 Xbigint arithmetic plan
 (`crates/binary-jolt-verifier/src/verifier/commitments/stream.rs::read_body`, `:126` to `:139`). The
-front is `verify_arithmetic_stream` (`crates/binary-jolt-verifier/src/bitz/front.rs:364`), in two
+front is `verify_arithmetic_stream` (`crates/binary-jolt-verifier/src/bitz/front.rs:366`), in two
 parts:
 
-1. **The head**: the prime phase (`prime::verify_stream`, `front.rs:379`) and the integer
-   argument over $\mathbb{F}_q$ (`integer_query_stream`, `front.rs:437`). It reads the committed
+1. **The head**: the prime phase (`prime::verify_stream`, `front.rs:382`) and the integer
+   argument over $\mathbb{F}_q$ (`integer_query_stream`, `front.rs:451`). It reads the committed
    bits and keeps the committed oracles. This is the library's script `Integer.bitzFrontOn`,
    which this file runs on the host's bundle in a front context with no earlier claim
    (`bundleContext`), so the head's proved soundness
    (`Integer.frontContext_bitzFront_round_by_round_sound`) is its certificate there.
-2. **The tail**: the auxiliary commitment (`front.rs:439`), the terminal partials and the
+2. **The tail**: the auxiliary commitment (`front.rs:463`), the terminal partials and the
    exponent forest (`front.rs::verify_exponent`), in shared ticks with the Keccak GKR when
    both run (`chains`). The tail stays an exchange given by the caller: the auxiliary commitment
    adds an oracle that the host's bundle does not hold, so the library's whole front
@@ -90,8 +90,8 @@ def bitzFrontExchange (O : OracleBundle) {R Out : Type} (system : IntegerSystem)
 not hold on the committed bits, the head accepts with a true bit query only after a bad draw,
 at the errors of the prime phase and the integer argument. `large` asks that a fixed prime is
 at least $2^D$, as the front's soundness does.
-`crates/binary-jolt-verifier/src/bitz/front.rs:379` (the prime),
-`crates/binary-jolt-verifier/src/bitz/front.rs:437` (the integer argument) -/
+`crates/binary-jolt-verifier/src/bitz/front.rs:382` (the prime),
+`crates/binary-jolt-verifier/src/bitz/front.rs:451` (the integer argument) -/
 theorem bitzFrontHead_checked (O : OracleBundle) (system : IntegerSystem)
     (bits : O.Data → system.Bits) (source : PrimeSource)
     (large : ∀ prime hPrime hLarge hFits, source = .fixed prime hPrime hLarge hFits →

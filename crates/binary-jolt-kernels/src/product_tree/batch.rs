@@ -1,5 +1,5 @@
 use super::{
-    fold_row,
+    kernels::Scalar,
     leaves::{weighted_roots, WordBank},
     mul_four, BitLeaves, Endpoint, LayerAdvance, LayerChildren, LayerProver, ProductForest,
     ProductRoundInterpolation, ProductTreeError, ONE,
@@ -589,6 +589,7 @@ impl<'p, L: BatchedTreeLayer> BatchedLayer<'p, L> {
             }
         } else {
             let pairs = self.slot_children.len().div_ceil(2);
+            let scalar = Scalar::new(challenge);
             for index in 0..pairs {
                 let low = self.slot_children[2 * index];
                 let high = self
@@ -596,7 +597,7 @@ impl<'p, L: BatchedTreeLayer> BatchedLayer<'p, L> {
                     .get(2 * index + 1)
                     .copied()
                     .unwrap_or([ONE; 4]);
-                self.slot_children[index] = fold_row(low, high, challenge);
+                self.slot_children[index] = scalar.bind_row(low, high);
             }
             self.slot_children.truncate(pairs);
         }

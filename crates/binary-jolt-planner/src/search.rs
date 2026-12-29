@@ -6,7 +6,9 @@ use std::sync::Arc;
 
 use binary_jolt_arith::LOG_T_MAX;
 use binary_jolt_verifier::grinding::policy::DEFAULT_MAX_BITS;
-use binary_jolt_verifier::whir::lanes::private_trace_carry;
+use binary_jolt_verifier::whir::lanes::{
+    private_trace_carry, private_trace_sheets, CarryMode, PRICED_LOG_SHEETS,
+};
 use binary_jolt_verifier::whir::params::LevelKind;
 use binary_jolt_verifier::whir::params::{ParameterSet, MAX_DOMAIN_VARIABLES};
 use num::bigint::BigUint;
@@ -329,14 +331,20 @@ pub fn search_row(id: RowId, max_bits: u32) -> Option<Row> {
     finish(id, max_bits, best)
 }
 
-/// The smallest private (zero-knowledge) trace row at logical size `t` with `carry` fields
-/// after the trace at level 0, over every root width `3 <= k_0 <= LEAF_WIDTH_MAX`, the
+/// The smallest private (zero-knowledge) trace row at logical size `t` on `2^sheets`
+/// committed sheets with the carry of `mode` after the trace at level 0, over every root width `3 <= k_0 <= LEAF_WIDTH_MAX`, the
 /// geometry and the agreement grid of the first trace set's rate and shrink: every level
 /// folds at least three variables, samples fewer positions than it has leaves and sizes
 /// its lanes from its queries. Ties in bytes and bits go to the lexicographically least
 /// fields.
-pub fn search_private_row(t: u32, carry: u64) -> Option<Row> {
-    let id = RowId::Private { t, carry };
+pub fn search_private_row(t: u32, mode: CarryMode, sheets: u32) -> Option<Row> {
+    let carry = private_trace_carry(t, mode)?;
+    let id = RowId::Private {
+        t,
+        carry,
+        mode,
+        sheets,
+    };
     let (r0, step) = rates(id);
     let mu = id.mu();
     let roots: Vec<Shape> = (3..=LEAF_WIDTH_MAX.min(mu - 1))
@@ -386,14 +394,25 @@ pub fn has_row(t: u32, set: ParameterSet) -> bool {
 
 /// Every row of the manifest of `candidates`, in manifest order: trace-role rows by
 /// (t, set), statics by `b_s`, snapshots by `s`; or, for the zero-knowledge list, one
-/// private trace row per `log T` in `1..=LOG_T_MAX` at its ordinary carry, which each has.
+/// private trace row per carry mode, sheets and `log T` in `1..=LOG_T_MAX`: one sheet
+/// at every `log T`, and up to [`PRICED_LOG_SHEETS`] where the one-sheet row's level 0
+/// cannot hold them ([`private_trace_sheets`]) and the rows stay within `LOG_T_MAX`.
 pub fn jobs(candidates: &Candidates) -> Vec<RowId> {
     if candidates.zk_set().is_some() {
-        return (1..=u32::from(LOG_T_MAX))
-            .filter_map(|t| {
-                Some(RowId::Private {
-                    t,
-                    carry: private_trace_carry(t)?,
+        let (modes, sheets) = (CarryMode::ALL.into_iter(), 0..=PRICED_LOG_SHEETS);
+        let pairs = sheets.flat_map(|sheets| modes.clone().map(move |mode| (sheets, mode)));
+        return pairs
+            .flat_map(|(sheets, mode)| {
+                (1..=u32::from(LOG_T_MAX)).filter_map(move |t| {
+                    let priced = t + sheets <= u32::from(LOG_T_MAX);
+                    let carry = private_trace_carry(t, mode)?;
+                    let id = RowId::Private {
+                        t,
+                        carry,
+                        mode,
+                        sheets,
+                    };
+                    (priced && private_trace_sheets(t, sheets) == Some(sheets)).then_some(id)
                 })
             })
             .collect();
@@ -438,7 +457,9 @@ pub fn generate(
         .map(|&i| {
             let id = ids[i];
             let row = match id {
-                RowId::Private { t, carry } => search_private_row(t, carry),
+                RowId::Private {
+                    t, mode, sheets, ..
+                } => search_private_row(t, mode, sheets),
                 _ => search_row(id, DEFAULT_MAX_BITS),
             }
             .ok_or(NoSchedule(id))?;
@@ -486,7 +507,8 @@ mod tests {
     use crate::emit::parse_manifest;
     use binary_jolt_arith::MAX_LOG_K_BYTECODE;
     use binary_jolt_verifier::whir::lanes::{
-        padding_runs, single_shape_bits, PaddingRun, PRICED_BYTECODE_EXPONENT,
+        padding_runs, priced_padding_runs, single_shape_bits, PaddingRun, PRICED_ADVICE_BYTES,
+        PRICED_BYTECODE_EXPONENT,
     };
 
     fn padding_draws(t: u32, mu: u32, stream_bits: u64) -> Vec<(bool, u32)> {
@@ -548,7 +570,7 @@ mod tests {
         assert_eq!(padding_draws(15, 17, 383), [(false, 16), (true, 0)]);
         assert_eq!(padding_draws(16, 17, 0), []);
         for t in [11, 12, 15, 16] {
-            let row = search_private_row(t, private_trace_carry(t).unwrap()).unwrap();
+            let row = search_private_row(t, CarryMode::Committed, 0).unwrap();
             let level0 = &row.levels[0].level;
             assert_eq!(level0.k + level0.c, 17, "t={t}");
             let (phases, _) = entry_phases(level0, 0, None, row.id);
@@ -572,30 +594,41 @@ mod tests {
     }
 
     // keep: (c) one private row per log T serves every admitted bytecode size: each fills
-    // the same shape cells and has the same padding sites, with no more draws than priced
+    // the same shape cells and has the same padding sites, with no more draws than priced,
+    // and an advised row's trace runs, with the prefix column `z` of any capacity, draw no
+    // more than its priced runs
     #[test]
     fn the_priced_shape_stream_covers_every_bytecode_size() {
         assert_eq!(
             (single_shape_bits(5, 1), single_shape_bits(5, 28)),
-            (Some(97), Some(124))
+            (Some(481), Some(508))
         );
-        assert_eq!(padding_draws(5, 17, 124), [(false, 17), (true, 2)]);
+        assert_eq!(padding_draws(5, 17, 508), [(false, 17), (true, 2)]);
         for t in 1..=u32::from(LOG_T_MAX) {
-            let stream = |n| single_shape_bits(t, n).unwrap();
-            let sites = |n| -> Vec<_> {
-                let draws = padding_draws(t, t.max(16) + 1, stream(n));
+            let (stream, mu) = (|n| single_shape_bits(t, n).unwrap(), t.max(16) + 1);
+            let sites = |bits| -> Vec<_> {
+                let draws = padding_draws(t, mu, bits);
                 draws.into_iter().filter(|&(_, h)| h > 0).collect()
             };
-            let priced = sites(PRICED_BYTECODE_EXPONENT);
+            let priced = sites(stream(PRICED_BYTECODE_EXPONENT));
+            let advised = priced_padding_runs((t, 0), mu, CarryMode::Advised).unwrap();
+            let advised = advised.iter().filter(|(advice, _)| !advice);
+            let advised: Vec<_> = advised.map(|(_, run)| (run.bits, run.draws())).collect();
             for n in 1..=MAX_LOG_K_BYTECODE {
                 let cells = |n| stream(n).div_ceil(128);
                 assert_eq!(cells(n), cells(PRICED_BYTECODE_EXPONENT), "t={t} n={n}");
-                let other = sites(n);
+                let other = sites(stream(n));
                 assert_eq!(other.len(), priced.len(), "t={t} n={n}");
                 assert!(other
                     .iter()
                     .zip(&priced)
                     .all(|(o, p)| o.0 == p.0 && o.1 <= p.1));
+                for z in (3..=PRICED_ADVICE_BYTES.ilog2()).map(|a| 1 << a) {
+                    let covered = sites(stream(n) + z).into_iter().all(|(bits, h)| {
+                        advised.iter().any(|&(priced, p)| priced == bits && h <= p)
+                    });
+                    assert!(covered, "t={t} n={n} A={z}");
+                }
             }
         }
     }

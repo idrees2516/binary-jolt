@@ -1,6 +1,6 @@
 use super::{
-    add_evals, dense::DenseLayer, fold_row, pattern::PatternRows, Endpoint, ProductTreeError,
-    RoundSums, ONE, ZERO,
+    add_evals, dense::DenseLayer, kernels::Scalar, pattern::PatternRows, Endpoint,
+    ProductTreeError, RoundSums, ONE, ZERO,
 };
 use jolt_field::{Field, F128};
 use rayon::prelude::*;
@@ -132,7 +132,7 @@ fn bind_sparse_row<const A: usize>(
     count: usize,
     new_first: usize,
     idx: usize,
-    challenge: F128,
+    scalar: Scalar,
 ) -> [F128; A] {
     let col_even = 2 * (new_first + idx);
     let end = first + count;
@@ -149,7 +149,7 @@ fn bind_sparse_row<const A: usize>(
     if low == high {
         return low;
     }
-    fold_row(low, high, challenge)
+    scalar.bind_row(low, high)
 }
 
 fn sum_group<const A: usize>(
@@ -400,6 +400,7 @@ impl SparseColumns {
         endpoint: Option<Endpoint>,
     ) -> Result<(Option<DenseLayer>, [F128; 4]), ProductTreeError> {
         let _span = tracing::info_span!("bitz.product_tree_dense", sparse = true).entered();
+        let scalar = Scalar::new(challenge);
         self.column_log -= 1;
         if self.column_log > 0 {
             self.column_weights.bind();
@@ -440,7 +441,7 @@ impl SparseColumns {
                             old_count,
                             new_first,
                             0,
-                            challenge,
+                            scalar,
                         );
                         group.values[..A].copy_from_slice(&high);
                         if let Some(ep) = endpoint {
@@ -462,8 +463,8 @@ impl SparseColumns {
                             let base = (start - old_first) * A;
                             let rows = group.values[base..base + 4 * A].as_chunks::<A>().0;
                             [
-                                fold_row(rows[0], rows[1], challenge),
-                                fold_row(rows[2], rows[3], challenge),
+                                scalar.bind_row(rows[0], rows[1]),
+                                scalar.bind_row(rows[2], rows[3]),
                             ]
                         } else {
                             [p0, p1].map(|p| {
@@ -473,7 +474,7 @@ impl SparseColumns {
                                     old_count,
                                     new_first,
                                     p,
-                                    challenge,
+                                    scalar,
                                 )
                             })
                         };
@@ -492,7 +493,7 @@ impl SparseColumns {
                             old_count,
                             new_first,
                             idx,
-                            challenge,
+                            scalar,
                         );
                         group.values[idx * A..(idx + 1) * A].copy_from_slice(&low);
                         if let Some(ep) = endpoint {
@@ -518,14 +519,8 @@ impl SparseColumns {
                 if old_count == 0 {
                     out.fill(ONE);
                 } else {
-                    let bound = bind_sparse_row::<A>(
-                        &group.values,
-                        group.first,
-                        old_count,
-                        0,
-                        0,
-                        challenge,
-                    );
+                    let bound =
+                        bind_sparse_row::<A>(&group.values, group.first, old_count, 0, 0, scalar);
                     out.copy_from_slice(&bound);
                 }
             });

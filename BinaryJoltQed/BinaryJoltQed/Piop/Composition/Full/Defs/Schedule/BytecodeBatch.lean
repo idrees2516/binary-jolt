@@ -164,8 +164,8 @@ Why each field is there.
 * `slot_lt`, `window_eq`: the record member's shape has the record cube as its window.
 * `record_claim`: claim `slot` of that add-on is the record member, with some target.
 
-`crates/binary-jolt-verifier/src/verifier/memory/stream.rs::verify`, `:191-196` (the members in
-field order) and `:208` (`memory_bytecode::verify::verify`),
+`crates/binary-jolt-verifier/src/verifier/memory/stream.rs::verify`, `:190-195` (the members in
+field order) and `:207` (`memory_bytecode::verify::verify`),
 `crates/binary-jolt-verifier/src/stages/engine.rs::verify` (the output values absorbed) -/
 structure ScheduledBytecodeOutput (cfg : Bytecode.Configuration)
     (batch : host.BytecodeBatch digits writes)

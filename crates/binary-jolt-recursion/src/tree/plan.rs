@@ -1,8 +1,6 @@
-//! The merge tree over a block's chunks, and the queue that proves each node as soon as its
-//! inputs exist. Nothing here depends on the node programs.
+//! The merge tree over a block's chunks. Nothing here depends on the node programs.
 
 use std::{
-    collections::VecDeque,
     error::Error,
     fmt::{Display, Formatter, Result as FmtResult},
     ops::Range,
@@ -10,7 +8,7 @@ use std::{
 
 use binary_jolt_verifier::join::union::{MAX_CHUNK_CHILDREN, MAX_NODE_CHILDREN};
 
-use crate::{block_stream::CHUNK_CAP, PipelineResult};
+use crate::block_stream::CHUNK_CAP;
 
 /// A merge tree over chunk indices.
 pub enum Tree {
@@ -60,7 +58,7 @@ pub(crate) enum PlanError {
     /// A merge with fewer than two children, children over non-adjacent intervals, or a root
     /// that does not cover every chunk in order.
     Shape,
-    /// A leaf queued twice or outside the plan, or a root asked for before it was proved.
+    /// A node taken, completed, or asked for out of dependency order.
     Order,
 }
 
@@ -88,10 +86,10 @@ pub(crate) fn check_chunks(chunks: usize) -> Result<(), PlanError> {
     }
 }
 
-struct PlanNode {
-    interval: Range<usize>,
-    children: Vec<usize>,
-    parent: Option<usize>,
+pub(super) struct PlanNode {
+    pub(super) interval: Range<usize>,
+    pub(super) children: Vec<usize>,
+    pub(super) parent: Option<usize>,
 }
 
 /// Per-chunk advice and row estimates used to size initial leaf groups without overflows.
@@ -186,6 +184,10 @@ impl Plan {
         self.leaves
     }
 
+    pub(super) fn into_nodes(self) -> Vec<PlanNode> {
+        self.nodes
+    }
+
     fn with_leaves(
         tree: &Tree,
         chunks: usize,
@@ -237,90 +239,6 @@ impl Plan {
             parent: None,
         });
         Ok(node)
-    }
-}
-
-/// Proves a leaf from its input, or a merge from its children's outputs in interval order.
-pub(crate) trait NodeDispatch<L, N> {
-    fn set_next_leaf(&mut self, _interval: Option<Range<usize>>) {}
-    fn leaf(&mut self, interval: Range<usize>, input: L) -> PipelineResult<N>;
-    fn merge(&mut self, interval: Range<usize>, children: Vec<N>) -> PipelineResult<N>;
-}
-
-/// Proves each planned node once its inputs exist, one at a time. A merge holds exactly its
-/// children's outputs; each output is released when its parent is proved.
-pub(crate) struct Schedule<L, N> {
-    plan: Plan,
-    queued: Vec<bool>,
-    leaves: VecDeque<(usize, L)>,
-    waiting: Vec<usize>,
-    ready: Vec<usize>,
-    outputs: Vec<Option<N>>,
-    root: Option<N>,
-}
-
-impl<L, N> Schedule<L, N> {
-    pub(crate) fn new(plan: Plan) -> Self {
-        let waiting = plan.nodes.iter().map(|node| node.children.len()).collect();
-        Self {
-            queued: vec![false; plan.leaves],
-            outputs: plan.nodes.iter().map(|_| None).collect(),
-            plan,
-            leaves: VecDeque::new(),
-            waiting,
-            ready: Vec::new(),
-            root: None,
-        }
-    }
-
-    /// Queues the input of leaf `index`.
-    pub(crate) fn queue(&mut self, index: usize, input: L) -> Result<(), PlanError> {
-        match self.queued.get_mut(index) {
-            Some(queued) if !*queued => *queued = true,
-            _ => return Err(PlanError::Order),
-        }
-        self.leaves.push_back((index, input));
-        Ok(())
-    }
-
-    /// Proves every node that is ready. A ready merge goes before a queued leaf, so that
-    /// finished children are released early.
-    pub(crate) fn run(&mut self, dispatch: &mut impl NodeDispatch<L, N>) -> PipelineResult<()> {
-        loop {
-            let (node, output) = if let Some(node) = self.ready.pop() {
-                let children = self.plan.nodes[node]
-                    .children
-                    .iter()
-                    .map(|&child| self.outputs[child].take().ok_or(PlanError::Order))
-                    .collect::<Result<Vec<_>, _>>()?;
-                let interval = self.plan.nodes[node].interval.clone();
-                (node, dispatch.merge(interval, children)?)
-            } else if let Some((index, input)) = self.leaves.pop_front() {
-                let leaf = &self.plan.nodes[index];
-                let next = self.leaves.front().and_then(|&(next, _)| {
-                    let sibling = &self.plan.nodes[next];
-                    (leaf.parent == sibling.parent).then(|| sibling.interval.clone())
-                });
-                dispatch.set_next_leaf(next);
-                (index, dispatch.leaf(leaf.interval.clone(), input)?)
-            } else {
-                return Ok(());
-            };
-            match self.plan.nodes[node].parent {
-                None => self.root = Some(output),
-                Some(parent) => {
-                    self.outputs[node] = Some(output);
-                    self.waiting[parent] -= 1;
-                    if self.waiting[parent] == 0 {
-                        self.ready.push(parent);
-                    }
-                }
-            }
-        }
-    }
-
-    pub(crate) fn root(self) -> Result<N, PlanError> {
-        self.root.ok_or(PlanError::Order)
     }
 }
 

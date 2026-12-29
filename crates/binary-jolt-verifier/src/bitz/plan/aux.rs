@@ -45,10 +45,10 @@ impl ExpectedBytes {
     }
 }
 
-/// The P6 root over all nonterminal partial tables.
+/// The P6 root over all nonterminal partial tables and the quotient.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuxRoot {
-    /// Committed partial bits before padding.
+    /// Committed partial and quotient bits before padding.
     pub live_bits: u64,
     /// `log2` of the power-of-two capacity B.
     pub log_capacity: u8,
@@ -91,12 +91,7 @@ impl AuxRoot {
     #[cfg(any(test, feature = "test-utils"))]
     fn from_choice(levels: &Levels, log_capacity: u8, choice: RateChoice) -> Self {
         Self {
-            live_bits: levels
-                .aux_layout()
-                .tables()
-                .iter()
-                .map(|table| 1u64 << table.log_bits())
-                .sum(),
+            live_bits: levels.aux_layout().live_bits(),
             log_capacity,
             rate_log: choice.rate_log,
             closing: choice.closing,

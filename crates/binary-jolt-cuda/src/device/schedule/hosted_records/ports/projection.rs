@@ -51,7 +51,7 @@ use super::compact::{
     CompactPushedPrebankArgs, CompactSenderEndpointArgs, CompactSplitEqDesc, PortHeaderKind,
     PortSourceDesc, COMPACT_FLAG_SKIP_SAMPLE_ONE, COMPACT_MAX_CHUNKS, COMPACT_MAX_CHUNK_RADIX,
     COMPACT_MAX_FUSED_MEMBERS, COMPACT_MAX_LANE_BITS, COMPACT_MAX_PORTS, COMPACT_MAX_RECORD_BITS,
-    COMPACT_STATE_SPLIT_EQ_OFFSET, COMPACT_WORD_LUT_FIELDS,
+    COMPACT_NONE, COMPACT_STATE_SPLIT_EQ_OFFSET, COMPACT_WORD_LUT_FIELDS,
 };
 use super::launch::round_blocks;
 use super::lower::{CompactPortFamilyImage, RankLayout};
@@ -353,6 +353,7 @@ impl PortProjectionCapacities {
             .saturating_add(witness_cols + pushed_cols)
             .saturating_add(meta_words::<CompactFoldJob>() * max_cols)
             .saturating_add(meta_words::<CompactSplitEqDesc>() * members)
+            .saturating_add(meta_words::<CompactFoldJob>() * (2 * members + 2))
             .saturating_add(meta_words::<CompactEndpointField>() * fields)
             .saturating_add(meta_words::<CompactMemberProg>() * rounds * members)
             .saturating_add(dag_op_words);
@@ -417,6 +418,11 @@ impl PortProjectionCapacities {
                 meta_words::<CompactSplitEqDesc>(),
             )
             || !fits(
+                image.eq_expand_jobs_at,
+                image.eq_expand_job_count,
+                meta_words::<CompactFoldJob>(),
+            )
+            || !fits(
                 image.fields_at,
                 image.num_fields,
                 meta_words::<CompactEndpointField>(),
@@ -439,7 +445,10 @@ impl PortProjectionCapacities {
             || bb.pushed_stride != self.bank_b_pushed_stride
             || w > self.witness_cols
             || p > self.pushed_cols
-            || image.pub_tables.len() > self.pub_tables
+            || image.pub_tables.len() > image.pub_tables_total_len
+            || (image.pub_tables.len() < image.pub_tables_total_len
+                && image.eq_expand_job_count == 0)
+            || image.pub_tables_total_len > self.pub_tables
             || image.fold_state.len() > self.fold_state
             || image.meta.len() > self.meta
             || ba.fields > self.bank_a
@@ -497,390 +506,6 @@ struct ResolvedSource {
     prefix: Option<DeviceTable<F128>>,
 }
 
-#[cfg(all(test, feature = "test-utils"))]
-#[derive(Clone)]
-pub(crate) struct HostPortSource {
-    pub(crate) header_kind: PortHeaderKind,
-    pub(crate) live: usize,
-    pub(crate) capacity: usize,
-    pub(crate) flavour_base: u32,
-    pub(crate) flavour_count: u32,
-    pub(crate) word_stride: u32,
-    pub(crate) word_offset: u32,
-    pub(crate) word_count: u32,
-    pub(crate) headers_u32: Option<Vec<u32>>,
-    pub(crate) keys_u64: Option<Vec<u64>>,
-    pub(crate) words_u64: Option<Vec<u64>>,
-    pub(crate) prefix: Option<Vec<F128>>,
-}
-
-#[cfg(all(test, feature = "test-utils"))]
-pub(crate) struct HostMirrorSession {
-    driver: CompactPortDriver,
-    source: HostPortSource,
-    log_t: u32,
-    address_bits: u32,
-    ports: u32,
-    prefix_slot: u32,
-    port_words: [u16; COMPACT_MAX_PORTS],
-    interpolation: Vec<F128>,
-    fold_state: Vec<F128>,
-    bank_a: Vec<F128>,
-    bank_b: Vec<F128>,
-    partials: Vec<F128>,
-    fault: u32,
-    max_blocks_used: u32,
-}
-
-#[cfg(all(test, feature = "test-utils"))]
-impl HostMirrorSession {
-    pub(crate) fn from_bound(
-        plan: &PortProjectionPlan,
-        members: &[Box<dyn HostedProver>],
-        prefix_override: Option<&[F128]>,
-    ) -> Result<Self, BinaryJoltProverError> {
-        let binding = plan
-            .bound_source
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
-            .ok_or_else(|| device_err("missing bound port source for host mirror"))?;
-        let source = match binding {
-            PortSourceBinding::Bigint { view, prefix, .. } => {
-                let h = view
-                    .headers()
-                    .to_host()
-                    .map_err(|e| BinaryJoltProverError::Device(Box::new(e)))?;
-                let w = view
-                    .deltas()
-                    .to_host()
-                    .map_err(|e| BinaryJoltProverError::Device(Box::new(e)))?;
-                let p = match prefix {
-                    Some(t) => Some(
-                        t.to_host()
-                            .map_err(|e| BinaryJoltProverError::Device(Box::new(e)))?,
-                    ),
-                    None => prefix_override.map(<[F128]>::to_vec),
-                };
-                let words = view.words() as u32;
-                HostPortSource {
-                    header_kind: PortHeaderKind::Call4,
-                    live: view.live(),
-                    capacity: plan.caps.capacity,
-                    flavour_base: u32::from(view.flavour().index()),
-                    flavour_count: 1,
-                    word_stride: words,
-                    word_offset: 0,
-                    word_count: words,
-                    headers_u32: Some(h),
-                    keys_u64: None,
-                    words_u64: Some(w),
-                    prefix: p,
-                }
-            }
-            PortSourceBinding::CompactScatter { slot, prefix, .. } => {
-                if slot.slot != plan.prefix_slot || slot.record_bits != plan.geometry.family.records
-                {
-                    return Err(device_err("host mirror compact slot mismatch"));
-                }
-                let (header_kind, flavour_count, word_stride) =
-                    scatter_layout(slot.kind, plan.geometry.id)?;
-                let (headers_u32, keys_u64) = match slot.headers {
-                    Some(CompactPortHeaders::Keccak(t)) => (
-                        Some(
-                            t.to_host()
-                                .map_err(|e| BinaryJoltProverError::Device(Box::new(e)))?,
-                        ),
-                        None,
-                    ),
-                    Some(CompactPortHeaders::Crossing(t)) => (
-                        None,
-                        Some(
-                            t.to_host()
-                                .map_err(|e| BinaryJoltProverError::Device(Box::new(e)))?,
-                        ),
-                    ),
-                    None => (None, None),
-                };
-                let words_u64 = slot
-                    .words
-                    .map(|t| {
-                        t.to_host()
-                            .map_err(|e| BinaryJoltProverError::Device(Box::new(e)))
-                    })
-                    .transpose()?;
-                let p = match prefix {
-                    Some(t) => Some(
-                        t.to_host()
-                            .map_err(|e| BinaryJoltProverError::Device(Box::new(e)))?,
-                    ),
-                    None => prefix_override.map(<[F128]>::to_vec),
-                };
-                HostPortSource {
-                    header_kind,
-                    live: slot.live,
-                    capacity: slot.capacity.min(plan.caps.capacity),
-                    flavour_base: 0,
-                    flavour_count,
-                    word_stride,
-                    word_offset: 0,
-                    word_count: word_stride,
-                    headers_u32,
-                    keys_u64,
-                    words_u64,
-                    prefix: p,
-                }
-            }
-        };
-        Self::from_host_source(plan, members, source)
-    }
-
-    pub(crate) fn from_host_source(
-        plan: &PortProjectionPlan,
-        members: &[Box<dyn HostedProver>],
-        source: HostPortSource,
-    ) -> Result<Self, BinaryJoltProverError> {
-        use super::interpolation_table;
-
-        let image =
-            CompactPortFamilyImage::lower(members, &plan.group, &plan.geometry.family, source.live)
-                .map_err(|e| BinaryJoltProverError::Device(Box::new(e)))?;
-        let headers = match source.header_kind {
-            PortHeaderKind::Call4 => source.headers_u32.as_ref().map_or(0, |h| h.len() / 4),
-            PortHeaderKind::Key64 => source.keys_u64.as_ref().map_or(0, Vec::len),
-        };
-        if source.live > source.capacity
-            || source.live > headers
-            || source.words_u64.as_ref().map_or(0, Vec::len)
-                < source.live.saturating_mul(source.word_stride as usize)
-        {
-            return Err(device_err("host mirror compact source too short"));
-        }
-        if image.num_pushed_cols > 0
-            && source
-                .prefix
-                .as_ref()
-                .is_none_or(|p| p.len() <= plan.prefix_slot)
-        {
-            return Err(device_err("host mirror missing Prefix for Pushed columns"));
-        }
-        let (ba, bb) = plan
-            .caps
-            .check_image(plan.geometry.family.records, &image)
-            .map_err(|e| BinaryJoltProverError::Device(Box::new(e)))?;
-        let fold_state = image.fold_state.clone();
-        let interpolation =
-            interpolation_table().map_err(|e| BinaryJoltProverError::Device(Box::new(e)))?;
-        let partials = vec![F128::zero(); plan.scratch_fields()];
-        Ok(Self {
-            driver: CompactPortDriver::new(
-                image,
-                plan.caps,
-                ba.pushed_base as u64,
-                bb.pushed_base as u64,
-                0,
-            ),
-            source,
-            log_t: plan.log_t as u32,
-            address_bits: plan.geometry.family.ram.log_K_ram() as u32,
-            ports: plan.geometry.family.lowering.ports() as u32,
-            prefix_slot: plan.prefix_slot as u32,
-            port_words: plan.port_words,
-            interpolation,
-            fold_state,
-            bank_a: vec![F128::zero(); plan.caps.bank_a],
-            bank_b: vec![F128::zero(); plan.caps.bank_b],
-            partials,
-            fault: 0,
-            max_blocks_used: 0,
-        })
-    }
-
-    fn build_source_desc(&self) -> PortSourceDesc {
-        PortSourceDesc {
-            headers_or_keys: match self.source.header_kind {
-                PortHeaderKind::Call4 => self
-                    .source
-                    .headers_u32
-                    .as_ref()
-                    .map_or(ptr::null(), |h| h.as_ptr().cast()),
-                PortHeaderKind::Key64 => self
-                    .source
-                    .keys_u64
-                    .as_ref()
-                    .map_or(ptr::null(), |k| k.as_ptr().cast()),
-            },
-            words: self
-                .source
-                .words_u64
-                .as_ref()
-                .map_or(ptr::null(), Vec::as_ptr),
-            prefix: self
-                .source
-                .prefix
-                .as_ref()
-                .map_or(ptr::null(), |p| p.as_ptr().cast()),
-            prefix_fields: self.source.prefix.as_ref().map_or(0, |p| p.len() as u64),
-            header_kind: self.source.header_kind as u32,
-            live: self.source.live as u32,
-            capacity: self.source.capacity as u32,
-            lane_bits: self.driver.image.lane_bits as u32,
-            record_bits: self.driver.image.record_bits as u32,
-            log_t: self.log_t,
-            address_bits: self.address_bits,
-            ports: self.ports,
-            flavour_base: self.source.flavour_base,
-            flavour_count: self.source.flavour_count,
-            prefix_slot: self.prefix_slot,
-            word_stride: self.source.word_stride,
-            word_offset: self.source.word_offset,
-            word_count: self.source.word_count,
-            port_words: self.port_words,
-            reserved: 0,
-        }
-    }
-
-    pub(crate) fn prove_round(
-        &mut self,
-        member: usize,
-        local_round: usize,
-        challenges: &[F128],
-        coefficient: F128,
-    ) -> Result<Vec<F128>, BinaryJoltProverError> {
-        let deg = self
-            .driver
-            .image
-            .members
-            .get(member)
-            .and_then(|m| m.degrees.get(local_round))
-            .copied()
-            .ok_or_else(|| device_err("host mirror round out of bounds"))?;
-        let mut wire = vec![F128::zero(); deg + 1];
-        let source_desc = self.build_source_desc();
-        let bufs = DriverBuffers {
-            interpolation: self.interpolation.as_ptr().cast(),
-            pub_tables: self.driver.image.pub_tables.as_ptr().cast(),
-            meta: self.driver.image.meta.as_ptr().cast(),
-            fold_state: self.fold_state.as_mut_ptr().cast(),
-            bank_a: self.bank_a.as_mut_ptr().cast(),
-            bank_b: self.bank_b.as_mut_ptr().cast(),
-            fault: &raw mut self.fault,
-        };
-        let partials = (self.partials.as_mut_ptr().cast(), self.partials.len());
-        let exec = HostMirrorExecutor {
-            challenges,
-            source: source_desc,
-            coefficient,
-        };
-        let status = self
-            .driver
-            .enqueue(
-                member,
-                Operation::Round {
-                    round: local_round,
-                    degree: deg as u8,
-                },
-                &bufs,
-                Some(partials),
-                wire.as_mut_ptr().cast(),
-                &exec,
-            )
-            .map_err(|_| device_err("host mirror compact port enqueue failed"))?;
-        if status != SUCCESS || self.fault != 0 {
-            return Err(device_err("host mirror compact port round faulted"));
-        }
-        self.max_blocks_used = self.max_blocks_used.max(self.driver.computed_blocks.get());
-        Ok(wire)
-    }
-
-    pub(crate) fn finish_outputs(
-        &mut self,
-        challenges: &[F128],
-    ) -> Result<Vec<F128>, BinaryJoltProverError> {
-        use jolt_field::One;
-
-        let fields = self.driver.image.num_fields as usize;
-        let mut outputs = vec![F128::zero(); fields];
-        let source_desc = self.build_source_desc();
-        let bufs = DriverBuffers {
-            interpolation: self.interpolation.as_ptr().cast(),
-            pub_tables: self.driver.image.pub_tables.as_ptr().cast(),
-            meta: self.driver.image.meta.as_ptr().cast(),
-            fold_state: self.fold_state.as_mut_ptr().cast(),
-            bank_a: self.bank_a.as_mut_ptr().cast(),
-            bank_b: self.bank_b.as_mut_ptr().cast(),
-            fault: &raw mut self.fault,
-        };
-        let exec = HostMirrorExecutor {
-            challenges,
-            source: source_desc,
-            coefficient: F128::one(),
-        };
-        let status = self
-            .driver
-            .enqueue(
-                0,
-                Operation::Outputs { fields },
-                &bufs,
-                None,
-                outputs.as_mut_ptr().cast(),
-                &exec,
-            )
-            .map_err(|_| device_err("host mirror compact port outputs failed"))?;
-        if status != SUCCESS || self.fault != 0 {
-            return Err(device_err("host mirror compact port endpoint faulted"));
-        }
-        Ok(outputs)
-    }
-
-    pub(crate) fn eval_all(
-        &mut self,
-        point: &[F128],
-    ) -> Result<HostMirrorResult, BinaryJoltProverError> {
-        use jolt_field::One;
-
-        let fam_rounds = self.driver.image.fam_rounds;
-        if point.len() != fam_rounds {
-            return Err(device_err("host mirror challenge point length mismatch"));
-        }
-        let mut member_wires: Vec<Vec<Vec<F128>>> = self
-            .driver
-            .image
-            .members
-            .iter()
-            .map(|m| Vec::with_capacity(m.rounds))
-            .collect();
-        for r in 0..fam_rounds {
-            for (mi, wires) in member_wires.iter_mut().enumerate() {
-                let offset = self.driver.image.members[mi].offset;
-                let rounds = self.driver.image.members[mi].rounds;
-                let Some(local) = r.checked_sub(offset) else {
-                    continue;
-                };
-                if local >= rounds {
-                    continue;
-                }
-                wires.push(self.prove_round(mi, local, point, F128::one())?);
-            }
-        }
-        let outputs = self.finish_outputs(point)?;
-        Ok(HostMirrorResult {
-            rounds: member_wires,
-            outputs,
-        })
-    }
-
-    pub(crate) fn max_blocks_used(&self) -> u32 {
-        self.max_blocks_used
-    }
-}
-
-#[cfg(all(test, feature = "test-utils"))]
-pub(crate) struct HostMirrorResult {
-    pub(crate) rounds: Vec<Vec<Vec<F128>>>,
-    pub(crate) outputs: Vec<F128>,
-}
-
 /// Arena plan for one `Family::Port` group inside `RecordBytecodeLayout`.
 #[derive(Debug)]
 pub struct PortProjectionPlan {
@@ -896,6 +521,7 @@ pub struct PortProjectionPlan {
     fold_state: TableId<F128>,
     meta: TableId<F128>,
     bound_source: Mutex<Option<PortSourceBinding>>,
+    sender_fields: [Option<Vec<Vec<Functional>>>; 2],
 }
 
 impl PortProjectionPlan {
@@ -927,6 +553,10 @@ impl PortProjectionPlan {
         let log_t = shape.log_t() as usize;
         let port_words = derive_port_words(&geometry.family.lowering)?;
         let caps = Self::capacities(geometry, group, log_t)?;
+        let sender_fields = [
+            compile_family_fields(&geometry.family, false).ok(),
+            compile_family_fields(&geometry.family, true).ok(),
+        ];
         let live = RangeInclusive::new(stage, stage);
         shape.declaring(|shape| {
             Ok(Self {
@@ -942,6 +572,7 @@ impl PortProjectionPlan {
                 port_words,
                 caps,
                 bound_source: Mutex::new(None),
+                sender_fields,
             })
         })
     }
@@ -1011,33 +642,6 @@ impl PortProjectionPlan {
             .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
             .is_some_and(|bound| bound.proof_scope() == expected_proof)
-    }
-
-    /// Checks that a source is bound for `expected_proof`.
-    #[cfg(test)]
-    pub(crate) fn check_bound_proof(
-        &self,
-        expected_proof: ProofScope,
-    ) -> Result<(), ScheduleError> {
-        if self.has_bound_source_for_proof(expected_proof) {
-            Ok(())
-        } else {
-            Err(invalid())
-        }
-    }
-
-    /// Evaluates every round polynomial (in verifier wire order with `c_1` last)
-    /// and the sender endpoint outputs by driving the production `CompactPortDriver::enqueue`
-    /// through the C++17 compact port host mirrors using the currently bound source.
-    #[cfg(all(test, feature = "test-utils"))]
-    pub(crate) fn eval_host_mirror_for_test(
-        &self,
-        members: &[Box<dyn HostedProver>],
-        point: &[F128],
-        prefix_override: Option<&[F128]>,
-    ) -> Result<HostMirrorResult, BinaryJoltProverError> {
-        let mut session = HostMirrorSession::from_bound(self, members, prefix_override)?;
-        session.eval_all(point)
     }
 
     fn resolve_source(
@@ -1276,11 +880,12 @@ impl ProjectionPlan for PortProjectionPlan {
             .clone()
             .ok_or_else(|| device_err("port projection requires a bound device source"))?;
         let resolved = self.resolve_source(sources, &binding)?;
-        let image = CompactPortFamilyImage::lower(
+        let image = CompactPortFamilyImage::lower_with_fields(
             members,
             &self.group,
             &self.geometry.family,
             resolved.live,
+            Some(&self.sender_fields),
         )
         .map_err(|e| BinaryJoltProverError::Device(Box::new(e)))?;
 
@@ -1300,14 +905,48 @@ impl ProjectionPlan for PortProjectionPlan {
             .map_err(|e| BinaryJoltProverError::Device(Box::new(e)))?;
 
         let to_err = |e: GpuError| BinaryJoltProverError::Device(Box::new(e));
-        let pub_tables = DeviceTable::from_host(ctx, self.pub_tables, &image.pub_tables)
-            .map_err(to_err)?
-            .into_read_only();
+        let fault_ordered = fault.ordered_fields();
         let fold_state =
             DeviceTable::from_host(ctx, self.fold_state, &image.fold_state).map_err(to_err)?;
         let meta = DeviceTable::from_host(ctx, self.meta, &image.meta)
             .map_err(to_err)?
             .into_read_only();
+        let pub_tables = if image.pub_tables.len() < image.pub_tables_total_len {
+            let table = ctx
+                .reserve(self.pub_tables, image.pub_tables_total_len)
+                .map_err(to_err)?;
+            ctx.write_host(&table, &image.pub_tables).map_err(to_err)?;
+            let expand_args = CompactDictFoldArgs {
+                pub_tables: ptr::null(),
+                meta: meta.device(),
+                fold_state: table.device_mut(),
+                challenge: ptr::null(),
+                fault: fault_ordered.device_mut().cast::<u32>(),
+                lane_bits: 0,
+                record_bits: 0,
+                round: COMPACT_NONE,
+                fold_jobs_at: image.eq_expand_jobs_at,
+                fold_job_count: image.eq_expand_job_count,
+                split_eq_at: 0,
+                split_eq_count: 0,
+                has_tile: 0,
+            };
+            ctx.launch_leases(
+                "bjg_compact_port_dict_fold",
+                [&table.lease, &meta.lease, &fault_ordered.lease].into_iter(),
+                |stream| {
+                    // SAFETY: `table`, `meta`, and `fault_ordered` are leased on `stream`,
+                    // and `check_image` verified `eq_expand_jobs` and `pub_tables_total_len`.
+                    unsafe { launch_compact_port_dict_fold(&expand_args, stream) }
+                },
+            )
+            .map_err(to_err)?;
+            table.into_read_only()
+        } else {
+            DeviceTable::from_host(ctx, self.pub_tables, &image.pub_tables)
+                .map_err(to_err)?
+                .into_read_only()
+        };
         let bank_a = ctx.reserve(self.bank_a, self.caps.bank_a).map_err(to_err)?;
         let bank_b = ctx.reserve(self.bank_b, self.caps.bank_b).map_err(to_err)?;
 
@@ -1321,7 +960,7 @@ impl ProjectionPlan for PortProjectionPlan {
             ),
             source_template: resolved.desc,
             interpolation: interpolation.clone(),
-            fault_ordered: fault.ordered_fields(),
+            fault_ordered,
             headers_ordered: resolved.headers_ordered,
             words_ordered: resolved.words_ordered,
             prefix: resolved.prefix,
@@ -1985,150 +1624,6 @@ impl CompactPortDriver {
                 Ok(exec.sender_endpoint(&ep_args))
             }
         }
-    }
-}
-
-#[cfg(all(test, feature = "test-utils"))]
-struct HostMirrorExecutor<'a> {
-    challenges: &'a [F128],
-    source: PortSourceDesc,
-    coefficient: F128,
-}
-
-#[cfg(all(test, feature = "test-utils"))]
-unsafe fn host_port_reply(args: &PortReplyArgs) -> i32 {
-    let partials = args.partials.cast::<F128>();
-    let interp = args.interpolation.cast::<F128>();
-    // SAFETY: `coefficient` points to one live `F128` scalar.
-    let coeff = unsafe { *args.coefficient.cast::<F128>() };
-    let out = args.out.cast_mut().cast::<F128>();
-    let width = args.width as usize;
-    let blocks = args.blocks as usize;
-    let degree = args.degree as usize;
-    let skip_one = args.skip_sample_one != 0;
-    let eval_width = compact_eval_width(args.width, skip_one) as usize;
-    let mut raw = [F128::zero(); PORT_STRIDE];
-    for (k, slot) in raw.iter_mut().enumerate().take(eval_width) {
-        let mut total = F128::zero();
-        for b in 0..blocks {
-            // SAFETY: `partials` holds at least `blocks * PORT_STRIDE` fields.
-            total += unsafe { *partials.add(b * PORT_STRIDE + k) };
-        }
-        *slot = total;
-    }
-    let mut samples = [F128::zero(); PORT_STRIDE];
-    if skip_one && width >= 2 {
-        let claim_poly = args.claim_poly.cast::<F128>();
-        let claim = if args.prev_challenge.is_null() {
-            // SAFETY: `claim_poly` holds `PORT_STRIDE` fields for this member.
-            unsafe { *claim_poly }
-        } else {
-            // SAFETY: `prev_challenge` points to one live `F128` scalar.
-            let r = unsafe { *args.prev_challenge.cast::<F128>() };
-            let pw = args.prev_width as usize;
-            // SAFETY: `claim_poly` holds `PORT_STRIDE >= pw >= 1` fields.
-            let mut acc = unsafe { *claim_poly.add(pw - 1) };
-            for idx in (1..pw).rev() {
-                // SAFETY: `idx - 1 < pw <= PORT_STRIDE`.
-                acc = acc * r + unsafe { *claim_poly.add(idx - 1) };
-            }
-            acc
-        };
-        samples[0] = raw[0];
-        samples[1] = claim + raw[0];
-        samples[2..width].copy_from_slice(&raw[1..width - 1]);
-    } else {
-        samples[..width].copy_from_slice(&raw[..width]);
-    }
-    for j in 0..=degree {
-        let from = if j == 0 {
-            0
-        } else if j == degree {
-            1
-        } else {
-            j + 1
-        };
-        let mut unscaled = F128::zero();
-        if from < width {
-            for (i, &sample) in samples.iter().enumerate().take(width) {
-                // SAFETY: `interp` holds `PORT_STRIDE * PORT_STRIDE` fields for `width`.
-                unscaled += sample * unsafe { *interp.add(i * PORT_STRIDE + from) };
-            }
-        }
-        if skip_one {
-            // SAFETY: `claim_poly` holds `PORT_STRIDE` fields and `from <= degree < PORT_STRIDE`.
-            unsafe { *args.claim_poly.cast::<F128>().add(from) = unscaled };
-        }
-        // SAFETY: `out` holds `degree + 1` fields.
-        unsafe {
-            *out.add(j) = if from < width {
-                unscaled * coeff
-            } else {
-                F128::zero()
-            };
-        }
-    }
-    SUCCESS
-}
-
-#[cfg(all(test, feature = "test-utils"))]
-impl CompactPortExecutor for HostMirrorExecutor<'_> {
-    fn challenge(&self, round: usize) -> Result<*const c_void, Failure> {
-        self.challenges
-            .get(round)
-            .map(|c| ptr::from_ref::<F128>(c).cast())
-            .ok_or(Failure::TableShape)
-    }
-
-    fn previous_challenge(&self, fam_round: usize) -> Result<*const c_void, Failure> {
-        fam_round
-            .checked_sub(1)
-            .and_then(|r| self.challenges.get(r))
-            .map(|c| ptr::from_ref::<F128>(c).cast())
-            .ok_or(Failure::TableShape)
-    }
-
-    fn source_desc(&self) -> Result<PortSourceDesc, Failure> {
-        Ok(self.source)
-    }
-
-    fn coefficient(&self) -> Result<*const c_void, Failure> {
-        Ok((&raw const self.coefficient).cast())
-    }
-
-    fn dict_fold(&self, args: &CompactDictFoldArgs) -> i32 {
-        // SAFETY: all host slices remain live for the synchronous host call.
-        unsafe { super::compact::compact_port_dict_fold_host(args) }
-    }
-
-    fn pushed_prebank(&self, args: &CompactPushedPrebankArgs) -> i32 {
-        // SAFETY: all host slices remain live for the synchronous host call.
-        unsafe { super::compact::compact_port_pushed_prebank_host(args) }
-    }
-
-    fn materialize_fold2(&self, args: &CompactMaterializeFold2Args) -> i32 {
-        // SAFETY: all host slices remain live for the synchronous host call.
-        unsafe { super::compact::compact_port_materialize_fold2_host(args) }
-    }
-
-    fn pingpong_bind(&self, args: &CompactPingPongBindArgs) -> i32 {
-        // SAFETY: all host slices remain live for the synchronous host call.
-        unsafe { super::compact::compact_port_pingpong_bind_host(args) }
-    }
-
-    fn family_round(&self, args: &CompactFamilyRoundArgs) -> i32 {
-        // SAFETY: all host slices remain live for the synchronous host call.
-        unsafe { super::compact::compact_port_family_round_host(args) }
-    }
-
-    fn port_reply(&self, args: &PortReplyArgs) -> i32 {
-        // SAFETY: all host slices remain live for the synchronous host call.
-        unsafe { host_port_reply(args) }
-    }
-
-    fn sender_endpoint(&self, args: &CompactSenderEndpointArgs) -> i32 {
-        // SAFETY: all host slices remain live for the synchronous host call.
-        unsafe { super::compact::compact_port_sender_endpoint_host(args) }
     }
 }
 

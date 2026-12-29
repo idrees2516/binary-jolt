@@ -2,7 +2,9 @@
 
 use binary_jolt_arith::bytecode::variant_code;
 use binary_jolt_arith::lanes::LaneLayout;
-use binary_jolt_arith::{BitsRow, Bytecode, BytecodeRow, Configuration, Grid, Variant};
+use binary_jolt_arith::{
+    BitsRow, Bytecode, BytecodeRow, Configuration, Grid, Variant, SHEET_COLUMNS,
+};
 use jolt_field::{Zero, F128};
 
 use crate::domain::StageDomain;
@@ -69,6 +71,18 @@ impl HaltSuccessor {
         } else {
             u64::from(code - OPERANDS_SHIFT + 1) << OPERANDS_SHIFT
         }
+    }
+
+    /// The column weights of `H`: `H(k) = Σ_c weights[c]·b_c(k)` over the bits
+    /// `b_c(k)` of row `k`, which a committed program's static read uses.
+    pub(crate) fn weights(configuration: Configuration, panic: bool) -> Vec<F128> {
+        let mut weights = vec![F128::zero(); SHEET_COLUMNS];
+        for (lane, code) in Self::columns(configuration, panic) {
+            if let Some(weight) = weights.get_mut(lane) {
+                *weight += F128::from_raw(u128::from(Self::coefficient(code)));
+            }
+        }
+        weights
     }
 
     pub(crate) fn columns(

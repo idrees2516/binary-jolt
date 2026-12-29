@@ -1,11 +1,7 @@
 #pragma once
 #include "prime/prime.cuh"
 
-#ifdef __CUDACC__
 #define BJC_BIGINT_INLINE __host__ __device__ __forceinline__
-#else
-#define BJC_BIGINT_INLINE inline
-#endif
 
 namespace bjc_bigint {
 BJC_BIGINT_INLINE bool wide(const uint64_t* c) { return uint32_t(c[5]) == 0; }

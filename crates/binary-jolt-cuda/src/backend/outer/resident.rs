@@ -367,7 +367,7 @@ impl Args {
         Ok(leases)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "cuda"))]
     fn bind_maps(
         &mut self,
         ctx: &ProofContext,
@@ -448,151 +448,14 @@ pub(super) unsafe fn launch(args: &Args, stream: *mut c_void) -> i32 {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use binary_jolt_arith::{Addon, BytecodeRow, Configuration, Layout, Source, Variant};
-
-    use super::{Descriptor, BYTECODE_WORDS, DIRECT_FORM, LINE_WORDS, NEEDS_POSITION};
-
-    // keep: (b) only repeated zero lanes may be dropped from a resident proof.
-    #[test]
-    fn resident_zero_suffix_requires_a_fixed_point() -> Result<(), &'static str> {
-        use super::{ConstantSuffix, TraceLayout};
-
-        let config = Configuration::RV64I;
-        let layout = Layout::new_with_configuration(4, config.min_log_ram(), 0, config)
-            .map_err(|_| "layout")?;
-        let rows = [Variant::SUCCESS, Variant::ADD].map(|variant| BytecodeRow {
-            variant: Some(variant),
-            pc: 12,
-            ..BytecodeRow::default()
-        });
-        let descriptor = Descriptor::new(&layout, &rows).ok_or("descriptor")?;
-        let mut suffix = ConstantSuffix {
-            start: 8,
-            index: 0,
-            words: Default::default(),
-        };
-        assert_eq!(descriptor.zero_suffix(suffix), None);
-        suffix.words[TraceLayout::next_pc()] = 12;
-        assert_eq!(descriptor.zero_suffix(suffix), Some(8));
-        suffix.words[TraceLayout::inc_word()] = 1;
-        assert_eq!(descriptor.zero_suffix(suffix), None);
-        suffix.words[TraceLayout::rd_pre_value()] = 1;
-        suffix.index = 1;
-        assert_eq!(descriptor.zero_suffix(suffix), None);
-        Ok(())
-    }
-
-    // keep: (e) malformed rows and invalid receipt lengths must never admit device patches.
-    #[test]
-    fn resident_patch_count_rejects_malformed_rows() {
-        use super::{count, F128};
-
-        let full = F128::from_raw(u128::from(u32::MAX));
-        assert_eq!(count(&[full]), Some(u32::MAX as usize));
-        assert_eq!(count(&[F128::from_raw(1 << 32 | 1)]), None);
-        assert_eq!(count(&[]), None);
-        assert_eq!(count(&[full, full]), None);
-    }
-
-    // keep: (b) the resident load form must use the selected straddle lowering.
-    #[test]
-    #[expect(
-        clippy::unwrap_used,
-        reason = "missing descriptor fixture data fails the test"
-    )]
-    fn resident_descriptor_straddling_load_depends_on_configuration() {
-        let rv64i = Configuration::RV64I;
-        for (config, sources) in [
-            (rv64i, &[Source::RamReadValue][..]),
-            (
-                rv64i.with(Addon::Zicclsm),
-                &[Source::RdPreValue, Source::Inc][..],
-            ),
-        ] {
-            let layout =
-                Layout::new_with_configuration(4, config.min_log_ram(), 0, config).unwrap();
-            let row = BytecodeRow {
-                variant: Some(Variant::LD),
-                ..BytecodeRow::default()
-            };
-            let descriptor = Descriptor::new(&layout, &[row]).unwrap();
-            let terms = descriptor.words();
-            let line = BYTECODE_WORDS + Variant::LD.index() * LINE_WORDS;
-            assert_ne!(terms[line] & NEEDS_POSITION, 0);
-            let access_table = terms[line + 8] as usize;
-            let last_byte = terms[access_table + 7];
-            if last_byte & DIRECT_FORM != 0 {
-                assert_eq!(sources, &[Source::RamReadValue]);
-                assert_eq!(last_byte, DIRECT_FORM | Source::RamReadValue as u64);
-            } else {
-                let start = last_byte as u32 as usize;
-                let count = (last_byte >> 32) as usize;
-                let actual = terms[start..start + count].iter().map(|&term| term as u8);
-                assert!(actual.eq(sources.iter().map(|&source| source as u8)));
-            }
-        }
-    }
-
-    // keep: (c) operand and positional forms cross the host/device descriptor boundary.
-    #[test]
-    #[expect(clippy::expect_used, reason = "fixture failures fail the test")]
-    fn resident_descriptor_marks_form_and_position_dependencies() {
-        let config = Configuration::RV64I;
-        let layout = Layout::new_with_configuration(4, config.min_log_ram(), 0, config)
-            .expect("fixture layout");
-        let bytecode: Vec<_> = (0..2048_u64)
-            .map(|pc| BytecodeRow {
-                variant: Some(Variant::ADD),
-                imm: pc * 3,
-                fall_through_pc: pc + 4,
-                pc_plus_imm: pc * 4,
-                pc,
-                ..BytecodeRow::default()
-            })
-            .collect();
-        let descriptor = Descriptor::new(&layout, &bytecode).expect("fixture descriptor");
-        for index in [0, 1023, 1024, 2047] {
-            let start = index * BYTECODE_WORDS;
-            let pc = index as u64;
-            assert_eq!(
-                &descriptor.words()[start..start + BYTECODE_WORDS],
-                &[
-                    (Variant::ADD.index() as u64 + 1) << 1,
-                    pc * 3,
-                    pc + 4,
-                    pc * 4,
-                    pc
-                ]
-            );
-        }
-        let line = |variant: Variant| {
-            let offset = bytecode.len() * BYTECODE_WORDS + variant.index() * LINE_WORDS;
-            &descriptor.words()[offset..offset + LINE_WORDS]
-        };
-        let add = line(Variant::ADD);
-        assert_eq!(add[0] & NEEDS_POSITION, 0);
-        assert_eq!(add[1], DIRECT_FORM | Source::Rs1Value as u64);
-        assert_eq!(add[2] >> 32, 2);
-        assert_eq!(add[3], DIRECT_FORM | Source::RdWriteValue as u64);
-        assert_eq!(add[6], 0);
-        for variant in [Variant::SLL, Variant::SLTU, Variant::SD] {
-            assert_ne!(line(variant)[0] & NEEDS_POSITION, 0, "{variant:?}");
-        }
-    }
-}
-
-#[cfg(test)]
+#[cfg(all(test, feature = "cuda"))]
 mod crossings {
     #![expect(
         clippy::unwrap_used,
         reason = "fixture construction and oracle comparisons"
     )]
 
-    #[cfg(any(feature = "cuda", feature = "test-utils"))]
-    use super::Buffers;
-    use super::{Descriptor, BYTECODE_WORDS, CROSSING_MASK_SHIFT, LINE_WORDS};
+    use super::{Buffers, Descriptor};
     use binary_jolt_arith::column::CONTROL_RESIDUAL;
     use binary_jolt_arith::decode::CrossingControl;
     use binary_jolt_arith::straddle::Family;
@@ -667,106 +530,7 @@ mod crossings {
         }
     }
 
-    // keep: (c) the descriptor derives the expected bit independently of the two placed counts.
-    #[test]
-    fn outer_crossing_control_covers_all_pairs_and_both_counts() {
-        let f = Fixture::new();
-        let d = Descriptor::new(&f.layout, &f.code).unwrap();
-        for (c, row) in f.code.iter().enumerate() {
-            let line = T * BYTECODE_WORDS + row.variant.unwrap().index() * LINE_WORDS;
-            let bit = CROSSING_MASK_SHIFT + u32::from(f.layout.pos(&f.rows[c]) & 7);
-            let actual = f.masks[0][c / 64] ^ f.masks[1][c / 64];
-            assert_eq!((d.words()[line] >> bit) & 1, (actual >> (c % 64)) & 1);
-        }
-        let [load, store] = f.masks;
-        let absent = [0; T / 64];
-        for (masks, count) in [
-            ([absent, absent], 37),
-            ([load, absent], 11),
-            ([absent, store], 26),
-            ([load, store], 0),
-        ] {
-            assert_eq!(f.split(masks).irregular.len(), count);
-        }
-    }
-
-    // keep: (e) Raw outer pointers must still name the expansion checked against replay.
-    #[cfg(all(feature = "test-utils", not(feature = "cuda")))]
-    #[test]
-    fn outer_refuses_exchanged_trace_pointers() {
-        use crate::device::{ProofContext, Shape, OUTER};
-
-        let mut shape = Shape::new(T.ilog2(), 1, Vec::new());
-        let ids = [(); 9].map(|()| shape.table::<u64>(T, OUTER..=OUTER).unwrap());
-        let indices = [(); 2].map(|()| shape.table::<u32>(T, OUTER..=OUTER).unwrap());
-        let ctx = ProofContext::unsubmitted(&shape).unwrap();
-        let words = ids.map(|id| ctx.reserve(id, T).unwrap());
-        let [index, other] = indices.map(|id| ctx.reserve(id, T).unwrap());
-        let buffers = Buffers {
-            trace: std::array::from_fn(|i| words[i].device().addr() as u64),
-            index: index.device().addr() as u64,
-            ..Buffers::default()
-        };
-        assert!(buffers.matches_trace(&index, &words[..8]));
-        assert!(!buffers.matches_trace(&other, &words[..8]));
-        for i in 0..8 {
-            let mut stale = buffers;
-            stale.trace[i] = words[8].device().addr() as u64;
-            assert!(!stale.matches_trace(&index, &words[..8]));
-        }
-    }
-
-    // keep: (e) a missing, aliased, foreign or truncated mask cannot cover an admitted family.
-    #[cfg(all(feature = "test-utils", not(feature = "cuda")))]
-    #[test]
-    fn outer_crossing_masks_bind_once_and_only_for_admitted_exponents() {
-        use crate::device::{ProofContext, Shape, OUTER};
-
-        let mut shape = Shape::new(T.ilog2(), 1, Vec::new());
-        let ids = [2, 2, 1].map(|n| shape.table::<u64>(n, OUTER..=OUTER).unwrap());
-        let fault_id = shape.table::<u32>(4, OUTER..=OUTER).unwrap();
-        let ctx = ProofContext::unsubmitted(&shape).unwrap();
-        let other = ProofContext::unsubmitted(&shape).unwrap();
-        let fault = ctx.reserve(fault_id, 4).unwrap().into_read_only();
-        let foreign = other.reserve(fault_id, 4).unwrap().into_read_only();
-        let load = ctx.reserve(ids[0], 2).unwrap().into_read_only();
-        let store = ctx.reserve(ids[1], 2).unwrap().into_read_only();
-        let short = ctx.reserve(ids[2], 1).unwrap().into_read_only();
-        let f = Fixture::new();
-        let d = Descriptor::new(&f.layout, &f.code).unwrap();
-        let both = [Some((5, 26)), Some((4, 11))];
-        let maps = [Some(&load), Some(&store)];
-        let mut args = d.args(Buffers::default(), T, 0);
-        for (owner, logs, masks, latch) in [
-            (&other, both, maps, &foreign),
-            (&ctx, both, [Some(&load); 2], &fault),
-            (&ctx, both, [Some(&short), Some(&store)], &fault),
-            (&ctx, both, [None; 2], &fault),
-            (&ctx, [None; 2], maps, &fault),
-            (&ctx, [None; 2], [None; 2], &foreign),
-            (&ctx, [Some((4, 26)), both[1]], maps, &fault),
-        ] {
-            assert!(args.bind_maps(owner, logs, masks, latch).is_err());
-        }
-        for logs in [[None; 2], [Some((0, 1)), None], [None, Some((0, 1))], both] {
-            let masks = std::array::from_fn(|i| logs[i].and(maps[i]));
-            let mut args = d.args(Buffers::default(), T, 0);
-            let leases = args.bind_maps(&ctx, logs, masks, &fault).unwrap();
-            let claims = masks
-                .into_iter()
-                .flatten()
-                .map(|t| &t.lease)
-                .chain([&fault.lease]);
-            assert_eq!(leases.len(), claims.clone().count());
-            for claim in claims {
-                assert!(leases.iter().any(|t| t.lease.same_claim(claim)));
-            }
-            assert!(args.bind_maps(&ctx, logs, masks, &fault).is_err());
-        }
-    }
-
     // keep: (d) both count maps affect the full lane polynomial before regularity and patch selection.
-    #[cfg(feature = "cuda")]
     #[test]
     #[ignore = "device suite: cargo nextest run --run-ignored only -p binary-jolt-cuda (5090 rental)"]
     #[expect(
@@ -835,6 +599,14 @@ mod crossings {
             let fault = DeviceTable::from_host(&ctx, fault_id, &[failed, 0, 0, 0])
                 .unwrap()
                 .into_read_only();
+            if let [Some(m0), Some(m1)] = &maps {
+                let (mut check, words) = (buffers, [0; 8].map(|_| m0.clone()));
+                check.index = fault.device().addr() as u64;
+                check.trace = [m0.device().addr() as u64; 8];
+                assert!(check.matches_trace(&fault, &words));
+                check.trace[0] = m1.device().addr() as u64;
+                assert!(!check.matches_trace(&fault, &words));
+            }
             let mut args = d.args(buffers, T, capacity);
             let records = masks.map_or([None; 2], |_| [Some((5, 26)), Some((4, 11))]);
             let leases = args

@@ -19,6 +19,7 @@ use binary_jolt_verifier::transcript::PreparedTranscript;
 use std::fmt::Debug;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::thread;
+use thiserror::Error;
 
 impl History {
     fn resolve(
@@ -338,6 +339,14 @@ impl CudaSession<'_> {
     }
 }
 
+#[derive(Debug, Error)]
+#[error("{source}: {detail}")]
+struct ProofExecutionMiss {
+    #[source]
+    source: CapabilityMiss,
+    detail: String,
+}
+
 /// Single-owner proof-closing audit called by `open_tracked` after all openings
 /// complete: appends `Stage::Open` events, enforces strict `ProofExecution::complete()`,
 /// and retires/validates any active strict Xbigint binding via `finish_strict_bigint_slot`.
@@ -354,9 +363,21 @@ pub(super) fn finish_proof_execution(
     let report = &mut history.proofs[proof];
     report.events.extend(events);
     if strict && !report.complete() {
+        let detail = report
+            .first_failure()
+            .unwrap_or_else(|| "incomplete proof execution".to_owned());
+        tracing::error!(
+            proof = report.proof,
+            cut = ?report.cut,
+            %detail,
+            "strict proof execution check failed"
+        );
         invalidate_strict_bigint_slot(strict_bigint);
-        return Err(scheme(CapabilityMiss::Stage {
-            stage: "proof.execution",
+        return Err(scheme(ProofExecutionMiss {
+            source: CapabilityMiss::Stage {
+                stage: "proof.execution",
+            },
+            detail,
         }));
     }
     if has_error {
@@ -370,4 +391,78 @@ pub(super) fn finish_proof_execution(
         let _ = finish_strict_bigint_slot(strict_bigint, expected_scope).map_err(scheme)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{finish_proof_execution, History};
+    use crate::device::telemetry::{
+        Execution, Outcome, Phase, Producer, ProofExecution, Route, Stage,
+    };
+    use crate::{CapabilityMiss, DeviceTelemetry};
+    use binary_jolt_prover::commitment::PcsDispatchError;
+    use binary_jolt_prover::error::BinaryJoltProverError;
+    use binary_jolt_prover::state::ProofScope;
+    use std::error::Error as StdError;
+    use std::iter::successors;
+    use std::sync::Mutex;
+
+    // keep: (b) strict proof.execution failure reports the failing WitnessPayload event and keeps its Scheme/CapabilityMiss chain
+    #[test]
+    #[expect(clippy::unwrap_used, reason = "test fixtures and error assertions")]
+    fn strict_proof_execution_failure_names_witness_payload_d2h() {
+        let scope = Some(ProofScope::issue().unwrap());
+        let mut history = History::default();
+        history.proofs.push(ProofExecution {
+            session: 1,
+            proof: 0,
+            cut: Some(0),
+            scope,
+            integer: true,
+            image: false,
+            diagnostic: false,
+            events: vec![Execution::for_test(
+                Stage::Bitz,
+                Producer::WitnessPayload,
+                Phase::Submission,
+                Route::Device,
+                Outcome::Resident,
+                DeviceTelemetry {
+                    launches: 1,
+                    h2d_bytes: 0,
+                    d2h_bytes: 128,
+                    ..DeviceTelemetry::default()
+                },
+                1,
+            )],
+        });
+        let error = finish_proof_execution(
+            &Mutex::new(history),
+            0,
+            true,
+            &Mutex::new(None),
+            scope,
+            Vec::new(),
+            false,
+        )
+        .unwrap_err();
+        assert!(matches!(error, PcsDispatchError::Scheme(_)));
+        let prover_error = BinaryJoltProverError::Scheme(Box::new(error));
+        assert_eq!(
+            prover_error.to_string(),
+            "commitment scheme failed: commitment scheme failed: the device plan cannot execute proof.execution: event stage=Bitz producer=WitnessPayload outcome=Resident launches=1 h2d_bytes=0 d2h_bytes=128"
+        );
+        let debug = format!("{prover_error:?}");
+        assert!(
+            debug.contains("proof.execution") && debug.contains("d2h_bytes=128"),
+            "{debug}"
+        );
+        let cause = successors(Some(&prover_error as &dyn StdError), |&e| e.source())
+            .find_map(|e| e.downcast_ref::<CapabilityMiss>())
+            .map(ToString::to_string);
+        assert_eq!(
+            cause.as_deref(),
+            Some("the device plan cannot execute proof.execution")
+        );
+    }
 }

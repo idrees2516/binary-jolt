@@ -332,10 +332,10 @@ impl<'a> BitsOpening<'a> {
 
 /// One face's column evaluations at its own row and column points.
 #[derive(Clone, Copy, Debug)]
-pub struct FaceClaim<'a> {
+pub struct FaceClaim<'a, V = F128> {
     pub row_point: &'a [F128],
     pub column_point: &'a [F128],
-    pub columns: &'a [F128],
+    pub columns: &'a [V],
 }
 
 /// Role-selected claims authenticated against the program key's shared static table.
@@ -391,6 +391,12 @@ pub trait BitsWire: Sized {
 pub trait StaticWire: Sized {
     fn write(&self, out: &mut impl ByteSink);
     fn read(bytes: &[u8], geometry: StaticGeometry) -> Option<Self>;
+
+    /// The key under its row's guest advice convention `c`, or `None` when it declares
+    /// another (`specs/zk-formats.md`, S7). A key without a convention byte keeps itself.
+    fn under_convention(self, _c: u8) -> Option<Self> {
+        Some(self)
+    }
 }
 /// Canonical static-opening encoding at the key geometry and public trace row exponent.
 pub trait StaticOpeningWire: Sized {

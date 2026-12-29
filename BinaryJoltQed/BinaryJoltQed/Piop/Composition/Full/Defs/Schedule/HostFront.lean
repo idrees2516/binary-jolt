@@ -6,7 +6,7 @@ import BinaryJoltQed.Piop.Composition.Full.Defs.Schedule.Host
 
 `Host.scheduled` makes the full schedule the verifier of a host when every stage reads the
 host's oracles. The BitZ front commits the auxiliary payload
-(`crates/binary-jolt-verifier/src/bitz/front.rs:439`), so the stages after it read the host's
+(`crates/binary-jolt-verifier/src/bitz/front.rs:463`), so the stages after it read the host's
 oracles joined with that payload. This file makes the schedule with a handoff at its head the
 verifier of a host: the handoff reads the host's oracles `H.Bundle s`, and the body and the
 closing script read the oracles `P s` that the handoff hands on.
@@ -47,7 +47,7 @@ the extensions `ext s` read `P s`.
 * `wireSpan s` gives each priced challenge one ledger row.
 
 `crates/binary-jolt-verifier/src/verifier.rs::verify_body`,
-`crates/binary-jolt-verifier/src/bitz/front.rs:439` (the auxiliary commitment) -/
+`crates/binary-jolt-verifier/src/bitz/front.rs:463` (the auxiliary commitment) -/
 def scheduledWithFront (H : Host) (P : Shape → OracleBundle) (σ : Shape → Type)
     (facts : Shape → DerivedFacts)
     (front : ∀ s, Handoff (H.Route s × H.Instance s) (H.Bundle s) (P s) (σ s))

@@ -237,7 +237,7 @@ Conclusion: at the instance `i` and the data `d`, the full verifier is sound fro
 host's start value, at the span errors of `bodyRows ++ closeRows` at `w`. If every segment's span
 map is valid, so is `w` (`validSpan_append`).
 `crates/binary-jolt-verifier/src/verifier.rs::verify_body`,
-`crates/binary-jolt-verifier/src/stages/reduce/cycles/verify.rs:301`, `:306-317` (a joint draw) -/
+`crates/binary-jolt-verifier/src/stages/reduce/cycles/verify.rs:310`, `:315-326` (a joint draw) -/
 theorem fullRemaining_spanChecked (facts : DerivedFacts) (s : Shape)
     (host : HostBatches (R × J) B σ) (other : Extensions (R × J) B σ)
     (hostRows : Stage → List Ledger.Full.Event)

@@ -384,6 +384,7 @@ fn compiled(
                     tensor: &tensor.tensor,
                     target: tensor.target,
                     levels: &plan.schedule.levels,
+                    pads: None,
                 },
                 &partials,
                 exponent,

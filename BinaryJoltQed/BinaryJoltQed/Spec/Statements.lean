@@ -127,7 +127,7 @@ def FitsCapacityHonestHeader : Prop :=
       FitsCapacity header bitzPlan inst.source states
 
 -- CHECK: crates/binary-jolt-prover/src/prover/batches.rs::prove_from_outer writes the
--- exponent checked against the packed witness by prover/admission.rs::validate_witness.
+-- exponent checked against the packed witness by prover/admission.rs::validate_witness_geometry.
 /-- Under a canonical RV64IM_Zicclsm registration, a run in `SailRelation` has an instance
 with its default honest header exactly when the rounded capacities fit the trace and the M budget.
 The new shape keeps the registration, the trace, RAM and program-table exponents, and takes the honest header's record entries and the recomputed placement and BitZ plan. The new

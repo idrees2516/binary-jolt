@@ -29,16 +29,17 @@ pub mod opening;
 pub mod prime;
 pub mod residual;
 pub mod rows;
+pub mod run;
 mod scheme;
 
 pub use entry::{
-    inspect, session, session_id, verify, write_header, AdvisedHeader, Context, EntryError, Front,
-    Header, Sessions, COMMITMENT_MARKER,
+    advice_session, execution_digest, inspect, session, session_id, verify, write_header,
+    AdvisedHeader, Context, EntryError, Front, Header, Sessions, COMMITMENT_MARKER,
 };
 pub use prime::{PrimeError, PrimeRecording};
 pub use residual::{Equation, Opening, ResidualError, ResidualProof};
 pub use rows::{Counting, Recording};
-pub use scheme::{tree_tag, ZkBits};
+pub use scheme::{tree_tag, StaticSlot, ZkBits};
 
 #[cfg(test)]
 mod tests {

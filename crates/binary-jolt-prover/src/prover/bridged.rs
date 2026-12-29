@@ -170,7 +170,7 @@ pub(in crate::prover) fn prove_integer_checked_in<
     })
 }
 
-fn install_integer_slot<S: BitsCommitmentScheme>(
+pub(in crate::prover) fn install_integer_slot<S: BitsCommitmentScheme>(
     execution: &mut ProofExecution,
     checked: &CheckedInputs<'_, S>,
     witness: &BinaryJoltWitness,

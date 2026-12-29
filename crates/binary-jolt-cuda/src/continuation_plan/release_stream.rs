@@ -6,17 +6,15 @@
 use std::{
     error::Error,
     mem, slice,
-    sync::{Arc, Mutex, PoisonError, Weak},
+    sync::{Arc, Mutex, PoisonError},
 };
 
 #[cfg(feature = "cuda")]
 use binary_jolt_arith::family::segments::Rect;
 use binary_jolt_arith::Configuration;
 #[cfg(feature = "cuda")]
-use binary_jolt_prover::continuation::CompactIngressSource;
-use binary_jolt_prover::{
-    continuation::AssembledChunk, plane::BinaryJoltWitness, prover::ProverPreprocessing,
-};
+use binary_jolt_prover::continuation::{CompactIngressSource, PrecomputedExpandInput};
+use binary_jolt_prover::{continuation::AssembledChunk, prover::ProverPreprocessing};
 use binary_jolt_verifier::{
     admission::{
         descriptor::{rows, DescriptorDigest},
@@ -32,7 +30,7 @@ use binary_jolt_verifier::{
     HashSuite,
 };
 
-use super::{trace_commits, AdvisedCut, SNAPSHOT_SLOTS};
+use super::{trace_commits, AdvisedCut};
 #[cfg(feature = "cuda")]
 use crate::device::{
     whir::{PendingIngress, ReduceGate, StagedIngressTarget},
@@ -41,17 +39,26 @@ use crate::device::{
 use crate::{
     capability::{strict_release_configuration_capability, RELEASE_CONFIGURATION},
     device::{
-        device_free_bytes, whir, ArenaPlan, DeviceHandles, EarlyPrebuildSlot, ExpandCapacity,
-        StreamArtifacts, StreamInputs, ALIGN, DEVICE_BYTES,
+        device_free_bytes, whir, ArenaPlan, DeviceHandles, ExpandCapacity, StreamArtifacts,
+        StreamInputs, ALIGN, DEVICE_BYTES,
     },
     fits, virtual_operand_capability, CapabilityMiss, ContinuationPlanError, CudaBackend,
     CudaSession, GpuError, Refusal, Shape,
 };
 
-// Headroom below DEVICE_BYTES for CUDA context, modules, streams, and graphs (~743 MiB on 5090).
-const STREAM_WORKING_HEADROOM: u64 = 1 << 30;
+// Headroom below DEVICE_BYTES for CUDA context, modules, streams, and graphs (~701 MiB on 5090).
+const STREAM_WORKING_HEADROOM: u64 = 1536 << 20;
+// Former headroom ceiling for mid-block growth so no streamed block that fit on main is refused.
+const STREAM_GROWTH_HEADROOM: u64 = 1 << 30;
 // Free VRAM kept below live cudaMemGetInfo after snapshot pre-allocation.
 const STREAM_FREE_RESERVE: u64 = 512 << 20;
+
+fn aligned_cap(budget_cap: u64, device_free: Option<u64>) -> u64 {
+    let cap = device_free.map_or(budget_cap, |free| {
+        budget_cap.min(free.saturating_sub(STREAM_FREE_RESERVE))
+    });
+    cap - (cap % ALIGN)
+}
 
 pub(crate) fn working_envelope_bytes(
     plan_bytes: u64,
@@ -63,14 +70,22 @@ pub(crate) fn working_envelope_bytes(
         return plan_bytes;
     }
     let budget_cap = (DEVICE_BYTES - STREAM_WORKING_HEADROOM).saturating_sub(oracle_bytes);
-    let cap = device_free.map_or(budget_cap, |free| {
-        budget_cap.min(free.saturating_sub(STREAM_FREE_RESERVE))
-    });
-    let cap_aligned = cap - (cap % ALIGN);
-    plan_bytes
-        .saturating_mul(2)
-        .min(cap_aligned)
-        .max(plan_bytes)
+    let cap_aligned = aligned_cap(budget_cap, device_free);
+    let target = plan_bytes.saturating_add((plan_bytes / 10).clamp(1536 << 20, 2 << 30));
+    let target_aligned = target
+        .checked_next_multiple_of(ALIGN)
+        .unwrap_or(cap_aligned);
+    target_aligned.min(cap_aligned).max(plan_bytes)
+}
+
+pub(crate) fn working_growth_cap_bytes(
+    oracle_bytes: u64,
+    current_capacity: u64,
+    device_free: Option<u64>,
+) -> u64 {
+    let budget_cap = (DEVICE_BYTES - STREAM_GROWTH_HEADROOM).saturating_sub(oracle_bytes);
+    let available_free = device_free.map(|free| free.saturating_add(current_capacity));
+    aligned_cap(budget_cap, available_free)
 }
 
 // Excludes index, role, and snapshot, which are validated per cut without changing the working layout.
@@ -111,8 +126,8 @@ impl CutPlanCache {
         cut: &AdvisedCut,
         oracle_bytes: u64,
     ) -> Result<Arc<CompiledCut>, Box<dyn Error>> {
-        let key = StrictReleaseStreamPlan::validated_key(preprocessing)?;
-        StrictReleaseStreamPlan::validate_cut(log_t, preprocessing, key, index, role, cut)?;
+        let key = validated_key(preprocessing)?;
+        validate_cut(log_t, preprocessing, key, index, role, cut)?;
         let verifier = preprocessing.verifier();
         let configuration = preprocessing.bytecode().configuration();
         let plan_key = CutPlanKey {
@@ -129,20 +144,14 @@ impl CutPlanCache {
         if let Some((_, compiled)) = self.entries.iter().find(|(entry, _)| *entry == plan_key) {
             return Ok(Arc::clone(compiled));
         }
-        let plan = StrictReleaseStreamPlan::compile(
+        let compiled = Arc::new(compile_working(
             log_t,
             preprocessing,
             key,
-            slice::from_ref(cut),
-            Layout::Working { oracle_bytes },
+            cut,
+            oracle_bytes,
             &mut self.artifacts,
-        )?;
-        let compiled = Arc::new(CompiledCut {
-            shape: plan.shape,
-            arena: plan.arena,
-            #[cfg(feature = "cuda")]
-            rects: cut.families.placement().rects().to_vec(),
-        });
+        )?);
         self.entries.push((plan_key, Arc::clone(&compiled)));
         Ok(compiled)
     }
@@ -159,185 +168,111 @@ impl CutPlanCache {
     }
 }
 
-/// Device arena plan for a strict release continuation stream across masks
-/// `0, 1, 4, 5` and `17 -> 19 -> 51 -> 63` in both `Sha3_256` and `Keccak256`.
-pub struct StrictReleaseStreamPlan {
-    shape: Shape,
-    arena: ArenaPlan,
-    cuts: Vec<FamilyDescriptor>,
-    pub arena_bytes: u64,
-    pub snapshot_log_words: Option<u8>,
+fn validated_key(
+    preprocessing: &ProverPreprocessing<WhirBits>,
+) -> Result<&ProgramKey<WhirBits>, Box<dyn Error>> {
+    check_program(preprocessing)?;
+    preprocessing
+        .verifier()
+        .key()
+        .map(Arc::as_ref)
+        .ok_or_else(|| CapabilityMiss::Continuation.into())
 }
 
-#[derive(Clone, Copy)]
-enum Layout {
-    Whole(AdviceRegion),
-    Working { oracle_bytes: u64 },
-}
-
-impl StrictReleaseStreamPlan {
-    pub fn new(
-        log_t: u8,
-        preprocessing: &ProverPreprocessing<WhirBits>,
-        advice: AdviceRegion,
-        cuts: &[AdvisedCut],
-    ) -> Result<Self, Box<dyn Error>> {
-        let key = Self::validated_key(preprocessing)?;
-        for (index, cut) in cuts.iter().enumerate() {
-            let role = match (index == 0, index + 1 == cuts.len()) {
-                (true, true) => Role::Single,
-                (true, false) => Role::First,
-                (false, false) => Role::Middle,
-                (false, true) => Role::Last,
-            };
-            Self::validate_cut(log_t, preprocessing, key, index, role, cut)?;
-        }
-        let mut artifacts = StreamArtifacts::default();
-        Self::compile(
-            log_t,
-            preprocessing,
-            key,
-            cuts,
-            Layout::Whole(advice),
-            &mut artifacts,
-        )
+fn check_program(preprocessing: &ProverPreprocessing<WhirBits>) -> Result<(), Box<dyn Error>> {
+    let verifier = preprocessing.verifier();
+    let configuration = preprocessing.bytecode().configuration();
+    strict_release_configuration_capability(configuration)?;
+    if *verifier.admission().policy() != DescriptorPolicy::release() {
+        return Err(CapabilityMiss::Configuration { configuration }.into());
     }
-
-    fn validated_key(
-        preprocessing: &ProverPreprocessing<WhirBits>,
-    ) -> Result<&ProgramKey<WhirBits>, Box<dyn Error>> {
-        Self::check_program(preprocessing)?;
-        preprocessing
-            .verifier()
-            .key()
-            .map(Arc::as_ref)
-            .ok_or_else(|| CapabilityMiss::Continuation.into())
-    }
-
-    fn check_program(preprocessing: &ProverPreprocessing<WhirBits>) -> Result<(), Box<dyn Error>> {
-        let verifier = preprocessing.verifier();
-        let configuration = preprocessing.bytecode().configuration();
-        strict_release_configuration_capability(configuration)?;
-        if *verifier.admission().policy() != DescriptorPolicy::release() {
+    if configuration == RELEASE_CONFIGURATION {
+        let expected = rows::scoped_eth_block_for(RELEASE_CONFIGURATION, verifier.hash_suite())?;
+        if verifier.registration()? != Some(&expected) {
             return Err(CapabilityMiss::Configuration { configuration }.into());
         }
-        if configuration == RELEASE_CONFIGURATION {
-            let expected =
-                rows::scoped_eth_block_for(RELEASE_CONFIGURATION, verifier.hash_suite())?;
-            if verifier.registration()? != Some(&expected) {
-                return Err(CapabilityMiss::Configuration { configuration }.into());
-            }
-        }
-        Ok(())
     }
+    Ok(())
+}
 
-    fn validate_cut(
-        log_t: u8,
-        preprocessing: &ProverPreprocessing<WhirBits>,
-        key: &ProgramKey<WhirBits>,
-        index: usize,
-        role: Role,
-        cut: &AdvisedCut,
-    ) -> Result<(), Box<dyn Error>> {
-        let verifier = preprocessing.verifier();
-        let configuration = preprocessing.bytecode().configuration();
-        if cut.families.layout().configuration() != configuration
-            || cut.families.log_T() != usize::from(log_t)
-            || cut.families.registration_digest() != Some(key.descriptor_digest())
-            || cut.families.layout().log_K_bytecode() != key.metadata().geometry.log_K_bytecode()
-            || role.has_input() != (index != 0)
-            || cut.snapshot.is_some() != role.has_output()
-        {
-            return Err(ContinuationPlanError::CutGeometry { index }.into());
-        }
-        proof::check_staged_frontend(verifier.program().shape(), &cut.families, role)?;
-        Ok(())
+fn validate_cut(
+    log_t: u8,
+    preprocessing: &ProverPreprocessing<WhirBits>,
+    key: &ProgramKey<WhirBits>,
+    index: usize,
+    role: Role,
+    cut: &AdvisedCut,
+) -> Result<(), Box<dyn Error>> {
+    let verifier = preprocessing.verifier();
+    let configuration = preprocessing.bytecode().configuration();
+    if cut.families.layout().configuration() != configuration
+        || cut.families.log_T() != usize::from(log_t)
+        || cut.families.registration_digest() != Some(key.descriptor_digest())
+        || cut.families.layout().log_K_bytecode() != key.metadata().geometry.log_K_bytecode()
+        || role.has_input() != (index != 0)
+        || cut.snapshot.is_some() != role.has_output()
+    {
+        return Err(ContinuationPlanError::CutGeometry { index }.into());
     }
+    proof::check_staged_frontend(verifier.program().shape(), &cut.families, role)?;
+    Ok(())
+}
 
-    fn compile(
-        log_t: u8,
-        preprocessing: &ProverPreprocessing<WhirBits>,
-        key: &ProgramKey<WhirBits>,
-        cuts: &[AdvisedCut],
-        layout: Layout,
-        artifacts: &mut StreamArtifacts,
-    ) -> Result<Self, Box<dyn Error>> {
-        let verifier = preprocessing.verifier();
-        let configuration = preprocessing.bytecode().configuration();
-        let max_rows = cuts
-            .iter()
-            .map(AdvisedCut::log_rows)
-            .max()
-            .ok_or(ContinuationPlanError::NoCuts)?;
-        let commits = trace_commits(
-            cuts,
-            key.metadata().geometry,
-            ParameterSet::default(),
-            verifier.hash_suite(),
-        )?;
-        let sheet_bits = max_rows
-            .checked_sub(usize::from(log_t))
-            .ok_or(CapabilityMiss::Continuation)?;
-        let sheets = 1_u32
-            .checked_shl(u32::try_from(sheet_bits)?)
-            .ok_or(CapabilityMiss::Continuation)?;
-        let mut shape = Shape::new(u32::from(log_t), sheets, Vec::new());
-        shape.commit_shapes_with_artifacts(&commits, Some(artifacts))?;
-        let snapshot_log_words = cuts.iter().filter_map(|cut| cut.snapshot).max();
-        match layout {
-            Layout::Whole(advice) => {
-                shape.continuation_advice(advice)?;
-                if let Some(words) = snapshot_log_words {
-                    let seams = cuts.len().saturating_sub(1);
-                    shape.declare_snapshots(words, seams.min(SNAPSHOT_SLOTS))?;
-                }
-            }
-            Layout::Working { oracle_bytes } => shape.external_oracles(oracle_bytes),
-        }
-        let cut_families: Vec<&FamilyDescriptor> = cuts.iter().map(|cut| &cut.families).collect();
-        let capacity = ExpandCapacity::for_stream_descriptors(
-            u32::from(log_t),
-            configuration.zicclsm(),
-            preprocessing.bytecode().rows().len(),
-            &cut_families,
-        );
-        shape.outer(1 << log_t.saturating_sub(12).max(6))?;
-        shape.declare_strict_release_stream(
-            &cut_families,
-            preprocessing.bytecode(),
-            *verifier.program().binding_digest(),
-            Some(key.descriptor_digest()),
-            verifier.hash_suite(),
-            configuration,
-            artifacts,
-        )?;
-        shape.expand(capacity)?;
-        shape.memory_image(key.metadata().geometry.log_image_words())?;
-        let arena = fits(&shape)?;
-        if commits.iter().any(|commit| !whir::admits(&arena, commit)) {
-            return Err(CapabilityMiss::Continuation.into());
-        }
-        let arena_bytes = arena.bytes();
-        Ok(Self {
-            shape,
-            arena,
-            cuts: cuts.iter().map(|cut| cut.families.clone()).collect(),
-            arena_bytes,
-            snapshot_log_words,
-        })
+fn compile_working(
+    log_t: u8,
+    preprocessing: &ProverPreprocessing<WhirBits>,
+    key: &ProgramKey<WhirBits>,
+    cut: &AdvisedCut,
+    oracle_bytes: u64,
+    artifacts: &mut StreamArtifacts,
+) -> Result<CompiledCut, Box<dyn Error>> {
+    let verifier = preprocessing.verifier();
+    let configuration = preprocessing.bytecode().configuration();
+    let commits = trace_commits(
+        slice::from_ref(cut),
+        key.metadata().geometry,
+        ParameterSet::default(),
+        verifier.hash_suite(),
+    )?;
+    let sheet_bits = cut
+        .log_rows()
+        .checked_sub(usize::from(log_t))
+        .ok_or(CapabilityMiss::Continuation)?;
+    let sheets = 1_u32
+        .checked_shl(u32::try_from(sheet_bits)?)
+        .ok_or(CapabilityMiss::Continuation)?;
+    let mut shape = Shape::new(u32::from(log_t), sheets, Vec::new());
+    shape.commit_shapes_with_artifacts(&commits, Some(artifacts))?;
+    shape.external_oracles(oracle_bytes);
+    let cut_families = [&cut.families];
+    let capacity = ExpandCapacity::for_stream_descriptors(
+        u32::from(log_t),
+        configuration.zicclsm(),
+        preprocessing.bytecode().rows().len(),
+        &cut_families,
+    );
+    shape.outer(1 << log_t.saturating_sub(12).max(6))?;
+    shape.declare_strict_release_stream(
+        &cut_families,
+        preprocessing.bytecode(),
+        *verifier.program().binding_digest(),
+        Some(key.descriptor_digest()),
+        verifier.hash_suite(),
+        configuration,
+        artifacts,
+    )?;
+    shape.expand(capacity)?;
+    shape.memory_image(key.metadata().geometry.log_image_words())?;
+    let arena = fits(&shape)?;
+    if commits.iter().any(|commit| !whir::admits(&arena, commit)) {
+        return Err(CapabilityMiss::Continuation.into());
     }
-
-    pub fn shape(&self) -> &Shape {
-        &self.shape
-    }
-
-    pub fn cuts(&self) -> &[FamilyDescriptor] {
-        &self.cuts
-    }
-
-    pub fn session<'a>(&'a self, backend: &'a CudaBackend) -> Result<CudaSession<'a>, GpuError> {
-        backend.session(&self.shape)
-    }
+    Ok(CompiledCut {
+        shape,
+        arena,
+        #[cfg(feature = "cuda")]
+        rects: cut.families.placement().rects().to_vec(),
+    })
 }
 
 /// Request-local advice and seam storage, independent of the working trace.
@@ -353,7 +288,7 @@ impl ReleaseOracles {
         advice: AdviceRegion,
         max_log_words: u8,
     ) -> Result<Self, Box<dyn Error>> {
-        StrictReleaseStreamPlan::check_program(preprocessing)?;
+        check_program(preprocessing)?;
         let shape = Shape::release_oracles(preprocessing, advice)?;
         let backend = CudaBackend::new(0, &shape)?;
         Ok(Self {
@@ -361,6 +296,11 @@ impl ReleaseOracles {
             backend,
             max_log_words,
         })
+    }
+
+    #[cfg(all(test, feature = "cuda"))]
+    pub(crate) fn session(&self) -> Result<CudaSession<'_>, GpuError> {
+        self.backend.session(&self.shape)
     }
 
     pub fn stream(&self, handles: DeviceHandles) -> Result<ReleaseStream<'_>, GpuError> {
@@ -451,7 +391,12 @@ impl IngressStagingSlot {
         state.pending.take()
     }
 
-    fn spawn_if_matching(&self, cut: &WorkingCut, source: CompactIngressSource) {
+    fn spawn_if_matching(
+        &self,
+        cut: &WorkingCut,
+        source: CompactIngressSource,
+        expand: Option<Arc<PrecomputedExpandInput>>,
+    ) {
         let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if state.pending.is_some() {
             return;
@@ -475,8 +420,13 @@ impl IngressStagingSlot {
             gate: Arc::clone(&active.gate),
             prior_expand: active.prior_expand.clone(),
         };
-        state.pending =
-            whir::spawn_staged_ingress(target, source, rects, cut.compiled.arena.upload_bytes());
+        state.pending = whir::spawn_staged_ingress(
+            target,
+            source,
+            expand,
+            rects,
+            cut.compiled.arena.upload_bytes(),
+        );
     }
 }
 
@@ -569,23 +519,20 @@ pub struct WorkingCut {
     compiled: Arc<CompiledCut>,
     oracle_bytes: u64,
     inputs: Option<Arc<StreamInputs>>,
-    early: Weak<Mutex<Option<EarlyPrebuildSlot>>>,
 }
 
 impl WorkingCut {
-    /// Prepare compact replay inputs while the preceding cut owns the device.
-    pub fn prepare_expansion(&self, witness: &BinaryJoltWitness) {
-        if self.index == 0 {
-            return;
-        }
-        if let (Some(inputs), Some(layout)) = (&self.inputs, self.compiled.shape.expand_layout()) {
-            if let Some(early) = self.early.upgrade() {
-                if EarlyPrebuildSlot::adopt(&early, self.index, inputs, witness) {
-                    return;
-                }
-            }
-            inputs.start_prebuild(layout, witness, self.index);
-        }
+    /// Install single-pass replay inputs emitted during `trace.expand`.
+    /// Returns `false` if a scout input was missing or rejected so the caller
+    /// skips background ingress staging before commit surfaces the typed error.
+    pub fn prepare_expansion(&self, chunk: &AssembledChunk) -> bool {
+        let (Some(inputs), Some(layout)) = (&self.inputs, self.compiled.shape.expand_layout())
+        else {
+            return true;
+        };
+        inputs
+            .install_scout_chunk(layout, self.compiled.arena.upload_bytes(), chunk)
+            .is_ok()
     }
 }
 
@@ -594,11 +541,9 @@ impl ReleaseStream<'_> {
         &self.oracles
     }
 
-    /// Releases any parked working arena and the request-local oracle session
-    /// (including snapshot registries, host scratch, and crossing maps),
-    /// returning the first device teardown error if any fence, graph destroy,
-    /// or CUDA free failed.
-    pub fn finish(self) -> Result<(), GpuError> {
+    /// Releases the request-local oracle session and returns any healthy idle
+    /// working backend so callers can reuse it or close it explicitly.
+    pub fn finish(self) -> Result<Option<CudaBackend>, GpuError> {
         let Self {
             oracles,
             #[cfg(feature = "cuda")]
@@ -609,27 +554,28 @@ impl ReleaseStream<'_> {
         #[cfg(feature = "cuda")]
         drop(staging);
         oracles.clear_early_prebuild();
-        let working = working.into_inner().unwrap_or_else(PoisonError::into_inner);
-        let mut first_error = None;
-        match working {
-            WorkingArena::Handles(handles) => drop(handles),
-            WorkingArena::Parked(backend) => {
-                if let Err(error) = backend.finish_idle() {
-                    let _ = first_error.get_or_insert(error);
+        let (mut parked, mut first_error) =
+            match working.into_inner().unwrap_or_else(PoisonError::into_inner) {
+                WorkingArena::Handles(handles) => {
+                    drop(handles);
+                    (None, None)
                 }
-            }
-            WorkingArena::Closed(Some(error)) => {
-                let _ = first_error.get_or_insert(error);
-            }
-            WorkingArena::Closed(None) => {}
-        }
+                WorkingArena::Parked(backend) => (Some(backend), None),
+                WorkingArena::Closed(error) => (None, error),
+            };
         let snapshots = oracles.snapshots();
         drop(oracles);
         if let Err(error) = snapshots.finish_checked() {
             let _ = first_error.get_or_insert(error);
         }
         drop(snapshots);
-        first_error.map_or(Ok(()), Err)
+        if let Some(error) = first_error {
+            if let Some(backend) = parked.take() {
+                let _ = backend.finish_idle();
+            }
+            return Err(error);
+        }
+        Ok(parked)
     }
 
     fn oracle_budget(&self, role: Role) -> Result<u64, GpuError> {
@@ -679,39 +625,32 @@ impl ReleaseStream<'_> {
             .unwrap_or_else(PoisonError::into_inner)
             .plan_working(preprocessing, log_t, index, role, cut, oracle_bytes)?;
         let inputs = self.oracles.working_inputs(&compiled.shape);
-        let early = self.oracles.early_prebuild_slot();
-        if index > 0 {
-            if let (Some(inputs), Some(layout)) = (&inputs, compiled.shape.expand_layout()) {
-                if let Some(slot) = early.upgrade() {
-                    EarlyPrebuildSlot::register(&slot, index, inputs, layout);
-                }
-            }
-        }
+        let _ = self.oracles.early_prebuild_slot();
         Ok(WorkingCut {
             index,
             role,
             compiled,
             oracle_bytes,
             inputs,
-            early,
         })
     }
 
     /// Packs and DMAs `chunk`'s compact ingress into the dead tail of the
     /// preceding cut's working arena while that cut finishes on the device.
     pub fn prepare_ingress(&self, cut: &WorkingCut, chunk: &AssembledChunk) {
+        let _ = (cut, chunk);
         #[cfg(feature = "cuda")]
         {
             if cut.index == 0 {
                 return;
             }
             if let Some(source) = chunk.compact_ingress_source() {
-                self.staging.spawn_if_matching(cut, source);
+                self.staging.spawn_if_matching(
+                    cut,
+                    source,
+                    chunk.precomputed_expand_input().cloned(),
+                );
             }
-        }
-        #[cfg(not(feature = "cuda"))]
-        {
-            let _ = (cut, chunk);
         }
     }
 
@@ -744,15 +683,22 @@ impl ReleaseStream<'_> {
             }
         };
         #[cfg(feature = "cuda")]
-        let staged = match self.staging.take_pending(false) {
-            Some(pending) => match pending.join() {
-                Ok(staged) => staged,
-                Err(error) => {
-                    let _ = working.close_live(live);
-                    return Err(error.into());
-                }
-            },
-            None => None,
+        let (staged, prior_generation) = {
+            let staged = match self.staging.take_pending(false) {
+                Some(pending) => match pending.join() {
+                    Ok(staged) => staged,
+                    Err(error) => {
+                        let _ = working.close_live(live);
+                        return Err(error.into());
+                    }
+                },
+                None => None,
+            };
+            let prior_generation = match &live {
+                LiveWorking::Parked(backend) => Some(backend.arena_generation()),
+                LiveWorking::Handles(_) => None,
+            };
+            (staged, prior_generation)
         };
         let oracle_budget = match self.oracle_budget(cut.role) {
             Ok(budget) => budget,
@@ -766,9 +712,21 @@ impl ReleaseStream<'_> {
             return Err(CapabilityMiss::Continuation.into());
         }
         let backend = match live {
-            LiveWorking::Parked(mut backend) => backend
-                .replan_in_place(&cut.compiled.shape, cut.compiled.arena.clone())
-                .map(|()| backend),
+            LiveWorking::Parked(mut backend) => {
+                let capacity = backend.arena_capacity();
+                let max_capacity = if cut.compiled.arena.bytes() > capacity {
+                    working_growth_cap_bytes(cut.oracle_bytes, capacity, device_free_bytes(0))
+                } else {
+                    capacity
+                };
+                backend
+                    .replan_in_place(
+                        &cut.compiled.shape,
+                        cut.compiled.arena.clone(),
+                        max_capacity,
+                    )
+                    .map(|()| backend)
+            }
             LiveWorking::Handles(handles) => {
                 let envelope = working_envelope_bytes(
                     cut.compiled.arena.bytes(),
@@ -809,10 +767,16 @@ impl ReleaseStream<'_> {
                 return CutRun::StageImage;
             }
             #[cfg(feature = "cuda")]
-            let expand_gate =
-                (staged.is_some() && cut.role.has_output()).then(|| Arc::new(ReduceGate::new()));
-            #[cfg(feature = "cuda")]
-            session.set_staged_ingress(staged, expand_gate.clone());
+            let expand_gate = {
+                // Discard staging unless the parked arena kept the same allocation generation.
+                let staged = staged.filter(|_| {
+                    prior_generation.is_some_and(|prior| backend.arena_generation() == prior)
+                });
+                let expand_gate = (staged.is_some() && cut.role.has_output())
+                    .then(|| Arc::new(ReduceGate::new()));
+                session.set_staged_ingress(staged, expand_gate.clone());
+                expand_gate
+            };
             #[cfg(feature = "cuda")]
             let active_guard = if cut.role.has_output() {
                 let gate = Arc::new(ReduceGate::new());
@@ -862,9 +826,7 @@ impl ReleaseStream<'_> {
             }
         })();
         match run {
-            CutRun::Ran { result, finish }
-                if cut.role.has_output() && result.is_ok() && finish.is_ok() =>
-            {
+            CutRun::Ran { result, finish } if result.is_ok() && finish.is_ok() => {
                 *working = WorkingArena::Parked(backend);
                 Ok(result)
             }

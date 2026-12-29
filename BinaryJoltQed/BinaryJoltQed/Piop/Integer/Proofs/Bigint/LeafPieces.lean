@@ -5,7 +5,7 @@ import BinaryJoltQed.Piop.Integer.Exponent.Defs.XbigintLeaves
 
 At the end of the exponent forest the verifier binds one value per piece of the leaf classes,
 and turns each Xbigint piece into one endpoint: an advice piece into an advice endpoint and a
-RAM piece into a native endpoint (`crates/binary-jolt-verifier/src/bitz/leaves.rs:276-319`, in
+RAM piece into a native endpoint (`crates/binary-jolt-verifier/src/bitz/leaves.rs:278-321`, in
 `normalize_endpoints`). The endpoint keeps the piece's compiled weight and value, so a true
 endpoint claims the value for the compiled weight on the class's logical bits. The compiled
 weight pulls back the query weight along the placement of the logical bits

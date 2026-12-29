@@ -5,7 +5,9 @@
 use std::collections::HashMap;
 use std::fmt::Write;
 
-use binary_jolt_verifier::whir::lanes::private_carry;
+use binary_jolt_verifier::whir::lanes::{
+    advice_cells, crossing_pads, private_carry, private_trace_carry, CarryMode, PRICED_ADVICE_BYTES,
+};
 use binary_jolt_verifier::whir::params::LevelKind;
 use binary_jolt_verifier::whir::params::ParameterSet;
 use num::bigint::BigInt;
@@ -161,24 +163,34 @@ pub fn table(certified: &Certified, sets: &[ParameterSet]) -> Result<String, Rep
 }
 
 /// The certified private (zero-knowledge) trace rows of `zk`, priced next to the certified
-/// default-set row of `clear` at the same size, and their grinding sites level by level.
+/// default-set row of `clear` at the same row exponent, and their grinding sites level by level.
 pub fn private_report(zk: &CertifiedZk, clear: &Certified) -> Result<String, ReportError> {
     let (mut rows, mut sites) = (String::new(), String::new());
     let _ = writeln!(
         rows,
-        "| log T | carried | k | K | E | p | r | A0 | Q clear → ZK | clear bytes | clear bytes, fixed wire | ZK bytes | increase | κ_avg clear → ZK | hiding bits |\n|--:|--:|:--|:--|:--|:--|:--|:--|:--|--:|--:|--:|--:|--:|--:|"
+        "| log T | mode | carried | k | K | E | p | r | A0 | Q clear → ZK | clear bytes | clear bytes, fixed wire | ZK bytes | increase | κ_avg clear → ZK | hiding bits |\n|--:|:--|--:|:--|:--|:--|:--|:--|:--|:--|--:|--:|--:|--:|--:|--:|"
     );
     let _ = writeln!(
         sites,
-        "| log T | carried | entry bits | fold bits | position bits | far threshold | base bits | base witness (m, D, B) | base X |\n|--:|--:|:--|:--|:--|:--|--:|:--|--:|"
+        "| log T | mode | carried | entry bits | fold bits | position bits | far threshold | base bits | base witness (m, D, B) | base X |\n|--:|:--|--:|:--|:--|:--|:--|--:|:--|--:|"
     );
     let milli = |m: u64| format!("{}.{:03}", m / 1000, m % 1000);
     for (private, bounds) in zk.rows() {
-        let RowId::Private { t, carry } = private.id else {
+        let RowId::Private {
+            t,
+            carry,
+            mode,
+            sheets,
+        } = private.id
+        else {
             unreachable!("a certified private row")
         };
-        let clear = trace_row(clear, t, ParameterSet::default())?;
-        let (_, clear_milli) = public_floor(clear, &public_front_ends(t));
+        let mode = match sheets {
+            0 => mode.name().to_owned(),
+            _ => format!("{} on 2^{sheets} sheets", mode.name()),
+        };
+        let clear = trace_row(clear, t + sheets, ParameterSet::default())?;
+        let (_, clear_milli) = public_floor(clear, &public_front_ends(t + sheets));
         let clear_fixed = bytes(clear.bytes_on(Wire::Fixed));
         let each = |row: &Row, f: &dyn Fn(usize, &Level) -> String| {
             let values: Vec<String> = row
@@ -196,7 +208,8 @@ pub fn private_report(zk: &CertifiedZk, clear: &Certified) -> Result<String, Rep
         };
         let _ = writeln!(
             rows,
-            "| {t} | {carry} | {} | {} | {} | {} | {} | {} | {} → {} | {} | {} | {} | {} | {} → {} | {} |",
+            "| {t} | {} | {carry} | {} | {} | {} | {} | {} | {} | {} → {} | {} | {} | {} | {} | {} → {} | {} |",
+            mode,
             each(private, &|_, v| v.k.to_string()),
             each(private, &|_, v| v.big_k().to_string()),
             each(private, &|_, v| v.extra().to_string()),
@@ -233,7 +246,8 @@ pub fn private_report(zk: &CertifiedZk, clear: &Certified) -> Result<String, Rep
         let (base_bits, (m, big_d, b)) = lanes(last).base.unwrap_or_else(|| unreachable!());
         let _ = writeln!(
             sites,
-            "| {t} | {carry} | {} | {} | {} | {} | {base_bits} | ({m}, {big_d}, {b}) | {} |",
+            "| {t} | {} | {carry} | {} | {} | {} | {} | {base_bits} | ({m}, {big_d}, {b}) | {} |",
+            mode,
             each(private, &entry),
             each(private, &folds).replace(',', " / "),
             each(private, &|_, v| v.gq.to_string()),
@@ -241,8 +255,16 @@ pub fn private_report(zk: &CertifiedZk, clear: &Certified) -> Result<String, Rep
             base_forbidden(last.k, last.length(), last.d),
         );
     }
-    let carry = |t| private_carry(t, 0).ok_or_else(|| ReportError::new("private carry"));
+    let carry = |t| {
+        let front = private_carry(t, 0)
+            .zip(crossing_pads(t))
+            .map(|(c, x)| c - x);
+        front.ok_or_else(|| ReportError::new("private carry"))
+    };
     let (base, slope) = (carry(0)?, carry(1)? - carry(0)?);
+    let advice = advice_cells(PRICED_ADVICE_BYTES).ok_or_else(|| ReportError::new("advice"))?;
+    let at = |mode| private_trace_carry(1, mode).ok_or_else(|| ReportError::new("carry"));
+    let committed = at(CarryMode::Committed)? - at(CarryMode::Public)?;
     Ok(format!(
         "{rows}\nOpening bytes: clear rows on the clear wire (expected LEB128 nonces, count words, \
          paths rounded per level) and on the fixed wire of private rows (8-byte nonces, inferred \
@@ -251,9 +273,14 @@ pub fn private_report(zk: &CertifiedZk, clear: &Certified) -> Result<String, Rep
          hiding bits cover only the unopened-leaf term of the per-query account \
          Adv(Q) <= Q / 2^128; the root and duplex terms are added when the full account is \
          certified (milestone M8). Prover time is unavailable. \
-         Besides its shape cells, each carry takes {base} + {slope} log T fields: the pads of the \
-         public RV64I front at the largest admitted bytecode and RAM exponents, an allowance of \
-         70 residual cells and the 129 bridge fields.\n\n{sites}\n\
+         Each public carry takes ceil(W/128) + {base} + {slope} log T + crossing_pads(log T) fields: the \
+         shape cells; the pads of the RV64I front at the largest admitted bytecode and RAM \
+         exponents, an allowance of 70 residual cells and the 129 bridge fields; and the crossing \
+         pads of the records host over the Classes allowance and of the straddle family stages. A \
+         committed carry adds the {committed} pads of a committed program at the largest admitted \
+         image, and an advised carry adds those and the {advice} cells of a genesis with 4 KiB of \
+         advice. A BitZ carry takes ceil((W + J_bits)/128) shape cells, with J_bits the integer pad bits' \
+         pricing allowance.\n\n{sites}\n\
          Entry bits sum each level's entry sites. At a private level 0 these are the \
          padding runs with positive draw counts, the equation weights, the packing draws delta and eta, and the entry \
          gamma_0, epsilon; the packing message adds 129 fields to the bytes. \

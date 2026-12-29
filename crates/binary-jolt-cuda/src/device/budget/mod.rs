@@ -6,8 +6,6 @@ mod continuation;
 mod memory;
 mod outer;
 mod reduce;
-#[cfg(test)]
-pub(crate) use self::reduce::placed_reduce_program;
 mod release;
 mod router;
 pub(crate) use router::family_prefix_shares;
@@ -24,7 +22,6 @@ use binary_jolt_arith::MAX_CHUNKS;
 use jolt_field::F128;
 use thiserror::Error;
 
-pub(crate) use self::admission::fits_regenerating;
 pub use self::admission::{fits, ARENA_RESERVE_BYTES, DEVICE_BYTES};
 use self::continuation::ContinuationLayouts;
 pub use self::continuation::{

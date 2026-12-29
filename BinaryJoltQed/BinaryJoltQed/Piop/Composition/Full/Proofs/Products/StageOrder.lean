@@ -22,11 +22,11 @@ product's record exponent, the bit width of its capacity minus one.
    Draw, one phase `PhaseSite::BinaryGather` per product: the membership point $\sigma$ of $m$
    coordinates, then five gather coefficients $\lambda$
    (`crates/binary-jolt-verifier/src/bitz/bridge/coverage/gf.rs::RegisteredProduct::register`;
-   called at `crates/binary-jolt-verifier/src/verifier/commitments/stream.rs:213-215`, `read_body`).
+   called at `crates/binary-jolt-verifier/src/verifier/commitments/stream.rs:210-227`, `read_body`).
    Check: the gathers come in the family's source order, five for Zbc and nine for Xgf128
    (`crates/binary-jolt-verifier/src/bitz/bridge/coverage/gf.rs:97`).
 3. **`router.slots`** (host stage). The product gathers join the slot batch after M's
-   (`crates/binary-jolt-verifier/src/verifier/commitments/stream.rs:206-220`, `read_body`).
+   (`crates/binary-jolt-verifier/src/verifier/commitments/stream.rs:206-230`, `read_body`).
 4. **`router.cycles`** (host stage). The prover sends, per product, one weight per gather and the
    reads of its read plan. The GF product also sends three reflected values
    (`crates/binary-jolt-verifier/src/verifier/lanes.rs::Cycles::outputs`).
@@ -42,7 +42,7 @@ product's record exponent, the bit width of its capacity minus one.
    (`crates/binary-jolt-verifier/src/verifier/lanes.rs:767-783`, `RouterSession::read_cycles`).
 7. **`memory.read`** (host stage). The memory stream runs here as one call: the read batch, the
    image, the advice reduction, then `memory.value`
-   (`crates/binary-jolt-verifier/src/verifier.rs:142`). An occupied GF family turns on the
+   (`crates/binary-jolt-verifier/src/verifier.rs:145`). An occupied GF family turns on the
    register pair: the batch reads the high halves of the three register reads
    (`crates/binary-jolt-verifier/src/hosting.rs::Hosting::with_pair_reads`;
    `crates/binary-jolt-verifier/src/proof/router_cycle.rs::LinkPresence::of_families`).
@@ -59,18 +59,18 @@ product's record exponent, the bit width of its capacity minus one.
    coefficients of the pointer certificate
    (`crates/binary-jolt-verifier/src/bitz/bridge/coverage/gf.rs:141`,
    `RegisteredProduct::prepare`; called at
-   `crates/binary-jolt-verifier/src/verifier/memory/stream.rs::verify`, `:150`).
+   `crates/binary-jolt-verifier/src/verifier/memory/stream.rs::verify`, `:149`).
    No check. The record member's input is $\beta C + \sum_s \mu_s P_s$, plus $\omega I$ for GF
    (`crates/binary-jolt-verifier/src/bitz/bridge/coverage/gf.rs:151`).
 10. **`memory.bytecode`** (host stage). The batch runs one record member per product
-    (`crates/binary-jolt-verifier/src/verifier/memory/stream.rs::verify`, `:194`). At its end
+    (`crates/binary-jolt-verifier/src/verifier/memory/stream.rs::verify`, `:193`). At its end
     the member's output claims become tensor claims, with the packed claim of $h$
-    (`crates/binary-jolt-verifier/src/verifier/memory/stream.rs::verify`, `:228-231`;
+    (`crates/binary-jolt-verifier/src/verifier/memory/stream.rs::verify`, `:227-230`;
     `crates/binary-jolt-verifier/src/bitz/bridge/coverage/gf.rs::ProductClaims::finish`).
 11. **`reduce.cycles`** (host stage). It reduces the products' tensor claims with every other
-    family claim (`crates/binary-jolt-verifier/src/verifier/openings.rs:101`).
+    family claim (`crates/binary-jolt-verifier/src/verifier/openings.rs:119`).
 12. **Trace opening** (host stage). It opens the committed columns at the reduced point
-    (`crates/binary-jolt-verifier/src/verifier/openings.rs:199`, `S::verify_trace_stream` in
+    (`crates/binary-jolt-verifier/src/verifier/openings.rs:263`, `S::verify_trace_stream` in
     `open`).
 
 The product's own draws are those of stages 1, 2 and 9. Every other stage is a host stage that

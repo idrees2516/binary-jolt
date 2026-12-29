@@ -25,11 +25,7 @@ BJC_BATCH bjc::PrimeWord batch_lift(const bjc_bitz::Arithmetic& front,
 
 // Factor a suffix of identical dummy records into two groups of low records.
 // Each group carries one equality mass regardless of the suffix length.
-#ifdef BJC_TREE_HOST
-inline
-#else
 static __device__ __noinline__
-#endif
 bool batch_dummy_constant(const BitzBitViewArgs& view, const BatchTerm& t, F128& constant) {
   using U = uint64_t;
   F128 local_constant{};
@@ -113,15 +109,11 @@ bool batch_dummy_constant(const BitzBitViewArgs& view, const BatchTerm& t, F128&
       }
     }
   }
-#ifdef BJC_TREE_HOST
-  constant = local_constant;
-#else
   __shared__ F128 reduced[1];
   F128 sum[1] = {local_constant};
   bjc::block_reduce(sum, reduced);
   __syncthreads();
   constant = reduced[0];
-#endif
   return true;
 }
 
@@ -216,23 +208,15 @@ BJC_BATCH bool batch_rows(const BatchCursor& b, F128* output) {
     rows += count;
     if (output) output += count;
   }
-#ifdef BJC_TREE_HOST
-  return valid;
-#else
   return !__syncthreads_or(!valid);
-#endif
 }
 
 // One complete block prepares all tensors before publishing any split jobs.
 BJC_BATCH BatchStatus batch_start_splits(BatchCursor& b, bjc_bitz::Arithmetic& front,
                                         F128* rows, unsigned capacity,
                                         const BatchReceipt (&opened)[2], bjc_bitz::Compiled& claim) {
-#ifdef BJC_TREE_HOST
-  BatchStatus status{};
-#else
   if (blockDim.y != 1 || blockDim.z != 1) return BatchStatus::Geometry;
   __shared__ BatchStatus status;
-#endif
   if (!batch_lane()) status = batch_prepare_equations(b,front,rows,capacity,opened,claim);
   batch_sync();
   if (status != BatchStatus::Ok) return status;
@@ -288,12 +272,8 @@ BJC_BATCH BatchStatus batch_check_binding(const BatchCursor& b, const bjc_bitz::
 BJC_BATCH BatchStatus batch_bind_arithmetic(BatchCursor& b, bjc_bitz::Arithmetic& front,
                                            const bjc_bitz::Compiled& claim,
                                            const BatchReceipt (&bound)[2]) {
-#ifdef BJC_TREE_HOST
-  BatchStatus status{};
-#else
   if (blockDim.y != 1 || blockDim.z != 1) return BatchStatus::Geometry;
   __shared__ BatchStatus status;
-#endif
   if (!batch_lane()) status = batch_check_binding(b,front,claim,bound);
   batch_sync();
   if (status != BatchStatus::Ok) return status;

@@ -27,12 +27,16 @@ fn fixture() -> (HostNode, Vec<u8>, Vec<u8>) {
         )
         .unwrap();
     let node = image.prepared;
+    let mut device = JoltDevice::new(&node.memory);
+    // Extend the receipt copied by `synthetic_image` past 2^13 executed rows so
+    // the node witness pads to 2^14 cycles and enters compact CUDA ingress.
+    device.outputs.resize(11_000, 0x5a);
     let context = GroupContext {
         preprocessing: node.preprocessing.verifier(),
         execution: &ExecutionStatement {
             statement: Statement {
                 continuation: None,
-                device: JoltDevice::new(&node.memory),
+                device,
             },
             n_max: 2,
         },
@@ -72,6 +76,7 @@ fn gpu_node_authenticates_children() {
         )
         .is_err());
     let request = GpuNodeProver::prepare(&node, &public, &advice).unwrap();
+    assert_eq!(request.prepared.witness.cycle_count(), 1 << 14);
     let proof = CpuNodeProver.dispatch(&node, request.prepared).unwrap();
     let header = inspect(&proof.wire, node.preprocessing.verifier(), &proof.statement).unwrap();
     assert_eq!(header.records(), &request.records);
@@ -151,6 +156,7 @@ fn gpu_node_matches_cpu() {
     let proof = CpuNodeProver.dispatch(&node, request).unwrap();
     let wire = proof.wire.clone();
     let cpu = CpuNodeProver::verify(&node, proof).unwrap();
+    assert_eq!(cpu.expanded_rows.next_power_of_two(), 1 << 14);
     let mut prover = GpuNodeProver::default();
     for _ in 0..2 {
         let request = GpuNodeProver::prepare(&node, &public, &advice).unwrap();

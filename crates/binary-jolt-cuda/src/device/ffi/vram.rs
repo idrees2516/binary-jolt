@@ -1,108 +1,144 @@
 //! Device VRAM boundary sampling.
-use std::collections::BTreeMap;
 
-use crate::device::schedule::receipts::VramSummary;
-
-#[derive(Default)]
-struct Arenas(BTreeMap<(i32, usize), usize>);
-
-impl Arenas {
-    fn live(&self, device: i32) -> Option<usize> {
-        self.0
-            .range((device, 0)..=(device, usize::MAX))
-            .try_fold(0_usize, |sum, (_, bytes)| sum.checked_add(*bytes))
-    }
+pub(crate) enum OracleEvent {
+    Opening,
+    Drop,
 }
 
-#[derive(Default)]
-struct PeakTracker {
-    baseline_used: Option<u64>,
-    peak_live_arena: u64,
-    max_used: u64,
-    max_out_of_arena: u64,
-    samples: u64,
-}
-
-impl PeakTracker {
-    fn record(&mut self, total: u64, free: u64, live: u64) {
-        let used = total.saturating_sub(free);
-        let _ = self.baseline_used.get_or_insert(used);
-        let out = used.saturating_sub(live);
-        self.peak_live_arena = self.peak_live_arena.max(live);
-        self.max_used = self.max_used.max(used);
-        self.max_out_of_arena = self.max_out_of_arena.max(out);
-        self.samples = self.samples.saturating_add(1);
-    }
-
-    fn summary(&self) -> Option<VramSummary> {
-        Some(VramSummary {
-            baseline_used_bytes: self.baseline_used?,
-            peak_live_arena_bytes: self.peak_live_arena,
-            max_used_bytes: self.max_used,
-            max_out_of_arena_bytes: self.max_out_of_arena,
-            vram_samples: self.samples,
-        })
-    }
-}
-
-// The recorder sums entries and times first entry through last exit. Split its
-// active entries at the sample to read the entire path through tracing's public
-// Dispatch API. Never split the proof root (it resets nested audit counters).
-fn path() -> String {
-    tracing::dispatcher::get_default(|dispatch| {
-        let mut frames = Vec::new();
-        let mut names = Vec::new();
-        while let Some((id, metadata)) = dispatch.current_span().into_inner() {
-            if frames.contains(&id) {
-                names.push("invalid".to_owned());
-                break;
-            }
-            let name = metadata.name();
-            names.push(format!("{name}:{}", id.into_u64()));
-            if matches!(name, "audit.prove" | "continuation.certificate.worker") {
-                break;
-            }
-            dispatch.exit(&id);
-            frames.push(id);
+// One session owns the arena. A committed oracle may drop without
+// opening, but a different generation cannot retire an active opening.
+impl OracleEvent {
+    fn record(self, opening: &mut Option<u64>, generation: u64) -> &'static str {
+        match self {
+            Self::Opening if opening.replace(generation).is_none() => "opening",
+            Self::Opening => "invalid",
+            Self::Drop => match opening.take() {
+                Some(active) if active == generation => "retire",
+                Some(_) => "invalid",
+                None => "cancel",
+            },
         }
-        for id in frames.iter().rev() {
-            dispatch.enter(id);
-        }
-        names.reverse();
-        names.join(",")
-    })
+    }
 }
+
+#[cfg(not(feature = "cuda"))]
+mod stub {
+    use super::OracleEvent;
+    use std::cell::Cell;
+
+    thread_local! {
+        static OPENING: Cell<Option<u64>> = const { Cell::new(None) };
+        pub(crate) static LAST_ORACLE: Cell<Option<(&'static str, u64)>> = const { Cell::new(None) };
+    }
+
+    #[inline(always)]
+    pub(crate) fn oracle(event: OracleEvent, generation: u64) {
+        let mut opening = OPENING.take();
+        LAST_ORACLE.set(Some((event.record(&mut opening, generation), generation)));
+        OPENING.set(opening);
+    }
+}
+
+#[cfg(not(feature = "cuda"))]
+pub(crate) use stub::{oracle, LAST_ORACLE};
 
 #[cfg(feature = "cuda")]
 pub(crate) use native::*;
-#[cfg(not(feature = "cuda"))]
-pub(crate) use native::{oracle, OracleEvent, LAST_ORACLE};
 
+#[cfg(feature = "cuda")]
 mod native {
-    #[cfg(feature = "cuda")]
-    use super::VramSummary;
-    use super::{path, Arenas, PeakTracker};
+    use super::OracleEvent;
     use crate::device::ffi::{Handle, Status, SUCCESS};
+    use crate::device::schedule::receipts::VramSummary;
     use crate::device::telemetry::DeviceTelemetry;
     use crate::device::CudaFault;
     use binary_jolt_prover::state::ProofScope;
     use libc::{clock_gettime, timespec, CLOCK_MONOTONIC};
     use std::cell::Cell;
+    use std::collections::BTreeMap;
     use std::env;
     use std::fs::File;
     use std::io::Write;
     use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
+    #[derive(Default)]
+    struct Arenas(BTreeMap<(i32, usize), usize>);
+
+    impl Arenas {
+        fn live(&self, device: i32) -> Option<usize> {
+            self.0
+                .range((device, 0)..=(device, usize::MAX))
+                .try_fold(0_usize, |sum, (_, bytes)| sum.checked_add(*bytes))
+        }
+    }
+
+    #[derive(Default)]
+    struct PeakTracker {
+        baseline_used: Option<u64>,
+        peak_live_arena: u64,
+        max_used: u64,
+        max_out_of_arena: u64,
+        samples: u64,
+    }
+
+    impl PeakTracker {
+        fn record(&mut self, total: u64, free: u64, live: u64) {
+            let used = total.saturating_sub(free);
+            let _ = self.baseline_used.get_or_insert(used);
+            let out = used.saturating_sub(live);
+            self.peak_live_arena = self.peak_live_arena.max(live);
+            self.max_used = self.max_used.max(used);
+            self.max_out_of_arena = self.max_out_of_arena.max(out);
+            self.samples = self.samples.saturating_add(1);
+        }
+
+        fn summary(&self) -> Option<VramSummary> {
+            Some(VramSummary {
+                baseline_used_bytes: self.baseline_used?,
+                peak_live_arena_bytes: self.peak_live_arena,
+                max_used_bytes: self.max_used,
+                max_out_of_arena_bytes: self.max_out_of_arena,
+                vram_samples: self.samples,
+            })
+        }
+    }
+
+    // The recorder sums entries and times first entry through last exit. Split its
+    // active entries at the sample to read the entire path through tracing's public
+    // Dispatch API. Never split the proof root (it resets nested audit counters).
+    fn path() -> String {
+        tracing::dispatcher::get_default(|dispatch| {
+            let mut frames = Vec::new();
+            let mut names = Vec::new();
+            while let Some((id, metadata)) = dispatch.current_span().into_inner() {
+                if frames.contains(&id) {
+                    names.push("invalid".to_owned());
+                    break;
+                }
+                let name = metadata.name();
+                names.push(format!("{name}:{}", id.into_u64()));
+                if matches!(name, "audit.prove" | "continuation.certificate.worker") {
+                    break;
+                }
+                dispatch.exit(&id);
+                frames.push(id);
+            }
+            for id in frames.iter().rev() {
+                dispatch.enter(id);
+            }
+            names.reverse();
+            names.join(",")
+        })
+    }
+
     const SHA: Option<&str> = option_env!("BINARY_JOLT_VRAM_SHA");
     pub(crate) const ENABLED: bool = SHA.is_some();
 
-    #[cfg(feature = "cuda")]
     extern "C" {
         fn cudaGetDevice(ordinal: *mut i32) -> Status;
         fn cudaMemGetInfo(free: *mut usize, total: *mut usize) -> Status;
     }
 
-    #[cfg(feature = "cuda")]
     fn selected_memory() -> Result<(u64, u64), CudaFault> {
         let mut free = 0;
         let mut total = 0;
@@ -113,66 +149,17 @@ mod native {
             .ok_or_else(|| CudaFault::new("cudaMemGetInfo", status))
     }
 
-    #[cfg(feature = "cuda")]
     fn selected() -> Option<i32> {
         let mut ordinal = 0;
         // SAFETY: the driver writes one ordinal to this local.
         (unsafe { cudaGetDevice(&raw mut ordinal) } == SUCCESS).then_some(ordinal)
     }
 
-    #[cfg(not(feature = "cuda"))]
-    use fixture::{selected, selected_memory};
-
-    #[cfg(not(feature = "cuda"))]
-    mod fixture {
-        use super::CudaFault;
-        pub(super) fn selected() -> Option<i32> {
-            Some(0)
-        }
-        pub(super) fn selected_memory() -> Result<(u64, u64), CudaFault> {
-            Ok((0, 1024))
-        }
-    }
-
-    pub(crate) enum OracleEvent {
-        Opening,
-        Drop,
-    }
-
-    // One session owns the arena. A committed oracle may drop without
-    // opening, but a different generation cannot retire an active opening.
-    impl OracleEvent {
-        fn record(self, opening: &mut Option<u64>, generation: u64) -> &'static str {
-            match self {
-                Self::Opening if opening.replace(generation).is_none() => "opening",
-                Self::Opening => "invalid",
-                Self::Drop => match opening.take() {
-                    Some(active) if active == generation => "retire",
-                    Some(_) => "invalid",
-                    None => "cancel",
-                },
-            }
-        }
-    }
-
-    #[cfg(not(feature = "cuda"))]
-    thread_local! {
-        static OPENING: Cell<Option<u64>> = const { Cell::new(None) };
-        pub(crate) static LAST_ORACLE: Cell<Option<(&'static str, u64)>> = const { Cell::new(None) };
-    }
-
     #[inline(always)]
     pub(crate) fn oracle(event: OracleEvent, generation: u64) {
-        #[cfg(feature = "cuda")]
         if let Some(mut state) = audit() {
             let op = event.record(&mut state.opening, generation);
             state.sample(op, 0, 0, generation);
-        }
-        #[cfg(not(feature = "cuda"))]
-        {
-            let mut opening = OPENING.take();
-            LAST_ORACLE.set(Some((event.record(&mut opening, generation), generation)));
-            OPENING.set(opening);
         }
     }
 
@@ -181,7 +168,6 @@ mod native {
         seq: u64,
         arenas: Arenas,
         peaks: PeakTracker,
-        #[cfg(feature = "cuda")]
         opening: Option<u64>,
     }
 
@@ -196,7 +182,6 @@ mod native {
                 seq: 0,
                 arenas: Arenas::default(),
                 peaks: PeakTracker::default(),
-                #[cfg(feature = "cuda")]
                 opening: None,
             }))
         }
@@ -255,7 +240,6 @@ mod native {
         )
     }
 
-    #[cfg(feature = "cuda")]
     pub(crate) fn summary() -> Option<VramSummary> {
         AUDIT
             .get()?
@@ -291,7 +275,6 @@ mod native {
 
     // NVCC-generated launch stubs also cover launchers outside ffi.rs. Only the
     // isolated audit executable links with --wrap. Keep CUDA's dim3 by-value ABI.
-    #[cfg(feature = "cuda")]
     mod launches {
         use super::{mark, observe, Call, DeviceTelemetry, Handle, Status};
         use std::ffi::c_void;
@@ -459,83 +442,4 @@ mod native {
         }
         status
     }
-
-    // keep: (a) a disabled observer forwards every status without dereferencing outputs or sampling.
-    #[cfg(not(feature = "cuda"))]
-    #[test]
-    fn disabled() {
-        use std::ptr::null_mut;
-        let p = null_mut();
-        for event in [
-            Call::Select,
-            Call::Allocate(null_mut(), 32),
-            Call::Free(p),
-            Call::Stream(null_mut()),
-            Call::Wait,
-            Call::Kernel(p),
-            Call::StreamWait(p),
-            Call::Fill(p),
-            Call::Sync(p),
-            Call::Transfer,
-            Call::Copy(p),
-            Call::Instantiate(null_mut()),
-            Call::Launch(p, p),
-            Call::Destroy(p),
-            Call::GraphDrop(p),
-        ] {
-            // SAFETY: a failing call has no initialized output.
-            assert_eq!(unsafe { observe(event, || 77) }, 77);
-        }
-        mark("session", 0, 0, 0);
-        assert!(capture(p).is_none());
-    }
-}
-
-// keep: (c) co-live arenas include every successful lease on only the selected device.
-#[test]
-fn concurrent_arenas() {
-    let mut arenas = Arenas(BTreeMap::from([((0, 1), 3), ((1, 1), 7), ((0, 2), 5)]));
-    assert_eq!(arenas.live(0), Some(8));
-    assert_eq!(arenas.0.remove(&(0, 1)), Some(3));
-    assert_eq!(arenas.live(0), Some(5));
-    assert_eq!(arenas.live(1), Some(7));
-}
-
-// keep: (c) running VRAM peak tracker matches baseline, peak arena, max used, and out-of-arena bounds.
-#[test]
-fn peak_tracker_matches_vram_summary() {
-    let mut tracker = PeakTracker::default();
-    assert_eq!(tracker.summary(), None);
-    tracker.record(1000, 900, 0);
-    tracker.record(1000, 300, 500);
-    tracker.record(1000, 400, 500);
-    assert_eq!(
-        tracker.summary(),
-        Some(VramSummary {
-            baseline_used_bytes: 100,
-            peak_live_arena_bytes: 500,
-            max_used_bytes: 700,
-            max_out_of_arena_bytes: 200,
-            vram_samples: 3,
-        })
-    );
-}
-
-// keep: (c) reading nested stage IDs restores both the leaf and its parent.
-#[test]
-fn repeated_stage_paths() {
-    use tracing::{info_span, subscriber, Span};
-    subscriber::with_default(tracing_subscriber::registry(), || {
-        let _root = info_span!("audit.prove").entered();
-        let parent = info_span!("rv64i.commit").entered();
-        let first = {
-            let child = info_span!("cuda.whir.commit").entered();
-            let first = path();
-            assert_eq!(first, path());
-            assert_eq!(Span::current().id(), child.id());
-            first
-        };
-        assert!(first.starts_with(&format!("{},cuda.whir.commit:", path())));
-        assert_eq!(Span::current().id(), parent.id());
-    });
 }

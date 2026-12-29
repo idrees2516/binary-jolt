@@ -14,7 +14,7 @@ use crate::stages::link::binary::{
     BinaryRecordShape,
 };
 use crate::statement::FamilyDescriptor;
-use binary_jolt_arith::family::capacity::RecordEntries;
+use binary_jolt_arith::family::capacity::{Declared, RecordEntries};
 use binary_jolt_arith::FamilyKind;
 
 pub struct RegisteredProduct<V = F128> {
@@ -69,9 +69,9 @@ pub(crate) fn gf_record_phase(shape: &BinaryRecordShape) -> PhaseGroups {
 }
 
 impl<V: Clone> RegisteredProduct<V> {
-    pub fn register<T: FieldTranscript<F128>, D: StageDomain<Value = V>>(
+    pub fn register<T: FieldTranscript<F128>, D: StageDomain<Value = V>, E: Declared>(
         domain: &D,
-        records: &RecordEntries,
+        records: &RecordEntries<E>,
         endpoint: &ProductEndpoint<V>,
         (transcript, vectors): (&mut T, &mut impl VectorChallenges<T>),
     ) -> Result<Self, BinaryJoltVerifierError> {
@@ -134,11 +134,11 @@ impl<V: Clone> RegisteredProduct<V> {
         Ok(residual)
     }
 
-    pub fn prepare<T: FieldTranscript<F128>, D: StageDomain<Value = V>>(
+    pub fn prepare<T: FieldTranscript<F128>, D: StageDomain<Value = V>, E: Declared>(
         &self,
         domain: &mut D,
         families: &FamilyDescriptor,
-        records: &RecordEntries,
+        records: &RecordEntries<E>,
         (pushed, count, inc_hi): (&[V], &V, Option<&V>),
         points: (&[F128], &[F128], &[F128]),
         (transcript, vectors): (&mut T, &mut impl VectorChallenges<T>),

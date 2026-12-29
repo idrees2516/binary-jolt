@@ -453,11 +453,19 @@ pub fn commit_static_with_suite<T: FieldTranscript<F128>>(
     rows: &Arc<Vec<[u64; 4]>>,
     transcript: &mut T,
 ) -> Result<(WhirCommitment, StaticProverState), WhirError> {
-    let plan = CommitPlan::new(
-        geometry.table(),
-        OracleContext::Geometry(Schedule::static_table(geometry)?),
-    )?
-    .with_hash_suite(suite);
+    let schedule = Schedule::static_table(geometry)?;
+    commit_static_on(suite, (geometry, schedule), rows, transcript)
+}
+
+/// [`commit_static_with_suite`] on `schedule`.
+pub fn commit_static_on<T: FieldTranscript<F128>>(
+    suite: HashSuite,
+    (geometry, schedule): (StaticGeometry, Schedule),
+    rows: &Arc<Vec<[u64; 4]>>,
+    transcript: &mut T,
+) -> Result<(WhirCommitment, StaticProverState), WhirError> {
+    let plan = CommitPlan::new(geometry.table(), OracleContext::Geometry(schedule))?
+        .with_hash_suite(suite);
     plan.check_rows(rows.len())?;
     let stream = should_stream_commit(&plan);
     let (key, core, (codeword, tree)) = finish(

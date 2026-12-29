@@ -519,6 +519,7 @@ impl<S: BitsCommitmentProver> ScoutCutter<'_, S> {
                     .ok_or(ChunkingError::Dimension)?
                     .classes(),
                 slab_recycle: None,
+                offsets_recycle: None,
             },
             position: frontier,
             image: Image::new(scout.cut_state().ram)?,
@@ -549,9 +550,12 @@ impl<S: BitsCommitmentProver> ScoutCutter<'_, S> {
                     added,
                     prev.exit.checkpoint.pc,
                 )?;
-                forward
-                    .plan
-                    .add_fragment(&prev.segment, prev.start.checkpoint.row, None, added)?;
+                forward.plan.add_fragment(
+                    &prev.segment,
+                    prev.start.checkpoint.row,
+                    None,
+                    Some(added),
+                )?;
                 forward.position = prev.exit;
                 candidate = Some(prev.exit);
             }

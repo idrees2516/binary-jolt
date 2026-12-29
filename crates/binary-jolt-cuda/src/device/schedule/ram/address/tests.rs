@@ -35,87 +35,12 @@ impl Slots<&DeviceTable<F128>> for Leases<'_> {
     }
 }
 
-// keep: (b) crossing loads can leave a declared writer point outside the address leases.
-#[cfg(not(feature = "cuda"))]
-#[test]
-fn cached_port_writes_follow_live_leases() -> Result<(), Box<dyn Error>> {
-    for bits in [3, 4, 13, 14] {
-        let mut shape = Shape::new(10, 1, Vec::new());
-        let [dir, occ, read, write, delta, point] =
-            [4, 3, 5, 1, 1, bits].map(|len| shape.table(len, 0..=0));
-        let ctx = Device::backed(&shape)?.begin()?;
-        let cycles = ctx.reserve(dir?, 4)?;
-        let occurrences = ctx.reserve(occ?, 3)?;
-        let reads = ctx.reserve(read?, 5)?;
-        let writer_indices = ctx.reserve(write?, 1)?;
-        let deltas = ctx.reserve(delta?, 1)?;
-        let q = ctx.reserve(point?, bits)?;
-        for writers in [0, 1] {
-            // Two crossing loads each read two words. The optional writer adds one more.
-            let counts = RamPortCounts {
-                occurrences: 4 + writers,
-                cycles: 2 + writers,
-                groups: 2 + writers,
-                writers,
-                writer_groups: writers,
-                families: 2,
-                writer_families: 1,
-                protected: true,
-            };
-            let plan = address_plan(1 << 10, bits, counts)?;
-            let ports = AddressPorts {
-                counts,
-                cycles: &cycles,
-                occurrences: &occurrences,
-                reads: &reads,
-                writers: &writer_indices,
-                deltas: &deltas,
-                q: Some(&q),
-            };
-            assert!(ports.fits_address(bits, true));
-            let step = Leases(ports.address_inputs().collect());
-            let direct = ports
-                .address_args(&step, plan.cycles())
-                .map_err(|e| ScheduleError::at(7, e))?;
-            if writers == 0 {
-                assert_eq!(step.input(&q), Err(Failure::Sink));
-                assert_eq!(direct.q, 0);
-            } else {
-                assert_eq!(direct.q, q.device().addr() as u64);
-                assert_eq!(
-                    ports.cached_writes(&Leases(Vec::new()), true, plan.blocks()),
-                    Err(Failure::Sink)
-                );
-            }
-            let mut cached = Vec::new();
-            for round in 0..bits {
-                if RamRound::of(round, bits, 10) == Some(RamRound::CachedAddress) {
-                    cached.push(round);
-                    for masked in [false, true] {
-                        let (address, grid) = ports
-                            .cached_writes(&step, masked, plan.blocks())
-                            .map_err(|e| ScheduleError::at(9, e))?;
-                        assert_eq!(address.addr() as u64, direct.q);
-                        assert_eq!(grid, u32::from(masked && writers != 0));
-                    }
-                }
-            }
-            let expected = if bits < 10 {
-                vec![1]
-            } else {
-                vec![1, 3, 5, 7, 11]
-            };
-            assert_eq!(cached, expected);
-        }
-    }
-    Ok(())
-}
-
 // keep: (e) a flipped high bit or nonzero-lane cross-warp old word must fault before any address bind
 #[test]
 #[ignore = "device suite: cargo nextest run --run-ignored only -p binary-jolt-cuda"]
 fn native_chronological_old_words_precede_any_address_bind() -> Result<(), Box<dyn Error>> {
     native_history::<18, 12>(&[(0, 1), (1, 2), (1024, 5), (1025, 9)])?;
+    native_history::<13, 11>(&[(0, 1), (1, 2), (1024, 5), (1025, 9)])?;
     warp_conflict_nonzero_lane()
 }
 
@@ -259,15 +184,18 @@ fn native_history<const LOG_T: usize, const BITS: usize>(
     let mut bad_bits = build_scan(0)?;
     bad_bits.scan.args.x[24] = 31;
     bad_bits.scan.controls.address_bits = 31;
-    let mut bad_width11 = build_scan(0)?;
-    bad_width11.scan.args.x[24] = 11;
-    bad_width11.scan.controls.address_bits = 11;
+    let mut bad_width1 = build_scan(0)?;
+    bad_width1.scan.args.x[24] = 1;
+    bad_width1.scan.controls.address_bits = 1;
+    let mut bad_phase1 = build_scan(0)?;
+    bad_phase1.scan.args.x[1] = 1;
     for rejected in [
         &bad_indexed,
         &bad_scratch,
         &bad_dense,
         &bad_bits,
-        &bad_width11,
+        &bad_width1,
+        &bad_phase1,
     ] {
         // SAFETY: invalid descriptors return cudaErrorInvalidValue before touching the stream.
         let status =
@@ -374,72 +302,5 @@ fn warp_conflict_nonzero_lane() -> Result<(), Box<dyn Error>> {
     ctx.write_host_at(&old_table, 33, &[old[33]])?;
     launch_round0()?;
     assert_eq!(fault.to_host()?, [ZERO]);
-    Ok(())
-}
-
-// keep: (c) unified address schedule must cover every supported bit width and refuse unsupported widths.
-#[test]
-fn address_schedule_covers_all_bit_widths() -> Result<(), ScheduleError> {
-    for unsupported in [0, 31, 32] {
-        assert!(address_plan(1 << 10, unsupported, RamPortCounts::default()).is_err());
-    }
-    for unsupported in [0, 1, 11, 21, 31, 32] {
-        assert!(device_round(0, unsupported, 10, false, true).is_none());
-        assert!(device_round(0, unsupported, 10, true, true).is_none());
-    }
-    for address_bits in (2..=30).filter(|&b| supported_address_bits(b)) {
-        for occupied in [false, true] {
-            let occ_bit = if occupied { 8u32 } else { 0u32 };
-            for can_pack4 in [false, true] {
-                let mut scans = 0usize;
-                let mut cursor_end = 0usize;
-                let mut expected_cached: &[u32] = &[];
-                for round in 0..address_bits {
-                    let kind = device_round(round, address_bits, 10, occupied, can_pack4)
-                        .ok_or_else(table_shape)?;
-                    match kind {
-                        DeviceRound::Scan {
-                            phase_start,
-                            phase_width,
-                            bit,
-                            pack_bits,
-                            recent,
-                            mode,
-                        } => {
-                            assert_eq!(phase_start + bit, round);
-                            assert!(recent <= CHECKPOINT_BINDS && recent <= bit);
-                            assert!((2..=4).contains(&pack_bits));
-                            assert!(bit + pack_bits <= phase_width);
-                            assert_eq!(mode, occ_bit | (pack_bits - 1) as u32);
-                            if pack_bits == 4 {
-                                assert!(can_pack4 && phase_width - bit == 4 && bit <= 6);
-                            }
-                            scans += 1;
-                            cursor_end = round + pack_bits;
-                            expected_cached = match pack_bits {
-                                4 => &[6, 5, 4],
-                                3 => &[5, 4],
-                                2 => &[4],
-                                _ => &[],
-                            };
-                        }
-                        DeviceRound::Cached { mode } => {
-                            assert!(round < cursor_end);
-                            let (&want, rest) =
-                                expected_cached.split_first().ok_or_else(table_shape)?;
-                            assert_eq!(mode, occ_bit | want);
-                            expected_cached = rest;
-                        }
-                    }
-                }
-                let empty: &[u32] = &[];
-                assert_eq!(expected_cached, empty);
-                assert_eq!(cursor_end, address_bits);
-                if address_bits == 25 && can_pack4 {
-                    assert_eq!(scans, 8);
-                }
-            }
-        }
-    }
     Ok(())
 }

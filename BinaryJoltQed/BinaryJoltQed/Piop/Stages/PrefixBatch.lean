@@ -105,7 +105,7 @@ side family (`PrefixBatch.Side`, `PrefixBatch.stageWithSide_cert`).
 * **The exit and the residual.** Rust reads `c_native` after the head, computes the residual as
   the head's final value plus `c_native`, reads `c_mem` and the increments when the exit shape
   has memory, and sets the running claim to `c_native` before the tail
-  (`crates/binary-jolt-verifier/src/sumcheck/stream.rs::reduce_prefix_in`, lines 84-131). In
+  (`crates/binary-jolt-verifier/src/sumcheck/stream.rs::reduce_prefix_in`, lines 87-134). In
   characteristic two the sum is the difference `v_head − c_native` written here. The degrees are
   those of `crates/binary-jolt-verifier/src/stages/hosted/prefix.rs::PrefixExit::new`
   (lines 25-52): the larger of the native and the gathers' degree in the head, the native degree

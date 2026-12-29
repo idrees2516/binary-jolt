@@ -22,6 +22,7 @@ use super::{
 };
 
 const REGIONS_PER_UNIT: usize = 64;
+const SEGMENT_REGIONS_PER_UNIT: usize = 32;
 const COMPILER_WORKING_DIR: &str = "/";
 pub(super) const SEGMENT_COMPILER: &str = "clang";
 const RTLD_NOW: c_int = 2;
@@ -382,18 +383,29 @@ impl Source {
             } else {
                 Optimization::O1
             };
-            [(hot, optimization, true), (cold, cold_level, false)]
+            [(hot, optimization, false), (cold, cold_level, false)]
         } else {
             [
                 (hot, Optimization::O1, true),
                 (cold, optimization, matches!(optimization, Optimization::O1)),
             ]
         };
+        let per_unit = if segment {
+            SEGMENT_REGIONS_PER_UNIT
+        } else {
+            REGIONS_PER_UNIT
+        };
         for (regions, level, inline_access) in groups {
-            for unit in regions.chunks(REGIONS_PER_UNIT) {
+            for unit in regions.chunks(per_unit) {
                 let ((id, _), _) = unit[0];
+                let decls_len = if segment {
+                    shards.declarations.len()
+                } else {
+                    0
+                };
                 let mut code = String::with_capacity(
                     preamble.len()
+                        + decls_len
                         + unit
                             .iter()
                             .map(|&((_, start), end)| end - start)
@@ -403,6 +415,9 @@ impl Source {
                     code.push_str("#define JOLT_BASE_INLINE\n");
                 }
                 code.push_str(preamble);
+                if segment {
+                    code.push_str(&shards.declarations);
+                }
                 for &((_, start), end) in unit {
                     code.push_str(&self.text[start..end]);
                 }
@@ -470,13 +485,24 @@ pub(super) fn compiler_command(compiler: &str) -> Command {
     command
 }
 
+#[cfg(target_arch = "x86_64")]
+const PORTABLE_ARCH_FLAGS: &[&str] = &["-march=x86-64-v3", "-mpclmul"];
+#[cfg(not(target_arch = "x86_64"))]
+const PORTABLE_ARCH_FLAGS: &[&str] = &[];
+
 pub(super) fn compile_flags(
     level: Optimization,
     native_tuning: bool,
 ) -> impl Iterator<Item = &'static str> {
+    let portable = if native_tuning {
+        &[][..]
+    } else {
+        PORTABLE_ARCH_FLAGS
+    };
     level
         .flags()
         .filter(move |flag| native_tuning || !matches!(*flag, "-mcpu=native" | "-march=native"))
+        .chain(portable.iter().copied())
 }
 
 fn single_unit_command(

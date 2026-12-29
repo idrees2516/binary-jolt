@@ -21,8 +21,13 @@ binary-jolt-prover = { workspace = true, features = ["test-programs"] }
 binary-jolt-trace = { workspace = true, features = ["emulator"] }
 binary-jolt-verifier = { workspace = true, features = ["test-utils"] }
 binary-jolt-zk-common = { path = "../binary-jolt-zk-common" }
-binary-jolt-zk-prover = { path = "../binary-jolt-zk-prover" }
-binary-jolt-zk-verifier = { path = "../binary-jolt-zk-verifier" }
+binary-jolt-zk-prover = { path = "../binary-jolt-zk-prover", features = [
+  "test-utils",
+] }
+binary-jolt-zk-verifier = { path = "../binary-jolt-zk-verifier", features = [
+  "test-utils",
+] }
 common.workspace = true
+jolt-verifier.workspace = true
 num-bigint = { workspace = true, features = ["std"] }
 tracer = { workspace = true, features = ["std", "test-utils"] }

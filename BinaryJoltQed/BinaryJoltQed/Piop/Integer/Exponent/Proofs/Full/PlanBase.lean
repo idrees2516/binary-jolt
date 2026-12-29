@@ -7,15 +7,15 @@ import BinaryJoltQed.Piop.Integer.Proofs.Bigint.Layout.Complete
 The joint front reads a logical vector of $2^n$ bits. Rust never commits that vector. The prover
 packs it (`crates/binary-jolt-prover/src/bitz/witness/packed.rs:400-461`,
 `PackedLogical::new_bigint`), and the verifier's leaf compiler turns a weighted sum over it into
-claims on the record sources (`crates/binary-jolt-verifier/src/bitz/leaves/compile.rs:581-643`,
-`original`, and `crates/binary-jolt-verifier/src/bitz/leaves/compile.rs:645-687`,
+claims on the record sources (`crates/binary-jolt-verifier/src/bitz/leaves/compile.rs:580-642`,
+`original`, and `crates/binary-jolt-verifier/src/bitz/leaves/compile.rs:644-686`,
 `bigint_original`):
 
 * a live record's bits below its class width are read from its sources: an M record's native
   words, flags and advice, and an Xbigint record's RAM words before and after the call and its
   advice words (`BigintChunk::for_rectangle`, `compile.rs:130-163`);
 * a padding record's bits enter as a public constant that the verifier computes itself
-  (`DummySuffix` and `bigint_dummy_weight`, `compile.rs:354-473`);
+  (`DummySuffix` and `bigint_dummy_weight`, `compile.rs:351-470`);
 * a column past the class width, and a position outside every rectangle, is read by no chunk,
   so it is zero.
 
@@ -81,7 +81,7 @@ the table's address and increment columns and the initial memory image. `planSou
 each Xbigint record from its source words. Rust's leaf compiler reads those sources for the live
 records only, and evaluates the padding records itself.
 `crates/binary-jolt-verifier/src/bitz/piop/layout.rs:426-473` (`IntegerLayout::from_bigint_plan`),
-`crates/binary-jolt-verifier/src/bitz/leaves/compile.rs:645-687` (`bigint_original`) -/
+`crates/binary-jolt-verifier/src/bitz/leaves/compile.rs:644-686` (`bigint_original`) -/
 noncomputable def planBase (capacities counts : CatalogueClass → ℕ) (widenMask logRows : ℕ)
     (read : ConfiguredBits logRows → (cls : CatalogueClass) → ℕ → cls.Record) :
     SplitBase where

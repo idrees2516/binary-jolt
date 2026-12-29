@@ -177,7 +177,9 @@ certificate and the incremental trace bits, binary sends and opening work.
 
 The caller fixes a common profile for the executions whose shapes should be indistinguishable. Let
 `T = 2^log_T` be the cycle capacity, `K = 2^log_K_ram` the RAM capacity in words, `B_c` the capacity of
-class `c` and `A` the untrusted advice capacity in bytes. The prover checks that the execution fits
+class `c` and `A` the untrusted advice capacity in bytes. A kind-8 row admits `A` up to the 4 KiB
+cap that its advised trace rows price (`crates/binary-jolt-verifier/src/whir/lanes.rs::PRICED_ADVICE_BYTES`).
+The prover checks that the execution fits
 before emitting a proof. An omitted class has zero capacity. In particular, the prover cannot drop an
 unused reservation, choose the smallest RAM after observing the highest access, or round the actual
 count independently for each proof without disclosing that choice. See
@@ -326,6 +328,9 @@ in local rank order.
   Boolean borrow `b_(h+1) = (1 − x_h)y_h + (1 + x_h + y_h)b_h`. Require
   `a_(i+1)(1 − b_log_T) = 0`. Thus adjacent live ranks have strictly increasing cycles. Beyond
   the class use zero for the next activity and pointer. The recurrence still runs at the last rank.
+  The crossing classes share one host (Records below): there only the next activity is zero at
+  a class's last rank, and the next pointer is the first pointer of the following class, or zero
+  after the last class.
 
 The existing trace and family hosts check the following links over the entire reservation.
 
@@ -421,6 +426,10 @@ Apply this rule at all of the following sites.
 - In `crates/binary-jolt-verifier/src/stages/reduce/ports/check.rs::MemberEnds::column_values` use
   capacity tiles for ordinary and joint masses. Keep lane masks public. Keep the enabled flag and pushed
   trace values private.
+- At the two straddle family hosts use the crossing activity `a(u)` as the selector factor in place
+  of the capacity tile, in the RAM members and in the link weights and table, whose class term is
+  the public code `K_T` of each tile times `a(u)`. Send `a(u)` after the endpoint fields and open it
+  as runs of the records host's activity column, one per tile.
 
 **Port traversal.** In
 `crates/binary-jolt-verifier/src/stages/reduce/ports/builder/terminal.rs::MemberPlan::evaluate_in` start the
@@ -521,7 +530,16 @@ For Last with an exact public halt policy, also equate `pack(f)` to the caller's
 
 At cycle `j` let `x(j)` denote the fetched bytecode index bits and `p_j` the stall bit. On Single
 and Last require
-`p_j = E(h,x(j))`, a suffix of stalls and zero increment on a stall. The normal fetch, transition,
+`p_j = E(h,x(j))`, a suffix of stalls and zero increment on a stall. On Single the endpoint
+vector sends `p(r_3)` after `f` and `h`, and the address batch of `memory.bytecode` checks
+`p = E(h,x)` by adding `ω p(r_3)` to its input claim and `ω E(h,r)` at its address point `r` to
+the router fold of `reduce.cycles`. For a committed program the endpoint lookup obliges the
+private `H(r_lookup)`, the halt table's linear form in the bytecode face at the lookup's final point
+`r_lookup`, to the joint opening before the stall host's exit. This point is not the address batch's
+point `r`. `p(r_3)` is read at the router cycle point, and no separate
+bit check is sent for `p` outside the stall host. After the endpoint lookup the stall host runs
+`log_T` rounds of `Σ_u eq(τ,u)[a p(1+p) + b p(1+p⁺) + c p Inc] = 0`, with `p_T = 1` in `p⁺`, and
+obliges its exit `p(ρ)`, `p⁺(ρ)` and `Inc(ρ)` to the trace opening. The normal fetch, transition,
 register and RAM checks still run. Each stall executes the claimed halt, preserves state and points
 to itself. Since both halt instructions are self-loops, any earlier halt must already be the
 endpoint. If the entry is a halt, all rows stall. This case applies only to a single proof.
@@ -614,13 +632,20 @@ bit first within a word. An absent range has length zero.
 |---|---:|---|
 | Endpoint | `64 + n` | `f` then `h`, one bit per scalar column |
 | Cycles | `T` per listed column | Role table above |
-| Classes | `(1+t) Σ_c B_c` | Increasing global ID, then `a,b_1,...,b_t` of length `B_c` each |
+| Classes | `(1+t) A_t` | Columns `a,b_1,...,b_t` of `A_t` bits each, each holding the records in increasing global ID in its first `Σ_c B_c` bits and zero after them |
 | Advice | `A` only for advised genesis | `z` in byte order |
 | Hash witnesses | `U` per present side in the hash variant only | Local side order, with `U` defined below |
 
 For `q_cyc` cycle columns, `g` the advised genesis flag and `v` present hash sides, supply
-`W = 64 + n + q_cyc T + (1+t) Σ_c B_c + g A + v U` bits. Compute the last term as zero
-outside the hash variant. Charge `W` separately from pads and masks. Reuse existing pointer,
+`W = 64 + n + q_cyc T + (1+t) A_t + g A + v U` bits. Compute the last term as zero
+outside the hash variant. The Classes range has the fixed length `(1+t) A_t` for the
+allowance `A_t = max(2^(t−4), 64)` of [S3, Public layout and one offset function](zk-whir.md#public-layout-and-one-offset-function),
+so `W` does not depend on the reservations. Class `c` occupies ranks `S_c` through
+`S_c + B_c − 1` of each column, with `S_c = Σ_(c' < c) B_(c')` over the classes before it in
+ID order. The entry refuses `Σ_c B_c > A_t`. Until Xgf128 and Zbc classes join the records
+host, `Σ_c B_c` and the Classes range cover the reserved Keccak, Zicclsm crossing and Xbigint
+classes only, and the record host's activity and order checks run over those classes; Xgf128 and Zbc classes stay
+outside them at full capacity ([S3, Public layout and one offset function](zk-whir.md#public-layout-and-one-offset-function)). Charge `W` separately from pads and masks. Reuse existing pointer,
 payload and Keccak flag cells. WHIR boundary tables and certificate inputs are separate sources
 under [S3, Flat continuations and a later root](zk-whir.md#flat-continuations-and-a-later-root).
 Use [S3, Public layout and one offset function](zk-whir.md#public-layout-and-one-offset-function)
@@ -680,20 +705,30 @@ flag lanes (zero for other families) and `G_c` its packed payload groups below.
 | Endpoint, before `memory.bytecode` | No rounds | `64 [input] + 64 + n + [output]` | Incoming PC bits if present, `f,h` from the trace, then `e(r_3)` if outgoing |
 | Endpoint lookup, `n` rounds | 2 | `[committed program]` | The role's static `H` at the final point. In public mode derive it locally. Reuse `h,f`. |
 | Cycles, `t` rounds | `max(3,n+1)` | `2 [p present] + 2 [d present] + [e present] + n + 1` | In role column order read each current column followed by its shift for `p,d` only. Then read `x` from trace bytecode indicators and the packed trace increment. Reuse `h`. |
-| Records, one host per positive `B_c` in ID order, `ceil(log₂ B_c)` rounds | 3 | `2 + F_c + 3t + G_c` | `a,a⁺`, flags in flavour order, current pointer bits, next pointer bits, `b_1,...,b_t`, then stored payload groups. Activity and borrows use the new bits. Flags, pointers and payloads use the original record cells. |
+| Records, one host over every positive `B_c` in ID order, `log₂ A_t` rounds for the crossing classes | 3 | `2 + F_c + 3t + G_c` | `a,a⁺`, flags in flavour order, current pointer bits, next pointer bits, `b_1,...,b_t`, then stored payload groups. Activity and borrows use the new bits. Flags, pointers and payloads use the original record cells. |
 | Advice, only for advised genesis, `log₂ A` rounds | 3 | 3 | `z,z⁺` from the new trace bits, then the packed byte from the advice commitment |
 | Hash variant, one Keccak batch per present side in local order | S2 Keccak schedule for the admitted depth | 0 additional exit lanes | Hash reads below. The linear links add no rounds. |
+
+Single replaces the endpoint and cycles rows with the rows below and keeps the other rows.
+
+| Host and window | Individual degree | Exit width | Ordered terminal reads and opening sources |
+|---|---|---|---|
+| Endpoint, before `memory.bytecode` | No rounds | `64 + n + 1` | `f,h` from the trace, then `p(r_3)` from the shape cells at the router cycle point |
+| Stall, after the endpoint lookup, `t` rounds | 3 | 3 | `p,p⁺` from the shape cells, then the packed trace increment. It reads no `x`. |
 
 Apply these rules to produce the same events in the counter, prover and verifier.
 
 1. Send the register and endpoint vectors once at the sites above. Check `v(v−1)=0` on each
-   endpoint bit in vector order. Exclude the field evaluation `e(r_3)` from bit checks.
+   endpoint bit in vector order. Exclude the field evaluation `e(r_3)` from bit checks, and on
+   Single exclude `p(r_3)`, which follows `h`.
    Then record in S2 as affine rows the exact halt PC check and the no-PAD edge check,
    in that order when applicable.
    At the endpoint lookup the verifier draws `λ,μ,ν` in that order and uses the displayed sum and
    target. Evaluate `E` by left multiplication in increasing bit order, then multiply by the
    bracket. Use the static linear combination for `H`, even if the result is zero.
    The group `λ,μ,ν` has loss one, so its schedule difficulty is zero and it carries no nonce.
+   The Single stall group `τ, a, b, c` has loss `t + 1`, so its schedule difficulty, which
+   comes before `τ`, is positive for every `t ≥ 1` and it carries one nonce.
 2. For each cycle, record and advice host draw a point `τ` of the window dimension from
    low variable to high,
    then one independent coefficient per equation below in list order, including the first.
@@ -717,21 +752,52 @@ Apply these rules to produce the same events in the counter, prover and verifier
 
 The following lists fix the equation and source order. A bit check on `v` means `v(v−1)=0`.
 
-- **Cycles.** For roles with `p` check the bit `p`, `p(1−p⁺)=0`, `p−E(h,x)=0` and
+- **Cycles.** For Last check the bit `p`, `p(1−p⁺)=0`, `p−E(h,x)=0` and
   `p Inc=0` in that order. For roles with `d` append the bit check on `d`,
   `eq(u,0)d=0`, `d(1−d⁺)=0`, the bit check on `e` and `e−(1−d)d⁺=0`. For Last append
   `d−p=0`. For First and Middle append `d−E(pad_index,x)=0` when PAD exists or `d=0`
   otherwise, then `d Inc=0`. Keep the normal instruction and state checks throughout.
+  On Single the stall host checks the bit `p`, `p(1−p⁺)=0` and `p Inc=0` with the coefficients
+  `a,b,c` in that order, and it has no `p−E(h,x)` term. The address batch of `memory.bytecode`
+  checks `p=E(h,x)` instead: it draws `ω` after its optional straddle draw, adds `ω p(r_3)` to
+  its input claim and adds `ω E(h,r)` at its address point `r` to the router fold.
   Form `E` in the lookup's order. Decode `x` by indicator parity as in
   `crates/binary-jolt-arith/src/layout.rs::Layout::bytecode_index` and pack the increment bits
   of `crates/binary-jolt-arith/src/layout.rs::Layout::inc`. These are linear reads.
+  Until the cycles host exists, a First or Middle chunk runs the cut host after the stall host,
+  `t` rounds of degree three whatever `n` is. It checks the five equations for roles with `d`, then `d Inc=0`, with the coefficients `c₀,…,c₅`,
+  and it has no `d−E(pad_index,x)` term. Its initial group `τ, c₀, …, c₅` has loss `log_T + 1`,
+  and its exit is one vector send of `d, d⁺, e, Inc`.
 - **Records.** Check the bit `a`, the prefix, then for Keccak the flag bits, flag pairs in
   lexicographic order and their sum against `a`. Use
   `crates/binary-jolt-arith/src/keccak.rs::KeccakPartition::flavours`. For each pointer bit
   in turn check `(1−a)x_h=0`, the next borrow bit and its recurrence. Check the final borrow
   gate, then one neutral equality per payload group. Decode each pointer bit by summing the
   digit indicators whose value has that bit set. The family host still proves one-hotness.
-  For both current and shifted reads map the **resulting local rank** through the capacity
+  The Keccak, Zicclsm crossing and Xbigint classes are its callers so far. One host proves
+  all their reserved classes, in ID order, over the global rank `j < A_t` of the Classes
+  columns, where class `c` holds ranks `S_c` through `S_c + B_c − 1`, and the entry refuses
+  `Σ_c B_c > A_t`. It runs after the stall host when at least one such class is reserved, and its events carry member 0. Its `log₂ A_t` rounds depend on `t` alone, so
+  they do not reveal `Σ_c B_c`. Without a Keccak class its initial group `τ, c₀, …, c_(2+3t)` has loss
+  `log₂ A_t + 1`, like the advice host's, and its exit sends `a, a⁺`, the pointer bits `x_h`,
+  the next pointer bits `x_h⁺` and the borrows `b_1..b_t` in that order, with `b_0 = 0` and
+  `b_(h+1)` the borrow out of pointer bit `h` of `x − x⁺`. With a Keccak class the group adds
+  four coefficients, `c₀, …, c_(6+3t)`, and the exit adds the flags `s_0, s_1` after `a⁺`.
+  The Keccak classes have the lowest IDs, so their ranks come first, and the sum
+  check reads `K (s_0 + s_1 + a) = 0` for the public indicator `K` of those ranks, which the
+  verifier evaluates at the final point. Flag `f` is pointer bit `t + f` of the record's
+  flag cell, and other ranks have no flag cells. Every lane is zero from rank
+  `Σ_c B_c` on. The shift `a⁺(j) = a(j+1)` stays inside a class: it is zero at the last rank
+  `S_c + B_c − 1` of every class, so the prefix check makes each class's activity a prefix and
+  the final gate never compares two classes. The next pointer `x⁺(j) = x(j+1)` crosses class
+  boundaries, and there the borrows compare the last pointer of one class with the first of the
+  next, which the gate ignores. So the final gate makes each class's active pointers strictly
+  increase. The lanes `a`, `a⁺` and `b_h` read the Classes columns at the final point: `a⁺`
+  is the shifted read of `a` minus, for each class boundary `S_c > 0`, the bit `a(S_c)` at
+  weight `eq(ρ, S_c − 1)`. The lanes `x_h` and `x_h⁺` read the trace's pointer indicators of
+  rank `j` through the class that holds `j`, at its local rank `j − S_c`, as below. A `k`-bit digit's blocks of `2^l` indicators, from `l = k − 1` down to 0, hold the values
+  `2^k − 2^(l+1) + 1` through `2^k − 2^l` in order, as in the clear pointer decoding, and value 0
+  sets no indicator. Value 9 of a four-bit digit is indicator 0 of the second block. For both current and shifted reads map the **resulting local rank** through the capacity
   tiles before addressing a shared table. For class-local tables use
   `crates/binary-jolt-arith/src/family/capacity/table.rs::RecordTable::pieces`.
   Extend all local columns by zero beyond `B_c`. Use `D P_B(u)` for a constant dummy group
@@ -742,6 +808,15 @@ The following lists fix the equation and source order. A bit check on `v` means 
   group at each segment or change of enable. Never split a group at a dyadic tile boundary.
   Use the class activity for unconditional groups and the port enable for optional groups. Zero-fill the high bits of the last group. The family host checks virtual
   operands and permutation outputs. They add no stored group.
+  In the crossing families, as built, the pointer indicators are not a stored group. Both
+  families check the decoded base with one `η` after the ports'
+  (`crates/binary-jolt-verifier/src/stages/reduce/ports/members.rs::PortFamily::parameters`):
+  `PortBounds` checks it as `η_B E_g (1 − a) Base` at `τ`. Only stores have the 128-bit `Δ`
+  segment, which two more `η` check. Its increment words `Δ₀, Δ₁` are lane-scoped reads that
+  the endpoint evaluates at `r_bit`, so `LinkWeights`, the family's member with lanes, checks
+  them as `E_u (1 − a)(η_0 [ℓ < 1] + η_1) W(ℓ)` at the link point `u`: `η_0` weighs the masked
+  sum and `η_1` the whole-lane sum. So `Δ₀` has weight `η_0 + η_1` and `Δ₁` weight `η_1`, and
+  equal words cannot cancel. Both reads already open at the family's endpoint.
 - **Advice.** For every convention check the bit `z`, `z⁺(1−z)=0`, `eq(u,0)(1−z)=0`
   and `(1−z) byte=0` in order. Use byte offset `i` in the committed little-endian advice
   words. Raw bytes require no further equation. For framed bytes, version 1, append
@@ -749,7 +824,8 @@ The following lists fix the equation and source order. A bit check on `v` means 
   without a draw or send. For convention 3 append `1−z=0` instead. Give it the next
   equation coefficient and omit both framed-byte checks. Keep the ordinary shifted read
   with `z_A = 0` and the same exit vector. Physical padding outside `A` never participates.
-  Until the cycles and records hosts exist, the advice host runs directly after the lookup. Its
+  Until the cycles host exists, the advice host runs after the stall host and the records host
+  on Single, and after the cut host and the records host on First. Its
   initial group `τ, c₀, …, c₃` has loss `log₂ A + 1`, and its schedule difficulty comes before
   `τ`. Its exit is one vector send of `z, z⁺, byte` in that order. For raw bytes its terminal is
   the single final pair `(1−z) · eq(τ,r) [c₀z + c₁z⁺ + c₂eq(r,0) + c₃byte]` with the public

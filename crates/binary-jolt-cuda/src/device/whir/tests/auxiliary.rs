@@ -1,16 +1,22 @@
+#[cfg(feature = "cuda")]
 use binary_jolt_verifier::bitz::{
     auxiliary::AuxSource,
     plan::{AuxRoot, BitzVersion, Levels},
 };
+#[cfg(feature = "cuda")]
+use binary_jolt_verifier::commitment::BitsWire;
+#[cfg(feature = "cuda")]
+use binary_jolt_verifier::hash_suite::SUB_PROTOCOL_SUITE;
+#[cfg(feature = "cuda")]
 use binary_jolt_verifier::whir::{error::WhirError, merkle::Leaves};
-use binary_jolt_verifier::{commitment::BitsWire, hash_suite::SUB_PROTOCOL_SUITE};
 
 use super::*;
-#[cfg(not(feature = "cuda"))]
-use crate::device::budget::OPEN as OPEN_STAGE;
 use crate::device::whir::levels::KeptLevels;
-use crate::device::whir::AuxiliaryWhir;
-use crate::device::{ProofContext, DEVICE_BYTES};
+#[cfg(feature = "cuda")]
+use crate::device::whir::{AuxiliaryRows, AuxiliaryWhir, PopulatedAuxiliaryRows};
+#[cfg(feature = "cuda")]
+use crate::device::ProofContext;
+use crate::device::DEVICE_BYTES;
 
 // keep: (b) the canonical committed T26 BitZ opening keeps every WHIR level in the planned arena
 #[test]
@@ -39,7 +45,7 @@ fn bitz_t26_auxiliary_whir_budget_keeps_later_levels() {
     assert_eq!(codeword_bytes, 16 << 20);
 
     let mut shape = Shape::new(26, 1, vec![20]);
-    let slot = shape.auxiliary_whir(source).unwrap();
+    let slot = shape.declare_auxiliary_whir(source).unwrap();
     let plan = fits(&shape).unwrap();
     assert!(plan.bytes() <= DEVICE_BYTES);
     let rows = &plan.tables[slot.row_slot().index];
@@ -59,80 +65,11 @@ fn bitz_t26_auxiliary_whir_budget_keeps_later_levels() {
     assert!(KeptLevels::plan(&arena, schedule).is_some(), "{schedule:?}");
 }
 
+#[cfg(feature = "cuda")]
 const AUX_CASES: [(u8, u8, bool); 4] =
     [(10, 8, true), (10, 1, false), (11, 5, true), (11, 1, false)];
 
-// keep: (d) successive heterogeneous commits preserve CPU WHIR bytes in one arena
-#[test]
-fn continuation_whir_slots_admit_heterogeneous_commits() {
-    let small = Pair::new(11, 1);
-    let mut large = Pair::folded();
-    large.trace = commit_shape(13, SUB_PROTOCOL_SUITE);
-    let mut shape = Shape::new(12, 2, Vec::new());
-    shape
-        .commit_shapes(&[small.trace.clone(), large.trace.clone()])
-        .unwrap();
-    let sources = [small.source.clone(), large.source.clone()];
-    assert_ne!(sources[0].geometry(), sources[1].geometry());
-    let trace_only = fits(&shape).unwrap();
-    assert!(trace_only.whir_schedule.is_some());
-    assert_eq!(trace_only.tables.len(), 2);
-    shape.auxiliary_whir_sources(&sources).unwrap();
-
-    let plan = fits(&shape).unwrap();
-    assert_eq!(plan.whir_schedule, trace_only.whir_schedule);
-    let auxiliary_tables = &plan.tables[trace_only.tables.len()..];
-    assert_eq!(auxiliary_tables.len(), 1);
-    for trace in [&small.trace, &large.trace] {
-        let arena = WhirArena::new(&plan, trace).unwrap();
-        let rows = 1 << trace.plan().geometry().log_rows;
-        assert_eq!(
-            super::super::rows_offset(&plan, rows),
-            Some(arena.rows.offset)
-        );
-        assert_eq!(arena.row_count, rows);
-    }
-    assert!(super::super::rows_offset(&plan, 1 << 11).is_none());
-
-    let slots = shape.auxiliary_slots().unwrap();
-    assert_eq!(slots.len(), sources.len());
-    let shared = slots[0].row_slot();
-    assert_eq!(shared.index, trace_only.tables.len());
-    assert_eq!(
-        auxiliary_tables[0].len,
-        1 << large.source.geometry().log_rows
-    );
-    for (slot, source) in slots.iter().zip(&sources) {
-        assert!(slot.matches_source(source));
-        assert_eq!(slot.row_slot(), shared);
-        let commit = crate::device::whir::auxiliary_shape(source).unwrap();
-        let rows = Span {
-            offset: plan.tables[shared.index].offset,
-            bytes: 32 << source.geometry().log_rows,
-        };
-        let arena = WhirArena::with_rows(&plan, &commit, Some(rows)).unwrap();
-        assert_eq!(arena.codeword.bytes, 16 * commit.codeword_len() as u64);
-    }
-
-    #[cfg(not(feature = "cuda"))]
-    {
-        let backend = CudaBackend::emulated(&shape).unwrap();
-        let session = backend.session(&shape).unwrap();
-        let ctx = session.context();
-        let model = Model::new(&plan);
-        let small = Pair {
-            auxiliary: slots[0].clone(),
-            ..small
-        };
-        let large = Pair {
-            auxiliary: slots[1].clone(),
-            ..large
-        };
-        small.parity(ctx, model.clone(), true, || {}, || {});
-        large.parity(ctx, model, false, || {}, || {});
-    }
-}
-
+#[cfg(feature = "cuda")]
 struct Pair {
     shape: Shape,
     trace: CheckedCommitShape,
@@ -140,6 +77,7 @@ struct Pair {
     auxiliary: AuxiliaryWhir,
 }
 
+#[cfg(feature = "cuda")]
 impl Pair {
     fn new(log_bits: u8, rate: u8) -> Self {
         let trace = commit_shape(12, SUB_PROTOCOL_SUITE);
@@ -148,13 +86,24 @@ impl Pair {
         let source = AuxSource::new(&levels, Some(&root)).unwrap().unwrap();
         let mut shape = Shape::new(12, 1, Vec::new());
         shape.commit(&trace).unwrap();
-        let auxiliary = shape.auxiliary_whir(&source).unwrap();
+        let auxiliary = shape.declare_auxiliary_whir(&source).unwrap();
         Self {
             shape,
             trace,
             source,
             auxiliary,
         }
+    }
+
+    fn populate_auxiliary(
+        ctx: &ProofContext,
+        rows: AuxiliaryRows,
+        data: &[[u64; 4]],
+    ) -> PopulatedAuxiliaryRows {
+        assert_eq!(data.len(), rows.table().len());
+        ctx.write_host(rows.table(), data).unwrap();
+        // SAFETY: `write_host` initialized every word of `rows.table()` on `ctx`'s stream.
+        unsafe { rows.assume_populated() }
     }
 
     fn folded() -> Self {
@@ -167,11 +116,13 @@ impl Pair {
     fn parity(
         &self,
         ctx: &ProofContext,
-        stream: Arc<dyn WhirStream>,
         aux_first: bool,
         after_trace_commit: impl FnOnce(),
         after_aux_open: impl FnOnce(),
     ) {
+        use binary_jolt_transcript::schedule::Output as WireOutput;
+        use binary_jolt_transcript::ScriptedLaneInspection;
+
         let plan = &ctx.device().plan;
         let trace_log_rows = self.trace.plan().geometry().log_rows;
         let trace_rows = rows(trace_log_rows);
@@ -203,44 +154,22 @@ impl Pair {
             commit_with_plan(aux_shape.plan().clone(), &aux_rows, &mut cpu).unwrap();
 
         let mut gpu = recorded_fixture(b"concurrent-whir");
+        let gpu_t = gpu.integer_prover_transcript();
         let arena = WhirArena::new(plan, &self.trace).unwrap();
-        stream
-            .upload(arena.rows.offset, trace_rows.as_flattened())
-            .unwrap();
-        let resident = ctx.resident_rows(trace_rows.len());
-        #[cfg(feature = "cuda")]
-        let (trace_commitment, gpu_trace) =
-            crate::device::whir::commit(ctx, resident, self.trace.clone(), &mut gpu).unwrap();
-        #[cfg(not(feature = "cuda"))]
-        let trace_stream = Arc::clone(&stream);
-        #[cfg(not(feature = "cuda"))]
-        let (trace_commitment, gpu_trace) = commit_on(
-            trace_stream,
-            plan,
-            ctx.whir_workspace(),
-            resident,
-            self.trace.clone(),
-            &mut gpu,
+        let staged = stage_rows(
+            ctx,
+            arena.rows.offset,
+            trace_rows.len(),
+            trace_rows.as_flattened(),
         )
         .unwrap();
+        let (trace_commitment, gpu_trace) =
+            commit_claimed_with(ctx, staged, self.trace.clone(), gpu_t, None).unwrap();
         after_trace_commit();
         let staging = self.auxiliary.reserve(ctx).unwrap();
-        #[cfg(feature = "cuda")]
-        let (aux_commitment, gpu_aux) =
-            staging.upload(&aux_rows).unwrap().commit(&mut gpu).unwrap();
-        #[cfg(not(feature = "cuda"))]
-        let (aux_commitment, gpu_aux) = {
-            let mut staging = staging;
-            let (destination, len) = staging.device_destination();
-            assert_eq!(len, aux_rows.len());
-            stream
-                .upload(destination.addr() as u64, aux_rows.as_flattened())
-                .unwrap();
-            // SAFETY: the model upload initialized every row and no writer retains the destination.
-            unsafe { staging.assume_populated() }
-                .commit_on(stream, &mut gpu)
-                .unwrap()
-        };
+        let (aux_commitment, gpu_aux) = Self::populate_auxiliary(ctx, staging, &aux_rows)
+            .commit(gpu_t)
+            .unwrap();
         let commit_bytes = |commitment: &WhirCommitment| {
             let mut bytes = Vec::new();
             commitment.write(&mut bytes);
@@ -256,36 +185,54 @@ impl Pair {
             Err(FoldedWhirError::Gpu(GpuError::Op(OpError::Taken { .. })))
         ));
 
-        let (trace, aux, expected_trace, expected_aux) = if aux_first {
-            let aux = gpu_aux.open(&aux_opening, &mut gpu).unwrap();
+        let (mut trace_wire, mut expected_trace_wire) =
+            (WireOutput::default(), WireOutput::default());
+        let (aux, expected_aux) = if aux_first {
+            let aux = gpu_aux.open(&aux_opening, gpu_t).unwrap();
             after_aux_open();
-            let trace = gpu_trace.open(&trace_opening, &mut gpu).unwrap();
+            gpu_trace
+                .open_stream(&trace_opening, gpu_t, &mut trace_wire)
+                .unwrap();
             let expected_aux = open(cpu_aux, &aux_opening, &mut cpu).unwrap();
-            let expected_trace = open(cpu_trace, &trace_opening, &mut cpu).unwrap();
-            (trace, aux, expected_trace, expected_aux)
+            open_stream(
+                cpu_trace,
+                &trace_opening,
+                &mut cpu,
+                &mut expected_trace_wire,
+            )
+            .unwrap();
+            (aux, expected_aux)
         } else {
-            let trace = gpu_trace.open(&trace_opening, &mut gpu).unwrap();
-            let aux = gpu_aux.open(&aux_opening, &mut gpu).unwrap();
-            let expected_trace = open(cpu_trace, &trace_opening, &mut cpu).unwrap();
+            gpu_trace
+                .open_stream(&trace_opening, gpu_t, &mut trace_wire)
+                .unwrap();
+            let aux = gpu_aux.open(&aux_opening, gpu_t).unwrap();
+            open_stream(
+                cpu_trace,
+                &trace_opening,
+                &mut cpu,
+                &mut expected_trace_wire,
+            )
+            .unwrap();
             let expected_aux = open(cpu_aux, &aux_opening, &mut cpu).unwrap();
-            (trace, aux, expected_trace, expected_aux)
+            (aux, expected_aux)
         };
+        let trace_bytes = trace_wire.into_bytes();
+        assert_eq!(trace_bytes, expected_trace_wire.into_bytes());
         let encode = |proof: &WhirOpeningProof, schedule: &Schedule| {
             let mut bytes = Vec::new();
             proof.write_for_schedule(&mut bytes, schedule).unwrap();
             bytes
         };
-        for (proof, expected, shape) in [
-            (&trace, &expected_trace, &self.trace),
-            (&aux, &expected_aux, &aux_shape),
-        ] {
-            let schedule = shape.plan().schedule();
-            assert_eq!(encode(proof, schedule), encode(expected, schedule));
-        }
-        assert_eq!(gpu.events(), cpu.events());
+        let aux_schedule = aux_shape.plan().schedule();
+        assert_eq!(
+            encode(&aux, aux_schedule),
+            encode(&expected_aux, aux_schedule)
+        );
+        assert_eq!(gpu.state(), cpu.state());
         assert!(self.auxiliary.reserve(ctx).is_ok());
         self.check_auxiliary(
-            (&trace_commitment, &trace_opening, &trace),
+            (&trace_commitment, &trace_opening, &trace_bytes),
             (&aux_commitment, &aux_opening, &aux),
             aux_first,
         );
@@ -293,14 +240,13 @@ impl Pair {
 
     fn check_auxiliary(
         &self,
-        (trace_commitment, trace_opening, trace): (
-            &WhirCommitment,
-            &BitsOpening<'_>,
-            &WhirOpeningProof,
-        ),
+        (trace_commitment, trace_opening, trace): (&WhirCommitment, &BitsOpening<'_>, &[u8]),
         (aux_commitment, aux_opening, aux): (&WhirCommitment, &BitsOpening<'_>, &WhirOpeningProof),
         aux_first: bool,
     ) {
+        use binary_jolt_verifier::proof::stream::Stream;
+        use binary_jolt_verifier::whir::merkle::MerkleScratch;
+
         let verify = |proof| {
             let mut transcript = recorded_fixture(b"concurrent-whir");
             let trace_state = WhirBits::verify_commit(
@@ -322,8 +268,16 @@ impl Pair {
             )
             .unwrap();
             if !aux_first {
-                WhirBits::verify_opening(&(), trace_state, trace_opening, trace, &mut transcript)
-                    .unwrap();
+                let mut stream = Stream::new(trace, 0);
+                WhirBits::verify_opening_stream(
+                    trace_state,
+                    trace_opening,
+                    &mut stream,
+                    &mut transcript,
+                    &mut MerkleScratch::default(),
+                )
+                .unwrap();
+                stream.finish().unwrap();
             }
             WhirBits::verify_opening(&(), aux_state, aux_opening, proof, &mut transcript)
         };
@@ -340,92 +294,18 @@ impl Pair {
     }
 }
 
-// keep: (d) a sampled one-symbol oracle opens alongside the trace without evicting its expansion
-#[cfg(not(feature = "cuda"))]
-#[test]
-fn concurrent_auxiliary_and_trace_match_cpu() {
-    for (log_bits, rate, aux_first) in AUX_CASES {
-        let mut pair = Pair::new(log_bits, rate);
-        let row_count = 1 << pair.source.geometry().log_rows;
-        pair.shape
-            .expand(ExpandCapacity::for_trace(12, false, 64))
-            .unwrap();
-        let after_open = OPEN_STAGE + 1;
-        let late = pair.shape.table::<u64>(1, after_open..=after_open).unwrap();
-        let backend = CudaBackend::emulated(&pair.shape).unwrap();
-        let session = backend.session(&pair.shape).unwrap();
-        let ctx = session.context();
-        let _late = ctx.reserve(late, 1).unwrap();
-        for wrong in [&[][..], &[[0; 4]; 3][..]] {
-            let rows = pair.auxiliary.reserve(ctx).unwrap();
-            assert!(matches!(
-                rows.upload(wrong),
-                Err(FoldedWhirError::Rows {
-                    rows,
-                    expected
-                }) if rows == wrong.len() && expected == row_count
-            ));
-        }
-        let rows = pair
-            .auxiliary
-            .reserve(ctx)
-            .unwrap()
-            .upload(&vec![[0; 4]; row_count])
-            .unwrap();
-        let mut transcript = recorded_fixture(b"failed-auxiliary");
-        assert!(rows.commit_on(Arc::new(Faulted), &mut transcript).is_err());
-        let mut rows = pair.auxiliary.reserve(ctx).unwrap();
-        let (at, len) = rows.device_destination();
-        let aux_span = Span {
-            offset: at.addr() as u64,
-            bytes: len as u64 * 32,
-        };
-        drop(rows);
-        let model = Model::new(&ctx.device().plan);
-        pair.parity(
-            ctx,
-            model.clone(),
-            aux_first,
-            || {
-                let _ = session.publish_leased_trace().unwrap();
-            },
-            || {
-                assert!(session.with_expanded_trace(|_| ()).is_some());
-            },
-        );
-        let bridges = model
-            .log
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|entry| entry.0 == Kind::Launch("binary_jolt_launch_whir_bridge_weight"))
-            .count();
-        assert_eq!(bridges, 2, "log bits {log_bits}, rate {rate}");
-        if row_count > 2 {
-            assert_eq!(model.touching(Kind::Download, aux_span, 0), [] as [u64; 0]);
-        }
-    }
-}
-
 // keep: (d) both co-resident device oracles match CPU proof bytes and transcript effects in either opening order
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "device suite: cargo nextest run --run-ignored only -p binary-jolt-cuda (5090 rental)"]
 fn device_concurrent_auxiliary_and_trace_match_cpu() {
-    use crate::device::whir::ArenaStream;
     use crate::device::{Device, DeviceTelemetry};
 
     for (log_bits, rate, aux_first) in AUX_CASES {
         let pair = Pair::new(log_bits, rate);
         let device = Device::new(0, &pair.shape).unwrap();
         let ctx = device.begin().unwrap();
-        pair.parity(
-            &ctx,
-            Arc::new(ArenaStream(ctx.clone())),
-            aux_first,
-            || {},
-            || {},
-        );
+        pair.parity(&ctx, aux_first, || {}, || {});
     }
     // A one-lane bridge has no level batch before the closing window.
     let pair = Pair::new(9, 3);
@@ -444,12 +324,8 @@ fn device_concurrent_auxiliary_and_trace_match_cpu() {
     let mut gpu = recorded_fixture(b"single-lane");
     let (_, state) = commit_with_plan(shape.plan().clone(), &rows, &mut cpu).unwrap();
     let expected = open(state, &opening, &mut cpu).unwrap();
-    let (_, oracle) = pair
-        .auxiliary
-        .reserve(&ctx)
-        .unwrap()
-        .upload(&rows)
-        .unwrap()
+    let staging = pair.auxiliary.reserve(&ctx).unwrap();
+    let (_, oracle) = Pair::populate_auxiliary(&ctx, staging, &rows)
         .commit(&mut gpu)
         .unwrap();
     let before = DeviceTelemetry::now();
@@ -463,37 +339,15 @@ fn device_concurrent_auxiliary_and_trace_match_cpu() {
     assert_eq!(work.whir_query_waits, 1);
 }
 
-// keep: (d) a folded auxiliary oracle matches CPU bytes without downloading its rows
-#[cfg(not(feature = "cuda"))]
-#[test]
-fn concurrent_folded_auxiliary_and_trace_match_cpu() {
-    let pair = Pair::folded();
-    let backend = CudaBackend::emulated(&pair.shape).unwrap();
-    let session = backend.session(&pair.shape).unwrap();
-    let ctx = session.context();
-    let rows = {
-        let mut lease = pair.auxiliary.reserve(ctx).unwrap();
-        let (destination, len) = lease.device_destination();
-        Span {
-            offset: (destination.addr() - ctx.device().arena.addr()) as u64,
-            bytes: (len * size_of::<[u64; 4]>()) as u64,
-        }
-    };
-    let model = Model::new(&ctx.device().plan);
-    pair.parity(ctx, model.clone(), true, || {}, || {});
-    assert_eq!(model.touching(Kind::Download, rows, 0), [] as [u64; 0]);
-}
-
 // keep: (d) 32-symbol auxiliary WHIR opens retained device leaves and rejects tampering
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "device suite: cargo nextest run --run-ignored only -p binary-jolt-cuda (5090 rental)"]
 fn device_concurrent_folded_auxiliary_and_trace_match_cpu() {
-    use crate::device::whir::ArenaStream;
     use crate::device::Device;
 
     let pair = Pair::folded();
     let device = Device::new(0, &pair.shape).unwrap();
     let ctx = device.begin().unwrap();
-    pair.parity(&ctx, Arc::new(ArenaStream(ctx.clone())), true, || {}, || {});
+    pair.parity(&ctx, true, || {}, || {});
 }

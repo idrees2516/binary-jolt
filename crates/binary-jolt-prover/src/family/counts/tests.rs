@@ -234,7 +234,7 @@ fn straddle_counts_visit_the_sparse_records_only() {
     };
     let records = [record(3), record(1 << 20), record(3)];
     let reads = [1, 2, 0].map(|ordinal| StraddleRead {
-        ordinal,
+        ordinal: Some(ordinal),
         old: [0; 2],
         source: 0,
     });

@@ -1,18 +1,14 @@
 use binary_jolt_arith::{Configuration, TraceExponent};
 #[cfg(all(test, feature = "cuda", feature = "test-utils"))]
 use binary_jolt_cuda::device::telemetry::ProofExecution;
-use binary_jolt_cuda::{
-    continuation_plan::{AdvisedCut, StrictReleaseStreamPlan},
-    strict_release_configuration_capability, CapabilityMiss, CudaBackend, MemoryWork,
-};
 #[cfg(feature = "test-utils")]
+use binary_jolt_cuda::CudaSession;
 use binary_jolt_cuda::{
-    continuation_plan::{ReleaseOracles, ReleaseStream, WorkingCut},
-    ContinuationPlanError, CudaSession, DeviceHandles,
+    continuation_plan::{AdvisedCut, ReleaseOracles, ReleaseStream, WorkingCut},
+    strict_release_configuration_capability, CapabilityMiss, ContinuationPlanError, CudaBackend,
+    DeviceHandles, MemoryWork,
 };
-#[cfg(feature = "test-utils")]
 use binary_jolt_isa::DecodeMode;
-#[cfg(feature = "test-utils")]
 use binary_jolt_prover::{
     continuation::{
         AssembledChunk, ChunkSealer, ChunkingError, OverlappedStream, PlannedChunk, ScoutTimings,
@@ -21,92 +17,47 @@ use binary_jolt_prover::{
     error::BinaryJoltProverError,
     prover::{ClearSends, ProverPreprocessing, ProvingBackend},
 };
-#[cfg(feature = "test-utils")]
 use binary_jolt_tracer::{BinaryJoltProgram, WorkerPanicContext};
 use binary_jolt_verifier::{
     admission::{Admission, AdmissionError, ContinuationPolicy, DescriptorPolicy},
-    advice::AdviceRegion,
-};
-#[cfg(feature = "test-utils")]
-use binary_jolt_verifier::{
-    advice::check_context,
+    advice::{check_context, AdviceRegion},
+    continuation::Continuation,
     statement::Statement,
     whir::{params::ParameterSet, WhirBits},
 };
-#[cfg(feature = "test-utils")]
 use common::jolt_device::MemoryLayout;
-#[cfg(all(unix, feature = "test-utils"))]
+#[cfg(unix)]
 use libc::{clock_gettime, timespec, CLOCK_THREAD_CPUTIME_ID};
 #[cfg(feature = "test-utils")]
 use serde_json::Value;
-#[cfg(feature = "test-utils")]
-use std::any::Any;
-#[cfg(feature = "test-utils")]
-use std::cell::Cell;
-#[cfg(feature = "test-utils")]
-use std::panic::{catch_unwind, AssertUnwindSafe};
-#[cfg(feature = "test-utils")]
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    mpsc::{channel, sync_channel, SyncSender},
-    Arc,
-};
-#[cfg(feature = "test-utils")]
-use std::thread::{self, Builder, JoinHandle};
-#[cfg(feature = "test-utils")]
-use std::time::{Duration, Instant};
+#[cfg(all(test, feature = "cuda", feature = "test-utils"))]
+use std::sync::{Mutex, PoisonError};
 use std::{
+    any::Any,
+    cell::Cell,
     error::Error,
     fmt::{Display, Formatter, Result as FmtResult},
+    panic::{catch_unwind, AssertUnwindSafe},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{channel, sync_channel, SyncSender},
+        Arc,
+    },
+    thread::{self, Builder, JoinHandle},
+    time::{Duration, Instant},
 };
 
-#[cfg(feature = "test-utils")]
 use super::{
-    check_guest_layout, monotonic_ns, AdmittedBlockProgram, BlockChunkTiming, BlockChunkWire,
-    BlockProgram, BlockSource, CutPlanner, PreStartedScout, PreparedBlock, PreparedProgram,
-    RamPlan, ScoutRetentionOutcome, ScoutSource, ScoutWorkerPanic, ScoutedBlock, StreamResult,
+    check_guest_layout, monotonic_ns, AdmittedBlockProgram, BaseCounters, BlockProgram,
+    BlockSource, CutPlanner, PreStartedScout, PreparedBlock, PreparedProgram, ProgramRequest,
+    RamPlan, ScoutSource, ScoutWorkerPanic, StreamEvent, StreamPurpose, StreamResult,
 };
-use super::{ProgramRequest, StreamEvent, StreamPurpose};
+#[cfg(feature = "test-utils")]
+use super::{BlockChunkTiming, BlockChunkWire, ScoutedBlock};
 use crate::{tree::check_chunks, ChunkSource, PipelineResult};
 
-#[cfg(feature = "test-utils")]
-struct PrecheckedReleaseStream {
-    region: AdviceRegion,
-    trace: TraceExponent,
-    genesis: Statement,
-    parameters: ParameterSet,
-}
+const STREAM_MAX_SNAPSHOT_LOG_WORDS: u8 = 25;
 
-#[cfg(feature = "test-utils")]
-fn precheck_release_stream(
-    scout_program: &BlockProgram,
-    public_input: &[u8],
-    expected_output: &[u8],
-    advice_len: usize,
-    chunk_cap: u32,
-    log_t: u8,
-) -> PipelineResult<PrecheckedReleaseStream> {
-    let layout = MemoryLayout::try_new(&scout_program.memory)?;
-    let region = AdviceRegion::new(&layout, u64::try_from(advice_len)?)?;
-    let trace = TraceExponent::try_from(u64::from(log_t))?;
-    let genesis = scout_program
-        .genesis(public_input.to_vec(), expected_output.to_vec())
-        .map_err(|error| -> Box<dyn Error> { error })?;
-    let parameters = scout_program.preprocessing.registered_parameters()?;
-    if chunk_cap == 0 {
-        return Err(ChunkingError::Dimension.into());
-    }
-    check_context(scout_program.preprocessing.verifier(), &genesis, trace)
-        .map_err(|error| ChunkingError::from(BinaryJoltProverError::from(error)))?;
-    Ok(PrecheckedReleaseStream {
-        region,
-        trace,
-        genesis,
-        parameters,
-    })
-}
-
-#[cfg(feature = "test-utils")]
 fn run_scoped_pair<A, B>(
     background_panic: &'static str,
     foreground_panic: &'static str,
@@ -127,10 +78,8 @@ where
     })
 }
 
-#[cfg(feature = "test-utils")]
 struct JoinOnDrop<T>(Option<JoinHandle<T>>);
 
-#[cfg(feature = "test-utils")]
 impl<T> JoinOnDrop<T> {
     const fn new(handle: JoinHandle<T>) -> Self {
         Self(Some(handle))
@@ -144,7 +93,6 @@ impl<T> JoinOnDrop<T> {
     }
 }
 
-#[cfg(feature = "test-utils")]
 impl<T> Drop for JoinOnDrop<T> {
     fn drop(&mut self) {
         if let Some(handle) = self.0.take() {
@@ -179,16 +127,28 @@ impl Error for ReleaseStreamError {
     }
 }
 
-#[cfg(feature = "test-utils")]
 pub(super) struct Streaming<'a> {
     session: &'a ReleaseStream<'a>,
     trace: TraceExponent,
-    #[cfg(all(test, feature = "cuda"))]
+    #[cfg(all(test, feature = "cuda", feature = "test-utils"))]
     hold_plan_until_assemble: bool,
+    #[cfg(all(test, feature = "cuda", feature = "test-utils"))]
+    executions: Mutex<Vec<ProofExecution>>,
 }
 
-#[cfg(feature = "test-utils")]
-impl Streaming<'_> {
+impl<'a> Streaming<'a> {
+    fn new(session: &'a ReleaseStream<'a>, trace: TraceExponent) -> Self {
+        Self {
+            session,
+            trace,
+            #[cfg(all(test, feature = "cuda", feature = "test-utils"))]
+            hold_plan_until_assemble: HOLD_PLAN_UNTIL_ASSEMBLE.get(),
+            #[cfg(all(test, feature = "cuda", feature = "test-utils"))]
+            executions: Mutex::new(Vec::new()),
+        }
+    }
+
+    #[cfg(feature = "test-utils")]
     pub(super) fn prove(
         &self,
         request: ProgramRequest<'_>,
@@ -218,39 +178,14 @@ impl Streaming<'_> {
     }
 }
 
-#[cfg(feature = "test-utils")]
 impl CutPlanner for Streaming<'_> {
     type Plan = WorkingCut;
     const BUFFERED_CUTS: usize = 1;
 
     fn prepare(&self, plan: &WorkingCut, chunk: &AssembledChunk) {
-        plan.prepare_expansion(chunk.witness());
-        self.session.prepare_ingress(plan, chunk);
-    }
-
-    fn plan(
-        &self,
-        preprocessing: &ProverPreprocessing<WhirBits>,
-        genesis: &Statement,
-        cut: &PlannedChunk,
-    ) -> StreamResult<WorkingCut> {
-        let _span = tracing::info_span!("continuation.cut.plan", chunk = cut.index()).entered();
-        let families = cut.family_descriptor(preprocessing, genesis, self.trace)?;
-        let refusal = |error: Box<dyn Error>| ContinuationPlanError::StreamCut {
-            index: cut.index(),
-            reason: error.to_string(),
-        };
-        let descriptor =
-            AdvisedCut::new(&families, cut.snapshot_out_log_words()?).map_err(refusal)?;
-        self.session
-            .plan_cut(
-                preprocessing,
-                self.trace.get(),
-                cut.index(),
-                cut.geometry().role,
-                &descriptor,
-            )
-            .map_err(|error| refusal(error).into())
+        if plan.prepare_expansion(chunk) {
+            self.session.prepare_ingress(plan, chunk);
+        }
     }
 
     fn plan_and_assemble(
@@ -273,13 +208,13 @@ impl CutPlanner for Streaming<'_> {
             .prepare_snapshot_slots(role, &descriptor)
             .map_err(refusal)?;
         let dispatch = tracing::dispatcher::get_default(Clone::clone);
-        #[cfg(all(test, feature = "cuda"))]
+        #[cfg(all(test, feature = "cuda", feature = "test-utils"))]
         let (release, wait) = self.hold_plan_until_assemble.then(channel::<()>).unzip();
         run_scoped_pair(
             "cut planning thread panicked",
             "chunk assembly panicked",
             move || {
-                #[cfg(all(test, feature = "cuda"))]
+                #[cfg(all(test, feature = "cuda", feature = "test-utils"))]
                 if let Some(rx) = wait {
                     let _ = rx.recv();
                 }
@@ -298,7 +233,7 @@ impl CutPlanner for Streaming<'_> {
                 })
             },
             move || {
-                #[cfg(all(test, feature = "cuda"))]
+                #[cfg(all(test, feature = "cuda", feature = "test-utils"))]
                 let _release = release;
                 assemble(cut)
             },
@@ -312,16 +247,54 @@ impl CutPlanner for Streaming<'_> {
         stream: &mut OverlappedStream,
         sealer: &mut ChunkSealer<'_, WhirBits, impl ProvingBackend<Sink = ClearSends>>,
         witness: AssembledChunk,
+        counters: Option<&BaseCounters>,
     ) -> StreamResult<Option<StreamChunk>> {
-        self.session
-            .with_cut(plan, preprocessing, |session| {
-                sealer.with_cut_backend(session, |cut| stream.push(cut, witness))
-            })?
-            .map_err(Into::into)
+        let has_input = witness
+            .statement()
+            .continuation
+            .as_ref()
+            .is_some_and(Continuation::has_input);
+        self.session.with_cut(plan, preprocessing, |session| {
+            if let Some(counters) = counters {
+                counters.record_seal_start();
+            }
+            let ready = sealer.with_cut_backend(session, |cut| stream.push(cut, witness))?;
+            let (completions, work, fallbacks) = (
+                session.strict_release_completions(),
+                session.memory_work(),
+                session.memory_fallbacks(),
+            );
+            let expected = MemoryWork {
+                read: 1,
+                image: usize::from(!has_input),
+                value: 1,
+                bytecode: 1,
+            };
+            if completions.generation != 1
+                || !completions.published
+                || work != expected
+                || fallbacks != MemoryWork::default()
+            {
+                return Err(CudaChunkError::Incomplete {
+                    expected_chunks: 1,
+                    generation: completions.generation,
+                    published: completions.published,
+                    work,
+                    fallbacks,
+                }
+                .into());
+            }
+            #[cfg(all(test, feature = "cuda", feature = "test-utils"))]
+            self.executions
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .extend(session.executions());
+            Ok(ready)
+        })?
     }
 }
 
-#[cfg(all(unix, feature = "test-utils"))]
+#[cfg(unix)]
 fn thread_cpu_ns() -> u64 {
     let mut stamp = timespec {
         tv_sec: 0,
@@ -336,12 +309,11 @@ fn thread_cpu_ns() -> u64 {
     secs.saturating_mul(1_000_000_000).saturating_add(nanos)
 }
 
-#[cfg(all(not(unix), feature = "test-utils"))]
+#[cfg(not(unix))]
 fn thread_cpu_ns() -> u64 {
     0
 }
 
-#[cfg(feature = "test-utils")]
 pub(super) struct PrestartedScoutInput<'a> {
     pub(super) scout: &'a BlockProgram,
     pub(super) genesis: &'a Statement,
@@ -365,13 +337,13 @@ pub(super) fn run_prestarted_scout(
     input: PrestartedScoutInput<'_>,
     send: SyncSender<PlannedChunk>,
 ) -> StreamResult<()> {
-    run_prestarted_scout_checked(input, send).0
+    run_prestarted_scout_checked(input, send, None).0
 }
 
-#[cfg(feature = "test-utils")]
 pub(super) fn run_prestarted_scout_checked(
     input: PrestartedScoutInput<'_>,
     send: SyncSender<PlannedChunk>,
+    counters: Option<&BaseCounters>,
 ) -> (StreamResult<()>, Option<&'static str>) {
     let PrestartedScoutInput {
         scout: scout_ref,
@@ -423,6 +395,9 @@ pub(super) fn run_prestarted_scout_checked(
                     return Err("scout cancelled".into());
                 }
                 let (scout, status) = source.start_with_mode(domains, image)?;
+                if let Some(counters) = counters {
+                    counters.record_execution_start();
+                }
                 native_scout.set(status.used_native);
                 native_load_ms.set(status.load_ms);
                 interp_start_ms.set(status.interp_ms);
@@ -455,17 +430,23 @@ pub(super) fn run_prestarted_scout_checked(
                 total_timings.stream_ms += timings.stream_ms;
                 total_timings.segments += timings.segments;
                 total_timings.boundary_replays += timings.boundary_replays;
-                let chunk_idx = cut.index();
-                let chunk_rows = cut.admitted_rows() as u64;
-                let total_rows = cut.geometry().end;
-                let is_last = cut.is_terminal();
-                let chunk_ms = chunk_elapsed.as_secs_f64() * 1e3;
-                let chunk_cpu_ms = chunk_cpu_ns as f64 / 1e6;
-                let chunk_cps = if chunk_elapsed.is_zero() {
-                    0.0
-                } else {
-                    chunk_rows as f64 / chunk_elapsed.as_secs_f64()
+                let (chunk_idx, chunk_rows, total_rows, is_last) = (
+                    cut.index(),
+                    cut.admitted_rows() as u64,
+                    cut.geometry().end,
+                    cut.is_terminal(),
+                );
+                if let Some(counters) = counters {
+                    counters.record_cut_ready(chunk_rows);
+                }
+                let cps = |rows: u64, elapsed: Duration| {
+                    if elapsed.is_zero() {
+                        0.0
+                    } else {
+                        rows as f64 / elapsed.as_secs_f64()
+                    }
                 };
+                let chunk_cps = cps(chunk_rows, chunk_elapsed);
                 let since_stream_ms = stream_started.elapsed().as_secs_f64() * 1e3;
                 let is_native = native_scout.get();
                 tracing::info_span!(
@@ -474,8 +455,8 @@ pub(super) fn run_prestarted_scout_checked(
                     last = is_last,
                     rows = chunk_rows,
                     total_rows,
-                    chunk_trace_ms = chunk_ms,
-                    cpu_ms = chunk_cpu_ms,
+                    chunk_trace_ms = chunk_elapsed.as_secs_f64() * 1e3,
+                    cpu_ms = chunk_cpu_ns as f64 / 1e6,
                     cut_state_ms = timings.cut_state_ms,
                     next_seg_ms = timings.next_seg_ms,
                     try_seg_ms = timings.try_seg_ms,
@@ -492,19 +473,13 @@ pub(super) fn run_prestarted_scout_checked(
                 )
                 .in_scope(|| {});
                 if is_last {
-                    let trace_exec_ms = exec_elapsed.as_secs_f64() * 1e3;
-                    let trace_wall_ms = scout_spawned.elapsed().as_secs_f64() * 1e3;
-                    let total_cps = if exec_elapsed.is_zero() {
-                        0.0
-                    } else {
-                        total_rows as f64 / exec_elapsed.as_secs_f64()
-                    };
+                    let total_cps = cps(total_rows, exec_elapsed);
                     tracing::info_span!(
                         "continuation.block.pre.trace_done",
                         chunks = chunk_idx + 1,
                         rows = total_rows,
-                        trace_exec_ms,
-                        trace_wall_ms,
+                        trace_exec_ms = exec_elapsed.as_secs_f64() * 1e3,
+                        trace_wall_ms = scout_spawned.elapsed().as_secs_f64() * 1e3,
                         cpu_ms = total_cpu_ns as f64 / 1e6,
                         builder_ms = builder_ms.get(),
                         load_ms = native_load_ms.get(),
@@ -547,7 +522,6 @@ pub(super) fn run_prestarted_scout_checked(
     (body_result, worker_panic)
 }
 
-#[cfg(feature = "test-utils")]
 fn combine_worker_panic<T>(
     result: PipelineResult<T>,
     worker_panic: Result<(), &'static str>,
@@ -566,7 +540,6 @@ fn combine_worker_panic<T>(
     }
 }
 
-#[cfg(feature = "test-utils")]
 fn finish_fresh_release_stream<T>(
     run_result: PipelineResult<T>,
     scout_join: Result<Option<&'static str>, Box<dyn Any + Send>>,
@@ -581,6 +554,216 @@ fn finish_fresh_release_stream<T>(
     combine_worker_panic(result, prebuilt)
 }
 
+fn run_with_oracles<T>(
+    oracles: ReleaseOracles,
+    handles: DeviceHandles,
+    trace: TraceExponent,
+    run: impl FnOnce(Streaming<'_>, &ReleaseStream<'_>) -> PipelineResult<T>,
+) -> PipelineResult<(T, Option<CudaBackend>)> {
+    let (run_result, session_finish) = match oracles.stream(handles) {
+        Ok(session) => {
+            let run_result = run(Streaming::new(&session, trace), &session);
+            (run_result, session.finish())
+        }
+        Err(error) => (Err(error.into()), Ok(None)),
+    };
+    let oracles_finish = oracles.finish();
+    match (run_result, session_finish, oracles_finish) {
+        (Ok(value), Ok(backend), Ok(())) => Ok((value, backend)),
+        (run_result, session_finish, oracles_finish) => {
+            let session_err = match session_finish {
+                Ok(Some(backend)) => {
+                    let _ = backend.finish_idle();
+                    Ok(())
+                }
+                Ok(None) => Ok(()),
+                Err(error) => Err(error),
+            };
+            let value = run_result?;
+            session_err?;
+            oracles_finish?;
+            Ok((value, None))
+        }
+    }
+}
+
+fn run_fresh_release_stream<T>(
+    request: ProgramRequest<'_>,
+    admission: &Admission,
+    max_log_words: Option<u8>,
+    counters: Option<&BaseCounters>,
+    run: impl FnOnce(
+        ProgramRequest<'_>,
+        PreparedBlock<'_>,
+        Streaming<'_>,
+        &ReleaseStream<'_>,
+    ) -> PipelineResult<T>,
+) -> PipelineResult<(T, Option<CudaBackend>)> {
+    let stream_started = Instant::now();
+    let log_t = request.log_T;
+    let warmup = JoinOnDrop::new(thread::spawn(move || DeviceHandles::for_log_t(0, log_t)));
+    let (scout_program, pending) = tracing::info_span!("continuation.block.pre.admit_program")
+        .in_scope(|| -> StreamResult<(BlockProgram, _)> {
+            let elf = request.program.clone();
+            let memory = request.memory;
+            let ((), (scout, pending, admitted)) = {
+                let elf_ref = &elf;
+                run_scoped_pair(
+                    "guest layout check thread panicked",
+                    "advice scout preparation panicked",
+                    move || check_guest_layout(elf_ref, memory),
+                    || {
+                        ProverPreprocessing::<WhirBits>::prepare_advice_scout(
+                            elf_ref,
+                            memory,
+                            DecodeMode::DataHoles,
+                            request.configuration.ap(),
+                            request.configuration,
+                            admission,
+                        )
+                        .map_err(Into::into)
+                    },
+                )?
+            };
+            let _span = tracing::info_span!("continuation.block.pre.program").entered();
+            let (mut decoded, memory, protected) = admitted.into_parts();
+            decoded.memory_init = Vec::new();
+            let source = BinaryJoltProgram::from_predecoded_with_mode(
+                elf,
+                decoded,
+                scout.bytecode().configuration().source_profile(),
+                DecodeMode::DataHoles,
+            );
+            Ok((
+                BlockProgram {
+                    source,
+                    preprocessing: scout,
+                    memory,
+                    protected,
+                },
+                pending,
+            ))
+        })
+        .map_err(|error| -> Box<dyn Error> { error })?;
+    let prechecked = (|| -> PipelineResult<_> {
+        let layout = MemoryLayout::try_new(&scout_program.memory)?;
+        let region = AdviceRegion::new(&layout, u64::try_from(request.advice.len())?)?;
+        let trace = TraceExponent::try_from(u64::from(log_t))?;
+        let genesis = scout_program
+            .genesis(
+                request.public_input.clone(),
+                request.expected_output.clone(),
+            )
+            .map_err(|error| -> Box<dyn Error> { error })?;
+        let parameters = scout_program.preprocessing.registered_parameters()?;
+        if request.chunk_cap == 0 {
+            return Err(ChunkingError::Dimension.into());
+        }
+        check_context(scout_program.preprocessing.verifier(), &genesis, trace)
+            .map_err(|error| ChunkingError::from(BinaryJoltProverError::from(error)))?;
+        let max_log_words = match max_log_words {
+            Some(words) => words,
+            None => u8::try_from(genesis.device.memory_layout.max_ram_k()?.ilog2())?
+                .clamp(5, STREAM_MAX_SNAPSHOT_LOG_WORDS),
+        };
+        Ok((region, trace, genesis, parameters, max_log_words))
+    })();
+    let (region, trace, genesis, parameters, max_log_words) = match prechecked {
+        Ok(prechecked) => prechecked,
+        Err(error) => {
+            return combine_worker_panic(
+                Err(error),
+                scout_program.source.join_prebuilt_segment_source(),
+            );
+        }
+    };
+    thread::scope(|scope| {
+        let (send, receive) = sync_channel::<PlannedChunk>(Streaming::BUFFERED_CUTS);
+        let (done_tx, done_rx) = channel::<StreamResult<()>>();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let scout_ref = &scout_program;
+        let scout_input = PrestartedScoutInput {
+            scout: scout_ref,
+            genesis: &genesis,
+            parameters: &parameters,
+            advice: request.advice,
+            ram: request.ram,
+            chunk_cap: request.chunk_cap,
+            log_t,
+            native_scout: ScoutSource::from_dir(request.native_scout),
+            stream_started,
+            cancel: Arc::clone(&cancel),
+        };
+        let dispatch = tracing::dispatcher::get_default(Clone::clone);
+        let panic_context = WorkerPanicContext::current();
+        let scout_handle = scope.spawn(move || {
+            panic_context.in_scope(|| {
+                tracing::dispatcher::with_default(&dispatch, || {
+                    let (result, worker_panic) =
+                        run_prestarted_scout_checked(scout_input, send, counters);
+                    let _ = done_tx.send(result);
+                    worker_panic
+                })
+            })
+        });
+        let mut prestarted = Some(PreStartedScout {
+            receive: Some(receive),
+            cancel,
+            done: done_rx,
+        });
+        let run_result = (|| -> PipelineResult<(T, Option<CudaBackend>)> {
+            let preprocessing = match pending.finish(admission) {
+                Ok(preprocessing) => preprocessing,
+                Err(error) => {
+                    drop((prestarted, warmup));
+                    return Err(error.into());
+                }
+            };
+            let program = AdmittedBlockProgram {
+                program: BlockProgram {
+                    source: scout_ref.source.clone(),
+                    preprocessing,
+                    memory: scout_ref.memory,
+                    protected: scout_ref.protected.clone(),
+                },
+                requested_memory: request.memory,
+                configuration: request.configuration,
+            };
+            let handles = warmup
+                .join()
+                .map_err(|_| -> Box<dyn Error> { "CUDA device warmup thread panicked".into() })??;
+            let oracles = tracing::info_span!("continuation.block.pre.oracles")
+                .in_scope(|| ReleaseOracles::new(program.preprocessing(), region, max_log_words))?;
+            let prestarted = prestarted.take();
+            run_with_oracles(oracles, handles, trace, |planner, session| {
+                let prepared = PreparedBlock {
+                    admitted: PreparedProgram::Borrowed(&program),
+                    prestarted,
+                };
+                run(request, prepared, planner, session)
+            })
+        })();
+        let (run_result, backend) = match run_result {
+            Ok((value, backend)) => (Ok(value), backend),
+            Err(error) => (Err(error), None),
+        };
+        let result = finish_fresh_release_stream(
+            run_result,
+            scout_handle.join(),
+            scout_program.source.join_prebuilt_segment_source(),
+        );
+        match result {
+            Ok(value) => Ok((value, backend)),
+            Err(error) => {
+                if let Some(backend) = backend {
+                    let _ = backend.finish_idle();
+                }
+                Err(error)
+            }
+        }
+    })
+}
+
 #[cfg(feature = "test-utils")]
 impl ProgramRequest<'_> {
     /// Supply a live block and its oracle backend to the flat runner. Both are
@@ -591,10 +774,9 @@ impl ProgramRequest<'_> {
         max_log_words: u8,
         run: impl FnOnce(ScoutedBlock<'_>, &CudaSession<'_>) -> PipelineResult<T>,
     ) -> PipelineResult<T> {
-        let stream_started = Instant::now();
-        let log_t = self.log_T;
-        let warmup = JoinOnDrop::new(thread::spawn(move || DeviceHandles::for_log_t(0, log_t)));
-        if self.replay_cuts.is_some() {
+        let (value, backend) = if self.replay_cuts.is_some() {
+            let log_t = self.log_T;
+            let warmup = JoinOnDrop::new(thread::spawn(move || DeviceHandles::for_log_t(0, log_t)));
             let program =
                 tracing::info_span!("continuation.block.pre.admit_program").in_scope(|| {
                     AdmittedBlockProgram::admit(
@@ -611,192 +793,38 @@ impl ProgramRequest<'_> {
                 .map_err(|_| "CUDA device warmup thread panicked")??;
             let oracles = tracing::info_span!("continuation.block.pre.oracles")
                 .in_scope(|| ReleaseOracles::new(program.preprocessing(), region, max_log_words))?;
-            let session = oracles.stream(handles)?;
-            let run_result = {
-                let planner = Streaming {
-                    session: &session,
-                    trace: TraceExponent::try_from(u64::from(log_t))?,
-                    #[cfg(all(test, feature = "cuda"))]
-                    hold_plan_until_assemble: HOLD_PLAN_UNTIL_ASSEMBLE.get(),
-                };
+            let trace = TraceExponent::try_from(u64::from(log_t))?;
+            run_with_oracles(oracles, handles, trace, |planner, session| {
                 let block = ScoutedBlock {
-                    streaming: Some(planner),
-                    retention: ScoutRetentionOutcome::Disabled,
+                    streaming: planner,
                     request: self,
                     prepared: PreparedBlock {
                         admitted: PreparedProgram::Borrowed(&program),
-                        plans: None,
                         prestarted: None,
                     },
                 };
                 run(block, session.oracles())
-            };
-            let session_finish = session.finish();
-            let oracles_finish = oracles.finish();
-            let value = run_result?;
-            session_finish?;
-            oracles_finish?;
-            return Ok(value);
-        }
-
-        let prepared = tracing::info_span!("continuation.block.pre.admit_program")
-            .in_scope(|| -> StreamResult<(BlockProgram, _)> {
-                let elf = self.program.clone();
-                let memory = self.memory;
-                let ((), (scout, pending, admitted)) = {
-                    let elf_ref = &elf;
-                    run_scoped_pair(
-                        "guest layout check thread panicked",
-                        "advice scout preparation panicked",
-                        move || check_guest_layout(elf_ref, memory),
-                        || {
-                            ProverPreprocessing::<WhirBits>::prepare_advice_scout(
-                                elf_ref,
-                                memory,
-                                DecodeMode::DataHoles,
-                                self.configuration.ap(),
-                                self.configuration,
-                                admission,
-                            )
-                            .map_err(Into::into)
-                        },
-                    )?
-                };
-                let _span = tracing::info_span!("continuation.block.pre.program").entered();
-                let (mut decoded, memory, protected) = admitted.into_parts();
-                decoded.memory_init = Vec::new();
-                let source = BinaryJoltProgram::from_predecoded_with_mode(
-                    elf,
-                    decoded,
-                    scout.bytecode().configuration().source_profile(),
-                    DecodeMode::DataHoles,
-                );
-                Ok((
-                    BlockProgram {
-                        source,
-                        preprocessing: scout,
-                        memory,
-                        protected,
-                    },
-                    pending,
-                ))
-            })
-            .map_err(|error| -> Box<dyn Error> { error });
-        let (scout_program, pending) = prepared?;
-        let PrecheckedReleaseStream {
-            region,
-            trace,
-            genesis,
-            parameters,
-        } = match precheck_release_stream(
-            &scout_program,
-            &self.public_input,
-            &self.expected_output,
-            self.advice.len(),
-            self.chunk_cap,
-            log_t,
-        ) {
-            Ok(prechecked) => prechecked,
-            Err(error) => {
-                return combine_worker_panic(
-                    Err(error),
-                    scout_program.source.join_prebuilt_segment_source(),
-                );
-            }
-        };
-        thread::scope(|scope| {
-            let (send, receive) = sync_channel::<PlannedChunk>(Streaming::BUFFERED_CUTS);
-            let (done_tx, done_rx) = channel::<StreamResult<()>>();
-            let cancel = Arc::new(AtomicBool::new(false));
-            let scout_ref = &scout_program;
-            let scout_input = PrestartedScoutInput {
-                scout: scout_ref,
-                genesis: &genesis,
-                parameters: &parameters,
-                advice: self.advice,
-                ram: self.ram,
-                chunk_cap: self.chunk_cap,
-                log_t,
-                native_scout: ScoutSource::from_dir(self.native_scout),
-                stream_started,
-                cancel: Arc::clone(&cancel),
-            };
-            let dispatch = tracing::dispatcher::get_default(Clone::clone);
-            let panic_context = WorkerPanicContext::current();
-            let scout_handle = scope.spawn(move || {
-                panic_context.in_scope(|| {
-                    tracing::dispatcher::with_default(&dispatch, || {
-                        let (result, worker_panic) =
-                            run_prestarted_scout_checked(scout_input, send);
-                        let _ = done_tx.send(result);
-                        worker_panic
-                    })
-                })
-            });
-            let prestarted = Some(PreStartedScout {
-                receive: Some(receive),
-                cancel,
-                done: done_rx,
-            });
-            let run_result = (|| -> PipelineResult<T> {
-                let preprocessing = match pending.finish(admission) {
-                    Ok(preprocessing) => preprocessing,
-                    Err(error) => {
-                        drop(prestarted);
-                        drop(warmup);
-                        return Err(error.into());
-                    }
-                };
-                let program = AdmittedBlockProgram {
-                    program: BlockProgram {
-                        source: scout_ref.source.clone(),
-                        preprocessing,
-                        memory: scout_ref.memory,
-                        protected: scout_ref.protected.clone(),
-                    },
-                    requested_memory: self.memory,
-                    configuration: self.configuration,
-                };
-                let handles = warmup
-                    .join()
-                    .map_err(|_| "CUDA device warmup thread panicked")??;
-                let oracles =
-                    tracing::info_span!("continuation.block.pre.oracles").in_scope(|| {
-                        ReleaseOracles::new(program.preprocessing(), region, max_log_words)
-                    })?;
-                let session = oracles.stream(handles)?;
-                let run_result = {
-                    let planner = Streaming {
-                        session: &session,
-                        trace,
-                        #[cfg(all(test, feature = "cuda"))]
-                        hold_plan_until_assemble: HOLD_PLAN_UNTIL_ASSEMBLE.get(),
-                    };
+            })?
+        } else {
+            run_fresh_release_stream(
+                self,
+                admission,
+                Some(max_log_words),
+                None,
+                |request, prepared, planner, session| {
                     let block = ScoutedBlock {
-                        streaming: Some(planner),
-                        retention: ScoutRetentionOutcome::Disabled,
-                        request: self,
-                        prepared: PreparedBlock {
-                            admitted: PreparedProgram::Borrowed(&program),
-                            plans: None,
-                            prestarted,
-                        },
+                        streaming: planner,
+                        request,
+                        prepared,
                     };
                     run(block, session.oracles())
-                };
-                let session_finish = session.finish();
-                let oracles_finish = oracles.finish();
-                let value = run_result?;
-                session_finish?;
-                oracles_finish?;
-                Ok(value)
-            })();
-            finish_fresh_release_stream(
-                run_result,
-                scout_handle.join(),
-                scout_program.source.join_prebuilt_segment_source(),
-            )
-        })
+                },
+            )?
+        };
+        if let Some(backend) = backend {
+            backend.finish_idle()?;
+        }
+        Ok(value)
     }
 }
 
@@ -900,7 +928,6 @@ thread_local! {
 #[derive(Debug, PartialEq, Eq)]
 pub enum CudaChunkError {
     UnsupportedSource(&'static str),
-    StageImage,
     Incomplete {
         expected_chunks: usize,
         generation: u64,
@@ -915,9 +942,6 @@ impl Display for CudaChunkError {
         match self {
             Self::UnsupportedSource(source) => {
                 write!(f, "strict CUDA chunk proving does not support {source}")
-            }
-            Self::StageImage => {
-                f.write_str("the CUDA session could not stage the committed program image")
             }
             Self::Incomplete {
                 expected_chunks,
@@ -999,103 +1023,66 @@ fn validate_request(
     strict_release_admission(admission, request.configuration)
 }
 
-/// Scouts, plans, and proves every chunk on CUDA `ordinal`, verifies strict completion
-/// with zero fallbacks, releases the chunk session before emitting `StreamEvent::Released`,
-/// and returns the idle [`CudaBackend`] so node proving can replan the same device setup.
-pub(crate) fn run_strict_release_stream(
+/// Streams, plans, and proves every chunk in one pass on CUDA `ordinal`,
+/// verifying strict completion with zero fallbacks on each cut, releasing the
+/// chunk session and oracle storage before emitting `StreamEvent::Released`,
+/// and returning the idle [`CudaBackend`] so node proving can replan it.
+pub(crate) fn run_strict_release_stream_with_counters(
     ordinal: usize,
-    retain_scout: bool,
     request: ProgramRequest<'_>,
     admission: &Admission,
     purpose: StreamPurpose<'_>,
+    counters: Option<&BaseCounters>,
     mut publish: impl FnMut(StreamEvent<'_>) -> PipelineResult<()>,
 ) -> PipelineResult<CudaBackend> {
+    if ordinal != 0 {
+        return Err(CudaChunkError::UnsupportedSource("non-zero CUDA ordinals").into());
+    }
     let release_admission = validate_request(&request, &purpose, admission)?;
-    let mut cuts = Vec::new();
-    let mut advice_region = None;
-    let log_t = request.log_T;
-    let advice_bytes = u64::try_from(request.advice.len())?;
-    let trace = TraceExponent::try_from(u64::from(log_t))?;
-    let (execution, prepared) = request.clone().scout_for_stream(
+    let mut saw_released = false;
+    let ((), backend) = run_fresh_release_stream(
+        request,
         &release_admission,
-        retain_scout,
-        |prep, statement, cut| {
-            if advice_region.is_none() {
-                advice_region = Some(AdviceRegion::new(
-                    &statement.device.memory_layout,
-                    advice_bytes,
-                )?);
+        None,
+        counters,
+        |request, prepared, planner, session| {
+            request.run_stream(
+                Some(prepared),
+                &release_admission,
+                (session.oracles(), &planner),
+                purpose,
+                counters,
+                |event| match event {
+                    StreamEvent::Chunk(chunk) => publish(StreamEvent::Chunk(chunk)),
+                    StreamEvent::Released => {
+                        saw_released = true;
+                        Ok(())
+                    }
+                },
+            )?;
+            #[cfg(all(test, feature = "cuda", feature = "test-utils"))]
+            if let Some(check) = CHECK_EXECUTIONS.take() {
+                check(
+                    &planner
+                        .executions
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner),
+                );
             }
-            let families = cut.family_descriptor(prep, statement, trace)?;
-            cuts.push(AdvisedCut::new(&families, cut.snapshot_out_log_words()?)?);
             Ok(())
         },
     )?;
-    if execution.device.panic {
-        return Err("an advised terminal chunk must end at a SUCCESS halt".into());
-    }
-    if matches!(purpose, StreamPurpose::Recursive) {
-        check_chunks(cuts.len())?;
-    }
-    let advice = advice_region.ok_or("admitted scout produced no cuts")?;
-    let plan = StrictReleaseStreamPlan::new(log_t, prepared.preprocessing(), advice, &cuts)?;
-    let device = CudaBackend::new(ordinal, plan.shape())?;
-    let proving = plan.session(&device)?;
-    if !proving.stage_image(prepared.preprocessing()) {
-        return Err(CudaChunkError::StageImage.into());
-    }
-    let expected_chunks = cuts.len();
-    let mut saw_released = false;
-    request.run_with_backend_prepared(
-        prepared,
-        &release_admission,
-        &proving,
-        purpose,
-        |event| match event {
-            StreamEvent::Chunk(chunk) => publish(StreamEvent::Chunk(chunk)),
-            StreamEvent::Released => {
-                saw_released = true;
-                Ok(())
-            }
-        },
-    )?;
-    let completions = proving.strict_release_completions();
-    let work = proving.memory_work();
-    let fallbacks = proving.memory_fallbacks();
-    let expected_work = MemoryWork {
-        read: expected_chunks,
-        image: 1,
-        value: expected_chunks,
-        bytecode: expected_chunks,
-    };
-    if completions.generation != u64::try_from(expected_chunks)?
-        || !completions.published
-        || work != expected_work
-        || fallbacks != MemoryWork::default()
-    {
-        return Err(CudaChunkError::Incomplete {
-            expected_chunks,
-            generation: completions.generation,
-            published: completions.published,
-            work,
-            fallbacks,
-        }
-        .into());
-    }
-    #[cfg(all(test, feature = "cuda", feature = "test-utils"))]
-    if let Some(check) = CHECK_EXECUTIONS.take() {
-        check(&proving.executions());
-    }
-    // Release the chunk session and plan before notifying the caller; return the idle device.
-    drop(proving);
-    drop(plan);
+    let backend = backend.ok_or("strict CUDA stream completed without a reusable backend")?;
     if saw_released {
-        publish(StreamEvent::Released)?;
+        if let Err(error) = publish(StreamEvent::Released) {
+            let _ = backend.finish_idle();
+            return Err(error);
+        }
     }
-    Ok(device)
+    Ok(backend)
 }
 
-#[cfg(all(test, feature = "test-utils"))]
+#[cfg(test)]
 mod tests {
     use super::{finish_fresh_release_stream, run_scoped_pair, StreamResult};
     use std::{

@@ -6,7 +6,7 @@ import BinaryJoltQed.Piop.Stages.M.Bridge.SlotsCert
 
 With reserved M ranks the verifier registers the integer claims after `spartan.outer` and then
 runs `router.slots` in prefix mode on the outer claims and the registered gathers
-(`crates/binary-jolt-verifier/src/verifier/commitments/stream.rs:320-375`, `register_integer`;
+(`crates/binary-jolt-verifier/src/verifier/commitments/stream.rs:330-385`, `register_integer`;
 `crates/binary-jolt-verifier/src/bitz/bridge/slots/stream.rs::verify_stream`, lines 192-223).
 The prefix adds every gather under one coefficient `α`
 (`crates/binary-jolt-verifier/src/stages/engine/prefix.rs:107-110`), so it checks only the sum of

@@ -8,7 +8,7 @@ path takes the `k`-th node. Rust sometimes draws several ledger rows in a row wi
 message between them, and the protocol models them as one challenge whose value is all of them.
 The cycle reduction is the example: its member coefficients are the native coefficients and one
 coefficient per family claim
-(`crates/binary-jolt-verifier/src/stages/reduce/cycles/verify.rs:301`, `:306-317`,
+(`crates/binary-jolt-verifier/src/stages/reduce/cycles/verify.rs:310`, `:315-326`,
 `crates/binary-jolt-verifier/src/stages/reduce/cycles/family/hosted.rs:124-131`).
 
 A span map says how many consecutive ledger nodes each node of the protocol takes. A priced

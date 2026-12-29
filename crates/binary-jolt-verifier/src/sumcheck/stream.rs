@@ -29,6 +29,7 @@ struct Reduction<V> {
     claim: V,
     coefficients: Vec<F128>,
     encoding: Encoding,
+    member: usize,
 }
 
 impl<V> Reduction<V> {
@@ -42,6 +43,7 @@ impl<V> Reduction<V> {
             claim,
             coefficients: Vec::new(),
             encoding: Encoding::ScheduledRound,
+            member: 0,
         })
     }
 }
@@ -54,22 +56,23 @@ impl<'a, S: Source<'a>, T: FieldTranscript<F128>> Channel<'a, S, T> {
         claimed_sum: D::Value,
         domain: &mut D,
     ) -> Read<(Vec<F128>, D::Value)> {
-        self.reduce_framed_in(stage, false, degrees, claimed_sum, domain)
+        self.reduce_framed_in(stage, None, degrees, claimed_sum, domain)
     }
 
     /// Reads rounds that bind as scheduled rounds, or as `New(stage-send, V)`
-    /// when `vector` holds.
+    /// sends of member `m` when `vector` is `Some(m)`.
     pub(crate) fn reduce_framed_in<D: StageDomain>(
         &mut self,
         stage: &str,
-        vector: bool,
+        vector: Option<usize>,
         degrees: &DegreeSchedule,
         claimed_sum: D::Value,
         domain: &mut D,
     ) -> Read<(Vec<F128>, D::Value)> {
         let mut state = Reduction::new(degrees.num_rounds(), claimed_sum)?;
-        if vector {
+        if let Some(member) = vector {
             state.encoding = Encoding::Vector;
+            state.member = member;
         }
         self.reduce_window(stage, &mut state, degrees.degrees(), domain)?;
         Ok((state.point, state.claim))
@@ -185,7 +188,7 @@ impl<'a, S: Source<'a>, T: FieldTranscript<F128>> Channel<'a, S, T> {
             domain.receive(&EventId {
                 stage,
                 message: Message::Round,
-                member: 0,
+                member: state.member,
                 occurrence: state.point.len(),
                 encoding: state.encoding,
                 width,

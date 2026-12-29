@@ -493,7 +493,10 @@ fn check_computed_fold(rounds: u32, after: u32) {
     };
     let expected = host_run(&schedule, &initial, &mut host);
     let batch = fixture.plan.prepare(&fixture.ctx).unwrap();
-    assert_eq!(batch.launches(&producer, TailMode::Auto).unwrap(), 1);
+    assert_eq!(
+        batch.launches(&producer, TailMode::Auto).unwrap(),
+        2 * rounds as usize + 2
+    );
     let mut actual = batch
         .run(&snapshot(&mut tape()), &initial, &producer, TailMode::Auto)
         .unwrap();

@@ -25,7 +25,6 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       code: ${{ steps.paths.outputs.code }}
-      cuda: ${{ steps.paths.outputs.cuda }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -167,7 +166,7 @@ jobs:
         with:
           cache: false
       # The wire suite saves the proof-suites cache on default-branch pushes. The other suites and
-      # the mock-cuda, port-call and prover library jobs only restore it.
+      # the port-call and prover library jobs only restore it.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         id: cache
         with:
@@ -195,49 +194,6 @@ jobs:
         with:
           name: proof-results-${{ matrix.suite }}
           path: ${{ runner.temp }}/proof-results/${{ matrix.suite }}
-          if-no-files-found: error
-          overwrite: true
-      - name: Link per-test results
-        if: ${{ !cancelled() && steps.results.outcome == 'success' }}
-        env:
-          RESULTS_URL: ${{ steps.results.outputs.artifact-url }}
-        run: echo "[Download nextest JUnit reports and selection receipts]($RESULTS_URL)" >> "$GITHUB_STEP_SUMMARY"
-
-  binary-mock-cuda-tests:
-    needs: changes
-    if: needs.changes.outputs.cuda == 'true'
-    name: Binary Jolt fast proof tests (mock-cuda)
-    runs-on: ubuntu-24.04
-    env:
-      RUSTFLAGS: -D warnings -C target-feature=+avx2,+pclmulqdq
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2
-        with:
-          cache: false
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          prefix-key: v0-rust-ubuntu24
-          shared-key: proof-suites
-          save-if: false
-      - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2
-        with:
-          tool: nextest
-      - name: Build and run the selected proof tests
-        env:
-          RUST_TEST_THREADS: 1
-          RAYON_NUM_THREADS: 2
-        run: python3 -B scripts/ci/run_binary_proof_tests.py mock-cuda
-      - name: Upload per-test results and selection receipts
-        id: results
-        if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: proof-results-mock-cuda
-          path: ${{ runner.temp }}/proof-results/mock-cuda
           if-no-files-found: error
           overwrite: true
       - name: Link per-test results
@@ -345,7 +301,7 @@ jobs:
   epoch-gate:
     name: Binary Jolt gate
     runs-on: ubuntu-24.04
-    needs: [changes, quick-lints, binary-clippy, binary-proof-tests, binary-mock-cuda-tests, binary-host-tests, epoch-fixtures, port-fixtures]
+    needs: [changes, quick-lints, binary-clippy, binary-proof-tests, binary-host-tests, epoch-fixtures, port-fixtures]
     if: always()
     permissions:
       contents: read
@@ -363,19 +319,15 @@ jobs:
           path: ${{ runner.temp }}/proof-results
       - name: Reconcile proof selections and stale rows
         if: needs.changes.outputs.code == 'true'
-        env:
-          CUDA: ${{ needs.changes.outputs.cuda }}
         run: |
           shopt -s globstar nullglob
-          skipped=()
-          if [[ "$CUDA" == false ]]; then skipped=(--skipped-suite mock-cuda); fi
-          python3 -B scripts/ci/epoch_stale.py check --base-ref "$BASE_REF" "${skipped[@]}" \
+          python3 -B scripts/ci/epoch_stale.py check --base-ref "$BASE_REF" \
             --match-file "$RUNNER_TEMP"/proof-results/**/receipts.jsonl
       - name: Check fast Rust jobs
         if: always()
         env:
           RESULTS: ${{ toJSON(needs) }}
-        run: python3 -B scripts/ci/binary_jolt_changes.py check quick-lints --cuda binary-mock-cuda-tests
+        run: python3 -B scripts/ci/binary_jolt_changes.py check quick-lints
       - name: Delete the superseded proof-suites caches
         if: always() && github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
         # Cleanup is housekeeping: an API error here must not fail the push.

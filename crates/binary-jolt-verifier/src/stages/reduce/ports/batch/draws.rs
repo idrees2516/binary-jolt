@@ -18,7 +18,7 @@ pub struct FamilyDraws {
     pub mu_prime: Option<F128>,
     /// `τ_P`: the record point of the fixed zero-checks.
     pub tau: Vec<F128>,
-    /// `η_π`, one per port.
+    /// One `η_π` per port, then one per neutral equality.
     pub eta: Vec<F128>,
     /// `(β_{π,i}, β″_{π,i})` per port and chunk, then a straddle family's cycle chunks.
     pub mirror: Vec<Vec<MirrorCoefficients>>,

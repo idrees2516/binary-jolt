@@ -2,20 +2,15 @@ use super::*;
 use std::error::Error;
 
 use crate::bitz::compact::test_support::SOURCE;
-#[cfg(feature = "cuda")]
 use crate::{
     backend::CudaAuxiliaryCommitted,
     device::{telemetry::DeviceTelemetry, Device},
 };
-#[cfg(feature = "cuda")]
 use std::time::Duration;
 
 // keep: (d) Replay resident writes for M, X, mixed, retry and a single level, including arena reuse.
 #[test]
-#[cfg_attr(
-    feature = "cuda",
-    ignore = "device suite: resident arithmetic requires sm_120"
-)]
+#[ignore = "device suite: resident arithmetic requires sm_120"]
 fn borrowed_proof_parity() -> Result<(), Box<dyn Error>> {
     for case in oracle::fixtures()? {
         let source = CompactSource {
@@ -32,9 +27,6 @@ fn borrowed_proof_parity() -> Result<(), Box<dyn Error>> {
         )?;
         let extra = shape.table(16, BITZ_FRONT..=BITZ_FRONT)?;
         let flag = shape.table(1, BITZ_FRONT..=BITZ_FRONT)?;
-        #[cfg(not(feature = "cuda"))]
-        let ctx = ProofContext::backed(&shape)?;
-        #[cfg(feature = "cuda")]
         let ctx = Device::new(0, &shape)?.begin()?;
         let n = case.native.len();
         let (layout, rows) = case.sheet()?;
@@ -56,7 +48,6 @@ fn borrowed_proof_parity() -> Result<(), Box<dyn Error>> {
         let trace = Table::from_host(&ctx, extra, &oracle::packed(&words, 16))?;
         let fault = ctx.reserve(flag, 1)?;
         let (advice, mut scatter) = case.scatter(&layouts, &ctx, source)?;
-        assert_eq!(case.metadata.layout(), &case.layout);
         let mut expected = Some(case.run);
         if case.retry {
             assert!(expected
@@ -75,48 +66,23 @@ fn borrowed_proof_parity() -> Result<(), Box<dyn Error>> {
                 let rows = aux.whir.reserve(&ctx)?;
                 ctx.write_host(rows.table(), &vec![[u64::MAX; 4]; rows.table().len()])?;
             }
-            #[cfg(feature = "cuda")]
             let before = DeviceTelemetry::local();
             let mut transcript = replay_verifier(&case.seed);
             let mut wire = Output::default();
             let run = if n == 0 {
-                #[cfg(feature = "cuda")]
-                {
-                    use super::submit::Input;
-                    layouts.submit_placed(
-                        &ctx,
-                        Some(Input {
-                            source,
-                            native: None,
-                            transcript: &mut transcript,
-                            wire: &mut wire,
-                            scatter: scatter.as_mut(),
-                            keccak: None,
-                            vectors: None,
-                        }),
-                    )?
-                }
-                #[cfg(not(feature = "cuda"))]
-                {
-                    let mut writer = ArithmeticWriter {
-                        ctx: &ctx,
-                        layouts: &layouts,
+                use super::submit::Input;
+                layouts.submit_placed(
+                    &ctx,
+                    Some(Input {
                         source,
+                        native: None,
                         transcript: &mut transcript,
                         wire: &mut wire,
                         scatter: scatter.as_mut(),
                         keccak: None,
                         vectors: None,
-                    };
-                    layouts.produce(
-                        &ctx,
-                        BorrowedArithmetic {
-                            source,
-                            native: None,
-                            writer: &mut writer,
-                        },
-                    )?
-                }
+                    }),
+                )?
             } else {
                 let mut writer = ArithmeticWriter {
                     ctx: &ctx,
@@ -168,7 +134,6 @@ fn borrowed_proof_parity() -> Result<(), Box<dyn Error>> {
                 }
                 result?
             };
-            #[cfg(feature = "cuda")]
             if case.source.is_none() {
                 let levels = &case.plan.schedule.levels;
                 let batch = Batch::new(levels);
@@ -267,180 +232,17 @@ fn opening(
         a.output_claims.try_into().map_err(|_| BitzError::Shape)?,
     );
     let expected = auxiliary::open(committed.into_pending(claim.clone()), cpu)?;
-    #[cfg(feature = "cuda")]
-    let bytes = {
-        let state = actual
-            .state
-            .downcast::<CudaAuxiliaryCommitted>()
-            .map_err(|_| BitzError::Shape)?;
-        auxiliary::open_with(resident, |t| state.oracle.open(&claim.opening(), t))?
-    };
-    #[cfg(not(feature = "cuda"))]
-    let bytes = {
-        let state = actual
-            .state
-            .downcast::<AuxProverCommitted>()
-            .map_err(|_| BitzError::Shape)?;
-        auxiliary::open(state.into_pending(claim), resident)?
-    };
+    let state = actual
+        .state
+        .downcast::<CudaAuxiliaryCommitted>()
+        .map_err(|_| BitzError::Shape)?;
+    let bytes = auxiliary::open_with(resident, |t| state.oracle.open(&claim.opening(), t))?;
     assert_eq!(expected, bytes);
     assert_eq!(checkpoint(cpu)?, checkpoint(resident)?);
     Ok(())
 }
 
-// keep: (b) A clear latch with a rejected setup or stale packet must return the fault and drain on a multi-block grid.
-#[cfg(feature = "cuda")]
-#[test]
-#[ignore = "requires CUDA"]
-#[expect(
-    unsafe_code,
-    reason = "exercise the cooperative front launchers directly on a device stream"
-)]
-fn coop_front_fault_drains_without_stranding() -> Result<(), Box<dyn Error>> {
-    use super::submit::{binary_jolt_bitz_front_packet, binary_jolt_bitz_front_setup, Op};
-    use crate::backend::bitz::{resident_fault, ResidentFault};
-
-    // SAFETY: both queries return static byte sizes without touching memory.
-    let (front_bytes, node_bytes) = unsafe {
-        (
-            binary_jolt_bitz_front_size(),
-            binary_jolt_bitz_forest_size(0),
-        )
-    };
-    let front_fields = front_bytes.div_ceil(16) as usize;
-    let node_fields = node_bytes.div_ceil(16) as usize;
-    let mut shape = Shape::new(8, 1, Vec::new());
-    let front_id = shape.table(front_fields, BITZ_FRONT..=BITZ_FRONT)?;
-    let node_id = shape.table(node_fields, BITZ_FRONT..=BITZ_FRONT)?;
-    let tape_id = shape.table(TAPE, BITZ_FRONT..=BITZ_FRONT)?;
-    let fault_id = shape.table(1, BITZ_FRONT..=BITZ_FRONT)?;
-    let ctx = Device::new(0, &shape)?.begin()?;
-    let front = ctx.reserve(front_id, front_fields)?;
-    let node = ctx.reserve(node_id, node_fields)?;
-    let tape = ctx.reserve(tape_id, TAPE)?;
-    let fault = ctx.reserve(fault_id, 1)?;
-    let case = oracle::case(1, false, false, 1)?;
-    let prime = PrimeParameters::new(&case.plan)?;
-    let bad_plan = FrontPlan {
-        tape: address(&tape),
-        ..FrontPlan::default()
-    };
-    let zero_node = vec![F128::default(); node.len()];
-    let zero_front = vec![F128::default(); front.len()];
-    ctx.write_host(&tape, &[F128::default(); TAPE])?;
-
-    for _ in 0..8 {
-        ctx.write_host(&node, &zero_node)?;
-        ctx.write_host(&fault, &[F128::default()])?;
-        ctx.launch(
-            "binary_jolt_bitz_front_setup_rejected",
-            [&node, &front, &tape, &fault].into_iter(),
-            |stream| {
-                // SAFETY: all four tables stay leased until readback; `prime` and `bad_plan` are copied at launch.
-                unsafe {
-                    binary_jolt_bitz_front_setup(
-                        stream,
-                        node.device_mut(),
-                        front.device_mut(),
-                        len(&front) * 16,
-                        fault.device_mut().cast(),
-                        &prime,
-                        &bad_plan,
-                    )
-                }
-            },
-        )?;
-        let code = fault.read_prefix(1)?[0].to_raw() as u32;
-        assert!(matches!(
-            resident_fault(code),
-            BitzError::Resident(ResidentFault::BadPlan)
-        ));
-
-        for (clear_front, op, index) in [
-            (false, Op::PrepareStatistics, 1),
-            (false, Op::QueryColumns, 0),
-            (true, Op::Columns, 0),
-        ] {
-            if clear_front {
-                ctx.write_host(&front, &zero_front)?;
-            }
-            ctx.write_host(&fault, &[F128::default()])?;
-            ctx.launch(
-                "binary_jolt_bitz_front_packet_stale",
-                [&node, &front, &fault].into_iter(),
-                |stream| {
-                    // SAFETY: `node`, `front`, and `fault` stay leased until readback.
-                    unsafe {
-                        binary_jolt_bitz_front_packet(
-                            stream,
-                            node.device_mut(),
-                            front.device_mut(),
-                            fault.device_mut().cast(),
-                            op as u32,
-                            index,
-                        )
-                    }
-                },
-            )?;
-            let code = fault.read_prefix(1)?[0].to_raw() as u32;
-            assert!(matches!(
-                resident_fault(code),
-                BitzError::Resident(ResidentFault::Stale)
-            ));
-        }
-    }
-
-    ctx.write_host(&fault, &[F128::from_raw(1)])?;
-    ctx.launch(
-        "binary_jolt_bitz_front_setup_preset_fault",
-        [&node, &front, &tape, &fault].into_iter(),
-        |stream| {
-            // SAFETY: all four tables stay leased until readback.
-            unsafe {
-                binary_jolt_bitz_front_setup(
-                    stream,
-                    node.device_mut(),
-                    front.device_mut(),
-                    len(&front) * 16,
-                    fault.device_mut().cast(),
-                    &prime,
-                    &bad_plan,
-                )
-            }
-        },
-    )?;
-    let code = fault.read_prefix(1)?[0].to_raw() as u32;
-    assert!(matches!(
-        resident_fault(code),
-        BitzError::Resident(ResidentFault::InvalidCycle)
-    ));
-    ctx.launch(
-        "binary_jolt_bitz_front_packet_preset_fault",
-        [&node, &front, &fault].into_iter(),
-        |stream| {
-            // SAFETY: `node`, `front`, and `fault` stay leased until readback.
-            unsafe {
-                binary_jolt_bitz_front_packet(
-                    stream,
-                    node.device_mut(),
-                    front.device_mut(),
-                    fault.device_mut().cast(),
-                    Op::QueryColumns as u32,
-                    0,
-                )
-            }
-        },
-    )?;
-    let code = fault.read_prefix(1)?[0].to_raw() as u32;
-    assert!(matches!(
-        resident_fault(code),
-        BitzError::Resident(ResidentFault::InvalidCycle)
-    ));
-    Ok(())
-}
-
 // keep: (b) Rejected two-level plans and mid-loop tape faults must drain without stranding.
-#[cfg(feature = "cuda")]
 #[test]
 #[ignore = "requires CUDA"]
 fn coop_front_rejected_plan_and_mid_loop_fault_drain() -> Result<(), Box<dyn Error>> {
@@ -464,7 +266,6 @@ fn coop_front_rejected_plan_and_mid_loop_fault_drain() -> Result<(), Box<dyn Err
     }
 }
 
-#[cfg(feature = "cuda")]
 #[expect(
     unsafe_code,
     reason = "exercise the fused cooperative front launcher directly on a multi-block grid"

@@ -68,42 +68,6 @@
     return true;
   }
 
-  BJC_BATCH bool pattern_bind(unsigned height, unsigned k, F128 rho) const {
-    const U count = U(1) << (row_log-height);
-    const unsigned half = 1u << (height+k-1);
-    const U stride = U(1) << half;
-    const auto* src = patterns[1-k%2];
-    auto* dst = patterns[k%2];
-    if (!src || !dst || src == dst || count*stride > pattern_capacity[1-k%2] ||
-        count*stride*stride > pattern_capacity[k%2]) return false;
-    for (U i = forest_rank(); i < count*stride*stride; i += forest_size()) {
-      const auto* table = src+(i>>(2*half))*stride;
-      dst[i] = fold(table[i%stride],table[(i>>half)%stride],rho);
-    }
-    forest_sync();
-    return true;
-  }
-
-  BJC_BATCH bool make_stripes() {
-    if (column_log < 4 || !stripes || !tiles.spans || tiles.spans == initial.spans)
-      return false;
-    if (!forest_rank()) success = bjc_intervals::regroup(initial,16,tiles,plan[4].work,plan[4].representatives);
-    forest_sync();
-    const U groups = U(1)<<(row_log-2);
-    if (!success || !valid(tiles,4) || tiles.work*groups > stripe_words) return false;
-    bjc::BitzBitReader reader{nullptr,~U(0)};
-    for (U i = forest_rank(); i < tiles.work*groups; i += forest_size()) {
-      const auto& run = tiles.find<true>(i/groups);
-      const U col = (run.first+i/groups-run.base)*16;
-      U word = 0;
-      for (unsigned j = 0; j < 16; ++j)
-        word |= bjc::bitz_bits(bits,((col+j)<<row_log)+4*(i%groups),4,reader) << (4*j);
-      stripes[i] = word;
-    }
-    forest_sync();
-    return true;
-  }
-
   template<unsigned A>
   BJC_BATCH void packed_read(U group, U col, U span, unsigned k, F128 (&out)[A],
                              bjc::BitzBitReader reader = {nullptr,~U(0)}) const {
@@ -127,16 +91,4 @@
     }
     for (unsigned h = 0; h < A; ++h)
       out[h] = patterns[k%2][((group*A+h)<<width)+mask[h]];
-  }
-
-  BJC_BATCH F128 product(U first, U column, U size) const {
-    F128 result = BatchOne;
-    bjc::BitzBitReader reader{nullptr,~U(0)};
-    const unsigned width = size < (1u<<table_log) ? unsigned(size) : 1u<<table_log;
-    for (U i = 0; i < size; i += width) {
-      const U value = bjc::bitz_bits(bits,(column<<row_log)+first+i,width,reader);
-      const F128 part = patterns[0][((first+i)/width<<width)+value];
-      result = i ? f128_mul(result,part) : part;
-    }
-    return result;
   }

@@ -368,6 +368,9 @@ pub struct BytecodeReadAddressChallenges<F> {
     /// Always absent in the protocol. Retained for Lean generation.
     pub capture: Option<F>,
     pub straddle: Option<F>,
+    /// `ω`, which weighs a zero-knowledge row's stall read `p(r_3)` and its router
+    /// table term `E(h, ·)`.
+    pub stall: Option<F>,
 }
 
 impl<F: Copy> BytecodeReadAddressChallenges<F> {
@@ -421,6 +424,7 @@ impl<F: JoltField> SumcheckChallenges<F, ChallengeId> for BytecodeReadAddressCha
             family: Vec::new(),
             capture: None,
             straddle: None,
+            stall: None,
         })
     }
 

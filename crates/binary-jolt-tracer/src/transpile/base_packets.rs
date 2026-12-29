@@ -11,19 +11,18 @@ mod native;
 mod plan;
 pub use plan::NativeBasePlan;
 mod producer;
-mod replay;
-pub(super) use replay::NodeReplay;
 pub(super) mod release;
 mod segment_cache;
 pub use checkpoint::NativeBaseCheckpoint;
 use cut::CutData;
 pub use cut::NativeBaseCutCursor;
 pub(super) use cut::WRITE;
-pub(super) use execution::NativeBaseLog;
+pub(super) use execution::{check_row_bound, NativeBaseLog};
 pub use execution::{
     NativeBaseExecution, NativeSegmentOptimization, NativeSegmentOptions, NativeSegmentProgram,
     PrebuiltScoutArtifact,
 };
+pub(crate) use execution::{NativeOutcome, NativeSegmentSession};
 pub(super) use native::memory_base;
 pub use producer::NativeBaseProgram;
 pub use release::{NativeBaseBinary, NativeBasePreload};

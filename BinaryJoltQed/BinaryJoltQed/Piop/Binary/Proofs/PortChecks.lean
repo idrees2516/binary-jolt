@@ -14,8 +14,8 @@ segment, not after it.
   `crates/binary-jolt-verifier/src/stages/memory/read/ports.rs::RamReadPorts::read_memory`.
 * `reduce.ports` takes each $c_{\Delta,P}$ as the residual of its provider's family. The families
   are members of the `memory.bytecode` batch, next to the record member.
-  `crates/binary-jolt-verifier/src/verifier/memory/stream.rs::verify`, `:179`
-  (`prepare_ports_stream`) and `:196` (the port families join the batch),
+  `crates/binary-jolt-verifier/src/verifier/memory/stream.rs::verify`, `:178`
+  (`prepare_ports_stream`) and `:195` (the port families join the batch),
   `batch/pipeline.rs::PortBatchInputs::new`.
 
 So a later stage cannot catch a false port exit claim: once `memory.read` has drawn, every claim
@@ -79,7 +79,7 @@ Why it is a premise: the host's step after the join is abstract here.
 `StreamAfter.readChecksMemory` proves it when that step is the pair read batch followed by the
 memory stream (`BinaryHost.CycleJoin.StreamAfter`).
 `crates/binary-jolt-verifier/src/verifier/memory/stream.rs::verify`, `:45`
-(`memory_read::verify::verify_stream`) and `:87` (`memory_value::verify::verify_stream`),
+(`memory_read::verify::verify_stream`) and `:86` (`memory_value::verify::verify_stream`),
 `crates/binary-jolt-verifier/src/stages/memory/read/ports.rs::RamReadPorts::read_memory` -/
 def BinaryHost.CycleJoin.PortExit.ReadChecksMemory {link : host.CycleJoin stage}
     (ports : link.PortExit) (afterErr : Errors afterSpec)
@@ -118,8 +118,8 @@ residual, and builds the batch's native members from the outputs of `memory.read
 `memory.value`. `Composition.Full.Schedule.portBytecodeBatch_hostsPorts` proves it for the
 full configuration's scheduled port batch, with no hosted claim, from the premise that the port
 families check the increment claims (`PortFamiliesCheckIncrements`).
-`crates/binary-jolt-verifier/src/verifier/memory/stream.rs::verify`, `:179`
-(`prepare_ports_stream`) and `:196` (the port families),
+`crates/binary-jolt-verifier/src/verifier/memory/stream.rs::verify`, `:178`
+(`prepare_ports_stream`) and `:195` (the port families),
 `batch/pipeline.rs::PortBatchInputs::new` -/
 def BinaryHost.BytecodeBatch.HostsPorts (batch : host.BytecodeBatch digits writes)
     {link : host.CycleJoin stage} (ports : link.PortExit) (hosted : host.Joined → O.Data → Prop) :

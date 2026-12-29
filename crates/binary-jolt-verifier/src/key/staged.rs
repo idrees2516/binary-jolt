@@ -2,12 +2,24 @@
 
 use super::{KeyError, ProgramKey, ProgramMetadata};
 use crate::admission::descriptor::{
-    admission::Admission, DescriptorDigest, DomainError, RegistrationDescriptor,
+    admission::Admission, DescriptorDigest, DomainError, RegistrationDescriptor, Route,
 };
 use crate::commitment::BitsCommitmentScheme;
 use crate::format::{FormatError, KeyKind};
 use crate::program::ProgramMode;
-use crate::transcript::{static_descriptor_session, SessionTranscript};
+use crate::transcript::{static_descriptor_session, Session, SessionTranscript};
+
+/// The guest advice convention `c` of a ZK key on `row` (`specs/zk-formats.md`, S7): 1,
+/// raw bytes, on a row whose route carries advice, and 0 otherwise. A ZK static session
+/// absorbs `W(c)` after the registration digest, the key's static slot starts with
+/// `byte(c)`, and the execution instance and advice metadata carry `c`.
+pub fn zk_key_convention(row: &RegistrationDescriptor) -> u8 {
+    let route = row.route();
+    u8::from(matches!(
+        route,
+        Some(Route::AdvisedChunks | Route::AdvisedSingle | Route::SingleAdvice)
+    ))
+}
 
 pub(crate) fn check_metadata<S: BitsCommitmentScheme>(
     admission: &Admission,
@@ -93,6 +105,14 @@ pub(super) fn static_transcript_admitted<T: SessionTranscript>(
     program_digest: &[u8; 32],
     metadata: &ProgramMetadata,
 ) -> Result<T, KeyError> {
+    static_session(descriptor, program_digest, metadata).map(|session| T::from_session(&session))
+}
+
+pub(super) fn static_session(
+    descriptor: &RegistrationDescriptor,
+    program_digest: &[u8; 32],
+    metadata: &ProgramMetadata,
+) -> Result<Session, KeyError> {
     if descriptor.fields().configuration != metadata.profile.configuration()
         || descriptor.fields().program_modes & 2 == 0
     {
@@ -104,6 +124,12 @@ pub(super) fn static_transcript_admitted<T: SessionTranscript>(
         descriptor.digest(),
         descriptor.hash_suite(),
         metadata.profile.configuration(),
+        descriptor
+            .is_zero_knowledge()
+            .then(|| u8::try_from(descriptor.fields().parameter_set))
+            .transpose()
+            .map_err(|_| DomainError::Context("static transcript"))?
+            .map(|set| (set, zk_key_convention(descriptor))),
         [
             profile,
             pc_base,

@@ -72,6 +72,9 @@ pub fn family_members(
             if bound.columns.contains(&PortColumn::TraceWeight) {
                 bound.trace.clone_from(&reads.straddle()?.trace);
             }
+            if bound.columns.contains(&PortColumn::Codes) {
+                bound.codes = Some(reads.straddle_codes()?.to_vec());
+            }
             Ok(bound)
         })
         .collect()
@@ -121,9 +124,10 @@ pub(super) fn validate_values(
             "μ and μ′ follow protection and the residual",
         ));
     }
-    if draws.tau.len() != family.records || draws.eta.len() != family.lowering.ports() {
+    let bounds = family.parameters(fields).bounds;
+    if draws.tau.len() != family.records || draws.eta.len() != bounds {
         return Err(PortError::Geometry(
-            "one τ_g coordinate per record bit and one η per port",
+            "one τ_g coordinate per record bit and one η per port and neutral equality",
         ));
     }
     if !draws.group.is_empty() {

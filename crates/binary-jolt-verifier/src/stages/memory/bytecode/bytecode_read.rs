@@ -3,7 +3,7 @@
 use crate::proof::DimensionedRelation;
 use binary_jolt_arith::{Bytecode, Configuration, Grid, Layout, SHEET_COLUMNS};
 use jolt_field::{JoltField, One, Zero, F128};
-use jolt_protocol_traits::claims::SumcheckChallenges;
+use jolt_protocol_traits::claims::{InputClaims, SumcheckChallenges};
 use jolt_protocol_traits::expr::SymbolicSumcheck;
 use jolt_transcript::{ClaimDomain, ClearDomain, FieldTranscript};
 use jolt_verifier::stages::relations::ConcreteSumcheck;
@@ -39,6 +39,7 @@ pub struct BytecodeReadAddress<F: JoltField> {
     final_pc: Option<F>,
     final_index: Option<usize>,
     straddle: Option<F>,
+    stall: Option<(usize, F)>,
 }
 
 impl<F: JoltField> BytecodeReadAddress<F> {
@@ -139,6 +140,7 @@ impl<F: JoltField> BytecodeReadAddress<F> {
             final_pc: Some(F::zero()),
             final_index: None,
             straddle: None,
+            stall: None,
         })
     }
 
@@ -168,6 +170,19 @@ impl<F: JoltField> BytecodeReadAddress<F> {
     pub fn with_straddle_shape(mut self) -> Self {
         self.symbolic.straddle = true;
         self
+    }
+
+    /// Sets a zero-knowledge prover's final bytecode index `h` and stall read `p(r_3)`,
+    /// which its input claim weighs by `ω`.
+    #[must_use]
+    pub fn with_stall(mut self, index: usize, read: F) -> Self {
+        self.stall = Some((index, read));
+        self
+    }
+
+    /// The final bytecode index that [`Self::with_stall`] set.
+    pub fn stall_index(&self) -> Option<usize> {
+        self.stall.map(|(index, _)| index)
     }
 
     pub(crate) fn with_halt_check(mut self, panic: bool) -> Self {
@@ -258,6 +273,8 @@ impl BytecodeReadAddress<F128> {
 
     /// The input claim. A zero-knowledge row passes its `endpoint`, exactly when the relation
     /// has no public one, and the final PC term is `L(f)·eq(r_3, T−1)` of its private bits `f`.
+    /// The stall term `ω·p(r_3)` takes `p` from the endpoint, or from the prover's
+    /// [`Self::with_stall`].
     pub(crate) fn input_in<D: StageDomain>(
         &self,
         domain: &D,
@@ -282,7 +299,7 @@ impl BytecodeReadAddress<F128> {
             });
             domain.scale(&lift, self.at_last(F128::one()))
         });
-        affine_with(
+        let input = affine_with(
             domain,
             &self.symbolic.input_expression(),
             |id| values.resolve_cell(id),
@@ -300,7 +317,18 @@ impl BytecodeReadAddress<F128> {
                 }
                 self.derive_input_term(id, challenges).map(Factor::Public)
             },
-        )
+        )?;
+        let stall = match (endpoint, self.stall) {
+            (Some(endpoint), None) => Some(endpoint.p.clone()),
+            (None, Some((_, read))) => Some(domain.constant(read)),
+            (None, None) => None,
+            (Some(_), Some(_)) => return Err(missing(BytecodeAddressDerived::FinalPc)),
+        };
+        match (stall, challenges.stall) {
+            (Some(read), Some(weight)) => Ok(domain.add_scaled(&input, &read, weight)),
+            (None, None) => Ok(input),
+            _ => Err(missing(BytecodeAddressDerived::FinalPc)),
+        }
     }
 }
 
@@ -351,7 +379,8 @@ impl<F: JoltField> ConcreteSumcheck<F> for BytecodeReadAddress<F> {
         &self.symbolic
     }
     /// Draws the seventeen native coefficients, then the consumer coefficients
-    /// in tag order, then the straddle coefficients if the batch has straddle claims.
+    /// in tag order, then the straddle coefficients if the batch has straddle claims,
+    /// then `ω` on a zero-knowledge row.
     fn draw_challenges<T: FieldTranscript<F>>(
         &self,
         transcript: &mut T,
@@ -376,7 +405,36 @@ impl<F: JoltField> ConcreteSumcheck<F> for BytecodeReadAddress<F> {
             .straddle
             .then(|| transcript.challenge())
             .transpose()?;
+        challenges.stall = (!self.checks_final_row())
+            .then(|| transcript.challenge())
+            .transpose()?;
         Ok(challenges)
+    }
+
+    /// The input expression's value plus, on a zero-knowledge row, `ω·p(r_3)`.
+    fn input_claim(
+        &self,
+        values: &BytecodeReadAddressInputClaims<F>,
+        challenges: &BytecodeReadAddressChallenges<F>,
+    ) -> Result<F, VerifierError> {
+        let input = self.symbolic.input_expression::<F>().try_evaluate(
+            |id| {
+                (values.resolve_input(id))
+                    .ok_or(VerifierError::MissingOpeningClaim { id: (*id).into() })
+            },
+            |id| {
+                (challenges.resolve_challenge(id))
+                    .ok_or(VerifierError::MissingStageClaimChallenge { id: (*id).into() })
+            },
+            |id| self.derive_input_term(id, challenges),
+        )?;
+        match (self.stall, challenges.stall) {
+            (Some((_, read)), Some(weight)) => Ok(input + read * weight),
+            (None, None) => Ok(input),
+            _ => Err(VerifierError::MissingStageClaimDerived {
+                id: DerivedId::BytecodeReadAddress(BytecodeAddressDerived::FinalPc).into(),
+            }),
+        }
     }
     fn wire_output_openings(&self) -> BTreeSet<OpeningId> {
         // The remaining lanes feed batch `reduce.cycles`'s weights and the static opening.

@@ -42,7 +42,7 @@ enum DeviceRound {
 }
 
 fn supported_address_bits(bits: usize) -> bool {
-    (2..=30).contains(&bits) && bits % 10 != 1
+    (2..=30).contains(&bits)
 }
 
 /// Number of address bits packed into one scan when `rem` bits remain in the phase.
@@ -51,6 +51,8 @@ fn step_width(rem: usize, can_pack4: bool) -> usize {
         4
     } else if rem >= 7 || matches!(rem, 3 | 5 | 6) {
         3
+    } else if rem == 1 {
+        1
     } else {
         2
     }
@@ -937,6 +939,10 @@ fn occupied_address_plan_prices_every_chronological_slot() -> Result<(), Schedul
     }
     assert_eq!(layout.plan.blocks(), 6);
     assert_eq!(layout.sizes[Work::Weights as usize], 1);
+    for bits in [11, 21] {
+        let port_layout = AddressLayout::declare_with_ports(&mut shape, 12, bits, 0..=0, counts)?;
+        assert_eq!(port_layout.plan.groups(), 1 << (bits - 10));
+    }
     for unsupported in [0, 31, 32] {
         assert!(
             AddressLayout::declare_with_ports(&mut shape, 12, unsupported, 0..=0, counts).is_err()
@@ -1008,7 +1014,7 @@ fn occupied_address_scan_uses_live_chunks() -> Result<(), ScheduleError> {
 #[test]
 fn msd_passes_fit_checkpoints() -> Result<(), CudaError> {
     use super::allocation::{BLOCK_ENTRIES, PHASE_CELLS};
-    for bits in (2..=30).filter(|&b| supported_address_bits(b)) {
+    for bits in 2..=30 {
         for log in [1, 12, 13, 26, 31] {
             let plan = RamAllocationPlan::with_ports(1 << log, bits, 0, RamPortCounts::default())?;
             assert_eq!(plan.checkpoint_entries(), plan.blocks() * PHASE_CELLS);
@@ -1037,6 +1043,61 @@ fn msd_passes_fit_checkpoints() -> Result<(), CudaError> {
                 assert!(pass2_u32 <= ckpt_u32);
                 let plan_u64 = chunks + 2 * (top_buckets + 1);
                 assert!(plan_u64 <= 3 * plan.blocks());
+            }
+        }
+    }
+    Ok(())
+}
+
+// keep: (a) every width in 2..=30 covers each address bit once with kernel-accepted modes
+#[test]
+fn address_round_plan_covers_all_supported_widths() -> Result<(), ScheduleError> {
+    for unsupported in [0, 1, 31, 32] {
+        assert!(device_round(0, unsupported, 12, false, true).is_none());
+    }
+    for bits in 2..=30 {
+        let mut shape = Shape::new(12, 1, Vec::new());
+        let layout = AddressLayout::declare(&mut shape, 12, bits, 0..=0)?;
+        assert_eq!(layout.plan.groups(), 1 << bits.saturating_sub(10));
+        for occupied in [false, true] {
+            for can_pack4 in [false, true] {
+                let mut round = 0;
+                while round < bits {
+                    let Some(DeviceRound::Scan {
+                        phase_start,
+                        phase_width,
+                        bit,
+                        pack_bits,
+                        recent,
+                        mode,
+                    }) = device_round(round, bits, 12, occupied, can_pack4)
+                    else {
+                        return Err(table_shape());
+                    };
+                    assert_eq!(phase_start + bit, round);
+                    assert!((1..=4).contains(&pack_bits));
+                    assert!(bit + pack_bits <= phase_width);
+                    assert_eq!(mode & 7, (pack_bits - 1) as u32);
+                    assert_eq!(mode & 8 != 0, occupied);
+                    if pack_bits == 1 {
+                        assert_eq!(bits % 10, 1);
+                        assert_eq!((phase_start, phase_width, bit, recent), (bits - 1, 1, 0, 0));
+                    } else {
+                        assert!(phase_width >= 2);
+                    }
+                    for offset in 1..pack_bits {
+                        let Some(DeviceRound::Cached { mode }) =
+                            device_round(round + offset, bits, 12, occupied, can_pack4)
+                        else {
+                            return Err(table_shape());
+                        };
+                        assert!((4..=6).contains(&(mode & 7)));
+                        assert_eq!(mode & 8 != 0, occupied);
+                    }
+                    round += pack_bits;
+                }
+                assert_eq!(round, bits);
+                assert!(device_round(bits, bits, 12, occupied, can_pack4).is_none());
             }
         }
     }

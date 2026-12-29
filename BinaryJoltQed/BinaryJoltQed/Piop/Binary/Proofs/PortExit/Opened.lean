@@ -60,7 +60,7 @@ composes the read batch directly with the port reduction, so no step of it check
 missing definition is the exit with `memory.value` between the read batch and the port reduction.
 
 `crates/binary-jolt-verifier/src/verifier/memory/stream.rs::verify`, `:45` (`memory.read`)
-and `:87` (`memory.value`) -/
+and `:86` (`memory.value`) -/
 def ReadOutputFromCycles {B : Type} (config : ReadConfig) (bitsOf : O.Data → ReadBits config)
     (plan : Memory.Read.PortPlan) (hooks : Memory.Read.PortHooks config O plan)
     (reads : PairReads config O) (project : PairReadOutput config plan × B → ConfiguredInput view sh)

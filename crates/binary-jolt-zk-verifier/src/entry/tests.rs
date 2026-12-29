@@ -4,12 +4,17 @@
     reason = "a panic fails the test, and the fixture offsets lie inside the header"
 )]
 
-use super::instance::Inputs;
+use super::instance::{push_raw, Inputs};
 use super::{inspect, session, session_id, AdvisedHeader, Context, EntryError, Frame, Header};
+use crate::run::{boundary_instance, Chunk, Cut, Halt, Identity, Pair, Roots, Run};
 use binary_jolt_arith::family::capacity::{RecordType, Reservation, Reservations};
 use binary_jolt_arith::{
     Addon, Bytecode, BytecodeRow, Configuration, Layout, Variant, INSTRUCTION_BYTES,
 };
+use binary_jolt_verifier::transcript::{
+    BinaryJoltVerifierTranscript, Digest256, PayloadBuffer, Session, SessionTranscript,
+};
+use binary_jolt_verifier::FieldTranscript;
 use binary_jolt_verifier::{
     admission::{
         descriptor::{
@@ -30,7 +35,7 @@ use binary_jolt_verifier::{
     statement::Statement,
     whir::WhirBits,
 };
-use binary_jolt_zk_common::Role;
+use binary_jolt_zk_common::{CutObject, Role, Side, F128};
 use common::{
     constants::RAM_START_ADDRESS,
     jolt_device::{JoltDevice, MemoryConfig},
@@ -229,10 +234,6 @@ fn truncation_reports_the_start_of_each_field() {
 fn sessions_match_the_spec_probes() {
     let committed = row(SingleOnly, |_| {});
     for (role, id) in [
-        (
-            Role::StaticKey,
-            "e4acc1fe299926ccf9d5c157c359b571e5932a30a09abca632718bd92fa22d2d",
-        ),
         (
             Role::AdviceCommit,
             "eeeef29d845b12eebce76578150ceded8ca3e3470d31f69b95f54ed14ea36435",
@@ -546,7 +547,9 @@ fn single_instance_matches_the_spec_vector() {
         configuration: Configuration::RV64I.with(Addon::M).with(Addon::Xbigint),
         suite: HashSuite::Sha3_256,
         reservations: &reservations,
+        convention: 0,
         advice: None,
+        chunk: None,
     };
     let placement = "924f820c65392315d53b413f82a9296353a6822d1179abe66fcb8f2e7c3c0c53";
     let mut layout = [0; 18];
@@ -600,6 +603,7 @@ fn single_instance_matches_the_spec_vector() {
         let advice = Some((&advised, 128));
         let inputs = Inputs {
             reservations: &reservations,
+            convention: 1,
             advice,
             ..inputs
         };
@@ -651,4 +655,141 @@ fn single_instance_reads_the_header() {
     ];
     let tail = [v, r, b.concat()].concat();
     assert!(instance.starts_with(&[0x77; 16]) && instance.ends_with(&tail));
+}
+
+// keep: (d) the formats spec's spacing probe: the root ends, the 32 bytes of fill and both draws
+#[test]
+fn roots_follow_the_spacing_probe() {
+    let bytes: Vec<u8> = (0..112).collect();
+    let mut instance = PayloadBuffer::new();
+    push_raw(&mut instance, &bytes[32..]).unwrap();
+    let mut roots = Roots::default();
+    for b in 1..=4 {
+        roots.push(&mut instance, &[b; 32]).unwrap();
+    }
+    let absorbed = [&bytes[..32], instance.as_bytes()].concat();
+    let end = |b| absorbed.windows(32).position(|w| w == [b; 32]).unwrap() + 31;
+    assert_eq!((1..=4).map(end).collect::<Vec<_>>(), [143, 175, 207, 271]);
+    let id = bytes[..32].try_into().unwrap();
+    let mut transcript = BinaryJoltVerifierTranscript::from_session(&Session::zk(id, instance));
+    let first: F128 = transcript.challenge().unwrap();
+    fn absorb<T: SessionTranscript>(transcript: &mut T, root: [u8; 32]) {
+        transcript.append(&Digest256(root));
+    }
+    absorb(&mut transcript, [1; 32]);
+    let second: F128 = transcript.challenge().unwrap();
+    let hex = [first, second].map(|f| hex::encode(f.to_raw().to_le_bytes()));
+    let expected = [
+        "62ed8703d0270c686a73092c82d015f6",
+        "cae20fc74a39ca06f5a5ba3a58e48b3b",
+    ];
+    assert_eq!(hex, expected);
+}
+
+// keep: (d) the spec's bytes of a run's First chunk under the state hash and a Middle and Last under the state tables, with E computed independently; a chunk outside its run is refused
+#[test]
+fn chunk_instances_match_the_spec_bytes() {
+    let mut device = JoltDevice::default();
+    device.memory_layout.max_untrusted_advice_size = 256;
+    let statement = Statement {
+        continuation: None,
+        device,
+    };
+    let reservations = Reservations::new([]).unwrap();
+    let keys: Vec<[u8; 32]> = (0..9).map(|b| [b; 32]).collect();
+    let j = |b: usize, set| Identity {
+        nonce: keys[b][..16].try_into().unwrap(),
+        set,
+        root: &keys[b + 1],
+        answers: &keys[b + 2],
+    };
+    let j_bytes =
+        |b: usize, set| [&keys[b][..16], &words(&[set]), &keys[b + 1], &keys[b + 2]].concat();
+    let cut = |index, pair| Some(Cut { index, pair });
+    let (digest, ram) = (&keys[8], [j(0, 129), j(1, 129)]);
+    let hash = cut(1, Pair::Hash { digest, ram });
+    let tables = cut(
+        2,
+        Pair::Tables([[j(0, 130), j(1, 130)], [j(2, 130), j(3, 130)]]),
+    );
+    let region = AdviceRegion::opening_domain().find(|r| r.log_words() == 5);
+    type Place<'a> = (u32, u32, Option<Cut<'a>>, Option<Cut<'a>>);
+    let instance = |(index, chunks, input, output): Place<'_>, set, e: &[u8; 32]| {
+        let halt = Halt::Exact(0x8000_0000);
+        let chunk = Chunk {
+            index,
+            run: Run { halt, chunks },
+            input,
+            output,
+        };
+        let advised = AdvisedHeader {
+            horizon: 4,
+            execution_digest: e,
+            region: region.unwrap(),
+            nonce: &[0x44; 16],
+            root: &[0x55; 32],
+            answers: &[0x66; 32],
+        };
+        let inputs = Inputs {
+            nonce: &[0x77; 16],
+            dimensions: [16, 5, 12, 0, 0],
+            statement: &statement,
+            program: &[0x22; 32],
+            registration: [0x11; 32],
+            configuration: Configuration::RV64I.with(Addon::Zicclsm),
+            suite: HashSuite::Sha3_256,
+            reservations: &reservations,
+            convention: 1,
+            advice: Some((&advised, set)),
+            chunk: Some(&chunk),
+        };
+        inputs
+            .instance()
+            .map(PayloadBuffer::into_bytes)
+            .map_err(EntryError::from)
+    };
+    let e: [[u8; 32]; 2] = [
+        "5fc0598a749d3b8f735a59b4aab7babdd21befba2b7d84ce05f0abe0e7025fc6",
+        "7d2cade5a01383cde2a640514883e3578d0cda3b9222746c166a60f7b7e09e55",
+    ]
+    .map(|e| hex::decode(e).unwrap().try_into().unwrap());
+    let mut layout = [0; 21];
+    layout[4] = 256;
+    let s = [words(&[16, 5, 12, 0, 0]), words(&layout), vec![0x22; 32]].concat();
+    let p = |n, set| (0..n).flat_map(|b| j_bytes(b, set)).collect::<Vec<_>>();
+    let hash_cut = [words(&[1, 12, 1]), keys[8].to_vec(), p(2, 129)].concat();
+    let tables_cut = [words(&[2, 12, 2]), p(4, 130)].concat();
+    // First and Last belong to separate runs: their profiles, and so their E, differ.
+    // Middle shares Last's run, and its two cuts differ only in their index.
+    let first = ((0, 3, None, hash), 1, 129, e[0], hash_cut);
+    let tables_in = cut(1, tables.unwrap().pair);
+    let middle_cut = [words(&[1, 12, 2]), p(4, 130), tables_cut.clone()].concat();
+    let middle = ((1, 3, tables_in, tables), 2, 130, e[1], middle_cut);
+    let last = ((2, 3, tables, None), 3, 130, e[1], tables_cut);
+    for (place, role, set, e, cut) in [first, middle, last] {
+        let run = words(&[1, 1, 0x8000_0000, 1, place.0.into(), 3]);
+        let m = words(&[1, 2, 1, set.into(), 5, 0, 256, 1]);
+        let advice = [vec![0x44; 16], words(&[set.into()]), vec![0x55; 32]].concat();
+        let head = [vec![0x77; 16], words(&[8, role]), s.clone(), run].concat();
+        let body = [&head[..], &e, &cut, &[0x11; 32], &words(&[0])].concat();
+        let ablock = [&e[..], &m, &advice, &[0x66; 32]].concat();
+        assert_eq!(instance(place, set, &e).unwrap(), [body, ablock].concat());
+    }
+    let digests = [&[0x11; 32], &[0x22; 32], &e[1]];
+    let out = (Side::Outgoing, CutObject::Ram, j(0, 130));
+    let boundary = boundary_instance(digests, (&tables.unwrap(), 12), out).unwrap();
+    let tail = words(&[2, 12, 2, 1, 1, 1 << 12, 18, 10]);
+    let expected = [&keys[0][..16], &[0x11; 32], &[0x22; 32], &e[1], &tail].concat();
+    assert_eq!(boundary.as_bytes(), expected);
+    let cap = of(AdvisedExecutionError::Cap);
+    let wrong = [3, u32::MAX].map(|j| (j, 3, tables, None));
+    let more = [
+        (0, 5, None, hash),
+        (2, 3, hash, None),
+        (2, 3, tables, tables),
+        (0, 3, None, None),
+    ];
+    for place in wrong.into_iter().chain(more) {
+        assert_eq!(failure(instance(place, 130, &e[1])), cap);
+    }
 }

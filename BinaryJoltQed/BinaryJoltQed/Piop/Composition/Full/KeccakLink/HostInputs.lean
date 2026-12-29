@@ -13,7 +13,7 @@ early link modules and a checked early link.
 
 * The cycle point $r_3$: `BytecodeDraws.cyclePoint`. Rust passes the router cycle stage's $r_3$
   to the early link inside `memory.bytecode`
-  (`crates/binary-jolt-verifier/src/verifier/memory/stream.rs::verify`, `:124`, `keccak_port_link`).
+  (`crates/binary-jolt-verifier/src/verifier/memory/stream.rs::verify`, `:123`, `keccak_port_link`).
 * The link draw `KeccakEarlyDraws`: $\rho$, the prefix coefficient and each chunk's
   `MirrorCoefficients`, which the link draws in its own parameter block
   (`crates/binary-jolt-verifier/src/stages/link/keccak_port/link.rs::KeccakPortShape::draw_link`;

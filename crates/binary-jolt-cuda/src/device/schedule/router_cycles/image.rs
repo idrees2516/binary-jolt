@@ -196,7 +196,7 @@ impl Debug for ResidentProgram {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "cuda"))]
 impl ResidentProgram {
     /// `lift` and `plan` name the digit columns the images will read.
     pub(crate) fn new(
@@ -304,7 +304,7 @@ impl RouterCyclesImage {
 
     /// Compiles only the static bytecode and layout metadata. The run reads
     /// dynamic selector digits, flags and word openings from the leased trace.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "cuda"))]
     pub(crate) fn compile_resident(
         lift: &LiftPlan,
         plan: &RouterRoundPlan,

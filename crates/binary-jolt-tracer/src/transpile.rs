@@ -58,6 +58,7 @@ pub use base_packets::{
     NativeBaseSecondWord, NativeSegmentOptimization, NativeSegmentOptions, NativeSegmentProgram,
     PrebuiltScoutArtifact, PrebuiltScoutManifest,
 };
+pub(crate) use base_packets::{NativeOutcome, NativeSegmentSession};
 use compile::{create_temp_dir, persist_library, CaptureAbi, CaptureBuild, Library};
 pub use node::{
     compile_node_binary, execute_fresh_node, execute_node, preload_node_binary,

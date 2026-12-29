@@ -46,7 +46,7 @@ open Verifier.Transcript (F128)
 
 /-- **The end of one stream of ticks**: the point that the last tick draws, and the values
 claimed at that point.
-`crates/binary-jolt-verifier/src/bitz/front.rs:520` (`verify_chains`) -/
+`crates/binary-jolt-verifier/src/bitz/front.rs:555` (`verify_chains`) -/
 structure StreamEnd : Type where
   /-- The point of the last tick, least significant coordinate first. -/
   point : List F128
@@ -63,8 +63,8 @@ The Keccak RAM endpoints of the routing finish are Xkeccak's own: `KeccakRamDraw
 
 How to read the run: with shared ticks, one chain returns both stream ends. Without shared
 ticks, each stream ends on its own, and the same fields hold its end.
-`crates/binary-jolt-verifier/src/bitz/front.rs:520` (`verify_chains`, the two ends),
-`crates/binary-jolt-verifier/src/bitz/front.rs:495` (`normalize_endpoints`) -/
+`crates/binary-jolt-verifier/src/bitz/front.rs:555` (`verify_chains`, the two ends),
+`crates/binary-jolt-verifier/src/bitz/front.rs:530` (`normalize_endpoints`) -/
 structure JointTickOutput : Type where
   /-- The forest's leaf point and claim. -/
   exponent : Option StreamEnd

@@ -7,7 +7,7 @@ import BinaryJoltQed.Piop.Composition.Full.Interface.Host.OuterPricing
 # Exact pricing of the memory stream's image, advice and value batches
 
 After the read batch, Rust's memory stream runs three batches, in this order
-(`crates/binary-jolt-verifier/src/verifier/memory/stream.rs::verify`, `:57`, `:65`, `:87`):
+(`crates/binary-jolt-verifier/src/verifier/memory/stream.rs::verify`, `:57`, `:64`, `:86`):
 
 1. the image reduction, for a committed program (`MemoryStream.imageSpec`);
 2. the advice reduction, when the proof starts from genesis with advice
@@ -15,7 +15,7 @@ After the read batch, Rust's memory stream runs three batches, in this order
 3. `memory.value`, with or without pair writes (`MemoryStream.valueSpec`).
 
 Continuation requests run between the advice and value batches in Rust
-(`crates/binary-jolt-verifier/src/verifier/memory/stream.rs::verify`, `:70-80`). Without a
+(`crates/binary-jolt-verifier/src/verifier/memory/stream.rs::verify`, `:69-79`). Without a
 continuation block they read and draw nothing
 (`crates/binary-jolt-verifier/src/continuation.rs:307`), and the full configuration runs from
 genesis.

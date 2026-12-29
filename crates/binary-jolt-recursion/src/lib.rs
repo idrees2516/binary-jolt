@@ -28,17 +28,14 @@ use common::jolt_device::MemoryLayout;
 
 #[cfg(feature = "cuda-plan")]
 pub use block_stream::cuda::CudaChunkError;
-#[cfg(all(feature = "cuda-plan", feature = "test-utils"))]
-pub use block_stream::ReleaseStreamError;
+#[cfg(feature = "test-utils")]
+pub use block_stream::BlockChunksRequest;
 pub use block_stream::{
     AdmittedBlockProgram, BlockChunkTiming, BlockChunkWire, BlockGuestLayoutError, ChunkCut,
     ChunkProfile, CutRefusal, ProgramRequest, RamPlan,
 };
-#[cfg(feature = "test-utils")]
-pub use block_stream::{
-    BlockChunksRequest, ScoutRetention, ScoutRetentionOutcome, ScoutedBlock,
-    DEFAULT_SCOUT_RETENTION_MAX_BYTES,
-};
+#[cfg(all(feature = "cuda-plan", feature = "test-utils"))]
+pub use block_stream::{ReleaseStreamError, ScoutedBlock};
 pub use ethblock_memory::ETHEREUM_BLOCK_MEMORY;
 use guest::ChunkRequest;
 pub use guest::{NodeGuestManifest, PrebuiltGuest};
@@ -60,16 +57,13 @@ pub enum ChunkBackend {
     #[default]
     Cpu,
     #[cfg(feature = "cuda-plan")]
-    Cuda { ordinal: usize, retain_scout: bool },
+    Cuda { ordinal: usize },
 }
 
 impl ChunkBackend {
     #[cfg(feature = "cuda-plan")]
     pub fn cuda(ordinal: usize) -> Self {
-        Self::Cuda {
-            ordinal,
-            retain_scout: false,
-        }
+        Self::Cuda { ordinal }
     }
 
     pub fn route(self) -> &'static str {

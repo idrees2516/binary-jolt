@@ -4,7 +4,7 @@
 //! The payload is a bit table of `2^variables` bits, low coordinate first: the low seven
 //! coordinates are the bit position inside a 128-bit packed symbol, the eighth is the column
 //! half, and the rest are the WHIR row. Table k + 1 of the exponent claims sits at its layout
-//! offset, which its size divides, so its high coordinates are fixed.
+//! offset, a multiple of 128; a pad-block chain's tables need not be aligned to their size.
 //!
 //! The auxiliary root participates in three steps, in transcript order:
 //! - [`commit_session`]: `IntegerAuxiliary`, the descriptor, then the root's complete
@@ -236,15 +236,16 @@ fn check_commitment<T: FieldTranscript<F128>>(
     Ok(AuxCommitted { source, state })
 }
 
-/// The root's single claim after the hosted outer sumcheck, waiting for its opening.
+/// The root's single claim after the hosted outer sumcheck, waiting for its opening, with
+/// partials of the stage domain's value `V`.
 #[derive(Debug)]
-pub struct AuxPending {
+pub struct AuxPending<V = F128> {
     state: WhirVerifierState,
-    claim: ColumnsClaim,
+    claim: ColumnsClaim<V>,
 }
 
-impl AuxPending {
-    pub fn claim(&self) -> &ColumnsClaim {
+impl<V> AuxPending<V> {
+    pub fn claim(&self) -> &ColumnsClaim<V> {
         &self.claim
     }
 }

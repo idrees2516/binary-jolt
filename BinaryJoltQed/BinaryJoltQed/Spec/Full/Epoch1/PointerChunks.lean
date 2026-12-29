@@ -9,7 +9,7 @@ pointer of the placement. A mismatch rejects the proof.
 
 This module states the check only where the placement has an M pointer. Without one, Rust
 rejects every plan on the M route. There it compares a plan with the absent pointer, then
-rejects any plan in the presence test that follows (`bitz/prepared.rs:368`). On the Xbigint
+rejects any plan in the presence test that follows (`bitz/prepared.rs:374-376`). On the Xbigint
 route, every comparison is guarded by the M pointer.
 
 What the comparison reads depends on how the plan arrives.
@@ -17,8 +17,8 @@ What the comparison reads depends on how the plan arrives.
   (`with_admitted_pointer`). On the Xbigint route this happens only with an M pointer. The
   rebound plan counts the digits of that pointer, so the comparison holds by computation.
   `pointerChunksMatch_of_jointPlanOf` proves this case only.
-* A generated or pinned image is compared as supplied, with no rebinding (`prepared.rs:414`,
-  `prepared.rs:427`, `statement/bigint.rs:646`). That comparison is a real check, not proved
+* A generated or pinned image is compared as supplied, with no rebinding (`prepared.rs:420`,
+  `prepared.rs:433`, `statement/bigint.rs:646`). That comparison is a real check, not proved
   here.
 
 Without an M pointer, an Xbigint plan with no M class can still carry the Xbigint pointer's

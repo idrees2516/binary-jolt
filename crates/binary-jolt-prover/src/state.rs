@@ -15,6 +15,8 @@ pub use memory::{
 
 use crate::error::BinaryJoltProverError;
 use crate::key::StaticRows;
+#[cfg(any(test, feature = "test-utils"))]
+use crate::optimized::routers::router_shapes;
 use crate::optimized::routers::CycleState;
 use crate::optimized::source::{ProofIdentity, SharedSource, SourcePreparation, SourceTrace};
 use crate::plane::{
@@ -32,10 +34,13 @@ use binary_jolt_kernels::memory::{RamPortEvents, ReadCycles};
 use binary_jolt_kernels::residency::CpuResidency;
 use binary_jolt_kernels::router::cycle::CycleSupport;
 use binary_jolt_kernels::router::shape::RouterShape;
+#[cfg(any(test, feature = "test-utils"))]
+use binary_jolt_kernels::source::trace::TraceGeometry;
 use binary_jolt_kernels::source::trace::TraceView;
 use binary_jolt_kernels::source::PresentGroup;
 use binary_jolt_verifier::bitz::bridge::ports::OwnedPortPrefix;
 use binary_jolt_verifier::grinding::{PhaseNonces, PlannedPhase};
+#[cfg(any(test, feature = "test-utils"))]
 use binary_jolt_verifier::public::routes::RouteTensors;
 use binary_jolt_verifier::stages::link::keccak_port::link::KeccakPortLinkDraw;
 use binary_jolt_verifier::stages::router::cycles::ports::PortLinkValues;
@@ -116,6 +121,12 @@ pub struct PortReplayState {
     transcript: BinaryJoltTranscript,
 }
 
+fn clone_duplex_transcript(transcript: &BinaryJoltTranscript) -> BinaryJoltTranscript {
+    let mut copy = BinaryJoltTranscript::new_with_seed(&[0u8; 32].into(), &0u64, [0; 32]);
+    copy.duplex_sponge_state = transcript.duplex_sponge_state.clone();
+    copy
+}
+
 impl PortReplayState {
     pub fn new(
         prefix: Option<OwnedPortPrefix>,
@@ -125,8 +136,6 @@ impl PortReplayState {
         plan: Vec<PlannedPhase>,
         transcript: &BinaryJoltTranscript,
     ) -> Self {
-        let mut snapshot = BinaryJoltTranscript::new_with_seed(&[0u8; 32].into(), &0u64, [0; 32]);
-        snapshot.duplex_sponge_state = transcript.duplex_sponge_state.clone();
         Self {
             prefix,
             values,
@@ -135,7 +144,7 @@ impl PortReplayState {
             keccak_headers: Vec::new(),
             nonces,
             plan,
-            transcript: snapshot,
+            transcript: clone_duplex_transcript(transcript),
         }
     }
 
@@ -150,9 +159,7 @@ impl PortReplayState {
     }
 
     pub fn clone_transcript(&self) -> BinaryJoltTranscript {
-        let mut copy = BinaryJoltTranscript::new_with_seed(&[0u8; 32].into(), &0u64, [0; 32]);
-        copy.duplex_sponge_state = self.transcript.duplex_sponge_state.clone();
-        copy
+        clone_duplex_transcript(&self.transcript)
     }
 }
 
@@ -248,13 +255,13 @@ impl<D: DigitWord> BinaryProofState<D> {
 
     /// `routes` must be derived from the trace's layout: router short reads its
     /// supports from these shapes rather than from its relation.
+    #[cfg(any(test, feature = "test-utils"))]
     pub(crate) fn new(
         trace: TraceRef<'_, D>,
         routes: &RouteTensors,
         static_rows: Option<StaticRows>,
     ) -> Result<Self, KernelError<F128>> {
-        let shapes = tracing::info_span!("router.shapes")
-            .in_scope(|| Self::router_shapes_of(trace, routes))?;
+        let shapes = router_shapes(trace.replay().layout(), trace.plane_view().layout, routes)?;
         Self::with_router_shapes(trace, shapes.into(), static_rows)
     }
 
@@ -264,9 +271,8 @@ impl<D: DigitWord> BinaryProofState<D> {
         static_rows: Option<StaticRows>,
     ) -> Result<Self, KernelError<F128>> {
         let common = trace.plane_view();
-        let view = trace.replay();
         Ok(Self {
-            trace: view,
+            trace: trace.replay(),
             source: SharedSource::default(),
             preparation: SourcePreparation::Cpu,
             scope: ProofScope::issue()?,
@@ -350,15 +356,8 @@ impl<D: DigitWord> BinaryProofState<D> {
             violation: LifecycleViolation::Unwritten,
         })
     }
-}
-
-impl<D: DigitWord> BinaryProofState<D> {
     pub(crate) fn prover_self_checks(&self) -> bool {
-        match &self.trace {
-            ReplayInput::Host(_) => true,
-            #[cfg(any(test, feature = "test-utils"))]
-            ReplayInput::DeviceOnly { .. } => false,
-        }
+        matches!(self.trace, ReplayInput::Host(_))
     }
 
     pub fn with_preparation(mut self, preparation: SourcePreparation) -> Self {
@@ -397,7 +396,15 @@ impl<D: DigitWord> BinaryProofState<D> {
 
     /// Canonical lazy source preparation, shared by every optimized consumer.
     pub fn prepare_source(&mut self) -> Result<SourceTrace<D>, KernelError<F128>> {
-        self.prepare_shared_source_inner()
+        if let Some(trace) = self.source.prepared_trace() {
+            return Ok(trace);
+        }
+        self.source.prepare(
+            self.trace.host()?,
+            &self.router_shapes,
+            &self.preparation,
+            ProofIdentity { scope: self.scope },
+        )
     }
 
     fn ensure_source(&mut self) -> Result<(), KernelError<F128>> {
@@ -408,28 +415,6 @@ impl<D: DigitWord> BinaryProofState<D> {
         }
     }
 
-    fn prepare_shared_source_inner(&mut self) -> Result<SourceTrace<D>, KernelError<F128>> {
-        if let Some(trace) = self.source.prepared_trace() {
-            return Ok(trace);
-        }
-        #[expect(unused_mut, reason = "only a device seal retains Bits")]
-        let mut identity = self.source_identity();
-        self.source.prepare(
-            self.trace.host()?,
-            &self.router_shapes,
-            &self.preparation,
-            identity,
-        )
-    }
-
-    fn source_identity(&self) -> ProofIdentity {
-        ProofIdentity { scope: self.scope }
-    }
-}
-
-/// Batch `reduce.cycles`'s inputs for a backend that proves its chunk members.
-/// The RAM chunks come from [`BinaryProofState::take_ram_group`].
-impl<D: DigitWord> BinaryProofState<D> {
     /// The source's bytecode chunks, given out once, after [`Self::prepare_source`].
     pub fn take_bytecode_group(&mut self) -> Result<PresentGroup, KernelError<F128>> {
         self.source.take_bytecode_group()
@@ -495,8 +480,6 @@ pub enum DeviceBatch {
     ReadChecks,
     Value,
 }
-
-impl DeviceBatch {}
 
 /// Commits or cancels the device producer from the complete captured stage
 /// result, including the recorder and checked output construction.

@@ -88,6 +88,8 @@ pub enum PieceClass {
     Quotient(MOpcode),
     Gap(MOpcode),
     Auxiliary(usize),
+    /// The pad block's input bits, which the private trace holds in `J_bits`.
+    Pads,
     BigintAdvice {
         ordinal: usize,
         first_bit: u32,
@@ -115,7 +117,7 @@ pub struct Piece {
 impl Piece {
     fn new(class: PieceClass) -> Self {
         let weight = match class {
-            PieceClass::Auxiliary(_) => PieceWeight::Auxiliary(Vec::new()),
+            PieceClass::Auxiliary(_) | PieceClass::Pads => PieceWeight::Auxiliary(Vec::new()),
             PieceClass::BigintNative { .. } => PieceWeight::Offsets(Vec::new()),
             PieceClass::Native { .. }
             | PieceClass::Advice(_)
@@ -323,6 +325,12 @@ impl<V> BoundLeaves<V> {
                         value: bound.value,
                     });
                 }
+                (PieceClass::Pads, PieceWeight::Auxiliary(terms)) => {
+                    out.pads.push(AuxiliaryEndpoint {
+                        terms,
+                        value: bound.value,
+                    });
+                }
                 (
                     PieceClass::Quotient(_) | PieceClass::Gap(_),
                     PieceWeight::Original(_) | PieceWeight::Auxiliary(_),
@@ -337,14 +345,15 @@ impl<V> BoundLeaves<V> {
                     PieceClass::BigintNative { .. },
                     PieceWeight::Original(_) | PieceWeight::Auxiliary(_),
                 )
-                | (PieceClass::Auxiliary(_), PieceWeight::Original(_))
+                | (PieceClass::Auxiliary(_) | PieceClass::Pads, PieceWeight::Original(_))
                 | (
                     PieceClass::Native { .. }
                     | PieceClass::Advice(_)
                     | PieceClass::BigintAdvice { .. }
                     | PieceClass::Quotient(_)
                     | PieceClass::Gap(_)
-                    | PieceClass::Auxiliary(_),
+                    | PieceClass::Auxiliary(_)
+                    | PieceClass::Pads,
                     PieceWeight::Offsets(_),
                 ) => return Err(LeavesError::Primitive),
             }
@@ -465,16 +474,19 @@ pub struct NormalizedLeaves<V = F128> {
     pub native: Vec<PrimitiveEndpoint<V>>,
     pub advice: Vec<AdviceEndpoint<V>>,
     pub auxiliary: Vec<AuxiliaryEndpoint<V>>,
+    /// Claims on the pad bits, read at their `J_bits` offsets.
+    pub pads: Vec<AuxiliaryEndpoint<V>>,
     pub bigint_native: Vec<BigintNativeEndpoint<V>>,
 }
 
 impl<V> Default for NormalizedLeaves<V> {
     fn default() -> Self {
-        let (native, advice, auxiliary, bigint_native) = Default::default();
+        let (native, advice, auxiliary, pads, bigint_native) = Default::default();
         Self {
             native,
             advice,
             auxiliary,
+            pads,
             bigint_native,
         }
     }
@@ -528,7 +540,7 @@ impl LeafSchedule {
         let (Some((_, block)), None) = (blocks.next(), blocks.next()) else {
             return Err(LeavesError::Dimension);
         };
-        let row_log = levels.first().ok_or(LeavesError::Dimension)?.r() as usize;
+        let row_log = original_row_log(levels).ok_or(LeavesError::Dimension)?;
         let index = layout
             .blocks()
             .iter()
@@ -543,9 +555,7 @@ fn planned_classes(
     layout: &IntegerLayout,
     levels: &Levels,
 ) -> Result<Vec<PieceClass>, LeavesError> {
-    // The first level's left leaf and parity use the same column point and
-    // row exponent, so the combination compiles a single original tensor.
-    let original_row_log = levels.first().map(|first| usize::from(first.r()));
+    let original_row_log = original_row_log(levels);
     compile::classes_for_tables(
         layout,
         levels,
@@ -554,6 +564,16 @@ fn planned_classes(
             .flat_map(|claim| claim.tables),
         original_row_log.as_slice(),
     )
+}
+
+/// The row exponent of the one original tensor: the first level's left leaf and parity share it,
+/// or the merged terminal reads `X0` at the witness stop when the witness block has no level.
+fn original_row_log(levels: &Levels) -> Option<usize> {
+    let log = match levels.pad_first() {
+        Some(0) => levels.input_logs()[0],
+        _ => levels.first().map(|first| first.r()),
+    };
+    log.map(usize::from)
 }
 
 /// Wire count for a standalone equation in a compiler fixture.
@@ -680,6 +700,7 @@ fn native_endpoints(
         | PieceClass::BigintNative { .. }
         | PieceClass::Quotient(_)
         | PieceClass::Gap(_)
-        | PieceClass::Auxiliary(_) => None,
+        | PieceClass::Auxiliary(_)
+        | PieceClass::Pads => None,
     })
 }

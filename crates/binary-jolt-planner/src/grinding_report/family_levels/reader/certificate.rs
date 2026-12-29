@@ -738,7 +738,7 @@ fn native_spans_match_every_recorded_phase() -> CertificateResult<()> {
                         assert_eq!(prelude[1]["applied_bits"], 1);
                     } else {
                         assert_eq!(prelude[0]["phase"], "relations.rs");
-                        assert_eq!(prelude[1]["phase"], "slots.rs");
+                        assert_eq!(prelude[1]["phase"], "engine.rs");
                         for draw in prelude {
                             assert_eq!(draw["price"]["loss"], 1);
                             assert_eq!(draw["applied_bits"], 0);

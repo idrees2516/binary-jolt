@@ -15,7 +15,7 @@ weights of its aux read, and subtracts the read's constant.
   (`crates/binary-jolt-verifier/src/stages/link/keccak_port/shape.rs:141`,
   `PackedPointer::segments`). They tile the pointer's committed indicators.
 * On block `b`, local column `l` takes the layout weight of indicator `start + l`
-  (`crates/binary-jolt-verifier/src/stages/reduce/ports/family.rs:282`, `block_weights_with`).
+  (`crates/binary-jolt-verifier/src/stages/reduce/ports/family.rs:286`, `block_weights_with`).
 * `tensor_claims_with` places local weight `l` on the record's cell of indicator `start + l`,
   weighed by the endpoint's equality weight at the record, with no correction for a Keccak partition
   (`crates/binary-jolt-verifier/src/stages/reduce/ports/batch/claims.rs:18`, `tensor_claims_with`).

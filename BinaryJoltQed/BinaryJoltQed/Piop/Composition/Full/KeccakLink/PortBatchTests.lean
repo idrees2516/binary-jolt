@@ -7,7 +7,7 @@ import BinaryJoltQed.Piop.Keccak.Stages.GroupFlagsChain
 
 The Keccak link checks its `OneHot` and `GroupFlags` members inside the bytecode reduction. Rust
 hosts them as early inputs of the port batch, before the add-on and port claims
-(`crates/binary-jolt-verifier/src/verifier/memory/stream.rs::verify`, `:187-196`), each with target
+(`crates/binary-jolt-verifier/src/verifier/memory/stream.rs::verify`, `:186-195`), each with target
 zero. The scheduled port batch `portBatchScript` is round-by-round sound from inputs whose hosted
 claims are all true (`portBatchScript_checked`). So it tests each claim it hosts: its run is sound
 from the claim that the claim's target is the sum of its summand.

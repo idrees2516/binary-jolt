@@ -8,7 +8,6 @@ use super::{
     CLASS_WORDS, EQUATION_WORDS, TERM_WORDS,
 };
 use crate::device::DeviceTable;
-use std::marker::PhantomData;
 
 // Keep the catalogue's slice merging and term ordering. A doubling adds a shift
 // to each digit. Addition of distinct coefficients concatenates their digits.
@@ -99,12 +98,6 @@ impl Recipes {
     }
 }
 
-pub(super) enum Coefficients<'a, 'q> {
-    #[cfg(all(test, feature = "test-utils"))]
-    Host(&'a ProofPrime<'q>),
-    Device(&'a mut Recipes, PhantomData<&'q ()>),
-}
-
 /// The descriptor recipe also sizes the two banks and the wide first-round triples.
 pub(crate) struct RecordMetadata {
     layout: IntegerLayout,
@@ -131,13 +124,7 @@ impl RecordMetadata {
             .then(|| BigintPayloadLayout::for_layout(layout))
             .transpose()?;
         let mut recipes = Recipes::default();
-        let prepared = Prepared::prepare(
-            Coefficients::Device(&mut recipes, PhantomData),
-            layout,
-            &rows,
-            (),
-            wide.as_ref(),
-        )?;
+        let prepared = Prepared::prepare(&mut recipes, layout, &rows, wide.as_ref())?;
         recipes.check_targets(prepared.equations.len(), prepared.terms.len())?;
         let jobs = recipes.jobs.len() / 4;
         recipes.jobs.extend(recipes.digits);

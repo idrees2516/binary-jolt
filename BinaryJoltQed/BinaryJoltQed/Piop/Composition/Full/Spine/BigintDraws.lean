@@ -40,7 +40,7 @@ def bigintLaneClaims (_cycle : BigintCycle) : BigintLaneClaims :=
 
 /-- **The lane claims always carry a tag.** `memory.bytecode` rejects Xbigint lane claims
 without one.
-`crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs:188-190` (`tag_from_bigint`) -/
+`crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs:195-197` (`tag_from_bigint`) -/
 theorem bigintLaneClaims_ownedTag (cycle : BigintCycle) :
     (bigintLaneClaims cycle).ownedTag = some 0 :=
   rfl
@@ -53,7 +53,7 @@ How to read the dimensions: the read count and the point length come from the re
 The full shape does not give the classes, so both are lists.
 `crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs::BigintRecordReduction::width`
 (`read_count`, the reads) and
-`crates/binary-jolt-verifier/src/verifier/memory/stream.rs::verify`, `:234-235`
+`crates/binary-jolt-verifier/src/verifier/memory/stream.rs::verify`, `:233-234`
 (`verifier_claims`) -/
 structure BigintBytecodeEndpoint : Type where
   /-- The reads that the prover sends for the reduction. -/

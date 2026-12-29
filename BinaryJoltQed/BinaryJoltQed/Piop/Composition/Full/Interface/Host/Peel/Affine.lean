@@ -31,7 +31,7 @@ before its coefficients `c` are drawn. If `rest` is not zero or some claim is fa
 through the provider, `rest` plus $\sum_k c_k e_k$, vanishes with chance at most one loss over
 uniform coefficients. When the claims are true the share is zero and the residual stays `rest`;
 otherwise the bound is `Schedule.SlotHandoff.crossing_share_coefficients`.
-`crates/binary-jolt-verifier/src/bitz/bridge/straddle.rs:187-190` (`gather_lambdas::<3>`),
+`crates/binary-jolt-verifier/src/bitz/bridge/straddle.rs:188-191` (`gather_lambdas::<3>`),
 `crates/binary-jolt-verifier/src/bitz/bridge/coverage/gf.rs:58-61` (`gather_lambdas::<5>`) -/
 theorem prEvent_affine_eq_zero_le {n : ℕ} (rest : F128) (errors : Fin n → F128)
     (false_start : rest ≠ 0 ∨ errors ≠ 0) :

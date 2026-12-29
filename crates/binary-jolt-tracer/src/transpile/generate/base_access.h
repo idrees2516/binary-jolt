@@ -70,22 +70,6 @@ int jolt_base_access_inline(BaseMemory *mem, uint64_t site, uint64_t a, uint64_t
 
 #ifdef JOLT_BASE_INLINE
 #define BASE_ACCESS jolt_base_access_inline
-#elif defined(JOLT_SEGMENT)
-#define BASE_SITE_LOAD64 UINT64_C(3)
-#define BASE_SITE_STORE64 (BASE_SITE_LOAD64 | UINT64_C(8))
-
-__attribute__((visibility("hidden")))
-int jolt_segment_ld(BaseMemory*,uint32_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t*);
-__attribute__((visibility("hidden")))
-int jolt_segment_sd(BaseMemory*,uint32_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t*);
-
-// Generated sites are literals, so clang resolves this selection in each region.
-#define BASE_ACCESS(mem,site,a,b,imm,row,metadata,loaded) \
-    (((site) >> 32) == BASE_SITE_LOAD64 \
-         ? jolt_segment_ld(mem,(uint32_t)(site),a,imm,row,metadata,loaded) \
-         : ((site) >> 32) == BASE_SITE_STORE64 \
-             ? jolt_segment_sd(mem,(uint32_t)(site),a,b,imm,row,metadata,loaded) \
-             : jolt_base_access(mem,site,a,b,imm,row,metadata,loaded))
 #else
 #define BASE_ACCESS jolt_base_access
 #endif

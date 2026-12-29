@@ -3,9 +3,7 @@
 
 use std::fmt::{Display, Formatter, Result as FmtResult};
 
-use binary_jolt_verifier::whir::lanes::{
-    padding_runs, single_shape_bits, PACKING_FIELDS, PRICED_BYTECODE_EXPONENT,
-};
+use binary_jolt_verifier::whir::lanes::{priced_padding_runs, CarryMode, PACKING_FIELDS};
 use binary_jolt_verifier::whir::params::{LevelKind, CLOSING_BITS, TERMINAL_CLOSING_BITS};
 
 use crate::bounds::{sample_batching_units, separation_error};
@@ -185,8 +183,11 @@ pub fn entry_phases(
                 separation_error(ell, level.prefix(), samples),
             ));
         }
-        if let RowId::Private { t, .. } = id {
-            out.extend(private_entry(level, t, ell, samples));
+        if let RowId::Private {
+            t, mode, sheets, ..
+        } = id
+        {
+            out.extend(private_entry(level, ((t, sheets), mode), ell, samples));
             return (out, samples);
         }
         let (units, site) = match (role, level.kind) {
@@ -239,19 +240,24 @@ pub fn entry_phases(
 }
 
 /// A private level 0 after its commit samples (S3, Opening event order): the padding runs
-/// with positive draw counts, the equation weights, the two packing draws and the entry.
+/// that a row of `mode` on its sheets prices with positive draw counts, the equation weights, the two packing draws and the entry.
 /// The packing claim replaces the bridge, so the entry charges only the mask coefficient
 /// besides the samples, through the same formula as a sampled bridge.
 #[expect(
     clippy::expect_used,
     reason = "a private row has t <= LOG_T_MAX, so its shape bits fit u64"
 )]
-fn private_entry(level: &Level, t: u32, ell: u64, samples: u32) -> Vec<Phase> {
+fn private_entry(
+    level: &Level,
+    (rows, mode): ((u32, u32), CarryMode),
+    ell: u64,
+    samples: u32,
+) -> Vec<Phase> {
     let units = |x: u64| Dyadic::units(x);
-    let bits = single_shape_bits(t, PRICED_BYTECODE_EXPONENT).expect("t <= LOG_T_MAX");
-    let runs = padding_runs(t, level.k + level.c, bits).expect("t <= LOG_T_MAX");
+    let runs = priced_padding_runs(rows, level.k + level.c, mode).expect("t <= LOG_T_MAX");
     let padding = runs
         .into_iter()
+        .map(|(_, run)| run)
         .filter(|run| run.draws() > 0)
         .map(|run| Phase::ground(Site::Padding(run.bits), units(u64::from(run.draws()))));
     padding

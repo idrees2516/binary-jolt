@@ -389,14 +389,23 @@ fn native_node_replay_matches_interpreter_for_full_node_isa() {
     fixture.address(13, layout.output_start);
     fixture.words.extend([
         // Populate two adjacent RAM words, exercise in-word unaligned and cross-word straddles.
-        immediate(0x13, 0, 14, 0, 0x123),
+        immediate(0x13, 0, 14, 0, -0x123),
         immediate(0x13, 0, 15, 0, 0x456),
         register(0x33, 0, 1, 16, 14, 15),    // mul
         register(0x33, 3, 1, 17, 14, 15),    // mulhu
         store(3, 11, 16, 0),                 // sd aligned
         store(3, 11, 15, 8),                 // sd aligned
         store(2, 11, 14, 2),                 // sw unaligned in-word
+        store(0, 11, 14, 3),                 // sb unaligned in-word
+        store(1, 11, 14, 7),                 // sh straddle across words 0 and 1
+        store(2, 11, 15, 6),                 // sw straddle across words 0 and 1
         store(3, 11, 16, 5),                 // sd straddle across words 0 and 1
+        immediate(3, 0, 26, 11, 3),          // lb
+        immediate(3, 4, 27, 11, 3),          // lbu
+        immediate(3, 1, 28, 11, 7),          // lh straddle
+        immediate(3, 5, 29, 11, 7),          // lhu straddle
+        immediate(3, 2, 30, 11, 6),          // lw straddle
+        immediate(3, 6, 31, 11, 6),          // lwu straddle
         immediate(3, 2, 18, 11, 2),          // lw unaligned in-word
         immediate(3, 3, 19, 11, 5),          // ld straddle across words 0 and 1
         register(0x33, 1, 5, 20, 18, 19),    // clmul (Zbc)
@@ -452,6 +461,12 @@ fn native_node_replay_matches_interpreter_for_full_node_isa() {
         native.execute_keccak_replay(bytecode, fixture.inputs.clone(), None, rows - 1, true),
         Err(TranspileError::RowLimit(cap)) if cap == rows - 1
     ));
+    assert!(matches!(
+        native.execute_keccak_replay(bytecode, fixture.inputs.clone(), None, (1 << 26) + 1, true),
+        Err(TranspileError::TraceLog(
+            "native node row bound exceeds direct row slab capacity"
+        ))
+    ));
 
     let (output, m_counts, final_pc) = native
         .execute_keccak_replay(bytecode, fixture.inputs, None, rows, true)
@@ -502,10 +517,10 @@ fn sharded_replay_spans_multiple_packets() {
     compare_rows(&actual.trace.rows, &expected.trace.rows);
 }
 
-// keep: (b) both packet backends require a lowered extension only when it executes
+// keep: (b) native base and sharded node backends require a lowered extension only when it executes
 #[test]
 fn sharded_extension_index_is_checked_on_execution() {
-    use crate::transpile::{base_packets::NodeReplay, NativeBaseProgram};
+    use crate::transpile::NativeBaseProgram;
 
     let mut fixture = Fixture::new();
     fixture.address(10, fixture.layout().untrusted_advice_start);
@@ -530,97 +545,43 @@ fn sharded_extension_index_is_checked_on_execution() {
     assert_eq!(code.index_of_pc(pc), None);
     fixture.inputs.memory_config = prepared.memory_config;
     fixture.words[hole] = register(0x33, 1, 5, 12, 10, 11); // clmul
-    let program = BinaryJoltProgram::from_elf_bytes_with_profile(
+    let program = Arc::new(BinaryJoltProgram::from_elf_bytes_with_profile(
         build_elf64(&fixture.words, &[], StrtabOrder::GnuLd),
         config.source_profile(),
-    );
+    ));
     let native = NativeBaseProgram::compile(&program, mode, code, None).unwrap();
-    let replay = NodeReplay::prepare(&program, code, mode, None).unwrap();
+    let node = NativeNodeProgram::compile_cached(Arc::clone(&program), code, mode, None).unwrap();
     let limit = 2 * CHUNK;
     let mut inputs = fixture.inputs;
     inputs.untrusted_advice[0] = 0;
-    let mut capture = native
-        .start_capture(&program, inputs.clone(), limit)
-        .unwrap();
     let mut count = 0;
-    replay
-        .capture(&program, code, inputs.clone(), limit, |packet| {
-            let expected = capture.next_packet(CHUNK)?.unwrap();
-            assert_eq!(packet.start(), expected.start());
-            assert_eq!(packet.end(), expected.end());
-            assert_eq!(packet.old_words(), expected.old_words());
-            assert_eq!(packet.second_words(), expected.second_words());
-            assert_eq!(packet.reached_guest_end(), expected.reached_guest_end());
+    let native_out = native
+        .capture(&program, inputs.clone(), CHUNK, limit, |_| {
             count += 1;
             Ok(())
         })
         .unwrap();
     assert_eq!(count, 2);
+    let (node_out, _, _) = node
+        .execute_keccak_replay(code, inputs.clone(), None, limit, true)
+        .unwrap();
+    assert_eq!(node_out.dimensions, native_out.dimensions);
+    assert_eq!(node_out.device, native_out.device);
     inputs.untrusted_advice[0] = 1;
-    for result in [
-        native.capture(&program, inputs.clone(), CHUNK, limit, |_| Ok(())),
-        replay.capture(&program, code, inputs, limit, |_| Ok(())),
-    ] {
-        assert!(matches!(
-            result,
-            Err(TranspileError::TraceLog(
-                "invalid native base extension capture"
-            ))
-        ));
-    }
-}
-
-// keep: (c) a disk hit must read fresh advice and a damaged artifact must be rebuilt.
-#[test]
-fn sharded_node_disk_cache_reloads_code_with_fresh_advice() {
-    use std::{env, fs};
-
-    use crate::transpile::{
-        base_packets::release::{BaseKey, NodeArtifact},
-        create_temp_dir, NativeBaseProgram,
-    };
-
-    let dir = create_temp_dir(&env::temp_dir(), "node-cache").unwrap();
-    let root = dir.0.canonicalize().unwrap();
-    let mut fixture = Fixture::new();
-    fixture.address(10, fixture.layout().untrusted_advice_start);
-    fixture.words.extend([immediate(3, 3, 11, 10, 0), HALT]);
-    let program = fixture.program();
-    let mode = DecodeMode::DataHoles;
-    let prepared = preprocess_with_configuration(
-        program.elf_bytes(),
-        fixture.inputs.memory_config,
-        mode,
-        Configuration::RV64I,
-    )
-    .unwrap();
-    fixture.inputs.memory_config = prepared.memory_config;
-    let bytecode = &prepared.bytecode;
-    let base = BaseKey::new(&program, mode, bytecode);
-    let run = |word: u64, hit: bool| {
-        let artifact = NodeArtifact::in_dir(&root, base, blake3::hash(&[0])).unwrap();
-        let native =
-            NativeBaseProgram::compile_node(&program, mode, bytecode, None, Some(&artifact))
-                .unwrap();
-        assert_eq!(native.timings().compile.is_zero(), hit);
-        let mut inputs = fixture.inputs.clone();
-        inputs.untrusted_advice = word.to_le_bytes().to_vec();
-        let mut capture = native.start_capture(&program, inputs, CHUNK).unwrap();
-        let packet = capture.next_packet(CHUNK).unwrap().unwrap();
-        assert_eq!(packet.end().registers[11], word);
-        assert_eq!(
-            capture.finish().unwrap().dimensions.trace_length,
-            fixture.words.len() - 1
-        );
-    };
-    run(7, false);
-    run(11, true);
-    let path = root.read_dir().unwrap().next().unwrap().unwrap().path();
-    let mut bytes = fs::read(&path).unwrap();
-    *bytes.last_mut().unwrap() ^= 0x01;
-    fs::write(path, bytes).unwrap();
-    run(13, false);
-    run(17, true);
+    let native_err = native.capture(&program, inputs.clone(), CHUNK, limit, |_| Ok(()));
+    let node_err = node.execute_keccak_replay(code, inputs, None, limit, true);
+    assert!(matches!(
+        native_err,
+        Err(TranspileError::TraceLog(
+            "invalid native base extension capture"
+        ))
+    ));
+    assert!(matches!(
+        node_err,
+        Err(TranspileError::TraceLog(
+            "invalid native base extension capture"
+        ))
+    ));
 }
 
 // keep: (b) cold sharded compilation runs on an independent pool so a 1-worker global pool never deadlocks

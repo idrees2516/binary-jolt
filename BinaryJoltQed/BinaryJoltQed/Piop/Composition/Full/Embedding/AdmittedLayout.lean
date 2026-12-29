@@ -12,7 +12,7 @@ shape admission they lie in the exponent range. These are the fields `widths`, `
 `trace` of `Instance.Projects`; the plain flags give its field `scope`.
 
 The widths here are the native widths. A record placement may select other chunk counts for the
-committed table: the M placement (`crates/binary-jolt-verifier/src/statement/integer.rs:81`) and
+committed table: the M placement (`crates/binary-jolt-verifier/src/statement/integer.rs:83`) and
 the retained search (`crates/binary-jolt-verifier/src/stages/link/binary/descriptor.rs:742`)
 replace the layout, and the cycle reduction reads the replaced one.
 

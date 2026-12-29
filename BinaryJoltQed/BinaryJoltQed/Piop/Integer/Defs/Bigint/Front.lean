@@ -31,7 +31,7 @@ Each row names an M-only definition of the front, where it lives, and what this 
 
 Rust's front reads the layout's blocks and never their family, except in one check: the default
 version rejects a layout with an Xbigint block.
-`crates/binary-jolt-verifier/src/bitz/front.rs:364-410` (`verify_arithmetic_stream`),
+`crates/binary-jolt-verifier/src/bitz/front.rs:366-413` (`verify_arithmetic_stream`),
 `crates/binary-jolt-verifier/src/bitz/piop/verify.rs:266-364` (`run`),
 `crates/binary-jolt-verifier/src/bitz/piop/layout.rs:426-473` (`IntegerLayout::from_bigint_plan`)
 

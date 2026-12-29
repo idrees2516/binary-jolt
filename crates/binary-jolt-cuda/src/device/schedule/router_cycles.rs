@@ -22,8 +22,6 @@ pub(crate) mod hosted;
 pub use hosted::{HostedCyclesCapacity, HostedCyclesProgram};
 mod image;
 #[cfg(test)]
-mod model;
-#[cfg(test)]
 mod tests;
 
 use std::ffi::c_void;
@@ -607,8 +605,8 @@ const _: () = assert!(
 /// One kernel launch of a folded step.
 #[derive(Clone, Copy)]
 #[cfg_attr(
-    not(any(feature = "cuda", test)),
-    expect(dead_code, reason = "read by the CUDA launch and the host model")
+    not(feature = "cuda"),
+    expect(dead_code, reason = "read by the CUDA launch")
 )]
 pub(crate) enum Launch<'a> {
     Configure(&'a ConfigureArgs),

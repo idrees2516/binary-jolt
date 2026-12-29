@@ -101,10 +101,8 @@ pub unsafe fn preload_node_binary_with_memory(
 }
 
 impl NativeNodeProgram {
-    /// Prepares a process-cached node kernel with parallel packet replay.
-    /// Set `BINARY_JOLT_NODE_CACHE_DIR` to an existing absolute, private directory
-    /// to reuse compiled code across processes. Trust its contents as executable
-    /// code. Without a usable cache the decoded source loop captures the packets directly.
+    /// Prepares a process-cached sharded node kernel with direct decoded-table
+    /// execution and parallel witness expansion.
     pub fn compile_cached(
         program: Arc<BinaryJoltProgram>,
         bytecode: &Bytecode,

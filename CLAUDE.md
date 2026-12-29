@@ -78,7 +78,7 @@ QUICK_LINTS_BASE="$BASE" \
 - `just` lists the format, lint, and test recipes; `just clippy` runs Clippy on the feature sets that CI checks.
 - Run tests with `cargo nextest run --cargo-quiet`, never `cargo test` (except `cargo test --doc`). Select the crates your change touches, for example `cargo nextest run --locked -p binary-jolt-verifier --features test-utils --cargo-quiet`.
 - `git config core.hooksPath scripts/hooks` installs a pre-push hook that runs the formatting, TOML, spelling, and style checks.
-- When `scripts/ci/binary_jolt_changes.py` detects code changes, pull requests run Clippy, the fast proof suites `verifier`, `wire`, and `tamper` (`.github/workflows/rust-binary-jolt-pr.yml`), `mock-cuda` when CUDA paths change, the fast host tests, and the CPU and port-call fixture checks. `scripts/ci/run_binary_proof_tests.py <suite>` runs one suite; it expects the GitHub Actions variables `RUNNER_TEMP`, `GITHUB_STEP_SUMMARY`, and `BASE_REF`.
+- When `scripts/ci/binary_jolt_changes.py` detects code changes, pull requests run Clippy, the fast proof suites `verifier`, `wire`, and `tamper` (`.github/workflows/rust-binary-jolt-pr.yml`), the fast host tests, and the CPU and port-call fixture checks. `scripts/ci/run_binary_proof_tests.py <suite>` runs one suite; it expects the GitHub Actions variables `RUNNER_TEMP`, `GITHUB_STEP_SUMMARY`, and `BASE_REF`.
 - Pull requests also run the Lean drift checks in `.github/workflows/binary-jolt-qed.yml` (generated tables, Rust citations, layout, fixture values), without building the proofs.
 - Extended CI (`.github/workflows/rust.yml`) runs `LANE=<lane> bash scripts/ci/test_binary_jolt.sh`, and its `others-arith` lane also needs `CENSUS_CHANGED`.
 

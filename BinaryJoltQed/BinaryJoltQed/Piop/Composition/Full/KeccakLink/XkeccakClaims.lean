@@ -20,7 +20,7 @@ After a partition's link block draw, the prover sends the address
 batch come between
 (`crates/binary-jolt-verifier/src/stages/link/keccak/framework.rs::KeccakChain::draw_records`,
 `:248`, the loop over partitions;
-`crates/binary-jolt-verifier/src/verifier/memory/stream.rs::verify`, `:143-207`). With both
+`crates/binary-jolt-verifier/src/verifier/memory/stream.rs::verify`, `:142-206`). With both
 partitions occupied, the second partition's block draw lies between the first partition's address
 and the batch. So `afterBlock` is the address, any steps that keep the committed data, then
 `portBatchScript`. That run tests both members, with no premise on the members' sums.
@@ -157,7 +157,7 @@ batch, which no module writes as one script. The theorems below need only that t
 committed data.
 `crates/binary-jolt-verifier/src/stages/link/keccak/framework.rs::KeccakChain::draw_records`,
 `:250-253` (the address), `crates/binary-jolt-verifier/src/verifier/memory/stream.rs::verify`,
-`:186-207` (the batch's inputs) -/
+`:185-206` (the batch's inputs) -/
 def afterBlock {n : ℕ} {B : Type} {q : OracleProtocolSpec}
     (address : (Fin n → F128) → Unit → O.Data → OracleComp unifSpec ((_ : F128) × Unit))
     (between : (Fin n → F128) → F128 → Choreo .oracle (.base O) O Unit Unit B q)

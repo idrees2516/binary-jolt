@@ -3,31 +3,44 @@
 
 use binary_jolt_keccak::Shape;
 
-use super::launch::{Address, Extent};
-use super::{u32_of, Buffers, Geometry, Groups, KeccakGkrBackend, KeccakGkrError};
+use super::{Groups, KeccakGkrBackend, KeccakGkrError};
 
-impl Geometry {
-    pub(super) fn new(shape: Shape, counts: [usize; 2]) -> Result<Self, KeccakGkrError> {
-        let groups = Groups::for_counts(shape.n(), counts).ok_or(KeccakGkrError::InputLength(
-            counts[0].saturating_add(counts[1]),
-        ))?;
-        Ok(Self {
-            shape,
-            extent: Extent {
-                words: 0,
-                groups,
-                depth: u32_of(shape.depth())?,
-                segments: u32_of(shape.segments())?,
-            },
-            y_vars: shape.y_vars(),
-        })
-    }
+#[cfg(feature = "cuda")]
+mod device {
+    use binary_jolt_keccak::Shape;
 
-    pub(super) fn layout(&self, base: Address) -> Result<(Buffers, usize), KeccakGkrError> {
-        self.extent
-            .groups
-            .layout(base, self.shape.n_log(), self.segments(), self.y_vars)
-            .map_err(KeccakGkrError::Size)
+    use super::super::launch::{Address, Extent};
+    use super::super::{u32_of, Buffers, Geometry, Groups, KeccakGkrError};
+
+    impl Geometry {
+        pub(in crate::keccak_gkr) fn new(
+            shape: Shape,
+            counts: [usize; 2],
+        ) -> Result<Self, KeccakGkrError> {
+            let groups = Groups::for_counts(shape.n(), counts).ok_or(
+                KeccakGkrError::InputLength(counts[0].saturating_add(counts[1])),
+            )?;
+            Ok(Self {
+                shape,
+                extent: Extent {
+                    words: 0,
+                    groups,
+                    depth: u32_of(shape.depth())?,
+                    segments: u32_of(shape.segments())?,
+                },
+                y_vars: shape.y_vars(),
+            })
+        }
+
+        pub(in crate::keccak_gkr) fn layout(
+            &self,
+            base: Address,
+        ) -> Result<(Buffers, usize), KeccakGkrError> {
+            self.extent
+                .groups
+                .layout(base, self.shape.n_log(), self.segments(), self.y_vars)
+                .map_err(KeccakGkrError::Size)
+        }
     }
 }
 
@@ -44,6 +57,11 @@ impl KeccakGkrBackend {
         sponge: Option<usize>,
     ) -> Result<usize, KeccakGkrError> {
         let counts = super::partition_counts(shape, short, sponge)?;
-        Ok(Geometry::new(shape, counts)?.layout(0)?.1)
+        let groups = Groups::for_counts(shape.n(), counts).ok_or(KeccakGkrError::InputLength(
+            counts[0].saturating_add(counts[1]),
+        ))?;
+        groups
+            .layout_bytes(shape.n_log(), shape.segments(), shape.y_vars())
+            .map_err(KeccakGkrError::Size)
     }
 }

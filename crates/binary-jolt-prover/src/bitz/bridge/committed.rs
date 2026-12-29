@@ -4,7 +4,7 @@ use super::cycles::{CycleRegistration, NativeCycles};
 use super::members::{BridgeMember, RecordCheck};
 use super::native::NativeColumns;
 use super::sources::projection::cycle::{
-    CycleScale, EndpointBatch, EndpointPlan, SharedPoints, Weights,
+    CycleScale, DeferredCycleWeights, EndpointBatch, EndpointPlan, Weights,
 };
 use super::sources::{GatherBatch, GatherTables, Pointers, ReadColumns, SourceColumn};
 use super::{error, failure};
@@ -12,7 +12,7 @@ use crate::bitz::front::IntegerSlot;
 use crate::error::BinaryJoltProverError;
 use crate::integer::IntegerRecords;
 use crate::optimized::routers::attached::{
-    CycleCompletion, CycleProjectionData, RegisterCycleTerms,
+    CycleCompletion, CycleProjectionData, JoinedProjections, RegisterCycleTerms,
 };
 use crate::plane::{BinaryJoltPlane, DigitWord};
 use crate::stages::hosted::{HostedOutcome, HostedProver};
@@ -23,7 +23,7 @@ use binary_jolt_arith::family::dyadic_tiles::DyadicTile;
 use binary_jolt_arith::integer::placement::RecordPlacement;
 use binary_jolt_arith::integer::MOpcode;
 use binary_jolt_arith::{BitsRow, FamilyKind};
-use binary_jolt_kernels::router::cycle::SparseCycleColumn;
+use binary_jolt_kernels::router::cycle::{CycleSupport, SparseCycleColumn};
 use binary_jolt_transcript::event::Sends;
 use binary_jolt_transcript::schedule::Output;
 use binary_jolt_verifier::bitz::bridge::claims::{PendingCycleClaim, SourceGather, SourceId};
@@ -98,7 +98,6 @@ pub(crate) enum CommittedRecordRows<'a> {
 
 struct HostSources {
     slots: SourceIndex,
-    wire: SourceIndex,
     remap: Vec<usize>,
     pointers: Option<Pointers>,
     columns: Vec<SourceColumn>,
@@ -459,34 +458,26 @@ impl G2Run {
                 (!empty).then_some(CycleScale { source, alpha })
             })
             .collect::<Vec<_>>();
-        // M can gather the same sources as Zbc at several different points.
-        let shared = if integer_tiles.is_some() {
-            SharedPoints::Membership
-        } else {
-            SharedPoints::MembershipAndProduct
-        };
-        let plan = Weights::for_gathers(
-            shared,
-            gathers,
-            &host.wire,
-            pointers.live(),
-            log_records,
-            &pending.r_bit,
-        )
-        .map_err(error)?;
-        let (pushed, supports) = plan
-            .push(
+        let plan = Weights::for_gathers(gathers, log_records, &pending.r_bit).map_err(error)?;
+        let (compiled, pushed) = plan
+            .compile_pushed(
                 pointers,
-                integer_tiles.unwrap_or_default(),
                 &scales,
                 host.columns.len(),
+                integer_tiles.is_none(),
             )
             .map_err(error)?;
-        let weights = supports
-            .into_iter()
-            .map(|support| SparseCycleColumn::from_support(log_T, support))
+        let weights = (0..host.columns.len())
+            .map(|_| SparseCycleColumn::from_support(log_T, CycleSupport::default()))
             .collect::<Result<Vec<_>, _>>()
             .map_err(|source| error(failure(source.to_string())))?;
+        let deferred = DeferredCycleWeights::new(
+            compiled,
+            integer_tiles.unwrap_or_default(),
+            scales,
+            host.columns.len(),
+            log_T,
+        );
         let completion = Arc::new(CycleCompletion::default());
         let endpoints = Arc::new(EndpointBatch::new(EndpointPlan::new(
             pointers,
@@ -517,11 +508,12 @@ impl G2Run {
             reads: std::mem::take(&mut host.reads),
             completion: Arc::clone(&completion),
             r_bit: pending.r_bit.clone(),
-            projection: Some(CycleProjectionData {
+            projection: Some(JoinedProjections::single(CycleProjectionData {
                 gathers: gathers.to_vec(),
                 alphas: pending.alphas.clone(),
                 record_cycles: pointers.shared_cycles(),
-            }),
+                deferred,
+            })),
         };
         let member = NativeCycles::new(
             completion,
@@ -530,8 +522,7 @@ impl G2Run {
             pushed,
             Some(Arc::clone(&endpoints)),
             scalars,
-        )
-        .with_device_scales(scales);
+        );
         Ok((CycleRegistration::new(terms, member, reads), endpoints))
     }
 
@@ -746,10 +737,9 @@ impl HostSources {
         reads: ReadColumns,
     ) -> Result<Self, VerifierError> {
         let slots = SourceIndex::new(columns.iter().map(|c| c.source))?;
-        let (wire, remap) = Self::wire_map(gathers, |source| slots.slot(source))?;
+        let (_, remap) = Self::wire_map(gathers, |source| slots.slot(source))?;
         Ok(Self {
             slots,
-            wire,
             remap,
             pointers,
             columns,
@@ -832,7 +822,6 @@ mod tests {
     fn prefix_requires_pointers_sources_and_exact_count() -> Result<(), VerifierError> {
         let mut host = HostSources {
             slots: Default::default(),
-            wire: Default::default(),
             remap: Vec::new(),
             pointers: None,
             columns: vec![],

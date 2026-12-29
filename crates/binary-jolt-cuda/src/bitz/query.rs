@@ -20,7 +20,7 @@ pub enum QueryCapabilityError {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct QueryGeometry {
-    #[cfg(any(feature = "cuda", all(test, feature = "test-utils")))]
+    #[cfg(feature = "cuda")]
     pub(crate) tiles: usize,
     coordinates: usize,
     class_weights: usize,
@@ -96,7 +96,7 @@ impl QueryGeometry {
             0
         };
         Ok(Self {
-            #[cfg(any(feature = "cuda", all(test, feature = "test-utils")))]
+            #[cfg(feature = "cuda")]
             tiles: tiles as usize,
             coordinates: log_slots + 3 * layout.equation_slots(),
             class_weights: words(class_weights)?,

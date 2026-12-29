@@ -12,11 +12,15 @@
 // coefficient times the member's round polynomial, with zeros past its width.
 
 #include <type_traits>
+#include "bigint/ports.cuh"
 #include "launch.cuh"
 #include "port_limits.cuh"
+#include "ram/wire.cuh"
 
 namespace bjg {
 namespace hosted {
+
+static __device__ unsigned g_hosted_round_counter = 0u;
 
 constexpr uint32_t kNone = 0xffffffffu;
 constexpr unsigned kMaxFactors = 4;
@@ -25,6 +29,8 @@ constexpr unsigned kMaxRounds = 32;
 constexpr unsigned kGroup = 8;
 constexpr unsigned kLevelWords = 8;
 constexpr unsigned kViewWords = 4 + 2 * kMaxFactors;
+constexpr unsigned kCachedCols = 4;
+constexpr unsigned kBatchMaxJobs = 64;
 static_assert(kMaxRounds == 32 && kMaxFactors == 4 && kViewWords == 12);
 static_assert(kMaxWidth == 16 && kLevelWords == 8 && kGroup == 8);
 // CUDA's `gridDim.y` limit. The fold and indicator kernels stride their grid
@@ -47,25 +53,25 @@ struct HostedFoldArgs {
 struct HostedRoundArgs {
   const F128* inputs;
   const uint32_t* meta;
-  const F128* levels;
+  F128* levels;
   F128* partials;
-  uint64_t pairs;
-  uint32_t level_at, view_at, terms_at, terms, width, blocks;
-};
-
-struct HostedReplyArgs {
-  const F128* partials;
   const F128* coefficient;
   F128* out;
-  uint32_t blocks, width, degree, reserved;
+  const F128* challenge;
+  uint64_t pairs;
+  uint32_t level_at, view_at, terms_at, terms;
+  uint32_t width, degree, blocks, num_cols;
+  uint32_t fold_jobs_at, fold_jobs, fold_widest, reserved;
 };
 
 struct HostedEndpointArgs {
   const F128* inputs;
   const uint32_t* meta;
-  const F128* levels;
+  F128* levels;
   F128* out;
+  const F128* challenge;
   uint32_t level_at, view_at, columns_at, len;
+  uint32_t fold_jobs_at, fold_jobs;
 };
 
 struct HostedIndicatorArgs {
@@ -82,12 +88,40 @@ struct HostedCollectArgs {
   uint32_t blocks, first, len, reserved;
 };
 
+struct BatchPrepJob {
+  const F128* coefficient;
+  F128* base;
+  F128* weight;
+  uint64_t claim[2];
+  uint32_t kind;
+  uint32_t prev_degree;
+};
+
+struct BatchPrepArgs {
+  const F128* previous;
+  uint32_t count;
+  uint32_t reserved;
+  BatchPrepJob jobs[kBatchMaxJobs];
+};
+
+struct BatchAddArgs {
+  F128* out;
+  const F128* sources[kBatchMaxJobs];
+  uint8_t source_degrees[kBatchMaxJobs];
+  uint32_t degree;
+  uint32_t count;
+  uint32_t overwrite;
+  uint32_t reserved;
+};
+
 static_assert(sizeof(HostedFoldArgs) == 48);
-static_assert(sizeof(HostedRoundArgs) == 64);
-static_assert(sizeof(HostedReplyArgs) == 40);
-static_assert(sizeof(HostedEndpointArgs) == 48);
+static_assert(sizeof(HostedRoundArgs) == 112);
+static_assert(sizeof(HostedEndpointArgs) == 64);
 static_assert(sizeof(HostedIndicatorArgs) == 35 * 8 + 24);
 static_assert(sizeof(HostedCollectArgs) == 32);
+static_assert(sizeof(BatchPrepJob) == 48);
+static_assert(sizeof(BatchPrepArgs) == 16 + kBatchMaxJobs * 48);
+static_assert(sizeof(BatchAddArgs) == 8 + kBatchMaxJobs * 8 + kBatchMaxJobs + 16);
 
 // The tables a level read needs.
 struct Image {
@@ -169,82 +203,229 @@ __global__ void fold_kernel(HostedFoldArgs a, F128Mul mul) {
   }
 }
 
-// Sums every term's product of linear factors `lo + (lo + hi) X` over the pairs
-// into one `W`-coefficient partial per block, at stride `kMaxWidth`.
-template <int W>
-__global__ void __launch_bounds__(kBlockThreads, 1) round_kernel(HostedRoundArgs a, F128Mul mul) {
-  const Image image{a.inputs, a.meta, a.levels, a.level_at};
-  const uint32_t* views = a.meta + a.view_at;
-  F128 acc[W];
-#pragma unroll
-  for (int k = 0; k < W; ++k) acc[k] = {0, 0};
-  for (uint64_t i = global_thread(); i < a.pairs; i += grid_stride()) {
-    for (uint32_t t = 0; t < a.terms; ++t) {
-      const uint32_t* term = a.meta + a.terms_at + 4 * t;
-      F128 p[W];
-      p[0] = a.inputs[term[0]];
-#pragma unroll
-      for (int k = 1; k < W; ++k) p[k] = {0, 0};
-      int degree = 0;
-      for (uint32_t f = 0; f < term[2]; ++f) {
-        const uint32_t* view = views + kViewWords * a.meta[term[1] + f];
-        const F128 lo = column_at(image, view, 2 * i, mul);
-        if ((view[0] & 1) == 0) {
-#pragma unroll
-          for (int k = 0; k < W; ++k)
-            if (k <= degree) p[k] = mul(p[k], lo);
-          continue;
-        }
-        const F128 d = f128_add(lo, column_at(image, view, 2 * i + 1, mul));
-#pragma unroll
-        for (int k = W - 1; k >= 1; --k)
-          if (k <= degree + 1) p[k] = f128_add(mul(p[k], lo), mul(p[k - 1], d));
-        p[0] = mul(p[0], lo);
-        ++degree;
+__device__ __forceinline__ void run_fold_jobs_block(const F128* inputs, const uint32_t* meta,
+                                                    F128* levels, const F128* challenge,
+                                                    uint32_t level_offset, uint32_t jobs_at,
+                                                    uint32_t jobs, F128Mul mul) {
+  const Image image{inputs, meta, levels, level_offset};
+  const F128 r = *challenge;
+  for (uint32_t j = 0u; j < jobs; ++j) {
+    const uint32_t* job = meta + jobs_at + uint64_t(4) * j;
+    const uint32_t* src = meta + level_offset + uint64_t(kLevelWords) * job[0];
+    const uint32_t* dst = meta + level_offset + uint64_t(kLevelWords) * job[1];
+    const uint64_t prefix = job[2], period = job[3];
+    for (uint64_t i = threadIdx.x; i < prefix + period; i += blockDim.x) {
+      if (i < prefix) {
+        levels[dst[1] + i] =
+            fold_pair(level_at(image, job[0], 2 * i), level_at(image, job[0], 2 * i + 1), r, mul);
+      } else {
+        const uint64_t p = i - prefix;
+        const F128* base = src[0] == 0 ? inputs : levels;
+        const F128* from = base + src[3];
+        levels[dst[3] + p] =
+            src[4] == 0 ? from[0] : fold_pair(from[2 * p], from[2 * p + 1], r, mul);
       }
-#pragma unroll
-      for (int k = 0; k < W; ++k) acc[k] = f128_add(acc[k], p[k]);
     }
   }
-  block_reduce<W>(acc);
-  if (threadIdx.x == 0) {
+}
+
+// Evaluates every term at GF(2^128) points `0..width-1`, caching the first four
+// pair columns in shared memory, optionally fuses the single-block fold, reduces
+// across the grid, interpolates monomials, and writes the weighted wire message.
+template <int W, int MinBlocks>
+__global__ void __launch_bounds__(kBlockThreads, MinBlocks)
+    round_kernel(HostedRoundArgs a, F128Mul mul) {
+  __shared__ F128 smem_lo[kCachedCols][kBlockThreads];
+  __shared__ F128 smem_d[kCachedCols][kBlockThreads];
+
+  if (a.fold_jobs != 0u) {
+    run_fold_jobs_block(a.inputs, a.meta, a.levels, a.challenge, a.level_at, a.fold_jobs_at,
+                        a.fold_jobs, mul);
+    __syncthreads();
+  }
+
+  const Image image{a.inputs, a.meta, a.levels, a.level_at};
+  const uint32_t* views = a.meta + a.view_at;
+  const uint32_t cached = a.num_cols < kCachedCols ? a.num_cols : kCachedCols;
+  const unsigned tid = threadIdx.x;
+
+  F128 eval[W];
 #pragma unroll
-    for (int k = 0; k < W; ++k)
-      if (k < int(a.width)) a.partials[uint64_t(blockIdx.x) * kMaxWidth + k] = acc[k];
+  for (int k = 0; k < W; ++k) eval[k] = {0, 0};
+
+  for (uint64_t i = global_thread(); i < a.pairs; i += grid_stride()) {
+    for (uint32_t c = 0u; c < cached; ++c) {
+      const uint32_t* view = views + kViewWords * c;
+      const F128 lo = column_at(image, view, 2 * i, mul);
+      const F128 d = (view[0] & 1u) == 0u ? F128{0, 0}
+                                          : f128_add(lo, column_at(image, view, 2 * i + 1, mul));
+      smem_lo[c][tid] = lo;
+      smem_d[c][tid] = d;
+    }
+
+    const auto load_col = [&](uint32_t c, F128& lo, F128& d) {
+      if (c < kCachedCols) {
+        lo = smem_lo[c][tid];
+        d = smem_d[c][tid];
+      } else {
+        const uint32_t* view = views + kViewWords * c;
+        lo = column_at(image, view, 2 * i, mul);
+        d = (view[0] & 1u) == 0u ? F128{0, 0}
+                                 : f128_add(lo, column_at(image, view, 2 * i + 1, mul));
+      }
+    };
+
+    for (uint32_t t = 0u; t < a.terms; ++t) {
+      const uint32_t* term = a.meta + a.terms_at + 4 * t;
+      const F128 coeff = a.inputs[term[0]];
+      if ((coeff.lo | coeff.hi) == 0ull) continue;
+      const uint32_t nf = term[2];
+      if (nf == 0u) {
+#pragma unroll
+        for (int x = 0; x < W; ++x)
+          if (x < int(a.width)) eval[x] = f128_add(eval[x], coeff);
+        continue;
+      }
+
+      if constexpr (W <= 4) {
+        F128 p[W];
+#pragma unroll
+        for (int x = 0; x < W; ++x) p[x] = coeff;
+        bool nonzero = true;
+        for (uint32_t f = 0u; f < nf; ++f) {
+          F128 lo, d;
+          load_col(a.meta[term[1] + f], lo, d);
+          if ((lo.lo | lo.hi | d.lo | d.hi) == 0ull) {
+            nonzero = false;
+            break;
+          }
+          if ((d.lo | d.hi) == 0ull) {
+#pragma unroll
+            for (int x = 0; x < W; ++x)
+              if (x < int(a.width)) p[x] = mul(p[x], lo);
+          } else {
+            const F128 s1 = bjc::bigint_ports::mul_zk<1>(d);
+#pragma unroll
+            for (int x = 0; x < W; ++x)
+              if (x < int(a.width)) {
+                const F128 fx = bjc::bigint_ports::eval_linear_small(lo, d, s1, F128{0, 0},
+                                                                     F128{0, 0}, F128{0, 0},
+                                                                     unsigned(x));
+                p[x] = mul(p[x], fx);
+              }
+          }
+        }
+        if (nonzero) {
+#pragma unroll
+          for (int x = 0; x < W; ++x)
+            if (x < int(a.width)) eval[x] = f128_add(eval[x], p[x]);
+        }
+      } else {
+        for (uint32_t xb = 0u; xb < a.width; xb += 4u) {
+          F128 p[4] = {coeff, coeff, coeff, coeff};
+          bool nonzero = true;
+          for (uint32_t f = 0u; f < nf; ++f) {
+            F128 lo, d;
+            load_col(a.meta[term[1] + f], lo, d);
+            if ((lo.lo | lo.hi | d.lo | d.hi) == 0ull) {
+              nonzero = false;
+              break;
+            }
+            if ((d.lo | d.hi) == 0ull) {
+#pragma unroll
+              for (uint32_t q = 0u; q < 4u; ++q)
+                if (xb + q < a.width) p[q] = mul(p[q], lo);
+            } else {
+#pragma unroll
+              for (uint32_t q = 0u; q < 4u; ++q) {
+                const uint32_t x = xb + q;
+                if (x < a.width) {
+                  const F128 fx = f128_add(lo, bjc::bigint_ports::mul_small(d, x));
+                  p[q] = mul(p[q], fx);
+                }
+              }
+            }
+          }
+          if (!nonzero) break;
+#pragma unroll
+          for (uint32_t q = 0u; q < 4u; ++q) {
+            const uint32_t x = xb + q;
+            if (x < a.width) eval[x] = f128_add(eval[x], p[q]);
+          }
+        }
+      }
+    }
+  }
+
+  bool is_last;
+  if (gridDim.x == 1u) {
+    block_reduce<W>(eval);
+    is_last = tid == 0u;
+  } else {
+    is_last = grid_xor<W>(eval, Scratch{a.partials, &g_hosted_round_counter});
+  }
+  if (is_last) {
+    if (a.width > 1u) {
+      bjc::bigint_ports::interpolate_small_points(eval, a.width - 1u, mul);
+    }
+    const F128 coefficient = *a.coefficient;
+    for (uint32_t j = 0u; j <= a.degree; ++j) {
+      const uint32_t from = j == 0u ? 0u : (j == a.degree ? 1u : j + 1u);
+      a.out[j] = from < a.width ? mul(eval[from], coefficient) : F128{0, 0};
+    }
   }
 }
 
-// One block: sums the partials and writes the weighted wire message.
-__global__ void reply_kernel(HostedReplyArgs a, F128Mul mul) {
-  __shared__ F128 sums[kMaxWidth][kBlockThreads / kMaxWidth];
-  __shared__ F128 c[kMaxWidth];
-  const unsigned k = threadIdx.x % kMaxWidth, lane = threadIdx.x / kMaxWidth;
-  F128 s{0, 0};
-  if (k < a.width)
-    for (uint32_t b = lane; b < a.blocks; b += kBlockThreads / kMaxWidth)
-      s = f128_add(s, a.partials[uint64_t(b) * kMaxWidth + k]);
-  sums[k][lane] = s;
-  __syncthreads();
-  if (threadIdx.x < kMaxWidth) {
-    F128 total{0, 0};
-    for (unsigned l = 0; l < kBlockThreads / kMaxWidth; ++l) total = f128_add(total, sums[threadIdx.x][l]);
-    c[threadIdx.x] = total;
+// Optionally folds the final round's 1-element jobs, then writes endpoint columns at row 0.
+__global__ void __launch_bounds__(kBlockThreads, 2)
+    endpoint_kernel(HostedEndpointArgs a, F128Mul mul) {
+  if (a.fold_jobs != 0u) {
+    run_fold_jobs_block(a.inputs, a.meta, a.levels, a.challenge, a.level_at, a.fold_jobs_at,
+                        a.fold_jobs, mul);
+    __syncthreads();
   }
-  __syncthreads();
-  const F128 coefficient = *a.coefficient;
-  for (uint32_t j = threadIdx.x; j <= a.degree; j += blockDim.x) {
-    const uint32_t from = j == 0 ? 0 : (j == a.degree ? 1 : j + 1);
-    a.out[j] = from < a.width ? mul(c[from], coefficient) : F128{0, 0};
-  }
-}
-
-// The listed columns at row 0 once every round is bound.
-__global__ void endpoint_kernel(HostedEndpointArgs a, F128Mul mul) {
   const Image image{a.inputs, a.meta, a.levels, a.level_at};
   for (uint32_t i = threadIdx.x; i < a.len; i += blockDim.x) {
     const uint32_t* view = a.meta + a.view_at + kViewWords * a.meta[a.columns_at + i];
     a.out[i] = column_at(image, view, 0, mul);
   }
+}
+
+__global__ void __launch_bounds__(64, 2)
+    batch_prep_round_kernel(const __grid_constant__ BatchPrepArgs a, F128Mul mul) {
+  const uint32_t t = threadIdx.x;
+  if (t >= a.count) return;
+  const BatchPrepJob& job = a.jobs[t];
+  if (job.kind <= 1u) {
+    F128 weight = *job.coefficient;
+    if (a.previous != nullptr) weight = wire::pad(mul, weight, *a.previous);
+    *job.weight = weight;
+    if (job.kind == 0u) {
+      const F128 idle = mul(weight, F128{job.claim[0], job.claim[1]});
+      job.base[0] = idle;
+      job.base[1] = idle;
+    }
+  } else {
+    const F128 bound = wire::bind(mul, job.base, job.prev_degree, *a.previous);
+    job.base[0] = bound;
+    job.base[1] = bound;
+  }
+}
+
+__global__ void __launch_bounds__(kBlockThreads, 2)
+    batch_add_round_kernel(const __grid_constant__ BatchAddArgs a) {
+  const uint32_t k = threadIdx.x;
+  if (k > a.degree) return;
+  F128 acc = a.overwrite != 0u ? F128{0, 0} : a.out[k];
+  for (uint32_t m = 0u; m < a.count; ++m) {
+    const uint32_t sd = a.source_degrees[m];
+    if (k == a.degree) {
+      acc = f128_add(acc, a.sources[m][sd]);
+    } else if (k < sd) {
+      acc = f128_add(acc, a.sources[m][k]);
+    }
+  }
+  a.out[k] = acc;
 }
 
 // Each group sums `eq(point, r)` over the records whose bank bits set each of
@@ -319,7 +500,7 @@ static_assert(sizeof(HostedPortReplyArgs) == 72);
 // Reduces stride-32 sample partials, optionally reconstructs `p(1) = claim ^ p(0)` from the
 // running unscaled member polynomial, interpolates in the polynomial basis, scales by the
 // batching coefficient, and writes the scheduled wire order `[c0, c2..cd, c1]`.
-__global__ void __launch_bounds__(kBlockThreads)
+__global__ void __launch_bounds__(kBlockThreads, 2)
     port_reply_kernel(HostedPortReplyArgs a, F128Mul mul) {
   __shared__ F128 sums[kPortStride][kPortLanes];
   __shared__ F128 raw[kPortStride];
@@ -397,26 +578,43 @@ extern "C" int bjg_hosted_records_fold(const HostedFoldArgs* a, void* stream) {
 }
 
 extern "C" int bjg_hosted_records_round(const HostedRoundArgs* a, void* stream) {
+  if (a == nullptr || a->width == 0u || a->width > kMaxWidth || a->blocks == 0u ||
+      a->out == nullptr || a->coefficient == nullptr ||
+      (a->fold_jobs != 0u && (a->blocks != 1u || a->challenge == nullptr))) {
+    return cudaErrorInvalidValue;
+  }
   const cudaStream_t s = cudaStream_t(stream);
   if (a->width <= 4) {
-    round_kernel<4><<<a->blocks, kBlockThreads, 0, s>>>(*a, multiplier());
+    round_kernel<4, 2><<<a->blocks, kBlockThreads, 0, s>>>(*a, multiplier());
   } else if (a->width <= 8) {
-    round_kernel<8><<<a->blocks, kBlockThreads, 0, s>>>(*a, multiplier());
-  } else if (a->width <= kMaxWidth) {
-    round_kernel<16><<<a->blocks, kBlockThreads, 0, s>>>(*a, multiplier());
+    round_kernel<8, 2><<<a->blocks, kBlockThreads, 0, s>>>(*a, multiplier());
   } else {
-    return cudaErrorInvalidValue;
+    round_kernel<16, 1><<<a->blocks, kBlockThreads, 0, s>>>(*a, multiplier());
   }
   return cudaGetLastError();
 }
 
-extern "C" int bjg_hosted_records_reply(const HostedReplyArgs* a, void* stream) {
-  reply_kernel<<<1, kBlockThreads, 0, cudaStream_t(stream)>>>(*a, multiplier());
+extern "C" int bjg_hosted_records_endpoint(const HostedEndpointArgs* a, void* stream) {
+  if (a == nullptr || (a->fold_jobs != 0u && a->challenge == nullptr)) {
+    return cudaErrorInvalidValue;
+  }
+  endpoint_kernel<<<1, kBlockThreads, 0, cudaStream_t(stream)>>>(*a, multiplier());
   return cudaGetLastError();
 }
 
-extern "C" int bjg_hosted_records_endpoint(const HostedEndpointArgs* a, void* stream) {
-  endpoint_kernel<<<1, kBlockThreads, 0, cudaStream_t(stream)>>>(*a, multiplier());
+extern "C" int bjg_batch_prep_round(const BatchPrepArgs* a, void* stream) {
+  if (a == nullptr || a->count > kBatchMaxJobs) return cudaErrorInvalidValue;
+  if (a->count == 0u) return cudaSuccess;
+  batch_prep_round_kernel<<<1, 64, 0, cudaStream_t(stream)>>>(*a, multiplier());
+  return cudaGetLastError();
+}
+
+extern "C" int bjg_batch_add_round(const BatchAddArgs* a, void* stream) {
+  if (a == nullptr || a->count > kBatchMaxJobs || a->degree >= kBlockThreads || a->out == nullptr) {
+    return cudaErrorInvalidValue;
+  }
+  if (a->count == 0u) return cudaSuccess;
+  batch_add_round_kernel<<<1, kBlockThreads, 0, cudaStream_t(stream)>>>(*a);
   return cudaGetLastError();
 }
 

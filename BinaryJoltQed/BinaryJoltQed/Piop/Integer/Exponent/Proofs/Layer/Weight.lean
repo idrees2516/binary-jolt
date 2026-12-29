@@ -22,7 +22,7 @@ local notation "F" => ConcreteBF128Ghash
 each factor `(1 - x k) · (1 - r k) + x k · r k` equals `1 + x k + r k`. So `eqWeight x r` is
 the product Rust's `eq` computes from the points `x` and `r`. The proof reorders each factor and
 reuses `Keccak.eqPoints_charTwo`.
-`crates/binary-jolt-verifier/src/points.rs:85` (`eq`) -/
+`crates/binary-jolt-verifier/src/points.rs:86` (`eq`) -/
 theorem eqWeight_charTwo {n : ℕ} (x r : Fin n → F) :
     eqWeight x r = ∏ k, (1 + x k + r k) := by
   rw [← Keccak.eqPoints_charTwo]

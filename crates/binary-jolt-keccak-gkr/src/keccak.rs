@@ -26,6 +26,12 @@ pub const fn along(j: usize, k: usize) -> usize {
     64 * ((lane % 5 + k) % 5 + 5 * (lane / 5)) + z
 }
 
+/// Per lane, the start of the lanes [`along`] one and two columns on.
+#[cfg(feature = "prover")]
+pub fn shifted_lanes() -> [(usize, usize); LANES] {
+    std::array::from_fn(|lane| (along(64 * lane, 1), along(64 * lane, 2)))
+}
+
 /// Whether `iota` flips position `z` of lane 0 in round `round`, counted from 1.
 #[inline]
 #[cfg(test)]

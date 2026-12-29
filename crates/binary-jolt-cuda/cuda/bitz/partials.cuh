@@ -4,11 +4,7 @@
 #include "prime/prime.cuh"
 #include "compact.cuh"
 
-#ifdef __CUDACC__
 #define BJC_PARTIAL_HD __host__ __device__ __forceinline__
-#else
-#define BJC_PARTIAL_HD inline
-#endif
 
 // p[3] holds the word-major bigint payload when it differs from the M payload p[0].
 struct BitzBitViewArgs {

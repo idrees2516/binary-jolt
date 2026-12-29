@@ -112,7 +112,7 @@ Read `ImageInRam key program ram` for the RAM words `ram` of a run's initial sta
 Rust's initial RAM is the sum of the input words and the image words. The statement check puts
 the image start at or above the word of `RAM_START_ADDRESS` and the image end inside RAM. So the
 initial RAM of a run satisfies this when no input word lies in the image range.
-`crates/binary-jolt-verifier/src/statement.rs:110-116` (`ImageInsideIo`, `ImageOutsideRam`),
+`crates/binary-jolt-verifier/src/statement.rs:112-118` (`ImageInsideIo`, `ImageOutsideRam`),
 `crates/binary-jolt-verifier/src/stages/memory/image/verify.rs::from_upstream` -/
 def ImageInRam {I : BinaryJoltQed.Full.InstructionSet} {cfg : Configuration}
     (key : Spec.Full.Epoch1.ValidMetadata cfg) (program : CommittedProgram I) {K : ℕ}

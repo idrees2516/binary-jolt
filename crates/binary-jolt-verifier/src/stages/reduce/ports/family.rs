@@ -1,14 +1,16 @@
 //! A port family's public geometry and the identities of its endpoint reads.
 
 use super::direction::{FamilyLowering, WordForm, WordSource};
-use super::endpoint::SegmentWeights;
+use super::endpoint::{EndpointPlan, SegmentWeights};
 use super::straddle::{StraddlePoints, StraddleRead};
 use crate::bitz::bridge::weights::weighted_tile_mass;
 use crate::points::{eq_index, PointsError};
 use crate::stages::link::pointer::{AuxRead, PointerError, PointerLayout};
 use crate::stages::link::record::RecordCheckError;
+use crate::stages::memory::records::hosted;
+use crate::domain::ActivityRuns;
 use crate::stages::reduce::cycles::family::SharedTable;
-use binary_jolt_arith::family::capacity::{check_capacity, RecordEntries, RecordType};
+use binary_jolt_arith::family::capacity::{check_capacity, Declared, RecordEntries, RecordType};
 use binary_jolt_arith::family::dyadic_tiles::{DyadicTile, DyadicTiledTable};
 use binary_jolt_arith::straddle::Family;
 use binary_jolt_arith::{FamilyKind, Layout};
@@ -48,6 +50,17 @@ pub enum Selector {
     Tiles(TileTable),
 }
 
+impl Selector {
+    /// The class and whether the family reads its private activity, which
+    /// fix its members.
+    pub(super) fn key(&self) -> Option<(ClassId, bool)> {
+        match self {
+            Self::Flags => None,
+            Self::Tiles(tiles) => Some((tiles.class(), tiles.activity())),
+        }
+    }
+}
+
 /// A tiled family's class tiles over its `2^{m_P}` records. A family has one
 /// class until its flavours name their classes, so the tiles of an Xbigint
 /// class are its live prefix `[g < live]`.
@@ -57,6 +70,10 @@ pub struct TileTable {
     tiles: DyadicTiledTable<ClassId>,
     domain: TileDomain,
     straddle: Option<(Family, DyadicTiledTable<RecordType>)>,
+    /// Under reservations, the records-host rank of each straddle tile's first
+    /// record, where the family reads its private activity
+    /// (`specs/zk-hidden-shape.md`, "Activity and coverage").
+    hosts: Option<Vec<u64>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -68,23 +85,78 @@ enum TileDomain {
 impl TileTable {
     /// All scalar classes share one port. Its selector is the union of their
     /// tiles, while the code and offset depend on each individual tile.
-    pub fn straddle(entries: &RecordEntries, family: Family) -> Result<Self, PortError> {
+    /// Reservations tile and select their whole capacities. With `activity`, as on a
+    /// zero-knowledge row, each tile also gets its records-host rank and the family
+    /// reads the private activity in place of its tiles.
+    pub fn straddle<E: Declared>(
+        entries: &RecordEntries<E>,
+        family: Family,
+        activity: bool,
+    ) -> Result<Self, PortError> {
         let kind = match family {
             Family::StraddleLoad => FamilyKind::StraddleLoad,
             Family::StraddleStore => FamilyKind::StraddleStore,
         };
         let shape = |_| PortError::Geometry("invalid scalar class table");
-        let tiles = entries
-            .class_tiles(kind)
-            .map_err(|_| PortError::Geometry("invalid scalar class counts"))?;
+        let counts = |_| PortError::Geometry("invalid scalar class counts");
+        // Under activity a class tiles its capacity, its dead ranks neutral.
+        let tiles = if activity {
+            RecordEntries::new(entries.iter().map(|entry| entry.reservation()))
+                .and_then(|reserved| reserved.class_tiles(kind))
+        } else {
+            entries.class_tiles(kind)
+        };
+        let tiles = tiles.map_err(counts)?;
         let live = u32::try_from(tiles.live()).map_err(shape)?;
         let capacity = u32::try_from(entries.family_capacity(kind)).map_err(shape)?;
         let mut table = Self::with_capacity(0, live, capacity)?;
+        if activity {
+            let mut first = 0_u64;
+            let mut starts = Vec::new();
+            for class in entries.iter().map(|entry| entry.reservation()) {
+                if hosted(class.ty()) && class.capacity() > 0 {
+                    starts.push((class.ty(), first));
+                    first += u64::from(class.capacity());
+                }
+            }
+            let host = |tile: &DyadicTile<RecordType>| {
+                let (_, start) = starts.iter().find(|(ty, _)| *ty == tile.class_id)?;
+                start.checked_add(tile.local_start)
+            };
+            let hosts = tiles.tiles().iter().map(host).collect::<Option<_>>();
+            table.hosts = Some(hosts.ok_or(PortError::Geometry("invalid scalar class table"))?);
+        }
         table.straddle = Some((family, tiles));
         Ok(table)
     }
 
-    pub(super) fn scalar_tiles(
+    /// Whether the family reads its private activity in place of its tiles.
+    pub fn activity(&self) -> bool {
+        self.hosts.is_some()
+    }
+
+    /// Under reservations, each straddle tile with its first records-host rank.
+    pub(crate) fn hosted(&self) -> Option<impl Iterator<Item = (&DyadicTile<RecordType>, u64)>> {
+        let (_, tiles) = self.straddle.as_ref()?;
+        Some(tiles.tiles().iter().zip(self.hosts.as_deref()?.iter().copied()))
+    }
+
+    /// The activity at `record` as runs of the records host: each tile's host
+    /// ranks at its low coordinates, scaled by its mass in the high ones.
+    pub(super) fn activity_runs(&self, record: &[F128]) -> Result<Option<ActivityRuns>, PortError> {
+        let Some(tiles) = self.hosted() else {
+            return Ok(None);
+        };
+        let runs = tiles.map(|(tile, host)| {
+            let (low, high) = (record.split_at_checked(tile.log_size as usize))
+                .ok_or(PortError::Geometry("a tile outside its cube"))?;
+            let scale = eq_index(high, (tile.global_start >> tile.log_size) as usize)?;
+            Ok((host, low.to_vec(), scale))
+        });
+        runs.collect::<Result<_, PortError>>().map(Some)
+    }
+
+    pub fn scalar_tiles(
         &self,
         family: Family,
     ) -> Result<&[DyadicTile<RecordType>], PortError> {
@@ -103,7 +175,7 @@ impl TileTable {
         use binary_jolt_arith::family::capacity::RecordEntry;
         let ty = RecordType::straddle(*family.pairs().first().unwrap()).unwrap();
         let entry = RecordEntry::new(ty, capacity, Some(live)).unwrap();
-        Self::straddle(&RecordEntries::new([entry]).unwrap(), family).unwrap()
+        Self::straddle(&RecordEntries::new([entry]).unwrap(), family, false).unwrap()
     }
 
     /// Class `class` with `live` records, tiled by the binary digits of
@@ -126,6 +198,7 @@ impl TileTable {
             tiles,
             domain,
             straddle: None,
+            hosts: None,
         })
     }
 
@@ -497,6 +570,12 @@ pub struct PortFamily {
 }
 
 impl PortFamily {
+    /// The fields the family sends at its endpoint: `endpoint`'s, then its
+    /// activity under reservations.
+    pub(super) fn sent_fields(&self, endpoint: &EndpointPlan) -> usize {
+        endpoint.len() + usize::from(self.selector.key().is_some_and(|(_, activity)| activity))
+    }
+
     pub fn new(
         lowering: FamilyLowering,
         records: usize,
@@ -706,7 +785,7 @@ pub enum Pointer {
 impl Functional {
     pub fn pointer(self) -> Option<Pointer> {
         match self {
-            Self::Word(_) | Self::Flag(_) => None,
+            Self::Word(_) | Self::Flag(_) | Self::Straddle(StraddleRead::Activity) => None,
             Self::Straddle(StraddleRead::Base) => Some(Pointer::Base(0)),
             Self::Cycle { .. } | Self::Straddle(_) => Some(Pointer::Cycle),
             Self::Head { port, .. }

@@ -2,11 +2,7 @@
 #include "bigint.cuh"
 #include "round/recipe_fields.cuh"
 
-#ifdef __CUDACC__
 #define BJC_COMPACT_INLINE __host__ __device__ __forceinline__
-#else
-#define BJC_COMPACT_INLINE inline
-#endif
 
 enum class CompactOperation : uint32_t { Equality, FirstRound, Bind, Round, Reduce = 5, Terminal, WideForms };
 

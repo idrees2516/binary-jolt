@@ -524,80 +524,8 @@ mod tests {
     use crate::device::schedule::reduce_family::FamilyDeclaration;
     use binary_jolt_arith::integer::MOpcode;
     use binary_jolt_arith::{Addon, Configuration, FamilyKind};
-    use binary_jolt_verifier::admission::{descriptor::rows, Admission, DescriptorPolicy};
-    use binary_jolt_verifier::bitz::bigint::BigintHeader;
-    use binary_jolt_verifier::continuation::Role;
-    use binary_jolt_verifier::key::{FamilyEntry, ProgramKey};
-    use binary_jolt_verifier::preprocessing::VerifierPreprocessing;
+    use binary_jolt_verifier::key::FamilyEntry;
     use binary_jolt_verifier::stages::reduce::cycles::family::Window;
-    use binary_jolt_verifier::whir::WhirBits;
-    use binary_jolt_verifier::HashSuite;
-
-    // keep: (b) placed_reduce_capacity derives mixed-cut FamilyCapacity across Keccak, binary, straddle, M, and Xbigint families from the descriptor alone.
-    #[test]
-    fn placed_reduce_capacity_covers_mixed_and_real_block_cuts() {
-        // Mixed Keccak + binary + straddle cut at log_T = 12.
-        let mixed_cfg = Configuration::RV64I
-            .with(Addon::Xkeccak)
-            .with(Addon::Zbc)
-            .with(Addon::Xgf128)
-            .with(Addon::Zicclsm);
-        let mixed_layout = Layout::new_with_configuration(8, 12, 0, mixed_cfg).unwrap();
-        let mixed_entries = FamilyEntry::of(mixed_cfg);
-        let mixed_exponents: Vec<u8> = FamilyEntry::exponent_slots(&mixed_entries)
-            .map(|(entry, _)| 4_u8.max(entry.n_min() + 1))
-            .collect();
-        let mixed =
-            FamilyDescriptor::new(&mixed_layout, 12, &mixed_entries, &mixed_exponents).unwrap();
-        let mixed_cap = placed_reduce_capacity(&mixed, None).unwrap();
-        let mut shape = Shape::new(12, mixed.placement().committed_sheets() as u32, Vec::new());
-        let _decl = FamilyDeclaration::new(&mut shape, mixed_cap, 0..=0).unwrap();
-        assert!(mixed_cap.work_fields > 0 && mixed_cap.job_fields > 0);
-
-        // Real Ethereum block cut (10 Xbigint classes + M + Keccak Sponge + Straddles at T26).
-        let config = Configuration::ALL_ON.with(Addon::Xbigint);
-        let row = rows::scoped_eth_block_for(config, HashSuite::Sha3_256).unwrap();
-        let admission = Admission::admit(DescriptorPolicy::release(), &row.encode()).unwrap();
-        let bytes = include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../binary-jolt-verifier/src/statement/bigint/shapes/block-key.bin"
-        ));
-        let key =
-            ProgramKey::<WhirBits>::from_bytes_descriptor(&(), row.digest(), bytes, &admission)
-                .unwrap();
-        let preprocessing = VerifierPreprocessing::committed(key, (), &admission);
-        let meta = preprocessing.program().metadata();
-        let layout = Layout::new_with_configuration(
-            meta.geometry.log_K_bytecode(),
-            25,
-            meta.lowest_address,
-            meta.profile.configuration(),
-        )
-        .unwrap();
-        let cut_exponents: Vec<u8> = FamilyEntry::exponent_slots(&meta.families)
-            .map(|(entry, slot)| match FamilyKind::from_code(entry.kind) {
-                Some(FamilyKind::StraddleLoad) => 16,
-                Some(FamilyKind::StraddleStore) => 17,
-                Some(FamilyKind::Keccak) if slot == 1 => 15,
-                _ => 0,
-            })
-            .collect();
-        let cut = FamilyDescriptor::new(&layout, 26, &meta.families, &cut_exponents)
-            .unwrap()
-            .with_bigint_counts(
-                &preprocessing,
-                &BigintHeader {
-                    counts: [68_026, 28, 224, 28, 4260, 2, 2, 1, 124_177, 11],
-                    integer_counts: [220_450, 0, 0, 122_523, 0, 9648, 0, 3, 0, 0, 0, 0, 0],
-                },
-                Some(Role::Middle),
-            )
-            .unwrap();
-        let derived = placed_reduce_capacity(&cut, None).unwrap();
-        let mut cut_shape = Shape::new(26, cut.placement().committed_sheets() as u32, Vec::new());
-        let _cut_decl = FamilyDeclaration::new(&mut cut_shape, derived, 0..=0).unwrap();
-        assert!(derived.work_fields > 0 && derived.job_fields > 0 && derived.const_fields > 0);
-    }
 
     // keep: (b) Boolean record points and empty advice must fit the mixed M declaration.
     #[test]

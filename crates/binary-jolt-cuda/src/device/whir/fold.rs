@@ -8,7 +8,7 @@
 //! first half and its weight in its second. The affine part holds the two
 //! overflow banks, the params, the record and the per-block partials.
 
-use binary_jolt_pcs::backend::{CheckedCommitShape, LevelZeroFold, LevelZeroFolds, TerminalFold};
+use binary_jolt_pcs::backend::{CheckedCommitShape, LevelZeroFold, TerminalFold};
 use binary_jolt_verifier::whir::projection::Projection;
 use jolt_field::F128;
 
@@ -20,7 +20,7 @@ use super::launch::{
 use super::levels::OpeningPlan;
 use super::{
     backend, bytes, element, geometry, refuse, run, ArenaLaunch, Failure, FoldedWhirError, Span,
-    WhirArena, WhirStream, LEVEL_ZERO_CHALLENGE_FOLD, MAX_POSITION_BITS, OOD_SAMPLES,
+    Stream, WhirArena, OOD_SAMPLES,
 };
 use crate::device::encoding::limbs;
 use crate::device::launch::blocks_for;
@@ -33,11 +33,10 @@ pub(super) use scalar::ScalarFold;
 /// The most `κ̄` scales a params bank holds: one per row variable.
 const MAX_ROW_LOG: u64 = 32;
 
-/// Placement inside the "WHIR open" region: index words, then the coordinate
-/// steps, then the sibling digests, then the grind predicate and control words,
-/// then level 0's fold parts.
+/// Placement inside the "WHIR open" region: index words, then the sibling
+/// digests, then the grind predicate and control words, then level 0's fold
+/// parts.
 pub(super) struct OpenLayout {
-    pub(super) steps: u64,
     pub(super) digests: u64,
     pub(super) grind: u64,
     pub(super) fold_start: u64,
@@ -51,9 +50,7 @@ impl OpenLayout {
         base: u64,
         opening: &OpeningPlan,
     ) -> Result<Self, FoldedWhirError> {
-        let steps = align_up(opening.needs.indices).ok_or(FoldedWhirError::Geometry)?;
-        let digests =
-            align_up(steps + u64::from(MAX_POSITION_BITS) * 16).ok_or(FoldedWhirError::Geometry)?;
+        let digests = align_up(opening.needs.indices).ok_or(FoldedWhirError::Geometry)?;
         let grind = digests
             .checked_add(opening.needs.digests)
             .and_then(align_up)
@@ -66,7 +63,6 @@ impl OpenLayout {
         let banks = FoldBanks::new(start, WhirArena::row_count(shape)?, commit.lanes(), opening)?;
         let bytes = banks.affine.end() - base;
         Ok(Self {
-            steps,
             digests,
             grind,
             fold_start,
@@ -188,19 +184,6 @@ pub(super) struct FoldPlace {
     pub(super) targets: [(u64, u64); 2],
 }
 
-impl FoldPlace {
-    fn submit_challenge(
-        &self,
-        stream: &dyn WhirStream,
-        launch: &ArenaLaunch,
-    ) -> Result<(), Failure> {
-        let _span = self
-            .from_rows
-            .then(|| tracing::info_span!(LEVEL_ZERO_CHALLENGE_FOLD).entered());
-        stream.launch(launch).map_err(backend)
-    }
-}
-
 /// The bytes of `log_rows` affine params: `a`, `b`, the counter, then each
 /// `κ̄_z` gather scale.
 fn params(log_rows: u32) -> Result<Vec<u64>, Failure> {
@@ -229,7 +212,7 @@ pub(super) struct DeviceFold {
 impl DeviceFold {
     /// Initializes the parameter table and plans the first round.
     pub(super) fn prepare(
-        stream: &dyn WhirStream,
+        stream: &Stream,
         arena: &WhirArena,
         place: FoldPlace,
         (rounds, log_rows): (usize, u32),
@@ -257,19 +240,8 @@ impl DeviceFold {
         Ok((fold, launches))
     }
 
-    /// Writes the bridge weight and returns the first round's record.
-    pub(super) fn begin(
-        stream: &dyn WhirStream,
-        arena: &WhirArena,
-        request: &LevelZeroFold,
-    ) -> Result<(Self, [F128; 4]), Failure> {
-        let (fold, launches) = Self::prepare_zero(stream, arena, request)?;
-        run(stream, &launches)?;
-        Ok((fold, record(stream, &arena.banks)?))
-    }
-
     pub(super) fn prepare_zero(
-        stream: &dyn WhirStream,
+        stream: &Stream,
         arena: &WhirArena,
         request: &LevelZeroFold,
     ) -> Result<(Self, Vec<ArenaLaunch>), Failure> {
@@ -323,24 +295,6 @@ impl DeviceFold {
         })
     }
 
-    /// Folds the round at `challenges` and returns the next round's record,
-    /// or `None` after the last round.
-    pub(super) fn bind(
-        &mut self,
-        stream: &dyn WhirStream,
-        arena: &WhirArena,
-        [a, b]: [F128; 2],
-    ) -> Result<Option<[F128; 4]>, Failure> {
-        let launch = self.next(arena)?;
-        let mut words = [0; 4];
-        words[..2].copy_from_slice(&limbs(a));
-        words[2..].copy_from_slice(&limbs(b));
-        let banks = &arena.banks;
-        stream.upload(banks.params, &words).map_err(backend)?;
-        self.place.submit_challenge(stream, &launch)?;
-        (self.rounds > 0).then(|| record(stream, banks)).transpose()
-    }
-
     pub(super) fn rounds(&self) -> usize {
         self.rounds
     }
@@ -375,21 +329,11 @@ impl DeviceFold {
         ))
     }
 
-    pub(super) fn finish_kept(
-        &self,
-        stream: &dyn WhirStream,
-        arena: &WhirArena,
-    ) -> Result<Vec<F128>, Failure> {
-        let (at, held) = self.kept_overflow(arena)?;
-        read(stream, at, held)
-    }
-
     pub(super) fn finish_terminal(
         self,
-        stream: &dyn WhirStream,
+        stream: &Stream,
         arena: &WhirArena,
         rounds: usize,
-        scheduled: bool,
     ) -> Result<(ScalarFold, TerminalFold), Failure> {
         if self.rounds != 0 || self.lanes != 1 || rounds != self.log_rows as usize {
             return refuse(FoldedWhirError::Geometry);
@@ -397,44 +341,17 @@ impl DeviceFold {
         let held = usize::try_from(self.held).map_err(geometry)?;
         ScalarFold::closing(
             stream,
-            arena,
             self.place,
             held,
             rounds,
             Some((arena.banks.overflow[self.overflow], held)),
-            scheduled,
-        )
-    }
-
-    /// The folded message, weight and overflow after the last round.
-    pub(super) fn finish(
-        &self,
-        stream: &dyn WhirStream,
-        arena: &WhirArena,
-    ) -> Result<LevelZeroFolds, Failure> {
-        if self.rounds != 0 || self.lanes != 1 {
-            return refuse(FoldedWhirError::Geometry);
-        }
-        let banks = &arena.banks;
-        let len = 1_usize << self.log_rows;
-        let (message, weight) = self.output();
-        let held = usize::try_from(self.held).map_err(geometry)?;
-        let len_bytes = bytes(len, 16).map_err(backend)?;
-        if !banks.fold.holds(message, len_bytes) || !banks.fold.holds(weight, len_bytes) {
-            return refuse(FoldedWhirError::Geometry);
-        }
-        read_folds(
-            stream,
-            (message, weight),
-            len,
-            Some((banks.overflow[self.overflow], held)),
         )
     }
 }
 
 /// Prepares the bridge weight shared by both fold forms.
 fn bridge(
-    stream: &dyn WhirStream,
+    stream: &Stream,
     arena: &WhirArena,
     request: &LevelZeroFold,
 ) -> Result<(FoldPlace, ArenaLaunch), Failure> {
@@ -468,53 +385,32 @@ fn bridge(
         blocks: blocks_for(pairs).map_err(geometry)?,
     };
     arena.admit(&[launch]).map_err(backend)?;
-    let mut tables = Vec::new();
-    let upload_at = if let Some(left) = request.inputs() {
-        let log_rows = pairs.ilog2();
-        let points = 1 + u32::from(second.is_some());
-        let mut inputs = Vec::new();
-        for point in std::iter::once(left).chain(second.as_ref().and_then(|p| p.inputs())) {
-            inputs.extend(point.iter().flat_map(|&value| limbs(value)));
-        }
-        if inputs.len() != (2 * points * (log_rows + 3)) as usize {
-            return refuse(FoldedWhirError::Geometry);
-        }
-        // The first coefficient pass initializes params and partials only
-        // after the table kernel has consumed the point coordinates.
-        let prepare = ArenaLaunch::BridgeTables {
-            inputs: banks.params,
-            tables: banks.tables.offset,
-            log_rows,
-            points,
-        };
-        arena.admit(&[prepare]).map_err(backend)?;
-        stream.upload(banks.params, &inputs).map_err(backend)?;
-        run(stream, &[prepare])?;
-        banks.tables.offset + u64::from(points) * (PHI_ELEMENTS + low_len + pairs / low_len) * 16
-    } else {
-        for values in [
-            request.phi_columns().as_flattened(),
-            request.low(),
-            request.high(),
-        ] {
-            tables.extend(values.iter().flat_map(|&value| limbs(value)));
-        }
-        if let Some(second) = &second {
-            if second.low().len() != request.low().len()
-                || second.high().len() != request.high().len()
-            {
-                return refuse(FoldedWhirError::Geometry);
-            }
-            for values in [
-                second.phi_columns().as_flattened(),
-                second.low(),
-                second.high(),
-            ] {
-                tables.extend(values.iter().flat_map(|&value| limbs(value)));
-            }
-        }
-        banks.tables.offset
+    let Some(left) = request.inputs() else {
+        return refuse(FoldedWhirError::Geometry);
     };
+    let log_rows = pairs.ilog2();
+    let points = 1 + u32::from(second.is_some());
+    let mut inputs = Vec::new();
+    for point in std::iter::once(left).chain(second.as_ref().and_then(|p| p.inputs())) {
+        inputs.extend(point.iter().flat_map(|&value| limbs(value)));
+    }
+    if inputs.len() != (2 * points * (log_rows + 3)) as usize {
+        return refuse(FoldedWhirError::Geometry);
+    }
+    // The first coefficient pass initializes params and partials only
+    // after the table kernel has consumed the point coordinates.
+    let prepare = ArenaLaunch::BridgeTables {
+        inputs: banks.params,
+        tables: banks.tables.offset,
+        log_rows,
+        points,
+    };
+    arena.admit(&[prepare]).map_err(backend)?;
+    stream.upload(banks.params, &inputs).map_err(backend)?;
+    run(stream, &[prepare])?;
+    let upload_at =
+        banks.tables.offset + u64::from(points) * (PHI_ELEMENTS + low_len + pairs / low_len) * 16;
+    let mut tables = Vec::new();
     tables.extend(samples.low_values().iter().flat_map(|&value| limbs(value)));
     let high_factors = samples.high_factors();
     if samples.high_high_len() > 1 {
@@ -551,40 +447,8 @@ fn bridge(
     Ok((place, launch))
 }
 
-fn read_folds(
-    stream: &dyn WhirStream,
-    (message, weight): (u64, u64),
-    len: usize,
-    overflow: Option<(u64, usize)>,
-) -> Result<LevelZeroFolds, Failure> {
-    if stream.context().is_some() {
-        super::super::telemetry::whir_fold_export_d2h(len as u64 * 32);
-    }
-
-    let (overflow_at, held) = overflow.unwrap_or_default();
-    let [mut message_words, mut weight_words, mut overflow_words] =
-        [len, len, held].map(|count| vec![0; 2 * count]);
-    let mut reads = [
-        (message, message_words.as_mut_slice()),
-        (weight, weight_words.as_mut_slice()),
-        (overflow_at, overflow_words.as_mut_slice()),
-    ];
-    stream
-        .download_many(&mut reads[..2 + usize::from(overflow.is_some())])
-        .map_err(backend)?;
-    Ok(LevelZeroFolds {
-        message: fields(message_words),
-        weight: fields(weight_words),
-        overflow: fields(overflow_words),
-    })
-}
-
 /// `count` elements from `offset`.
-pub(super) fn read(
-    stream: &dyn WhirStream,
-    offset: u64,
-    count: usize,
-) -> Result<Vec<F128>, Failure> {
+pub(super) fn read(stream: &Stream, offset: u64, count: usize) -> Result<Vec<F128>, Failure> {
     let mut words = vec![0; 2 * count];
     stream.download(offset, &mut words).map_err(backend)?;
     Ok(fields(words))
@@ -597,11 +461,4 @@ fn fields(words: Vec<u64>) -> Vec<F128> {
         .iter()
         .map(|&pair| element(pair))
         .collect()
-}
-
-pub(super) fn record(stream: &dyn WhirStream, banks: &FoldBanks) -> Result<[F128; 4], Failure> {
-    let mut words = [0; 8];
-    stream.download(banks.record, &mut words).map_err(backend)?;
-    let (pairs, _) = words.as_chunks::<2>();
-    Ok(std::array::from_fn(|k| element(pairs[k])))
 }

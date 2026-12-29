@@ -64,7 +64,7 @@ impl SlotsShape {
         } else {
             &[]
         };
-        let products: Vec<_> = rounds(checked.records()?)
+        let products: Vec<_> = rounds(checked.declared_capacities()?.as_ref())
             .map(|(family, _)| sources(family))
             .collect();
         let bigint: &[SourceId] = if families.has_bigint_records() {

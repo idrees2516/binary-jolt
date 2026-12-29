@@ -1,7 +1,10 @@
 use binary_jolt_arith::{Addon, Configuration, CycleFacts, TraceExponent, Variant};
 use binary_jolt_isa::DecodeMode;
 use binary_jolt_prover::{
-    commitment::{transparent::TransparentBits, BitsCommitmentProver},
+    commitment::{
+        driver::{BitsCommitmentDriver, VerifierSetup},
+        transparent::TransparentBits,
+    },
     plane::BinaryJoltWitness,
     prover::ProverPreprocessing,
 };
@@ -20,7 +23,7 @@ use super::asm;
 #[cfg(test)]
 use crate::segment_replay::trace_adapt;
 
-pub struct Prepared<S: BitsCommitmentProver = TransparentBits> {
+pub struct Prepared<S: BitsCommitmentDriver = TransparentBits> {
     pub preprocessing: ProverPreprocessing<S>,
     pub statement: Statement,
     pub witness: BinaryJoltWitness,
@@ -95,14 +98,14 @@ pub fn prepare(configuration: Configuration, mode: ProgramMode) -> Prepared {
     )
 }
 
-pub fn prepare_with_scheme<S: BitsCommitmentProver>(
+pub fn prepare_with_scheme<S: BitsCommitmentDriver>(
     configuration: Configuration,
     mode: ProgramMode,
     scheme: S::ProverSetup,
     admission: &Admission,
 ) -> Prepared<S>
 where
-    S::VerifierSetup: Clone,
+    VerifierSetup<S>: Clone,
 {
     let elf = build_elf64(&guest_words(configuration), &[], StrtabOrder::GnuLd);
     prepare_elf_with_scheme::<S>(&elf, configuration, mode, &[], scheme, admission)
@@ -124,7 +127,7 @@ pub fn prepare_elf(
     )
 }
 
-pub fn prepare_elf_with_scheme<S: BitsCommitmentProver>(
+pub fn prepare_elf_with_scheme<S: BitsCommitmentDriver>(
     elf: &[u8],
     configuration: Configuration,
     mode: ProgramMode,
@@ -133,7 +136,7 @@ pub fn prepare_elf_with_scheme<S: BitsCommitmentProver>(
     admission: &Admission,
 ) -> Prepared<S>
 where
-    S::VerifierSetup: Clone,
+    VerifierSetup<S>: Clone,
 {
     prepare_elf_padded_with_scheme::<S>(elf, configuration, mode, input, scheme, None, admission)
 }
@@ -141,7 +144,7 @@ where
 /// Extends the trace with stall cycles at its `jolt.success` halt to the requested trace exponent.
 /// The guest's executed work, register state and family record counts are retained.
 #[expect(non_snake_case, reason = "RAM dimensions follow protocol notation")]
-pub fn prepare_elf_padded_with_scheme<S: BitsCommitmentProver>(
+pub fn prepare_elf_padded_with_scheme<S: BitsCommitmentDriver>(
     elf: &[u8],
     configuration: Configuration,
     mode: ProgramMode,
@@ -151,7 +154,7 @@ pub fn prepare_elf_padded_with_scheme<S: BitsCommitmentProver>(
     admission: &Admission,
 ) -> Prepared<S>
 where
-    S::VerifierSetup: Clone,
+    VerifierSetup<S>: Clone,
 {
     let memory = MemoryConfig {
         max_input_size: 8,
@@ -180,7 +183,7 @@ where
     clippy::too_many_arguments,
     reason = "RAM dimensions follow protocol notation; the admission joins the preparation inputs"
 )]
-pub fn prepare_elf_configured_with_scheme<S: BitsCommitmentProver>(
+pub fn prepare_elf_configured_with_scheme<S: BitsCommitmentDriver>(
     elf: &[u8],
     configuration: Configuration,
     mode: ProgramMode,
@@ -191,7 +194,7 @@ pub fn prepare_elf_configured_with_scheme<S: BitsCommitmentProver>(
     admission: &Admission,
 ) -> Prepared<S>
 where
-    S::VerifierSetup: Clone,
+    VerifierSetup<S>: Clone,
 {
     let program =
         preprocess_with_configuration(elf, memory, DecodeMode::Strict, configuration).unwrap();

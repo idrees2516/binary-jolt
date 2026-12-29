@@ -10,7 +10,7 @@ use super::BitzTreeError;
 
 mod placed;
 
-#[cfg(any(feature = "cuda", all(test, feature = "test-utils")))]
+#[cfg(feature = "cuda")]
 pub(crate) use placed::{writer_basis, BatchPlan, ForestLease};
 pub(crate) use placed::{PlacedBanks, PlacedForestLayout};
 

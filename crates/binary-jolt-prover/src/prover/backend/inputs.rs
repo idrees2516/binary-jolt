@@ -126,6 +126,8 @@ pub struct MemoryBytecodeInputs<'a> {
     pub memory_read: &'a MemoryReadBatchOutput,
     pub memory_value: &'a MemoryValueBatchOutput,
     pub bigint_lanes: Option<BigintLaneClaims>,
+    /// A zero-knowledge row's stall read `p(r_3)`.
+    pub stall: Option<F128>,
 }
 
 /// Trace and upstream claims for the terminal cycle reduction.

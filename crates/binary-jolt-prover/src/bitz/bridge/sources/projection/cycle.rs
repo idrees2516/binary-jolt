@@ -1,71 +1,28 @@
 mod order;
-mod ranks;
 
-use self::ranks::{RankGroup, ScaledRanks, SharedRanks};
-
+pub(in crate::bitz::bridge) use self::order::gather_runs;
 use self::order::CycleOrder;
 #[cfg(test)]
 use self::order::CycleView;
-use super::EqPoints;
+use super::{EqPoints, EqTables};
 use crate::bitz::bridge::failure;
 use crate::bitz::bridge::sources::{Pointers, PushedRead, WeightSpan};
 use binary_jolt_arith::family::dyadic_tiles::DyadicTile;
 use binary_jolt_arith::integer::MOpcode;
-use binary_jolt_kernels::router::cycle::CycleSupport;
-use binary_jolt_pcs::advise_large_buffer;
+use binary_jolt_kernels::router::cycle::{CycleSupport, SparseCycleColumn};
 use binary_jolt_verifier::bitz::bridge::claims::SourceGather;
-use binary_jolt_verifier::bitz::bridge::gather::SourceIndex;
 use binary_jolt_verifier::bitz::bridge::weights::{Omega, OmegaTensor, WORD_BITS};
-#[cfg(not(target_os = "zkvm"))]
-use binary_jolt_verifier::points::equality_table;
 use jolt_field::{One, Zero, F128};
 use jolt_poly::TensorEqTable;
-use jolt_utils::unsafe_allocate_zero_vec;
 use jolt_verifier::VerifierError;
 use rayon::prelude::*;
-#[cfg(all(test, not(target_os = "zkvm")))]
-use std::cell::Cell;
 use std::ops::Range;
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 const TILE_RECORDS: usize = 1024;
-// Midpoint of the warm T18 crossover on the reference host. Serial filling saved 35 us
-// at 81,900 stored fields, while parallel filling saved 40 us at 114,688.
-const INLINE_FIELDS: usize = 96 * 1024;
 const FOLD_CACHE_BYTES: usize = 2 << 20;
-
-#[cfg(all(test, not(target_os = "zkvm")))]
-thread_local! {
-    pub(in crate::bitz::bridge) static TILE_SCRATCH: Cell<usize> = const { Cell::new(0) };
-}
-
-/// Stream one dyadic tile in low-bit-first rank order, with two square-root tables.
-#[cfg(not(target_os = "zkvm"))]
-pub(in crate::bitz::bridge) fn tile_equalities(
-    point: &[F128],
-) -> Result<impl Iterator<Item = F128>, VerifierError> {
-    let (len, weight) = tile_weights(point)?;
-    Ok((0..len).map(weight))
-}
-
-#[cfg(not(target_os = "zkvm"))]
-pub(in crate::bitz::bridge) fn tile_weights(
-    point: &[F128],
-) -> Result<(usize, impl Fn(usize) -> F128 + Sync), VerifierError> {
-    let bits = point.len() / 2;
-    let (low, high) = point.split_at(bits);
-    let table = |p: &[F128]| equality_table(p).map_err(|e| failure(e.to_string()));
-    let low = table(low)?;
-    let high = table(high)?;
-    #[cfg(test)]
-    TILE_SCRATCH.with(|peak| peak.set(peak.get().max(low.capacity() + high.capacity())));
-    let mask = low.len() - 1;
-    Ok((low.len() * high.len(), move |rank: usize| {
-        low[rank & mask] * high[rank >> bits]
-    }))
-}
 
 fn records_per_job(records: usize) -> usize {
     records
@@ -79,16 +36,386 @@ pub(crate) struct CycleScale {
     pub(crate) alpha: F128,
 }
 
-pub(in crate::bitz::bridge::sources) struct RankRead {
-    ranks: Arc<SharedRanks>,
-    slot: usize,
+#[derive(Clone)]
+enum Coeff {
+    Rank(F128),
+    Folded(Arc<Vec<F128>>),
+}
+
+impl Coeff {
+    #[inline]
+    fn at(&self, local: usize) -> F128 {
+        match self {
+            Self::Rank(c) => *c,
+            Self::Folded(low) => low[local & (low.len() - 1)],
+        }
+    }
+}
+
+struct WindowEval<T> {
+    point: usize,
+    shift: usize,
+    base: usize,
+    terms: Vec<T>,
+}
+
+pub(crate) struct DeferredCycleWeights {
+    compiled: Arc<CompiledWeights>,
+    tile_ranges: Vec<Range<usize>>,
+    scales: Vec<Option<CycleScale>>,
+    slot_map: Vec<usize>,
+    log_t: usize,
+}
+
+impl DeferredCycleWeights {
+    pub(in crate::bitz::bridge) fn new(
+        compiled: Arc<CompiledWeights>,
+        tiles: &[DyadicTile<MOpcode>],
+        scales: Vec<Option<CycleScale>>,
+        sources: usize,
+        log_t: usize,
+    ) -> Self {
+        Self {
+            compiled,
+            tile_ranges: CycleOrder::tile_ranges(tiles).unwrap_or_default(),
+            scales,
+            slot_map: (0..sources).collect(),
+            log_t,
+        }
+    }
+
+    pub(crate) fn remap_slots(&mut self, slots: &[usize]) {
+        for slot in &mut self.slot_map {
+            *slot = slots[*slot];
+        }
+    }
+
+    pub(crate) fn materialize(
+        self,
+        cycles: &[usize],
+    ) -> Result<Vec<(usize, SparseCycleColumn)>, VerifierError> {
+        let supports = self.compiled.build_supports(
+            cycles,
+            &self.tile_ranges,
+            &self.scales,
+            self.slot_map.len(),
+            #[cfg(test)]
+            None,
+        )?;
+        self.slot_map
+            .into_iter()
+            .zip(supports)
+            .map(|(slot, support)| {
+                SparseCycleColumn::from_support(self.log_t, support)
+                    .map(|column| (slot, column))
+                    .map_err(|source| failure(source.to_string()))
+            })
+            .collect()
+    }
+}
+
+pub(in crate::bitz::bridge) struct CompiledWeights {
+    points: EqTables,
+    bounds: Vec<usize>,
+    seg_offsets: Vec<usize>,
+    seg_windows: Vec<usize>,
+    windows: Vec<WindowEval<(usize, Coeff)>>,
+    supports: Vec<Vec<Range<usize>>>,
+    full_live: Option<usize>,
+}
+
+#[inline]
+fn segment_index(bounds: &[usize], record: usize) -> Option<usize> {
+    let &last = bounds.last()?;
+    if bounds.len() < 2 || record < bounds[0] || record >= last {
+        return None;
+    }
+    if bounds.len() == 2 {
+        return Some(0);
+    }
+    Some(bounds.partition_point(|&b| b <= record) - 1)
+}
+
+fn project_segments(
+    compiled: &CompiledWeights,
+    win_map: &[Option<usize>],
+) -> (Vec<usize>, Vec<usize>) {
+    let num_segs = compiled.bounds.len().saturating_sub(1);
+    let mut seg_offsets = Vec::with_capacity(num_segs + 1);
+    let mut seg_windows = Vec::new();
+    seg_offsets.push(0);
+    for seg in 0..num_segs {
+        let s = compiled.seg_offsets[seg];
+        let e = compiled.seg_offsets[seg + 1];
+        for &win_idx in &compiled.seg_windows[s..e] {
+            if let Some(mapped) = win_map[win_idx] {
+                seg_windows.push(mapped);
+            }
+        }
+        seg_offsets.push(seg_windows.len());
+    }
+    (seg_offsets, seg_windows)
+}
+
+impl CompiledWeights {
+    fn materialize_gather(&self, gather: usize) -> Vec<WeightSpan> {
+        let full = self.full_live.filter(|&live| live > 0).map(|live| 0..live);
+        let support = match &full {
+            Some(range) => std::slice::from_ref(range),
+            None => &self.supports[gather],
+        };
+        if support.is_empty() {
+            return Vec::new();
+        }
+        let mut win_terms: Vec<WindowEval<Coeff>> = Vec::new();
+        let mut win_map = vec![None; self.windows.len()];
+        for (win_idx, win) in self.windows.iter().enumerate() {
+            let terms: Vec<_> = win
+                .terms
+                .iter()
+                .filter(|(g, _)| *g == gather)
+                .map(|(_, c)| c.clone())
+                .collect();
+            if !terms.is_empty() {
+                win_map[win_idx] = Some(win_terms.len());
+                win_terms.push(WindowEval {
+                    point: win.point,
+                    shift: win.shift,
+                    base: win.base,
+                    terms,
+                });
+            }
+        }
+        let (seg_offsets, seg_windows) = project_segments(self, &win_map);
+        let eval = |record: usize| -> F128 {
+            let Some(seg) = segment_index(&self.bounds, record) else {
+                return F128::zero();
+            };
+            let mut sum = F128::zero();
+            for &idx in &seg_windows[seg_offsets[seg]..seg_offsets[seg + 1]] {
+                let win = &win_terms[idx];
+                let local = record - win.base;
+                let w = self.points.weight(win.point, local >> win.shift);
+                for coeff in &win.terms {
+                    sum += coeff.at(local) * w;
+                }
+            }
+            sum
+        };
+        support
+            .iter()
+            .map(|range| {
+                let weights = if range.len() >= 4 * TILE_RECORDS {
+                    (range.start..range.end)
+                        .into_par_iter()
+                        .with_min_len(TILE_RECORDS)
+                        .map(eval)
+                        .collect()
+                } else {
+                    (range.start..range.end).map(eval).collect()
+                };
+                WeightSpan {
+                    start: range.start,
+                    weights,
+                }
+            })
+            .collect()
+    }
+    fn build_supports(
+        &self,
+        cycles: &[usize],
+        tile_ranges: &[Range<usize>],
+        scales: &[Option<CycleScale>],
+        sources: usize,
+        #[cfg(test)] stats: Option<(&AtomicUsize, &AtomicUsize)>,
+    ) -> Result<Vec<CycleSupport>, VerifierError> {
+        let mut sourced = vec![Vec::new(); sources];
+        for (gather, scale) in scales.iter().enumerate() {
+            if let Some(scale) = scale.as_ref().filter(|s| !s.alpha.is_zero()) {
+                sourced[scale.source].push(gather);
+            }
+        }
+        let live = cycles.len();
+        let mut dense_support = Vec::new();
+        let mut dense_group = Vec::new();
+        let mut groups: Vec<(Vec<Range<usize>>, Vec<usize>)> = Vec::new();
+        for (source, gathers) in sourced.iter().enumerate() {
+            let mut ranges = Vec::new();
+            for &gather in gathers {
+                ranges.extend(self.supports[gather].iter().cloned());
+            }
+            let support = merge_ranges(ranges);
+            if support.is_empty() {
+                continue;
+            }
+            let covered: usize = support.iter().map(Range::len).sum();
+            if covered * (covered.bit_width() as usize) < live && covered * 8 < live {
+                if let Some((_, group)) = groups.iter_mut().find(|(covered, _)| *covered == support)
+                {
+                    group.push(source);
+                } else {
+                    groups.push((support, vec![source]));
+                }
+            } else {
+                dense_support.extend(support);
+                dense_group.push(source);
+            }
+        }
+        if !dense_group.is_empty() {
+            groups.push((merge_ranges(dense_support), dense_group));
+        }
+        let mut entries = (0..sources)
+            .map(|_| CycleSupport::default())
+            .collect::<Vec<_>>();
+        if !groups.is_empty() {
+            let order = tracing::info_span!("bitz.bridge.cycle_record_order")
+                .in_scope(|| CycleOrder::from_ranges(cycles, tile_ranges))?;
+            let _supports = tracing::info_span!("bitz.bridge.cycle_source_supports").entered();
+            for (support, group) in groups {
+                let mut outputs = vec![None; sources];
+                for (column, &source) in group.iter().enumerate() {
+                    outputs[source] = Some(column);
+                }
+                let Some(scaled) = ScaledCompiled::new(self, scales, &outputs) else {
+                    continue;
+                };
+                let view = order.view(&support)?;
+                let columns = view.gather(group.len(), |record, sums| {
+                    let _evaluated = scaled.accumulate(record, sums);
+                    #[cfg(test)]
+                    if let Some((visits, _)) = stats {
+                        let _ = visits.fetch_add(_evaluated, Ordering::Relaxed);
+                    }
+                });
+                for (source, column) in group.into_iter().zip(columns) {
+                    entries[source] = column;
+                }
+            }
+            #[cfg(test)]
+            if let Some((_, touched)) = stats {
+                let _ = touched.fetch_add(order.touched.load(Ordering::Relaxed), Ordering::Relaxed);
+            }
+        }
+        Ok(entries)
+    }
+}
+
+struct ScaledCompiled<'a> {
+    points: &'a EqTables,
+    bounds: &'a [usize],
+    seg_offsets: Vec<usize>,
+    seg_windows: Vec<usize>,
+    windows: Vec<WindowEval<(usize, Coeff)>>,
+}
+
+impl<'a> ScaledCompiled<'a> {
+    fn new(
+        compiled: &'a CompiledWeights,
+        scales: &[Option<CycleScale>],
+        outputs: &[Option<usize>],
+    ) -> Option<Self> {
+        let mut windows = Vec::new();
+        let mut win_map = vec![None; compiled.windows.len()];
+        for (win_idx, win) in compiled.windows.iter().enumerate() {
+            let mut terms: Vec<(usize, Coeff)> = Vec::new();
+            for (gather, coeff) in &win.terms {
+                let Some(scale) = scales[*gather].as_ref() else {
+                    continue;
+                };
+                let Some(column) = outputs[scale.source] else {
+                    continue;
+                };
+                if scale.alpha.is_zero() {
+                    continue;
+                }
+                match coeff {
+                    Coeff::Rank(c) => {
+                        let scaled = scale.alpha * *c;
+                        if scaled.is_zero() {
+                            continue;
+                        }
+                        if let Some((_, Coeff::Rank(existing))) = terms
+                            .iter_mut()
+                            .find(|(col, k)| *col == column && matches!(k, Coeff::Rank(_)))
+                        {
+                            *existing += scaled;
+                        } else {
+                            terms.push((column, Coeff::Rank(scaled)));
+                        }
+                    }
+                    Coeff::Folded(low) => {
+                        if let Some((_, Coeff::Folded(existing))) =
+                            terms.iter_mut().find(|(col, k)| {
+                                *col == column
+                                    && matches!(k, Coeff::Folded(v) if v.len() == low.len())
+                            })
+                        {
+                            for (dst, &src) in Arc::make_mut(existing).iter_mut().zip(low.iter()) {
+                                *dst += scale.alpha * src;
+                            }
+                        } else {
+                            let scaled = low.iter().map(|&v| scale.alpha * v).collect();
+                            terms.push((column, Coeff::Folded(Arc::new(scaled))));
+                        }
+                    }
+                }
+            }
+            terms.retain(|(_, c)| !matches!(c, Coeff::Rank(v) if v.is_zero()));
+            if !terms.is_empty() {
+                win_map[win_idx] = Some(windows.len());
+                windows.push(WindowEval {
+                    point: win.point,
+                    shift: win.shift,
+                    base: win.base,
+                    terms,
+                });
+            }
+        }
+        if windows.is_empty() {
+            return None;
+        }
+        let (seg_offsets, seg_windows) = project_segments(compiled, &win_map);
+        Some(Self {
+            points: &compiled.points,
+            bounds: &compiled.bounds,
+            seg_offsets,
+            seg_windows,
+            windows,
+        })
+    }
+
+    #[inline]
+    fn accumulate(&self, record: usize, sums: &mut [F128]) -> usize {
+        let Some(seg) = segment_index(self.bounds, record) else {
+            return 0;
+        };
+        let s = self.seg_offsets[seg];
+        let e = self.seg_offsets[seg + 1];
+        for &idx in &self.seg_windows[s..e] {
+            let win = &self.windows[idx];
+            let local = record - win.base;
+            let w = self.points.weight(win.point, local >> win.shift);
+            for (column, coeffs) in &win.terms {
+                sums[*column] += coeffs.at(local) * w;
+            }
+        }
+        e - s
+    }
+}
+
+pub(in crate::bitz::bridge::sources) struct FactoredRead {
+    weights: Arc<CompiledWeights>,
+    gather: usize,
     device: OnceLock<Vec<WeightSpan>>,
 }
 
-impl RankRead {
-    fn weight(&self, record: usize) -> F128 {
-        let window = self.ranks.window(record);
-        window.coefficients[self.slot] * window.rank.evaluate_index(record - window.start)
+impl FactoredRead {
+    fn new(weights: Arc<CompiledWeights>, gather: usize) -> Self {
+        Self {
+            weights,
+            gather,
+            device: OnceLock::new(),
+        }
     }
 
     pub(in crate::bitz::bridge::sources) fn cached_spans(&self) -> Option<&Vec<WeightSpan>> {
@@ -97,12 +424,8 @@ impl RankRead {
 
     // The existing device descriptor consumes explicit host slices.
     pub(in crate::bitz::bridge::sources) fn device_spans(&self) -> &[WeightSpan] {
-        self.device.get_or_init(|| {
-            vec![WeightSpan {
-                start: 0,
-                weights: (0..self.ranks.live).map(|i| self.weight(i)).collect(),
-            }]
-        })
+        self.device
+            .get_or_init(|| self.weights.materialize_gather(self.gather))
     }
 }
 
@@ -274,12 +597,10 @@ impl Window<'_> {
 pub(crate) struct Weights<'a> {
     points: EqPoints<'a>,
     uses: Vec<PointUse<'a>>,
-    ranks: Vec<RankGroup>,
-    rank_slots: Vec<Option<(usize, usize)>>,
     gathers: usize,
     records: usize,
     r_bit: Vec<F128>,
-    /// Records whose weights `push` evaluated.
+    /// Window equality evaluations run during `push`.
     #[cfg(test)]
     visits: AtomicUsize,
     /// Order keys read to build restricted views.
@@ -290,38 +611,11 @@ pub(crate) struct Weights<'a> {
     folds: usize,
 }
 
-pub(in crate::bitz::bridge) enum SharedPoints {
-    Membership,
-    MembershipAndProduct,
-}
-
 impl<'a> Weights<'a> {
     pub(crate) fn new(
         omegas: &[&'a Omega],
         log_records: usize,
         r_bit: &[F128],
-    ) -> Result<Self, VerifierError> {
-        Self::compile(omegas, log_records, r_bit, Vec::new())
-    }
-
-    pub(in crate::bitz::bridge) fn for_gathers(
-        shared: SharedPoints,
-        gathers: &'a [SourceGather],
-        wire: &SourceIndex,
-        live: usize,
-        log_records: usize,
-        r_bit: &[F128],
-    ) -> Result<Self, VerifierError> {
-        let omegas = gathers.iter().map(|g| &g.omega).collect::<Vec<_>>();
-        let ranks = ranks::groups(shared, gathers, wire, live, r_bit)?;
-        Self::compile(&omegas, log_records, r_bit, ranks)
-    }
-
-    fn compile(
-        omegas: &[&'a Omega],
-        log_records: usize,
-        r_bit: &[F128],
-        ranks: Vec<RankGroup>,
     ) -> Result<Self, VerifierError> {
         let records = u32::try_from(log_records)
             .ok()
@@ -330,16 +624,8 @@ impl<'a> Weights<'a> {
         if omegas.iter().any(|omega| omega.term_count() != 0) && r_bit.len() != WORD_BITS {
             return Err(failure("word-bit point does not have six coordinates"));
         }
-        let mut rank_slots = vec![None; omegas.len()];
-        for (group, (slots, _)) in ranks.iter().enumerate() {
-            for (slot, &gather) in slots.iter().enumerate() {
-                rank_slots[gather] = Some((group, slot));
-            }
-        }
         let mut plan = Self {
             points: EqPoints::new(),
-            ranks,
-            rank_slots,
             uses: Vec::new(),
             gathers: omegas.len(),
             records,
@@ -355,9 +641,6 @@ impl<'a> Weights<'a> {
         for (gather, omega) in omegas.iter().enumerate() {
             if !omega.fits(log_records) {
                 return Err(failure("a compact weight leaves the record space"));
-            }
-            if plan.rank_slots[gather].is_some() {
-                continue;
             }
             for tensor in omega.table_tensors() {
                 let (point, high) = plan.intern(tensor.point(), tensor.low_log())?;
@@ -401,6 +684,15 @@ impl<'a> Weights<'a> {
             plan.folds = bit_tables.folds;
         }
         Ok(plan)
+    }
+
+    pub(in crate::bitz::bridge) fn for_gathers(
+        gathers: &'a [SourceGather],
+        log_records: usize,
+        r_bit: &[F128],
+    ) -> Result<Self, VerifierError> {
+        let omegas = gathers.iter().map(|g| &g.omega).collect::<Vec<_>>();
+        Self::new(&omegas, log_records, r_bit)
     }
 
     fn intern(&mut self, point: &'a [F128], shift: usize) -> Result<(usize, usize), VerifierError> {
@@ -556,125 +848,122 @@ impl<'a> Weights<'a> {
         bytes
     }
 
-    /// Returns each gather's record weights and each source's sparse cycle support.
+    fn build_compiled(
+        &self,
+        live: usize,
+        full_live: bool,
+    ) -> Result<Arc<CompiledWeights>, VerifierError> {
+        let mut bounds = Vec::new();
+        for usage in &self.uses {
+            for window in &usage.windows {
+                if window.records.start < live {
+                    bounds.push(window.records.start);
+                    bounds.push(window.records.end.min(live));
+                }
+            }
+        }
+        bounds.sort_unstable();
+        bounds.dedup();
+        let num_segs = bounds.len().saturating_sub(1);
+        let mut seg_lists = vec![Vec::new(); num_segs];
+        let mut windows = Vec::new();
+        for usage in &self.uses {
+            for group in usage.windows.chunk_by(|a, b| a.records == b.records) {
+                let records = &group[0].records;
+                if records.start >= live {
+                    continue;
+                }
+                let mut terms = Vec::with_capacity(group.len());
+                for window in group {
+                    let coeff = match &window.coefficients {
+                        Coefficients::Rank(c) => Coeff::Rank(*c),
+                        Coefficients::Tensor { tensor, folded } => match folded {
+                            Some(values) => Coeff::Folded(Arc::clone(values)),
+                            None => Coeff::Folded(Arc::new(tensor.fold_bits(&self.r_bit)?)),
+                        },
+                    };
+                    terms.push((window.gather, coeff));
+                }
+                let win_idx = windows.len();
+                windows.push(WindowEval {
+                    point: usage.point,
+                    shift: usage.shift,
+                    base: records.start,
+                    terms,
+                });
+                let seg_lo = bounds.partition_point(|&b| b < records.start);
+                let seg_hi = bounds.partition_point(|&b| b < records.end.min(live));
+                for list in &mut seg_lists[seg_lo..seg_hi] {
+                    list.push(win_idx);
+                }
+            }
+        }
+        let mut seg_offsets = Vec::with_capacity(num_segs + 1);
+        let mut seg_windows = Vec::new();
+        seg_offsets.push(0);
+        for list in seg_lists {
+            seg_windows.extend(list);
+            seg_offsets.push(seg_windows.len());
+        }
+        let supports = (0..self.gathers)
+            .map(|gather| self.support(gather, live))
+            .collect();
+        Ok(Arc::new(CompiledWeights {
+            points: self.points.tables(),
+            bounds,
+            seg_offsets,
+            seg_windows,
+            windows,
+            supports,
+            full_live: full_live.then_some(live),
+        }))
+    }
+
+    /// Returns each gather's compiled weights and factored record reads.
+    pub(in crate::bitz::bridge) fn compile_pushed(
+        &self,
+        pointers: &Pointers,
+        scales: &[Option<CycleScale>],
+        sources: usize,
+        full_live: bool,
+    ) -> Result<(Arc<CompiledWeights>, Vec<PushedRead>), VerifierError> {
+        if self.gathers != scales.len()
+            || pointers.live() > self.records
+            || scales.iter().flatten().any(|scale| scale.source >= sources)
+        {
+            return Err(failure("integer cycle gather output shape mismatch"));
+        }
+        let _storage = tracing::info_span!("bitz.bridge.cycle_weight_storage").entered();
+        let compiled = self.build_compiled(pointers.live(), full_live)?;
+        let pushed = (0..self.gathers)
+            .map(|gather| PushedRead {
+                cycles: Arc::clone(&pointers.cycles),
+                spans: Vec::new(),
+                factored: Some(FactoredRead::new(Arc::clone(&compiled), gather)),
+            })
+            .collect::<Vec<_>>();
+        Ok((compiled, pushed))
+    }
+
+    /// Returns each gather's factored record weights and each source's sparse cycle support.
+    #[cfg(test)]
     pub(in crate::bitz::bridge) fn push(
         &self,
         pointers: &Pointers,
         tiles: &[DyadicTile<MOpcode>],
         scales: &[Option<CycleScale>],
         sources: usize,
+        full_live: bool,
     ) -> Result<(Vec<PushedRead>, Vec<CycleSupport>), VerifierError> {
-        if self.gathers != scales.len()
-            || pointers.live() > self.records
-            || self
-                .ranks
-                .iter()
-                .any(|(_, ranks)| ranks.live != pointers.live())
-            || scales.iter().flatten().any(|scale| scale.source >= sources)
-        {
-            return Err(failure("integer cycle gather output shape mismatch"));
-        }
-        let storage = tracing::info_span!("bitz.bridge.cycle_weight_storage").entered();
-        let mut pushed = (0..self.gathers)
-            .map(|gather| PushedRead {
-                cycles: Arc::clone(&pointers.cycles),
-                factored: self.rank_slots[gather].map(|(group, slot)| RankRead {
-                    ranks: Arc::clone(&self.ranks[group].1),
-                    slot,
-                    device: OnceLock::new(),
-                }),
-                spans: self
-                    .support(gather, pointers.live())
-                    .into_iter()
-                    .map(|range| {
-                        let mut weights = unsafe_allocate_zero_vec(range.len());
-                        advise_large_buffer(&mut weights);
-                        WeightSpan {
-                            start: range.start,
-                            weights,
-                        }
-                    })
-                    .collect(),
-            })
-            .collect::<Vec<_>>();
-        drop(storage);
-        tracing::info_span!("bitz.bridge.cycle_record_weights")
-            .in_scope(|| self.fill_reads(&mut pushed, pointers.live()))?;
-        let mut sourced = vec![Vec::new(); sources];
-        for (scale, read) in scales.iter().zip(&pushed) {
-            if let Some(scale) = scale.as_ref().filter(|s| !s.alpha.is_zero()) {
-                sourced[scale.source].push((scale.alpha, read));
-            }
-        }
-        let mut groups: Vec<(Vec<Range<usize>>, Vec<usize>)> = Vec::new();
-        for (source, terms) in sourced.iter().enumerate() {
-            let support = merge_ranges(
-                terms
-                    .iter()
-                    .flat_map(|(_, read)| {
-                        read.spans
-                            .iter()
-                            .map(WeightSpan::range)
-                            .chain(read.factored.as_ref().map(|m| 0..m.ranks.live))
-                    })
-                    .collect(),
-            );
-            if support.is_empty() {
-                continue;
-            }
-            if let Some((_, group)) = groups.iter_mut().find(|(covered, _)| *covered == support) {
-                group.push(source);
-            } else {
-                groups.push((support, vec![source]));
-            }
-        }
-        let mut entries = (0..sources)
-            .map(|_| CycleSupport::default())
-            .collect::<Vec<_>>();
-        if !groups.is_empty() {
-            let order = tracing::info_span!("bitz.bridge.cycle_record_order")
-                .in_scope(|| CycleOrder::from_tiles(&pointers.cycles, tiles))?;
-            let _supports = tracing::info_span!("bitz.bridge.cycle_source_supports").entered();
-            for (support, group) in groups {
-                let view = order.view(&support)?;
-                let mut outputs = vec![None; sources];
-                let mut spans = Vec::new();
-                for (column, &source) in group.iter().enumerate() {
-                    outputs[source] = Some(column);
-                    for &(alpha, read) in &sourced[source] {
-                        if read.factored.is_none() {
-                            spans.push((column, alpha, read));
-                        }
-                    }
-                }
-                let ranks = self
-                    .ranks
-                    .iter()
-                    .filter_map(|rank| ScaledRanks::new(rank, scales, &outputs))
-                    .collect::<Vec<_>>();
-                let columns = view.gather(group.len(), |record, sums| {
-                    #[cfg(test)]
-                    let _ = self
-                        .visits
-                        .fetch_add(spans.len() + ranks.len(), Ordering::Relaxed);
-                    for point in &ranks {
-                        point.accumulate(record, sums);
-                    }
-                    for &(column, alpha, read) in &spans {
-                        if let Some(weight) = read.span_weight(record) {
-                            sums[column] += alpha * weight;
-                        }
-                    }
-                });
-                for (source, column) in group.into_iter().zip(columns) {
-                    entries[source] = column;
-                }
-            }
-            #[cfg(test)]
-            let _ = self
-                .touched
-                .fetch_add(order.touched.load(Ordering::Relaxed), Ordering::Relaxed);
-        }
+        let ranges = CycleOrder::tile_ranges(tiles).unwrap_or_default();
+        let (compiled, pushed) = self.compile_pushed(pointers, scales, sources, full_live)?;
+        let entries = compiled.build_supports(
+            &pointers.cycles,
+            &ranges,
+            scales,
+            sources,
+            Some((&self.visits, &self.touched)),
+        )?;
         Ok((pushed, entries))
     }
 
@@ -687,74 +976,6 @@ impl<'a> Weights<'a> {
                 .map(|window| window.records.start..window.records.end.min(live))
                 .collect(),
         )
-    }
-
-    fn fill_reads(&self, reads: &mut [PushedRead], live: usize) -> Result<(), VerifierError> {
-        // A support boundary changes the set of outputs, but creates no
-        // dependency between the records on opposite sides of it.
-        let fields = reads
-            .iter()
-            .flat_map(|read| &read.spans)
-            .map(|span| span.weights.len())
-            .sum::<usize>();
-        let inline = fields <= INLINE_FIELDS;
-        let ranges = record_ranges(reads, live);
-        let mut cursors = reads
-            .iter_mut()
-            .map(|read| (read.spans.iter_mut().peekable(), &mut [][..]))
-            .collect::<Vec<_>>();
-        let chunk = if inline {
-            live.max(1)
-        } else {
-            records_per_job(live)
-        };
-        let mut jobs = ranges
-            .flat_map(|range| {
-                (range.start..range.end)
-                    .step_by(chunk)
-                    .map(move |start| start..range.end.min(start + chunk))
-            })
-            .filter_map(|range| {
-                let mut outputs = Vec::with_capacity(cursors.len());
-                for (spans, tail) in &mut cursors {
-                    if let Some(span) = spans.next_if(|span| span.start == range.start) {
-                        *tail = &mut span.weights;
-                    }
-                    let count = tail.len().min(range.len());
-                    let (head, rest) = std::mem::take(tail).split_at_mut(count);
-                    *tail = rest;
-                    outputs.push(head);
-                }
-                outputs
-                    .iter()
-                    .any(|output| !output.is_empty())
-                    .then_some((range, outputs))
-            });
-        if inline {
-            // The spans are freshly zeroed. Keep each range on the caller
-            // without a second zeroing pass or a Rayon submission.
-            return jobs.try_for_each(|(range, mut outputs)| {
-                self.fill_tiles(range.start, range.len(), &mut outputs)
-            });
-        }
-        // Bound the slice descriptors even when sparse supports have many gaps.
-        loop {
-            let batch = jobs
-                .by_ref()
-                .take(2 * rayon::current_num_threads())
-                .collect::<Vec<_>>();
-            if batch.is_empty() {
-                return Ok(());
-            }
-            batch.into_par_iter().try_for_each(|(range, mut outputs)| {
-                // Fault fresh pages with a store before the first field addition
-                // can map a shared zero page on the worker's read.
-                for output in &mut outputs {
-                    output.fill(F128::zero());
-                }
-                self.fill_tiles(range.start, range.len(), &mut outputs)
-            })?;
-        }
     }
 }
 
@@ -770,32 +991,22 @@ fn merge_ranges(mut ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
     ranges
 }
 
-impl PushedRead {
-    fn span_weight(&self, record: usize) -> Option<F128> {
-        if let [span] = self.spans.as_slice() {
-            return span.weights.get(record.checked_sub(span.start)?).copied();
-        }
-        let span = self
-            .spans
-            .partition_point(|span| span.start <= record)
-            .checked_sub(1)?;
-        self.spans[span]
-            .weights
-            .get(record - self.spans[span].start)
-            .copied()
-    }
-}
-
 /// Splits the live prefix wherever the active set of reads changes.
 fn record_ranges(reads: &[PushedRead], live: usize) -> impl Iterator<Item = Range<usize>> {
     let mut points = vec![0, live];
+    let mut seen: Vec<*const CompiledWeights> = Vec::new();
     for read in reads.iter().filter_map(|read| read.factored.as_ref()) {
-        points.extend(read.ranks.windows.iter().map(|window| window.start));
+        let ptr = Arc::as_ptr(&read.weights);
+        if !seen.contains(&ptr) {
+            seen.push(ptr);
+            points.extend(read.weights.bounds.iter().copied());
+        }
     }
     for span in reads.iter().flat_map(|read| &read.spans) {
         let range = span.range();
         points.extend([range.start, range.end]);
     }
+    points.retain(|&p| p <= live);
     points.sort_unstable();
     points.dedup();
     points
@@ -905,7 +1116,21 @@ impl EndpointPlan {
         {
             return Err(failure("integer endpoint read class mismatch"));
         }
-        let ranked = ranks::reads_by_point(reads);
+        let mut compiled_groups: Vec<(&CompiledWeights, Vec<(usize, usize)>)> = Vec::new();
+        for (i, read) in reads.iter().enumerate() {
+            let Some(factored) = read.factored.as_ref() else {
+                continue;
+            };
+            let weights = factored.weights.as_ref();
+            if let Some((_, terms)) = compiled_groups
+                .iter_mut()
+                .find(|(w, _)| std::ptr::eq(*w, weights))
+            {
+                terms.push((i, factored.gather));
+            } else {
+                compiled_groups.push((weights, vec![(i, factored.gather)]));
+            }
+        }
         let range_records = records_per_job(self.cycles.len());
         let tasks = record_ranges(reads, self.cycles.len())
             .flat_map(|range| {
@@ -926,27 +1151,68 @@ impl EndpointPlan {
                         })
                     })
                     .collect::<Vec<_>>();
-                let mut sums = vec![F128::zero(); reads.len() + 1];
-                let mut contractions = ranked
+                let mut active_compiled = compiled_groups
                     .iter()
-                    .map(|(ranks, terms)| (ranks.window(range.start), terms, F128::zero()))
+                    .filter_map(|(weights, group_terms)| {
+                        let seg = segment_index(&weights.bounds, range.start)?;
+                        let s = weights.seg_offsets[seg];
+                        let e = weights.seg_offsets[seg + 1];
+                        let wins: Vec<_> = weights.seg_windows[s..e]
+                            .iter()
+                            .filter_map(|&win_idx| {
+                                let win = &weights.windows[win_idx];
+                                let mut ranks = Vec::new();
+                                let mut folded = Vec::new();
+                                for (gather, coeff) in &win.terms {
+                                    for &(read_idx, term_gather) in group_terms {
+                                        if term_gather != *gather {
+                                            continue;
+                                        }
+                                        match coeff {
+                                            Coeff::Rank(c) => ranks.push((read_idx, *c)),
+                                            Coeff::Folded(low) => {
+                                                folded.push((read_idx, low.as_slice()));
+                                            }
+                                        }
+                                    }
+                                }
+                                (!ranks.is_empty() || !folded.is_empty()).then_some((
+                                    win,
+                                    ranks,
+                                    folded,
+                                    F128::zero(),
+                                ))
+                            })
+                            .collect();
+                        (!wins.is_empty()).then_some((&weights.points, wins))
+                    })
                     .collect::<Vec<_>>();
+                let mut sums = vec![F128::zero(); reads.len() + 1];
                 for (record, &cycle) in self.cycles[range.clone()].iter().enumerate() {
                     let weight = equality.evaluate_index(cycle);
                     sums[reads.len()] += weight;
-                    for (window, _, contraction) in &mut contractions {
-                        *contraction += weight
-                            * window
-                                .rank
-                                .evaluate_index(range.start + record - window.start);
+                    let global = range.start + record;
+                    for (points, wins) in &mut active_compiled {
+                        for (win, ranks, folded, contraction) in wins {
+                            let local = global - win.base;
+                            let w = points.weight(win.point, local >> win.shift) * weight;
+                            if !ranks.is_empty() {
+                                *contraction += w;
+                            }
+                            for &(read_idx, low) in folded.iter() {
+                                sums[read_idx] += low[local & (low.len() - 1)] * w;
+                            }
+                        }
                     }
                     for &(read, weights) in &active {
                         sums[read] += weights[record] * weight;
                     }
                 }
-                for (window, terms, contraction) in contractions {
-                    for &(i, slot) in terms {
-                        sums[i] += contraction * window.coefficients[slot];
+                for (_, wins) in active_compiled {
+                    for (_, ranks, _, contraction) in wins {
+                        for (read_idx, c) in ranks {
+                            sums[read_idx] += c * contraction;
+                        }
                     }
                 }
                 sums

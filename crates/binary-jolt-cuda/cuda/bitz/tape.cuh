@@ -2,12 +2,8 @@
 #include <cstddef>
 #include "bitz/schedule.cuh"
 #include "f128.cuh"
-#ifdef __CUDACC__
 #include "whir/grind.cuh"
 #define BJC_TAPE __device__ inline
-#else
-#define BJC_TAPE inline
-#endif
 
 namespace bjc_bitz {
 // The prefix matches the schedule EndState, including its pre-permuted full rate.
@@ -127,17 +123,6 @@ struct Tape {
     }
     ++sequence;
     return Status::Ok;
-  }
-  template<class Search>
-  BJC_TAPE Status round(const PrimeWord* wire, Site site, const PrimeConstants& p, PrimeWord* x,
-                        Search& search) {
-    auto status = send(wire,2);
-    if (status == Status::Ok) status = grind(site,search);
-    return status == Status::Ok ? challenge_vector(x,1,p) : status;
-  }
-  BJC_TAPE Status round(const PrimeWord* wire, Site site, const PrimeConstants& p, PrimeWord* x) {
-    NonceSearch search{};
-    return round(wire,site,p,x,search);
   }
   BJC_TAPE Status point(Field* x, unsigned n) {
     if (!n) return Status::Ok;

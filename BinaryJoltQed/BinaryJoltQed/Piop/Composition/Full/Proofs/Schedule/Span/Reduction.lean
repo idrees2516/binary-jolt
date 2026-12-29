@@ -10,7 +10,7 @@ import BinaryJoltQed.Piop.Reduce.Cycles.Proofs.Security
 
 The cycle reduction draws the member coefficients as one challenge that takes $1 + f$ ledger
 rows: the native row and one row per family group with a claim
-(`crates/binary-jolt-verifier/src/stages/reduce/cycles/verify.rs:301`, `:306-317`,
+(`crates/binary-jolt-verifier/src/stages/reduce/cycles/verify.rs:310`, `:315-326`,
 `crates/binary-jolt-verifier/src/stages/reduce/cycles/family/hosted.rs:124-131`). Its certificate is
 therefore stated at the joint span (`jointSpan`): the member coefficients take the run of those
 rows, and each later draw one row.
@@ -88,7 +88,7 @@ first challenge takes all the rows of `lead`, and `rest` prices the rest exactly
 script keeps the committed data and is sound at errors no larger than the joint errors of its
 rows (`cert`, `le`). Then its step is certified against a rest at any span map, with the first
 challenge at the span of `lead`'s rows and every later draw at one row.
-`crates/binary-jolt-verifier/src/stages/reduce/cycles/verify.rs:301`, `:306-317` (a joint draw) -/
+`crates/binary-jolt-verifier/src/stages/reduce/cycles/verify.rs:310`, `:315-326` (a joint draw) -/
 theorem Step.spanCheckedAt_ofScript_joint {Y A : Type} {q : OracleProtocolSpec}
     [Choreo.HasUniformChallenges (OracleProtocolSpec.challenge A q)]
     (script : I → σ → Choreo .oracle (.base B) B Unit Unit Y (OracleProtocolSpec.challenge A q))
@@ -120,8 +120,8 @@ Why each premise is there:
 * `host`: the host batch's draws cost at most their rows.
 * `start`, `finish`: the start condition follows from the input language, and the end condition
   gives the output language.
-`crates/binary-jolt-verifier/src/stages/reduce/cycles/verify.rs::draw_family`, `:301` (the native
-draw), `:306-317` (the family call), `:371` (`verify_in`: the native draw with no family),
+`crates/binary-jolt-verifier/src/stages/reduce/cycles/verify.rs::draw_family`, `:310` (the native
+draw), `:315-326` (the family call), `:380` (`verify_in`: the native draw with no family),
 `crates/binary-jolt-verifier/src/stages/reduce/cycles/family/hosted.rs:124-131`
 (the family draws) -/
 theorem Step.spanCheckedAt_reduceCycles (view : TableView admitted B)
@@ -150,7 +150,7 @@ batches is the reduction's script on the input `inputOf i x`, with its output me
 
 This is not proved: the host's batches are a field of the parts, and no module builds the stage
 from the shape yet (as for `ReductionBatchHasShape`). Rust's stage:
-`crates/binary-jolt-verifier/src/verifier/openings.rs:101` (`reduce::verify_stream`). -/
+`crates/binary-jolt-verifier/src/verifier/openings.rs:119` (`reduce::verify_stream`). -/
 def ReductionBatchRuns (host : HostBatches I B σ) (view : TableView admitted B)
     (shape : BatchShape admitted) (inputOf : I → σ → ConfiguredInput view shape)
     (merge : σ → CyclesOutput view shape → σ) : Prop :=
@@ -161,7 +161,7 @@ def ReductionBatchRuns (host : HostBatches I B σ) (view : TableView admitted B)
 `ReductionBatchHasShape` and `ReductionBatchRuns`, this is `Step.spanCheckedAt_reduceCycles`.
 The stage's one segment is that of `reductionRowSegments` at `reduce.cycles`: the reduction's
 protocol at the joint span of $1 + f$ rows.
-`crates/binary-jolt-verifier/src/verifier/openings.rs:101` (`reduce::verify_stream`) -/
+`crates/binary-jolt-verifier/src/verifier/openings.rs:119` (`reduce::verify_stream`) -/
 theorem HostBatches.reduceCycles_spanCheckedAt (view : TableView admitted B)
     (shape : BatchShape admitted) (full : FullShape) (host : HostBatches I B σ)
     (inputOf : I → σ → ConfiguredInput view shape) (merge : σ → CyclesOutput view shape → σ)

@@ -27,11 +27,14 @@ use binary_jolt_kernels::fold::DenseFoldError;
 use binary_jolt_kernels::packed::PackedError;
 use binary_jolt_transcript::schedule::Output;
 use binary_jolt_verifier::bitz::piop::{
-    batched_claim, block_weights, draw_bits, require_lease, sample, IntegerLayout, LayoutError,
-    LogicalBitQuery, OuterChallenges, PiopError, PiopProof, SumcheckWire, Support, Window,
-    WindowDraw, INNER_DEGREE, OUTER_DEGREE,
+    batched_claim, block_weights, draw_bits, require_lease, sample, IntegerLayout, IntegerPads,
+    LayoutError, LogicalBitQuery, OuterChallenges, PiopError, PiopProof, SumcheckWire, Support,
+    Window, WindowDraw, INNER_DEGREE, OUTER_DEGREE,
 };
-use binary_jolt_verifier::transcript::{absorb, Integers128};
+use binary_jolt_verifier::bitz::prepared::ArithmeticShape;
+use binary_jolt_verifier::domain::BatchedTarget;
+use binary_jolt_verifier::error::BinaryJoltVerifierError;
+use binary_jolt_verifier::transcript::{absorb, BinaryJoltTranscript, Integers128};
 use jolt_poly::{Point, UnivariatePoly};
 use jolt_sumcheck::{
     prove_single_with, PaddingError, ProveRounds, ProverRoundChannel, SingleFormat, SingleInstance,
@@ -121,6 +124,20 @@ where
     T: FieldTranscript<Residue<'q>> + FieldTranscript<Window> + ProverTranscript + Send,
 {
     let logical = PackedLogical::new(layout, witness).map_err(|_| ProverError::Shape)?;
+    prove_packed_masked(fq, pool, &logical, transcript, pads, output).map(|proved| proved.query)
+}
+
+pub(crate) fn prove_packed_masked<'q, T>(
+    fq: &ProofPrime<'q>,
+    pool: &LeasePool<'q>,
+    logical: &PackedLogical,
+    transcript: &mut T,
+    pads: &[Residue<'q>],
+    output: &mut Output,
+) -> Result<Proved<'q>, ProverError>
+where
+    T: FieldTranscript<Residue<'q>> + FieldTranscript<Window> + ProverTranscript + Send,
+{
     let masks = Masks {
         pads: pads.iter().map(|&pad| fq.to_canonical(pad)).collect(),
         used: 0,
@@ -130,8 +147,29 @@ where
         masks: Some(masks),
         ..PiopTranscript::new(transcript).with_output(output)
     };
-    pool.install(|| prove_leased(fq, layout, &logical, tape))
-        .map(|proved| proved.query)
+    pool.install(|| prove_leased(fq, logical.layout(), logical, tape))
+}
+
+/// The pads that mask the prime sends of a zero-knowledge proof
+/// (`specs/zk-bitz.md`, "Integer pads").
+pub trait IntegerMask: Sync {
+    /// The zero-knowledge BitZ schedule of the records, which the verifier selects.
+    fn arithmetic(&self) -> &ArithmeticShape;
+
+    /// Each pad `p_i` of the schedule's [`IntegerPads`] in send order,
+    /// little-endian.
+    fn pads(&self) -> &[Vec<u8>];
+
+    /// The batched target of the masked PIOP body `body` on `shape`, which
+    /// the verifier's replay from `transcript`, the state before the body,
+    /// derives.
+    fn batch<'q>(
+        &self,
+        fq: &ProofPrime<'q>,
+        shape: (&IntegerLayout, &IntegerPads),
+        body: &[u8],
+        transcript: BinaryJoltTranscript,
+    ) -> Result<BatchedTarget<'q>, BinaryJoltVerifierError>;
 }
 
 pub(crate) fn prove_packed<'q, T>(

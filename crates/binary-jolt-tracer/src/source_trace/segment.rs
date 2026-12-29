@@ -55,7 +55,7 @@ pub struct Checkpoint {
 const _: () = assert!(size_of::<Checkpoint>() == 36 * size_of::<u64>());
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Segment {
     /// Indices into the checkpoint array. The exit is the next segment's entry.
     pub entry: u64,
@@ -280,7 +280,7 @@ pub enum TerminalEffect {
 }
 
 impl TerminalEffect {
-    fn decode(kind: Kind) -> Option<Self> {
+    pub(super) fn decode(kind: Kind) -> Option<Self> {
         match kind {
             Kind::JoltSuccess => Some(Self::Success),
             Kind::EBREAK => Some(Self::Ebreak),
@@ -288,7 +288,7 @@ impl TerminalEffect {
         }
     }
 
-    fn panicked(self, before: bool) -> bool {
+    pub(super) fn panicked(self, before: bool) -> bool {
         before || self == Self::Ebreak
     }
 

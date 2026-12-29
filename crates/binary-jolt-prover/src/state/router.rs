@@ -7,8 +7,8 @@
 
 use super::{BinaryProofState, Slot};
 use crate::error::BinaryJoltProverError;
-use crate::optimized::routers::{add_exit_fold, router_shapes};
-use crate::plane::{BinaryWitnessView, DigitWord, TraceRef};
+use crate::optimized::routers::add_exit_fold;
+use crate::plane::{BinaryWitnessView, DigitWord};
 #[cfg(feature = "allocative")]
 use allocative::Allocative;
 use binary_jolt_arith::BitLinearMap;
@@ -24,7 +24,7 @@ use binary_jolt_kernels::source::CycleSource;
 use binary_jolt_kernels::BinaryJoltKernelError;
 use binary_jolt_verifier::ids::Router;
 use binary_jolt_verifier::points::eq_index;
-use binary_jolt_verifier::public::routes::{RouteTensors, VARIANT_COUNT_SOURCES};
+use binary_jolt_verifier::public::routes::VARIANT_COUNT_SOURCES;
 use jolt_field::F128;
 use jolt_kernels::{ApplyState, KernelError, LifecycleViolation};
 use std::sync::Arc;
@@ -46,15 +46,14 @@ pub struct FoldTables {
 /// A field buffer where the CPU backend keeps it: the host vector itself.
 pub type CpuFieldBuffer = <CpuResidency as Residency>::Buffer<F128>;
 
-impl<D: DigitWord> BinaryProofState<D> {
-    /// The router shapes of a state built from `trace` and `routes`.
-    pub(crate) fn router_shapes_of(
-        trace: TraceRef<'_, D>,
-        routes: &RouteTensors,
-    ) -> Result<Vec<RouterShape>, KernelError<F128>> {
-        router_shapes(trace.replay().layout(), trace.plane_view().layout, routes)
+fn lifecycle(resource: &'static str, violation: LifecycleViolation) -> KernelError<F128> {
+    KernelError::Lifecycle {
+        resource,
+        violation,
     }
+}
 
+impl<D: DigitWord> BinaryProofState<D> {
     pub fn router_shapes(&self) -> Arc<[RouterShape]> {
         Arc::clone(&self.router_shapes)
     }
@@ -70,10 +69,10 @@ impl<D: DigitWord> BinaryProofState<D> {
         read: impl FnOnce(&[RouterShape], &FoldOutput) -> Result<R, KernelError<F128>>,
     ) -> Result<R, KernelError<F128>> {
         if self.fold_held_at(r_1)? {
-            return Err(KernelError::Lifecycle {
-                resource: "fold histograms",
-                violation: LifecycleViolation::AlreadyTaken,
-            });
+            return Err(lifecycle(
+                "fold histograms",
+                LifecycleViolation::AlreadyTaken,
+            ));
         }
         self.run_fold(common, r_1, histogram_columns, read)
     }
@@ -98,28 +97,18 @@ impl<D: DigitWord> BinaryProofState<D> {
         let _ = self.fold_held_at(r_1)?;
         match std::mem::replace(&mut self.fold, FoldState::Taken) {
             FoldState::Held(tables) => Ok(tables),
-            FoldState::Unwritten => Err(KernelError::Lifecycle {
-                resource: "fold tables",
-                violation: LifecycleViolation::Unwritten,
-            }),
-            FoldState::Taken => Err(KernelError::Lifecycle {
-                resource: "fold tables",
-                violation: LifecycleViolation::AlreadyTaken,
-            }),
+            FoldState::Unwritten => Err(lifecycle("fold tables", LifecycleViolation::Unwritten)),
+            FoldState::Taken => Err(lifecycle("fold tables", LifecycleViolation::AlreadyTaken)),
         }
     }
 
     fn fold_held_at(&self, r_1: &[F128]) -> Result<bool, KernelError<F128>> {
         match &self.fold {
-            FoldState::Held(tables) if tables.r_1 != r_1 => Err(KernelError::Lifecycle {
-                resource: "fold tables",
-                violation: LifecycleViolation::PointMismatch,
-            }),
+            FoldState::Held(tables) if tables.r_1 != r_1 => {
+                Err(lifecycle("fold tables", LifecycleViolation::PointMismatch))
+            }
             FoldState::Held(_) => Ok(true),
-            FoldState::Taken => Err(KernelError::Lifecycle {
-                resource: "fold tables",
-                violation: LifecycleViolation::AlreadyTaken,
-            }),
+            FoldState::Taken => Err(lifecycle("fold tables", LifecycleViolation::AlreadyTaken)),
             FoldState::Unwritten => Ok(false),
         }
     }
@@ -275,5 +264,3 @@ impl<D: DigitWord> ApplyState<TakeRouters> for BinaryProofState<D> {
         Ok(())
     }
 }
-
-impl<D: DigitWord> BinaryProofState<D> {}

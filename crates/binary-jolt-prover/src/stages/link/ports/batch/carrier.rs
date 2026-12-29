@@ -14,6 +14,7 @@ use binary_jolt_verifier::stages::link::pointer::MirrorCoefficients;
 use binary_jolt_verifier::stages::memory::bytecode::verify::Member;
 use binary_jolt_verifier::stages::reduce::ports::{
     EndpointField, Functional, PortEndpoint, PortError, PortFamily, PortPoints, PortReads,
+    StraddleRead,
 };
 use jolt_field::F128;
 use jolt_poly::UnivariatePoly;
@@ -225,7 +226,16 @@ impl HostedProver for Carrier {
             return Ok(Vec::new());
         };
         let endpoint = send.endpoint(inner).map_err(SumcheckError::backend)?;
-        let values = endpoint.values.clone();
+        let mut values = endpoint.values.clone();
+        // The activity follows the endpoint fields.
+        let activity = Functional::Straddle(StraddleRead::Activity);
+        if let Some(&table) = send.opened.get(&activity) {
+            values.push(
+                inner
+                    .table_endpoint(table)
+                    .map_err(SumcheckError::backend)?,
+            );
+        }
         send.endpoint
             .set(endpoint)
             .map_err(|_| SumcheckError::backend(PortError::Geometry("a family sends once")))?;

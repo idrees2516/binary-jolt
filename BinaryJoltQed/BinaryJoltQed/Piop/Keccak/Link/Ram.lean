@@ -54,7 +54,7 @@ def bitOf (w : Word) (b : ℕ) : F128 :=
 
 /-- **The value of a word at the word-bit point**: $\sum_b \mathrm{eq}(r, b)\, w_b$ over its 64
 bits. It is the multilinear extension of the word's bits.
-`crates/binary-jolt-verifier/src/points.rs:525`, `WordLift::evaluate` -/
+`crates/binary-jolt-verifier/src/points.rs:529`, `WordLift::evaluate` -/
 def wordValue (bit : Fin 6 → F128) (w : Word) : F128 :=
   ∑ b ∈ Finset.range 64, eqIndex bit b * bitOf w b
 

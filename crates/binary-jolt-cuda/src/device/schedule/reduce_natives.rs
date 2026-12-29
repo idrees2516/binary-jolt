@@ -24,7 +24,7 @@
 //! [`NativesPlan::lowered`]: the same transcript with the 256 column absorbs
 //! coalesced into one message over the same slots, so the device copies the
 //! columns once. That lowering also runs each round's wire absorb inside its
-//! grind launch. At `log T = 26` one run is 148 graph nodes
+//! grind launch. At `log T = 26` one run is 96 graph nodes
 //! ([`NativesDeclaration::graph_nodes`]).
 //! A single preparation kernel builds the weighted lookup tables and the
 //! split equality factors for each decoded round after round zero.
@@ -39,25 +39,17 @@ use std::ops::RangeInclusive;
 use std::ptr;
 
 mod composite;
-#[cfg(any(test, feature = "test-utils"))]
-mod host;
 mod inputs;
 mod launch;
-#[cfg(any(test, feature = "test-utils"))]
-mod model;
 #[cfg(feature = "cuda")]
 pub(crate) use composite::PrelaunchedRound0;
 pub use composite::{
     CompositeDeclaration, CompositeFamily, CompositeMembers, PreparedComposite, ReduceComposite,
 };
-#[cfg(any(test, feature = "test-utils"))]
-pub use host::NativesHost;
 pub(crate) use inputs::constants;
 pub use inputs::NativesInputs;
 pub(crate) use launch::{Cuda, NativesCore, NativesRegions};
 pub use launch::{Kernels, Launch, NativesArgs};
-#[cfg(any(test, feature = "test-utils"))]
-pub use model::{Emulator, Memory};
 
 use binary_jolt_arith::{BitsRow, Chunk, Layout, MAX_CHUNKS, SHEET_COLUMNS};
 use binary_jolt_transcript::schedule::{
@@ -131,9 +123,6 @@ pub const SCRATCH_POINT: usize = SCRATCH_COLUMNS + SHEET_COLUMNS;
 /// bounds the work per pair for standalone callers.
 pub const BANK_BYTES_PER_CYCLE: usize = 224;
 const MAX_STANDALONE_FACTORS: usize = BANK_BYTES_PER_CYCLE / 6;
-/// Cycle variables from which the bank size is linear in the cycle count.
-/// Below them each factor stride has a floor of two fields.
-pub const BANK_FLOOR_BITS: usize = DECODED + 1;
 
 const THREADS: u64 = 256;
 
@@ -367,14 +356,6 @@ impl NativesPlan {
             NativesStep::Terminal { .. } => &[Launch::Copy],
         }
     }
-
-    #[cfg(test)]
-    fn degrees(&self) -> impl Iterator<Item = usize> + '_ {
-        self.steps.iter().filter_map(|planned| match planned.step {
-            NativesStep::Round { degree, .. } => Some(degree),
-            NativesStep::Terminal { .. } => None,
-        })
-    }
 }
 
 /// Offsets into the constant table, as `NativesOffsets` in the CUDA source.
@@ -524,23 +505,6 @@ impl NativesLayout {
         self.bank_fields_at(self.log_t)
     }
 
-    /// Bytes per cycle of banks `a` and `b` together from
-    /// `2^BANK_FLOOR_BITS` cycles on.
-    /// Shorter traces allocate the fixed floor that [`Self::bank_bytes`]
-    /// reports.
-    #[cfg(test)]
-    pub(crate) fn bank_bytes_per_cycle(&self) -> usize {
-        let fields = self.bank_fields_at(BANK_FLOOR_BITS);
-        (fields.iter().sum::<usize>() * size_of::<F128>()) >> BANK_FLOOR_BITS
-    }
-
-    /// Bytes banks `a` and `b` allocate at this `log T`: the rate times `T`
-    /// from `2^BANK_FLOOR_BITS` cycles on, and below that two fields per
-    /// factor per bank, which stays under the rate times `2^BANK_FLOOR_BITS`.
-    pub fn bank_bytes(&self) -> usize {
-        self.bank_fields().iter().sum::<usize>() * size_of::<F128>()
-    }
-
     /// Fields of the run's scratch.
     pub fn scratch_fields(&self) -> usize {
         scratch_fields(self.log_t)
@@ -581,7 +545,7 @@ impl Producer for FoldedNatives<'_> {
 /// Kernel nodes of one run of [`NativesPlan::lowered`]. [`TailMode::Auto`]
 /// captures the whole schedule as one graph, so the host submits one launch
 /// and the graph holds all of these nodes. At `log T = 26` the graph has
-/// 148 nodes when all rounds grind.
+/// 96 nodes when all rounds grind.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GraphNodes {
     /// Interpreter launches: the prologue, each round's challenge draw, and
@@ -741,13 +705,7 @@ impl NativesDeclaration {
                 Step::Grind(_) => nodes.grind += 1,
                 Step::Produce { op, .. } => {
                     let step = self.plan.step_for(span.ops.start as usize, op);
-                    nodes.native += step.map_or(0, |step| {
-                        self.plan
-                            .kernels(step)
-                            .iter()
-                            .map(|&launch| if launch == Launch::Round { 3 } else { 1 })
-                            .sum()
-                    });
+                    nodes.native += step.map_or(0, |step| self.plan.kernels(step).len());
                 }
             }
         }

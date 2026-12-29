@@ -4,6 +4,7 @@ use super::direction::WordForm;
 use super::family::{CyclePoint, Functional, Pointer, PortError, PortFamily, Selector};
 use super::members::{PortColumn, PortMember};
 use super::reads::{PortShape, ReadPlan};
+use super::straddle::StraddleRead;
 use crate::bitz::bridge::ports::PortView;
 use crate::stages::link::pointer::{MirrorSink, MirrorSource};
 use crate::stages::link::record::{
@@ -193,6 +194,7 @@ impl MemberPlan {
             point: point.to_vec(),
             selector: family.selector.clone(),
             trace: None,
+            codes: None,
         })
     }
 }
@@ -216,11 +218,11 @@ impl ColumnLayout {
     pub(super) fn new(family: &PortFamily, ports: &[Arc<PortShape>]) -> Self {
         let words = family.word_functionals();
         let masks = 1 + (1 << family.lane_bits());
-        let flags = words.len() + 4 + masks;
+        let flags = words.len() + 5 + masks;
         let pushed = flags + family.lowering.flags();
         let cycle = pushed + PortView::ALL.len() * family.bases.len();
         let cycle_chunks = family.cycle.chunks().len();
-        let mut count = cycle + 5 * cycle_chunks + 2;
+        let mut count = cycle + 5 * cycle_chunks + 3;
         let bases = ports
             .iter()
             .map(|port| {
@@ -250,7 +252,8 @@ impl ColumnLayout {
             PortColumn::Tile { .. } => Some(word_end + 1),
             PortColumn::JointTile { .. } => Some(word_end + 2),
             PortColumn::TraceWeight => Some(word_end + 3),
-            PortColumn::Mask { words } => Some(word_end + 4 + words),
+            PortColumn::Codes => Some(word_end + 4),
+            PortColumn::Mask { words } => Some(word_end + 5 + words),
             PortColumn::Pushed { port, view } => {
                 Some(self.pushed + PortView::ALL.len() * port + view.index())
             }
@@ -260,7 +263,7 @@ impl ColumnLayout {
 
     #[inline(always)]
     pub(super) fn read_slot(&self, key: &Functional) -> Option<usize> {
-        use super::straddle::{StraddlePoint, StraddleRead};
+        use super::straddle::StraddlePoint;
         let chunk_slot = |port, chunk, offset| {
             let &(_, start, _) = self.bases.get(port)?;
             Some(start + Self::CHUNK * chunk + offset)
@@ -302,6 +305,7 @@ impl ColumnLayout {
                         StraddleRead::Mirror { chunk } => 4 * self.cycle_chunks + chunk,
                         StraddleRead::Padding => 5 * self.cycle_chunks,
                         StraddleRead::Base => 5 * self.cycle_chunks + 1,
+                        StraddleRead::Activity => 5 * self.cycle_chunks + 2,
                     },
             ),
         }
@@ -410,6 +414,7 @@ impl<'a> Builder<'a> {
             | PortColumn::Tile { .. }
             | PortColumn::TraceWeight
             | PortColumn::JointTile { .. }
+            | PortColumn::Codes
             | PortColumn::Read(_) => (ColumnScope::Call, 0..0),
         };
         self.scopes.push(scope);
@@ -447,6 +452,9 @@ impl<'a> Builder<'a> {
     pub(super) fn selector(&self, flavour: usize) -> PortColumn {
         match &self.family.selector {
             Selector::Flags => PortColumn::Read(Functional::Flag(flavour)),
+            Selector::Tiles(tiles) if tiles.activity() => {
+                PortColumn::Read(Functional::Straddle(StraddleRead::Activity))
+            }
             Selector::Tiles(tiles) => PortColumn::Tile {
                 class: tiles.class(),
             },

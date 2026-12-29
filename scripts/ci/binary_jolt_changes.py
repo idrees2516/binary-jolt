@@ -71,7 +71,7 @@ LEAN_INPUTS = (
     "BinaryJoltQed/Verifier/Stages/Router/Data/*.lean",
 )
 
-# Pull requests that change none of these skip the nvcc build and the mock-cuda proof suite.
+# Pull requests that change none of these skip the nvcc build.
 CUDA_INPUTS = (
     "crates/binary-jolt-cuda/*",
     "scripts/binary-jolt-cuda*",

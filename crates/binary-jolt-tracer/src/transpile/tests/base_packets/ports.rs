@@ -506,3 +506,228 @@ fn prebuilt_dir_enforces_trust_and_verified_object_bytes() {
     let msg = err.to_string();
     assert!(msg.contains("native library load failed"), "{msg}");
 }
+
+// keep: (c) native segment 62-bit safegcd invmod, unrolled mulmod, and batched port logging match the interpreter across all five prime slots
+#[test]
+fn native_segment_bigint_all_slots_match_interpreter() {
+    let mut inputs = Fixture::new().inputs;
+    inputs.memory_config.heap_size = 1 << 16;
+    let base = RAM_START_ADDRESS + PAGE_WORDS * 8 - 48;
+    let mut words = vec![
+        (PAGE_WORDS as u32 * 8) | (10 << 7) | 0x17, // auipc x10, page
+        immediate(0x13, 0, 10, 10, -48),
+        immediate(0x13, 0, 11, 10, 32),
+        immediate(0x13, 0, 12, 10, 64),
+    ];
+    let mut cases = Vec::new();
+    for slot in 0..5 {
+        let p = BigintFlavour::from_slot(slot, true).unwrap().modulus();
+        let inv = BigintFlavour::from_slot(slot, true).unwrap().word();
+        let mul = BigintFlavour::from_slot(slot, false).unwrap().word();
+        let p_minus = |k: u64| [p[0] - k, p[1], p[2], p[3]];
+        let (lo, carry) = p[0].overflowing_add(7);
+        let p_plus_7 = [lo, p[1] + u64::from(carry), p[2], p[3]];
+        let mix = (slot as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        for operand in [
+            [1, 0, 0, 0],
+            [2, 0, 0, 0],
+            p_minus(1),
+            p_minus(2),
+            p_plus_7,
+            [u64::MAX; 4],
+            [
+                mix | 1,
+                mix.rotate_left(17),
+                mix ^ 0xa5a5_5a5a_f00d_cafe,
+                p[3] >> 1,
+            ],
+        ] {
+            cases.push(operand);
+            words.extend([
+                inv,
+                mul,
+                immediate(0x13, 0, 10, 10, 96),
+                immediate(0x13, 0, 11, 11, 96),
+                immediate(0x13, 0, 12, 12, 96),
+            ]);
+        }
+    }
+    words.push(JOLT_SUCCESS_WORD);
+
+    let configuration = Configuration::RV64I.with(Addon::Xbigint);
+    let mode = DecodeMode::Strict;
+    let elf = build_elf64(&words, &[], StrtabOrder::GnuLd);
+    let registered =
+        preprocess_with_configuration(&elf, inputs.memory_config, mode, configuration).unwrap();
+    inputs.memory_config = registered.memory_config;
+    let program =
+        BinaryJoltProgram::from_elf_bytes_with_profile(elf, configuration.source_profile());
+    let domains = RecordDomains::new(Vec::new(), [0; RecordType::STRADDLE_CLASSES], 1).unwrap();
+    let native = NativeSegmentProgram::compile(
+        &program,
+        mode,
+        &registered.bytecode,
+        None,
+        &domains,
+        NativeSegmentOptions::default(),
+    )
+    .unwrap();
+
+    let lowest = registered.bytecode.lowest_address();
+    let base_word = (base - lowest) / 8;
+    let mut image = registered.image.clone();
+    for (idx, operand) in cases.iter().enumerate() {
+        for (lane, &word) in operand.iter().enumerate() {
+            image.push((base_word + (idx as u64) * 12 + lane as u64, word));
+        }
+    }
+    let mut native_scout = native.start_with_ram(inputs.clone(), Some(&image)).unwrap();
+    let mut interp_scout = SourceTracerBackend::for_bytecode(&registered.bytecode, mode)
+        .start_interpreter_scout(&program, inputs.clone(), domains.clone(), Some(&image))
+        .unwrap();
+    while let Some(i_seg) = interp_scout.next_segment().unwrap() {
+        let n_seg = native_scout.next_segment().unwrap().unwrap();
+        assert_eq!(n_seg, i_seg);
+    }
+    assert!(native_scout.next_segment().unwrap().is_none());
+    assert_eq!(native_scout.checkpoint(), interp_scout.checkpoint());
+    assert_eq!(native_scout.data().tape, interp_scout.data().tape);
+    assert_eq!(
+        native_scout.data().post_words,
+        interp_scout.data().post_words
+    );
+    assert_eq!(
+        native_scout.take_dirty_pages(),
+        interp_scout.take_dirty_pages()
+    );
+    for pair in native_scout.data().post_words.as_chunks::<8>().0 {
+        assert_eq!(&pair[4..8], &[1, 0, 0, 0]);
+    }
+
+    // Non-invertible input (equal to p, reducing to 0 mod p) fails identically.
+    let mut zero_image = registered.image.clone();
+    let p0 = BigintFlavour::from_slot(0, true).unwrap().modulus();
+    for (lane, &word) in p0.iter().enumerate() {
+        zero_image.push((base_word + lane as u64, word));
+    }
+    let mut n_zero = native
+        .start_with_ram(inputs.clone(), Some(&zero_image))
+        .unwrap();
+    let mut i_zero = SourceTracerBackend::for_bytecode(&registered.bytecode, mode)
+        .start_interpreter_scout(&program, inputs, domains, Some(&zero_image))
+        .unwrap();
+    // Both scouts emit the 4-row prefix before failing on the first InvMod call.
+    assert_eq!(
+        n_zero.next_segment().unwrap(),
+        i_zero.next_segment().unwrap(),
+    );
+    assert_eq!(
+        n_zero.next_segment().unwrap_err().to_string(),
+        i_zero.next_segment().unwrap_err().to_string(),
+    );
+}
+
+// keep: (c) native segment partial-block stops, mid-block resume, mid-block JALR, and boundary halts match the interpreter without interpreter fallback.
+#[test]
+fn native_segment_partial_block_and_mid_block_jalr_match_interpreter() {
+    let mut inputs = Fixture::new().inputs;
+    inputs.memory_config.heap_size = 1 << 16;
+    // Run 1020 rows (4 setup + 508 * 2 loop) into a 9-instruction block straddling SEGMENT_ROWS = 1024,
+    // resume mid-block in segment 1, JALR into the middle of a second load/store block, and finish
+    // segment 1 at rem == 0 right before JOLT_SUCCESS.
+    let mut words = vec![
+        immediate(0x13, 0, 5, 0, 508),  // x5 = 508
+        immediate(0x13, 0, 6, 0, 1),    // x6 = 1
+        (0x2000_u32) | (8 << 7) | 0x17, // auipc x8, 0x2000 -> RAM_START + 0x2008
+        immediate(0x13, 0, 8, 8, -8),   // x8 = RAM_START + 0x2000
+    ];
+    // Loop at words[4..6]: 508 iterations * 2 rows = 1016 rows -> total 1020 rows before words[6].
+    words.push(immediate(0x13, 0, 5, 5, -1)); // addi x5, x5, -1
+                                              // bne x5, x0, -4
+    let bne_m4: u32 =
+        (1 << 31) | (0x3f << 25) | (5 << 15) | (1 << 12) | (0xe << 8) | (1 << 7) | 0x63;
+    words.push(bne_m4);
+    // Block 1 (8 instructions, rows 1020..1028 -> splits at row 1024 mid-block):
+    let sd = |rs2: u8, rs1: u8, imm: i32| -> u32 { store(3, rs1, rs2, imm) };
+    let ld = |rd: u8, rs1: u8, imm: i32| -> u32 { immediate(0x03, 3, rd, rs1, imm) };
+    let jalr = |rd: u8, rs1: u8, imm: i32| -> u32 { immediate(0x67, 0, rd, rs1, imm) };
+    words.extend([
+        immediate(0x13, 0, 6, 6, 3),  // row 1020: x6 = 4
+        sd(6, 8, 0),                  // row 1021: ram[0] = 4
+        immediate(0x13, 0, 6, 6, 5),  // row 1022: x6 = 9
+        sd(6, 8, 8),                  // row 1023: ram[1] = 9 (segment 0 stops here!)
+        ld(9, 8, 0),                  // row 1024: segment 1 resumes mid-block! x9 = 4
+        ld(10, 8, 8),                 // row 1025: x10 = 9
+        immediate(0x13, 0, 6, 9, 10), // row 1026: x6 = 14
+        (11 << 7) | 0x17,             // row 1027: auipc x11, 0 (pc = words[13])
+    ]);
+    // Jump via JALR into the MIDDLE of Block 2 (skipping its first 3 instructions):
+    // words[14] = jalr x0, x11, 20 -> target is words[13 + 5] = words[18] (mid Block 2).
+    words.push(jalr(0, 11, 20));
+    // Block 2 starts at words[15] (8 instructions: words[15..23]), entered at words[18] via JALR:
+    words.extend([
+        immediate(0x13, 0, 6, 6, 99), // words[15] (skipped)
+        immediate(0x13, 0, 6, 6, 99), // words[16] (skipped)
+        immediate(0x13, 0, 6, 6, 99), // words[17] (skipped)
+        immediate(0x13, 0, 6, 6, 7),  // words[18] (JALR target mid-block): x6 = 21
+        sd(6, 8, 16),                 // words[19]: ram[2] = 21
+        ld(12, 8, 16),                // words[20]: x12 = 21
+        immediate(0x13, 0, 6, 12, 1), // words[21]: x6 = 22
+        sd(6, 8, 24),                 // words[22]: ram[3] = 22
+    ]);
+    // Second loop so total rows after segment 0 reaches exactly 1024 rows right before JOLT_SUCCESS
+    // inside a multi-instruction block ending at rem == 0!
+    // Segment 1 so far ran: 4 (rest of block 1) + 1 (jalr) + 5 (rest of block 2) = 10 rows.
+    // Remaining in segment 1: 1014 rows = 1 addi + 504 * 2 loop + 5-inst block (ends right at 1024 before halt!).
+    words.push(immediate(0x13, 0, 5, 0, 504)); // row 10 (11 total)
+    words.push(immediate(0x13, 0, 5, 5, -1)); // loop body
+    words.push(bne_m4); // 504 * 2 = 1008 rows (1019 total)
+    words.extend([
+        immediate(0x13, 0, 6, 6, 1), // row 1019
+        immediate(0x13, 0, 6, 6, 1), // row 1020
+        immediate(0x13, 0, 6, 6, 1), // row 1021
+        immediate(0x13, 0, 6, 6, 1), // row 1022
+        sd(6, 8, 32),                // row 1023 -> rem hits 0 right before JOLT_SUCCESS!
+        JOLT_SUCCESS_WORD,
+    ]);
+
+    let configuration = Configuration::RV64I.with(Addon::M);
+    let mode = DecodeMode::Strict;
+    let elf = build_elf64(&words, &[], StrtabOrder::GnuLd);
+    let registered =
+        preprocess_with_configuration(&elf, inputs.memory_config, mode, configuration).unwrap();
+    inputs.memory_config = registered.memory_config;
+    let program =
+        BinaryJoltProgram::from_elf_bytes_with_profile(elf, configuration.source_profile());
+    let domains = RecordDomains::new(Vec::new(), [0; RecordType::STRADDLE_CLASSES], 1).unwrap();
+    let native = NativeSegmentProgram::compile(
+        &program,
+        mode,
+        &registered.bytecode,
+        None,
+        &domains,
+        NativeSegmentOptions::default(),
+    )
+    .unwrap();
+
+    let mut native_scout = native
+        .start_with_ram(inputs.clone(), Some(&registered.image))
+        .unwrap();
+    let mut interp_scout = SourceTracerBackend::for_bytecode(&registered.bytecode, mode)
+        .start_interpreter_scout(&program, inputs, domains, Some(&registered.image))
+        .unwrap();
+    let mut segs = 0usize;
+    while let Some(i_seg) = interp_scout.next_segment().unwrap() {
+        let n_seg = native_scout.next_segment().unwrap().unwrap();
+        assert_eq!(n_seg, i_seg, "segment {segs}");
+        segs += 1;
+    }
+    assert_eq!(segs, 2);
+    assert!(native_scout.next_segment().unwrap().is_none());
+    assert_eq!(native_scout.checkpoint(), interp_scout.checkpoint());
+    assert_eq!(native_scout.data().tape, interp_scout.data().tape);
+    assert_eq!(
+        native_scout.take_dirty_pages(),
+        interp_scout.take_dirty_pages()
+    );
+}

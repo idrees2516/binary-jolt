@@ -63,19 +63,49 @@ impl ProofContext {
     }
 
     /// Orders `device.compute` after `device.staging.done`, runs `launch` on
-    /// `device.compute` under the submission lock, records `after_expand`, and
-    /// advances `compute_tail`. Orders `device.copy` after `device.compute`
-    /// only when `order_copy` is true (i.e. when the staged slice lies below
-    /// `device.plan.bytes()` and a later copy-stream upload could overlap it).
+    /// `device.compute` under the submission lock, copies any `d2d_copies` from
+    /// staged arena-tail offsets into their reserved tables on `device.compute`,
+    /// records `after_expand`, and advances `compute_tail`. Orders `device.copy`
+    /// after `device.compute` only when `order_copy` is true (i.e. when the
+    /// staged slice lies below `device.plan.bytes()` and a later copy-stream
+    /// upload could overlap it).
     pub(crate) fn expand_staged_ingress(
         &self,
         order_copy: bool,
+        d2d_copies: &[(usize, &DeviceTable<u64>)],
         launch: impl FnOnce(
             Handle,
             &mut dyn FnMut(&'static str, Status) -> Result<(), GpuError>,
         ) -> Result<(), GpuError>,
     ) -> Result<(), GpuError> {
+        let capacity = self.device().arena_capacity();
+        let arena_base = self.device().arena.addr();
+        let mut verified = Vec::with_capacity(d2d_copies.len());
+        for &(src_offset, table) in d2d_copies {
+            if !self.same_context(&table.ctx) {
+                return Err(OpError::ForeignTable.into());
+            }
+            let index = writable_index(table)?;
+            let bytes = byte_len::<u64>(table.len())?;
+            let src_end = src_offset.checked_add(bytes).ok_or(OpError::Address)?;
+            if src_end > capacity {
+                return Err(OpError::Address.into());
+            }
+            let dst_offset = table
+                .device()
+                .addr()
+                .checked_sub(arena_base)
+                .ok_or(OpError::Address)?;
+            let dst_end = dst_offset.checked_add(bytes).ok_or(OpError::Address)?;
+            if bytes > 0 && !(dst_end <= src_offset || src_end <= dst_offset) {
+                return Err(OpError::Address.into());
+            }
+            verified.push((index, src_offset, table.device_mut(), bytes));
+        }
         self.selected(|device, state| {
+            if !verified.is_empty() {
+                self.wait_for_copy(state, verified.iter().map(|&(index, _, _, _)| index))?;
+            }
             if !device.staging.done.is_null() {
                 // SAFETY: `staging.done` was recorded on `device.staging.stream` for this device.
                 let status =
@@ -85,6 +115,25 @@ impl ProofContext {
             let serial = state.compute_tail.checked_add(1).ok_or(OpError::Sequence)?;
             let mut check = |op: &'static str, status: Status| state.check(op, status);
             launch(device.compute, &mut check)?;
+            for &(_, src_offset, dst_ptr, bytes) in &verified {
+                if bytes == 0 {
+                    continue;
+                }
+                let src_ptr = device.arena.wrapping_byte_add(src_offset).cast_const();
+                // SAFETY: `src_offset..src_offset + bytes` lies in the staged arena tail,
+                // `dst_ptr` owns a disjoint writable lease in `device.arena`, and `device.compute`
+                // already waited on `staging.done` and any prior copy-stream writes to `dst`.
+                let status = unsafe {
+                    cuda_memcpy_async(
+                        dst_ptr,
+                        src_ptr,
+                        bytes,
+                        MEMCPY_DEVICE_TO_DEVICE,
+                        device.compute,
+                    )
+                };
+                state.check("cudaMemcpyAsync", status)?;
+            }
             if !device.staging.after_expand.is_null() {
                 // SAFETY: `after_expand` and `compute` belong to the selected device.
                 let status =
@@ -92,6 +141,9 @@ impl ProofContext {
                 state.check("cudaEventRecord", status)?;
             }
             state.compute_tail = serial;
+            for &(index, _, _, _) in &verified {
+                state.uses[index].compute = serial;
+            }
             if order_copy {
                 state.order_copy_after_compute(device, serial)?;
             }

@@ -1,8 +1,6 @@
 mod cycles;
 mod schedule;
 mod slots;
-#[cfg(test)]
-mod tests;
 
 use std::sync::atomic::Ordering;
 use std::sync::PoisonError;

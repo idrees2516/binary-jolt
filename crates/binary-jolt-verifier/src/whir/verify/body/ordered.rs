@@ -19,7 +19,7 @@ impl Messages<'_, '_> {
         self.input.nonce(bits).map_err(WhirError::wire)
     }
 
-    fn record(
+    pub(in crate::whir::verify) fn record(
         &mut self,
         form: FoldForm,
         bits: Option<GrindBits>,

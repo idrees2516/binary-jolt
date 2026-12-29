@@ -1,4 +1,3 @@
-use std::mem::size_of;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -21,7 +20,6 @@ use binary_jolt_verifier::stages::memory::bytecode::verify::{
     self, Inputs, Sender, Shape as Members,
 };
 use binary_jolt_verifier::stages::memory::bytecode::MemoryBytecodeBatchChallenges;
-use binary_jolt_verifier::stages::memory::read::RamPortPlan;
 use binary_jolt_verifier::stages::reduce::ports::{Held, PortFamilies};
 use binary_jolt_verifier::statement::{CheckedInputs, FamilyDescriptor};
 use binary_jolt_verifier::transcript::BinaryJoltTranscript;
@@ -45,11 +43,6 @@ use crate::device::schedule::ram::batch::Batch;
 use crate::device::schedule::record_check::{RecordLayout, RecordTables};
 use crate::device::schedule::ScheduleError;
 use crate::device::{DeviceTable, ExpandedTrace, Shape, TableId, MEMORY_BYTECODE};
-use crate::keccak_gkr::early::{
-    Endpoint as K2Endpoint, Input as K2Input, Plan as K2EarlyPlan,
-    WORKSPACE_BYTES as K2_WORKSPACE_BYTES,
-};
-use crate::keccak_gkr::records::{Invocation as K2Invocation, Progress as K2Progress};
 use crate::CapabilityMiss;
 
 #[derive(Debug)]
@@ -91,9 +84,6 @@ enum Prepared<'a> {
     Integer(RecordTables<'a>, RecordCheckSpec<'a>),
     Projection(Box<dyn ResidentProjection + 'a>),
 }
-
-#[cfg(test)]
-mod tests;
 
 fn malformed() -> BinaryJoltProverError {
     device(ReceiptError::Shape)
@@ -618,13 +608,6 @@ impl Shape {
                         }
                     }
                 }
-                let batch_rounds = groups
-                    .iter()
-                    .flat_map(|g| g.degrees.iter().map(Vec::len))
-                    .max()
-                    .unwrap_or(0)
-                    .max(log_k);
-                declare_keccak_link_tables(shape, descriptor, ports, &groups, batch_rounds)?;
                 RecordBytecodeLayout::build(
                     shape,
                     log_k,
@@ -645,76 +628,4 @@ impl Shape {
             },
         )
     }
-}
-
-fn declare_keccak_link_tables(
-    shape: &mut Shape,
-    descriptor: &FamilyDescriptor,
-    ports: &PortFamilies,
-    groups: &[Group],
-    batch_rounds: usize,
-) -> Result<(), ScheduleError> {
-    let k2_partitions: Vec<_> = groups
-        .iter()
-        .filter_map(|group| match group.family {
-            Family::Keccak(partition) => Some(partition),
-            _ => None,
-        })
-        .collect();
-    if k2_partitions.is_empty() {
-        return Ok(());
-    }
-    let mut total_header_rows = 0usize;
-    for partition in k2_partitions {
-        let placed = descriptor
-            .keccak_ports()
-            .iter()
-            .find(|p| p.shape.partition() == partition)
-            .ok_or_else(shape_error)?;
-        let id = RamPortPlan::keccak_family(partition);
-        let geometry = ports
-            .families()
-            .iter()
-            .find(|g| g.id == id)
-            .ok_or_else(shape_error)?;
-        let link_geo = placed
-            .shape
-            .link_geometry(geometry)
-            .map_err(|_| shape_error())?;
-        let record_bits = placed.shape.record_bits();
-        let capacity = usize::try_from(placed.shape.capacity()).map_err(|_| shape_error())?;
-        let offset = u32::try_from(
-            batch_rounds
-                .checked_sub(record_bits)
-                .ok_or_else(shape_error)?,
-        )
-        .map_err(|_| shape_error())?;
-        let plan = K2EarlyPlan::new(&placed.shape, &link_geo, capacity, offset)
-            .map_err(|_| shape_error())?;
-        let bank_bytes = plan.bank_bytes().map_err(|_| shape_error())?;
-        let bank_fields = bank_bytes.map(|b| b.div_ceil(size_of::<F128>()).max(1));
-        let input_fields = size_of::<K2Input>().div_ceil(size_of::<F128>());
-        let result_fields = size_of::<K2Endpoint>().div_ceil(size_of::<F128>());
-        let workspace_fields = K2_WORKSPACE_BYTES.div_ceil(size_of::<F128>());
-        let live = MEMORY_BYTECODE..=MEMORY_BYTECODE;
-        let _ = shape.table::<F128>(input_fields, live.clone())?;
-        let _ = shape.table::<F128>(result_fields, live.clone())?;
-        let _ = shape.table::<F128>(bank_fields[0], live.clone())?;
-        let _ = shape.table::<F128>(bank_fields[1], live.clone())?;
-        let _ = shape.table::<F128>(workspace_fields, live)?;
-        total_header_rows = total_header_rows.saturating_add(capacity);
-    }
-    let live = MEMORY_BYTECODE..=MEMORY_BYTECODE;
-    let cycle_fields = descriptor.log_T().max(1);
-    let _ = shape.table::<F128>(total_header_rows.max(1), live.clone())?;
-    let _ = shape.table::<F128>(1, live.clone())?;
-    let _ = shape.table::<F128>(3, live.clone())?;
-    let _ = shape.table::<F128>(6, live.clone())?;
-    let _ = shape.table::<F128>(cycle_fields, live.clone())?;
-    let _ = shape.table::<F128>(
-        size_of::<K2Progress>().div_ceil(size_of::<F128>()),
-        live.clone(),
-    )?;
-    let _ = shape.table::<F128>(size_of::<K2Invocation>().div_ceil(size_of::<F128>()), live)?;
-    Ok(())
 }

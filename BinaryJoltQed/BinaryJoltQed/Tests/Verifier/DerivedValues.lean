@@ -197,8 +197,8 @@ def checkSparse (what : String) (entries : Array (UInt64 × UInt64)) (lo hi : Na
 lies in it; the input words are the nonzero words of the first segment
 (`CheckedInputs::input_words`, `crates/binary-jolt-verifier/src/statement.rs::input_words`), so each
 is nonzero and equals the I/O word at its index; and the initial RAM is the input words followed by
-the image (`ProverPreprocessing::initial_ram_words`,
-`crates/binary-jolt-prover/src/prover.rs::initial_ram_words`), so its entries inside the mask are
+the image (`ProverPreprocessing::initial_ram`,
+`crates/binary-jolt-prover/src/prover.rs::initial_ram`), so its entries inside the mask are
 exactly the input words. -/
 def checkRam (program : String) (mask : UInt64 × UInt64)
     (initialRam valIo inputRam : Array (UInt64 × UInt64)) (ramWords : Nat) :

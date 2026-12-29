@@ -230,11 +230,20 @@ pub trait Declared: Copy {
     fn live_count(self) -> Option<u32> {
         None
     }
+    /// The ranks that a counted class tiles: its live count, or a
+    /// reservation's whole capacity (`specs/zk-hidden-shape.md`, "Activity and
+    /// coverage").
+    fn tile_count(self) -> Option<u32> {
+        self.live_count()
+    }
 }
 
 impl Declared for Reservation {
     fn reservation(self) -> Reservation {
         self
+    }
+    fn tile_count(self) -> Option<u32> {
+        self.ty.has_count().then_some(self.capacity)
     }
 }
 
@@ -303,22 +312,9 @@ impl<E: Declared> RecordEntries<E> {
             .sum()
     }
 
-    pub fn statement_words(&self) -> StatementWords<'_, E> {
-        StatementWords {
-            entries: self.iter(),
-            pending: Some(self.0.len() as u64),
-        }
-    }
-}
-
-impl RecordEntries {
-    /// The reservations alone, without live counts.
-    pub fn reservations(&self) -> Reservations {
-        RecordEntries(self.iter().map(|entry| entry.reservation()).collect())
-    }
-
     /// Omitted classes contribute no tiles. Wire order within each family
     /// is the catalogue order, including the first class at its original ID.
+    /// Reservations tile their capacities.
     pub fn class_tiles(
         &self,
         family: FamilyKind,
@@ -335,10 +331,24 @@ impl RecordEntries {
         }
         let (order, counts): (Vec<_>, Vec<_>) = self
             .iter()
-            .filter(|entry| entry.ty().family() == family)
-            .filter_map(|entry| Some((entry.ty(), entry.count?)))
+            .filter(|entry| entry.reservation().ty.family() == family)
+            .filter_map(|entry| Some((entry.reservation().ty, entry.tile_count()?)))
             .unzip();
         DyadicTiledTable::from_counts(&order, &counts).map_err(|_| CapacityError::InvalidGeometry)
+    }
+
+    pub fn statement_words(&self) -> StatementWords<'_, E> {
+        StatementWords {
+            entries: self.iter(),
+            pending: Some(self.0.len() as u64),
+        }
+    }
+}
+
+impl RecordEntries {
+    /// The reservations alone, without live counts.
+    pub fn reservations(&self) -> Reservations {
+        RecordEntries(self.iter().map(|entry| entry.reservation()).collect())
     }
 }
 

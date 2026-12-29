@@ -73,7 +73,8 @@ fn changed_crossing_records_and_counts_fail() {
             .unwrap()
         }))
         .unwrap();
-        relabelled.family.selector = Selector::Tiles(TileTable::straddle(&entries, kind).unwrap());
+        relabelled.family.selector =
+            Selector::Tiles(TileTable::straddle(&entries, kind, false).unwrap());
         let draws = &case.draws;
         let family = &relabelled.family;
         let reads = draws.reads(family);

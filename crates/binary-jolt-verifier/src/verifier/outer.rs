@@ -26,7 +26,7 @@ use crate::{
         wire::{Part, Plan},
     },
 };
-use binary_jolt_arith::family::capacity::RecordEntries;
+use binary_jolt_arith::family::capacity::{RecordEntries, Reservations};
 use binary_jolt_arith::FamilyKind;
 use binary_jolt_transcript::event::Action;
 use jolt_field::F128;
@@ -42,7 +42,7 @@ type Read<T> = Result<T, BinaryJoltVerifierError>;
 pub struct OuterShape<'s, V> {
     pub sparse: &'s [SparseMember<V>],
     pub auxiliary: Option<&'s AuxDraw<'s, V>>,
-    pub records: &'s RecordEntries,
+    pub records: &'s Reservations,
 }
 
 /// The outer batch after its draws, with its hosted groups.

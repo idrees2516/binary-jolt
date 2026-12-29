@@ -289,24 +289,80 @@ pub fn program_words_fixture_with_facts<
     BinaryJoltWitness,
     Vec<CycleFacts>,
 ) {
+    let shape = (program_kind, log_T, iterations);
+    words_fixture(shape, words, (mode, configuration), None)
+}
+/// [`program_words_fixture_with_facts`] under the advised row that `admission` selects, with
+/// the row's advice cap as the layout's capacity and `advice` in the initial RAM.
+pub fn program_words_fixture_advised<
+    S: BitsCommitmentDriver<ProverSetup = (), Scheme: BitsCommitmentScheme<VerifierSetup = ()>>,
+>(
+    (program_kind, log_T): (Program, u8),
+    words: Vec<u32>,
+    (mode, configuration): (ProgramMode, Configuration),
+    (admission, advice): (&Admission, &[u8]),
+) -> (
+    Statement,
+    ProverPreprocessing<S>,
+    BinaryJoltWitness,
+    Vec<CycleFacts>,
+) {
+    let shape = (program_kind, log_T, 0);
+    words_fixture(
+        shape,
+        words,
+        (mode, configuration),
+        Some((admission, advice)),
+    )
+}
+fn words_fixture<
+    S: BitsCommitmentDriver<ProverSetup = (), Scheme: BitsCommitmentScheme<VerifierSetup = ()>>,
+>(
+    (program_kind, log_T, iterations): (Program, u8, u32),
+    words: Vec<u32>,
+    (mode, configuration): (ProgramMode, Configuration),
+    advised: Option<(&Admission, &[u8])>,
+) -> (
+    Statement,
+    ProverPreprocessing<S>,
+    BinaryJoltWitness,
+    Vec<CycleFacts>,
+) {
     let program_size = (words.len() as u64 * INSTRUCTION_BYTES).next_multiple_of(8);
-    let image_end = 4 + words.len().div_ceil(2);
+    let caps = |(admission, _): (&Admission, _)| admission.selected_row().fields().statement_caps;
+    let cap = advised.map_or(0, |advised| caps(advised).advice_bytes_max);
+    let memory_config = |heap_size| MemoryConfig {
+        max_input_size: 8,
+        max_output_size: 8,
+        max_trusted_advice_size: 0,
+        max_untrusted_advice_size: cap,
+        stack_size: 0,
+        heap_size,
+        program_size: Some(program_size),
+    };
+    let probe = MemoryLayout::try_new(&memory_config(0)).unwrap();
+    let base = probe.remapped_word_address(RAM_START_ADDRESS).unwrap();
+    let image_end = base as usize + words.len().div_ceil(2);
     let a = configuration
         .min_log_ram()
         .max(image_end.next_power_of_two().trailing_zeros() as usize);
     // A configuration whose least RAM exponent exceeds the program's own needs
     // heap words for the statement to admit that exponent.
     let natural = 5_usize.max(image_end.next_power_of_two().trailing_zeros() as usize);
-    let memory_layout = MemoryLayout::try_new(&MemoryConfig {
-        max_input_size: 8,
-        max_output_size: 8,
-        max_trusted_advice_size: 0,
-        max_untrusted_advice_size: 0,
-        stack_size: 0,
-        heap_size: if a > natural { 8 << a } else { 0 },
-        program_size: Some(program_size),
-    })
-    .unwrap();
+    let heap_size = if a > natural { 8 << a } else { 0 };
+    let memory_layout = MemoryLayout::try_new(&memory_config(heap_size)).unwrap();
+    let advice_start = memory_layout.remapped_word_address(memory_layout.untrusted_advice_start);
+    let advice: Vec<_> = advised
+        .map_or(&[][..], |(_, advice)| advice)
+        .chunks(8)
+        .enumerate()
+        .map(|(i, chunk)| {
+            let mut word = [0; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            (advice_start.unwrap() + i as u64, u64::from_le_bytes(word))
+        })
+        .filter(|&(_, word)| word != 0)
+        .collect();
     let program: Vec<_> = words
         .iter()
         .enumerate()
@@ -339,7 +395,7 @@ pub fn program_words_fixture_with_facts<
         .enumerate()
         .map(|(i, pair)| {
             let value = u64::from(pair[0]) | (u64::from(pair.get(1).copied().unwrap_or(0)) << 32);
-            (4 + i as u64, value)
+            (base + i as u64, value)
         })
         .collect();
     let config = MachineConfig {
@@ -363,6 +419,16 @@ pub fn program_words_fixture_with_facts<
             &admission,
             RAM_START_ADDRESS,
         )
+    } else if let Some((admission, _)) = advised {
+        let bytecode = Arc::clone(&bytecode);
+        ProverPreprocessing::<S>::admitted(
+            bytecode,
+            image,
+            config,
+            (),
+            admission,
+            RAM_START_ADDRESS,
+        )
     } else {
         ProverPreprocessing::<S>::new(Arc::clone(&bytecode), image, config, (), RAM_START_ADDRESS)
     }
@@ -377,7 +443,10 @@ pub fn program_words_fixture_with_facts<
     )
     .unwrap();
     let layout = checked.layout().clone();
-    let initial_ram = preprocessing.initial_ram(&checked);
+    let initial_ram: Vec<_> = advice
+        .into_iter()
+        .chain(preprocessing.initial_ram(&checked))
+        .collect();
     let mut initial = State::new(RAM_START_ADDRESS);
     for &(index, value) in &initial_ram {
         initial.set_ram_word(index, value);

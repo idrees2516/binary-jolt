@@ -11,18 +11,6 @@ use binary_jolt_prover::prover::backend::{
 };
 use binary_jolt_prover::stages::link::keccak::port_link::ShardDraws;
 use binary_jolt_verifier::grinding::VectorChallenges;
-use std::io::Result as IoResult;
-use std::thread::ScopedJoinHandle;
-
-pub(super) fn spawn_prebuild<'s, T>(
-    spawn: impl FnOnce() -> IoResult<ScopedJoinHandle<'s, T>>,
-) -> Option<ScopedJoinHandle<'s, T>> {
-    // The new thread needs global Rayon while its caller waits at join.
-    if rayon::current_thread_index().is_some() {
-        return None;
-    }
-    spawn().ok()
-}
 
 impl CudaSession<'_> {
     fn device_shards<T: PreparedTranscript>(
@@ -853,6 +841,9 @@ impl ProvingBackend for CudaSession<'_> {
         ) -> Result<(), BinaryJoltProverError>,
         sends: &mut Self::Sink,
     ) -> Result<MemoryBytecodeBatchOutput, BinaryJoltProverError> {
+        if checked.is_zero_knowledge() {
+            return Err(device(CapabilityMiss::ZeroKnowledge));
+        }
         self.for_proof(checked)?
             .prove_memory_bytecode(checked, kernels, channels, inputs, host, sends)
     }

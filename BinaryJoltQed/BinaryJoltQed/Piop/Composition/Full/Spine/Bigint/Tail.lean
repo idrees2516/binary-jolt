@@ -7,7 +7,7 @@ import BinaryJoltQed.Piop.Composition.Full.Interface.Addon.TickPricing
 
 After its head (the prime phase and the integer argument), the BitZ front commits the auxiliary
 payload and runs the exponent forest
-(`crates/binary-jolt-verifier/src/bitz/front.rs:439` and `:388`). With the Keccak GKR and a forest
+(`crates/binary-jolt-verifier/src/bitz/front.rs:463` and `:391`). With the Keccak GKR and a forest
 of at least one layer, the forest runs in shared ticks with the Keccak layers
 (`crates/binary-jolt-verifier/src/bitz/exponent/gkr.rs::Tick::verify`).
 
@@ -106,7 +106,7 @@ def ticks : ℕ → ℕ → OracleProtocolSpec :=
 
 /-- **The tail's protocol**: the auxiliary payload, then the forest, in shared ticks with the
 Keccak GKR where both run.
-`crates/binary-jolt-verifier/src/bitz/front.rs:439` (the auxiliary commitment),
+`crates/binary-jolt-verifier/src/bitz/front.rs:463` (the auxiliary commitment),
 `crates/binary-jolt-verifier/src/bitz/front.rs::verify_exponent` -/
 def spec : OracleProtocolSpec :=
   FreeM.append (Integer.payloadProtocolSpec T.schedule T.schedule.hasAuxiliary) fun _ =>

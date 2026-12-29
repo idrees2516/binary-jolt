@@ -7,16 +7,18 @@ use super::reads::ReadPlan;
 use super::weights::{Omega, OmegaTensor, PointSlice, TableBits, MAX_TERMS};
 use super::{draw, failure};
 use crate::admission::descriptor::Certificate;
+use crate::commitment::BitsCommitmentScheme;
 use crate::domain::StageDomain;
 use crate::error::{BinaryJoltVerifierError, ProofDecodeError};
 use crate::grinding::{PhaseSite, VectorChallenges};
 use crate::points::{eq_index, equality_table};
 use crate::stages::reduce::cycles::family::{RecordPieces, TensorClaim, Window};
 use crate::stages::reduce::ports::{delta_bit, result_bit, PortGeometry};
+use crate::statement::CheckedInputs;
 use crate::transcript::Fields128;
-use binary_jolt_arith::family::capacity::{RecordEntries, RecordType};
+use binary_jolt_arith::family::capacity::RecordType;
+use binary_jolt_arith::family::dyadic_tiles::DyadicTile;
 use binary_jolt_arith::straddle::{Family, Pair};
-use binary_jolt_arith::FamilyKind;
 use binary_jolt_transcript::event::{Action, Encoding, EventId, Message};
 use jolt_field::F128;
 use jolt_transcript::FieldTranscript;
@@ -79,18 +81,15 @@ fn backwards(family: Family, pair: Pair, bits: &[F128]) -> ResultOf<Maps> {
 
 fn tile_weights(
     family: Family,
-    entries: &RecordEntries,
+    tiles: &[DyadicTile<RecordType>],
     records: &[F128],
     bits: &[F128],
     mut mapper: impl FnMut(Family, Pair, &[F128]) -> ResultOf<Maps>,
 ) -> ResultOf<[Omega; 3]> {
     let mut maps: Vec<Option<Maps>> = vec![None; family.pairs().len()];
-    let tiles = entries
-        .class_tiles(FamilyKind::from_code(family.kind()).ok_or(SHAPE)?)
-        .map_err(|_| SHAPE)?;
-    let mut terms = std::array::from_fn(|_| Vec::with_capacity(tiles.tiles().len()));
+    let mut terms = std::array::from_fn(|_| Vec::with_capacity(tiles.len()));
     let point = PointSlice::new(records.to_vec());
-    for tile in tiles.tiles() {
+    for tile in tiles {
         let (RecordType::StraddleLoad(h) | RecordType::StraddleStore(h)) = tile.class_id else {
             return Err(SHAPE.into());
         };
@@ -150,9 +149,9 @@ pub(crate) fn trace_source(slot: usize) -> SourceId {
 }
 
 impl ValuePoint {
-    pub fn draw<T: FieldTranscript<F128>>(
+    pub fn draw<S: BitsCommitmentScheme, T: FieldTranscript<F128>>(
         geometry: &PortGeometry,
-        entries: &RecordEntries,
+        checked: &CheckedInputs<'_, S>,
         transcript: &mut T,
         vectors: &mut impl VectorChallenges<T>,
     ) -> ResultOf<Self> {
@@ -165,7 +164,9 @@ impl ValuePoint {
         })?;
         let theta = records.split_off(m);
         let bits = equality_table(&theta).map_err(|e| failure(e.to_string()))?;
-        let terms = tile_weights(family, entries, &records, &bits, backwards)?;
+        let tiles = checked.families().straddle_tiles(family)?;
+        let tiles = tiles.scalar_tiles(family).map_err(|_| SHAPE)?;
+        let terms = tile_weights(family, tiles, &records, &bits, backwards)?;
         Ok(Self {
             slot,
             records,
@@ -359,8 +360,9 @@ pub struct Bound<V = F128> {
 mod tests {
     use super::*;
     use crate::stages::reduce::ports::{delta_words, result_word, tests::random_fields};
-    use binary_jolt_arith::family::capacity::RecordEntry;
+    use binary_jolt_arith::family::capacity::{RecordEntries, RecordEntry};
     use binary_jolt_arith::AccessKind;
+    use binary_jolt_arith::FamilyKind;
     use std::collections::HashSet;
 
     // keep: (c) the three reduced gathers equal the Boolean sums for every load and store pair
@@ -383,7 +385,9 @@ mod tests {
             for _ in 0..3 {
                 let (u, rho, theta, bit) = (point(m), point(m), point(6 + slot), point(6));
                 let bits = equality_table(&theta).unwrap();
-                let terms = tile_weights(family, &entries, &u, &bits, backwards).unwrap();
+                let tiles = entries.class_tiles(FamilyKind::from_code(family.kind()).unwrap());
+                let terms =
+                    tile_weights(family, tiles.unwrap().tiles(), &u, &bits, backwards).unwrap();
                 let mut direct = [F128::default(); 3];
                 // Each class has a tied two-row tile followed by a singleton after all pairs.
                 for (h, &pair) in pairs.iter().enumerate() {
@@ -442,9 +446,10 @@ mod tests {
                     }
                 ];
                 let mut calls = Vec::new();
+                let tiles = entries.class_tiles(FamilyKind::from_code(family.kind()).unwrap());
                 let terms = tile_weights(
                     family,
-                    &entries,
+                    tiles.unwrap().tiles(),
                     &[F128::default(); 12],
                     &bits,
                     |family, pair, bits| {

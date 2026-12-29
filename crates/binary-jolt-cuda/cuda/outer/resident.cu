@@ -2,7 +2,6 @@
 #include <cstdint>
 #include <cuda_runtime.h>
 #include <cub/block/block_scan.cuh>
-#include "preload.cuh"
 #include "resident_words.cuh"
 
 namespace {
@@ -663,9 +662,4 @@ extern "C" int bjg_outer_resident(const Args* args, cudaStream_t stream) {
   if (auto error = cudaGetLastError(); error != cudaSuccess) return int(error);
   patch_rows<<<blocks, THREADS, 0, stream>>>(*args, blocks);
   return int(cudaGetLastError());
-}
-
-extern "C" int binary_jolt_preload_outer_resident() {
-  return binary_jolt_preload(binary_jolt_outer_resident<false>, binary_jolt_outer_resident<true>,
-                             scan_tiles, patch_offsets, patch_rows);
 }

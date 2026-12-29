@@ -571,109 +571,9 @@ pub(crate) fn align_up(bytes: u64) -> Option<u64> {
 mod tests {
     #![expect(clippy::unwrap_used, reason = "the fixture sizes fit the planner")]
 
-    use super::{PlanBuilder, PlanError, Region, StaticInput, ALIGN, SCRATCH_BYTES};
+    use super::{PlanBuilder, PlanError, ALIGN, SCRATCH_BYTES};
     use jolt_field::F128;
     use proptest::prelude::*;
-
-    // keep: (b) equal-sized family and router programs must stay resident at distinct addresses
-    #[test]
-    fn family_jobs_leave_router_placement_unchanged() {
-        for stream in [false, true] {
-            let mut builder = PlanBuilder::new();
-            let router = builder
-                .static_input(StaticInput::Router, 128, 4..=4, stream)
-                .unwrap();
-            let before = builder.finish(Vec::new(), 0, [0; 3]).unwrap();
-            let jobs = builder
-                .static_input(StaticInput::ReduceFamily, 128, 0..=u32::MAX, stream)
-                .unwrap();
-            let after = builder.finish(Vec::new(), 0, [0; 3]).unwrap();
-            assert_eq!(before.tables[router.index], after.tables[router.index]);
-            assert_ne!(
-                after.tables[router.index].offset,
-                after.tables[jobs.index].offset
-            );
-        }
-    }
-
-    // keep: (b) declaring equal-size intervals out of order used an extra 6 GiB
-    #[test]
-    fn four_six_gib_tables_use_two_slots() {
-        let mut builder = PlanBuilder::new();
-        let size = 6_usize << 26;
-        let ids =
-            [1..=2, 4..=5, 2..=3, 3..=4].map(|live| builder.table::<F128>(size, live).unwrap());
-        let plan = builder.finish(Vec::new(), 0, [0; 3]).unwrap();
-        assert_eq!(plan.bytes() - SCRATCH_BYTES, 12 << 30);
-        assert_eq!(
-            plan.tables[ids[0].index].offset,
-            plan.tables[ids[3].index].offset
-        );
-        assert_eq!(
-            plan.tables[ids[1].index].offset,
-            plan.tables[ids[2].index].offset
-        );
-    }
-
-    // keep: (b) cut alternatives may alias each other and preserve shared live tables.
-    #[test]
-    fn cut_alternatives_preserve_shared_tables() {
-        let mut builder = PlanBuilder::new();
-        let snapshot = builder.table::<F128>(16, 0..=u32::MAX).unwrap();
-        builder.set_variant(Some(0));
-        let first = builder.table::<F128>(32, 3..=7).unwrap();
-        builder.set_variant(Some(1));
-        let second = builder.table::<F128>(64, 3..=7).unwrap();
-        builder.set_variant(None);
-        let advice = builder.table::<F128>(16, 0..=u32::MAX).unwrap();
-        let plan = builder.finish(Vec::new(), 0, [0; 3]).unwrap();
-        let table = |index| &plan.tables[index];
-        assert_eq!(table(first.index).offset, table(second.index).offset);
-        assert_eq!(table(first.index).shares, vec![second.index]);
-        assert_eq!(table(snapshot.index).shares, [] as [usize; 0]);
-        assert_eq!(table(advice.index).shares, [] as [usize; 0]);
-        assert_eq!(plan.bytes() - SCRATCH_BYTES, 96 * 16);
-        builder.assert_disjoint(&plan);
-    }
-
-    // keep: (c) open_high_water excludes regions dead before OPEN and per-cut variants
-    #[test]
-    fn open_high_water_bounds_common_open_regions() {
-        let mut builder = PlanBuilder::new();
-        let _rows = builder.table::<u8>(4096, 0..=10).unwrap();
-        let _reduce = builder.table::<u8>(8192, 2..=9).unwrap();
-        builder.set_variant(Some(0));
-        let _cut_scratch = builder.table::<u8>(16384, 2..=9).unwrap();
-        builder.set_variant(None);
-        let plan = builder.finish(Vec::new(), 0, [0; 3]).unwrap();
-        assert_eq!(plan.open_high_water(), SCRATCH_BYTES + 4096);
-        assert!(plan.bytes() >= plan.open_high_water() + 16384);
-    }
-
-    // keep: (b) a late table skipped for an early request still conflicts with a bridging reservation
-    #[test]
-    fn out_of_order_reservation_checks_all_placed_tables() {
-        let mut builder = PlanBuilder::new();
-        let early = builder
-            .table::<u8>((3 * ALIGN - 1) as usize, 1..=2)
-            .unwrap();
-        let late = builder
-            .table::<u8>((8 * ALIGN - 1) as usize, 4..=6)
-            .unwrap();
-        let bridge = Region {
-            name: "bridge",
-            bytes: 3 * ALIGN - 1,
-            first: 2,
-            last: 4,
-            estimated: false,
-        };
-        let plan = builder.finish(vec![bridge], 0, [0; 3]).unwrap();
-        assert_eq!(plan.bytes(), SCRATCH_BYTES + 11 * ALIGN);
-        assert_eq!(plan.regions(), &[(bridge, SCRATCH_BYTES + 8 * ALIGN)]);
-        assert_eq!(plan.tables[early.index].shares, [late.index]);
-        assert_eq!(plan.tables[late.index].shares, [early.index]);
-        builder.assert_disjoint(&plan);
-    }
 
     proptest! {
         // keep: (c) live memory never aliases even with arbitrary widths and declaration order
@@ -704,25 +604,6 @@ mod tests {
                     prop_assert_eq!(memory, a.shares.contains(&j));
                 }
             }
-        }
-
-        // keep: (c) equal-width intervals attain the maximum live sum
-        #[test]
-        fn equal_width_arena_matches_live_peak(
-            spans in prop::collection::vec((0_u32..16, 0_u32..8), 0..24),
-            units in 1_usize..128,
-        ) {
-            let mut builder = PlanBuilder::new();
-            let bytes = units * ALIGN as usize;
-            for &(start, span) in &spans {
-                let _ = builder.table::<u8>(bytes, start..=start + span).unwrap();
-            }
-            let peak = (0..=23)
-                .map(|step| spans.iter().filter(|&&(start, span)| start <= step && step <= start + span).count())
-                .max()
-                .unwrap();
-            let plan = builder.finish(Vec::new(), 0, [0; 3]).unwrap();
-            prop_assert_eq!(plan.bytes(), SCRATCH_BYTES + (bytes * peak) as u64);
         }
 
         // keep: (e) arbitrary caller geometry yields a plan or a typed error

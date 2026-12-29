@@ -44,6 +44,10 @@ pub enum BitzProveError {
     Bits { expected: usize, got: usize },
     #[error("the witness has no bit table for level {level}")]
     Table { level: usize },
+    #[error("the merged terminal's partial is not the target plus a multiple of q")]
+    Quotient,
+    #[error("the quotient {quotient} is not below the merged terminal's row count")]
+    QuotientRange { quotient: u128 },
     #[error(transparent)]
     Kernel(#[from] ProductTreeError),
     #[error(transparent)]

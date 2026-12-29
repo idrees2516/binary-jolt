@@ -50,7 +50,7 @@ SPARSE_HD void decoder_sources(const Args& a, const Member& m, U index, U depth,
     const uint64_t bound = depth < low_log ? depth : low_log;
     const uint64_t fixed = (index << depth) & ((uint64_t(1) << low_log) - 1);
     for (uint64_t row = 0; row < (uint64_t(1) << bound); ++row) {
-      const F128 weight = f128_mul(mass, eq_at(record_point, bound, row));
+      const F128 weight = f128_mul_guarded(mass, eq_at(record_point, bound, row));
       const F128* source = table + descriptor[3] + 64 * (fixed | row);
       visit(weight, source, descriptor[1]);
     }
@@ -123,7 +123,7 @@ SPARSE_HD void decoder_prepare(const Args& a, const Member& m, uint64_t index) {
       if (decoder_map(width, start + low, bit) == source)
         bits = f128_add(bits, eq_at(bound_point(a), m.bit_rounds, bit));
     }
-    value = f128_add(value, f128_mul(bits, eq_at(bound_point(a) + m.bit_rounds, bound, low)));
+    value = f128_add(value, f128_mul_guarded(bits, eq_at(bound_point(a) + m.bit_rounds, bound, low)));
   }
   history(a, m)[index] = value;
 }
@@ -131,9 +131,11 @@ SPARSE_HD void decoder_prepare(const Args& a, const Member& m, uint64_t index) {
 template <unsigned Count>
 SPARSE_HD void decoder_project_dot(F128 weight, const F128* source, U group,
                                    const F128* projection, F128 (&values)[Count]) {
+#pragma unroll 1
   for (unsigned side = 0; side < Count; ++side) {
     const F128* coefficients = projection + side * DecoderSources + group * 64;
     bjc::F128Accumulator dot;
+#pragma unroll 1
     for (unsigned bit = 0; bit < 64; ++bit) dot.add(coefficients[bit], source[bit]);
     values[side] = f128_add(values[side], f128_mul(weight, dot.reduce()));
   }
@@ -261,7 +263,7 @@ SPARSE_HD void decoder_prefix(const Args& a, const Member& m, U record, F128 (&s
   const U suffix = position >> (bound + 1);
   F128 coefficients[2]{};
   decoder_project(a, m, record, 0, 2 * suffix, coefficients);
-  const F128 weight = f128_mul(decoder_word(a, m, width, row.left),
+  const F128 weight = f128_mul_guarded(decoder_word(a, m, width, row.left),
       eq_at(bound_point(a) + m.bit_rounds, bound, position & (prefix - 1)));
   const bool selected = ((position >> bound) & 1) != 0;
   decoder_pos_accumulate(weight, selected, coefficients, sums);

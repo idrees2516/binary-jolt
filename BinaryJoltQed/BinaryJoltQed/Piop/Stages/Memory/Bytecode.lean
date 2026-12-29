@@ -194,7 +194,7 @@ which `FinalRowHalts` implies.
 `crates/binary-jolt-verifier/src/stages/memory/bytecode/bytecode_read.rs::BytecodeReadAddress::new`
   (lines 49-74) checks the aperture (line 58,
   `crates/binary-jolt-arith/src/bytecode/table.rs::Bytecode::check_aperture`, lines 96-114) and
-  the final PC (`crates/binary-jolt-verifier/src/statement.rs::check_final_pc`, lines 553-585),
+  the final PC (`crates/binary-jolt-verifier/src/statement.rs::check_final_pc`, lines 554-586),
   and computes the entry and final PCs.
 * `crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs::finish` (lines 467-501)
   computes the folds.

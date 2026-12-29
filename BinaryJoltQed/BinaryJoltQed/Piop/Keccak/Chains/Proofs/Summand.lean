@@ -25,7 +25,7 @@ variable {F : Type} [Field F] {shape : Shape}
 
 /-- **`eqPoints` is Rust's equality polynomial.** In characteristic two each factor
 `a · b + (1 - a) · (1 - b)` equals `1 + a + b`, the factor Rust multiplies.
-`crates/binary-jolt-verifier/src/points.rs:85` (`eq`) -/
+`crates/binary-jolt-verifier/src/points.rs:86` (`eq`) -/
 theorem eqPoints_charTwo [CharP F 2] {n : ℕ} (a b : Fin n → F) :
     eqPoints a b = ∏ i, (1 + a i + b i) := by
   refine Finset.prod_congr rfl fun i _ => ?_

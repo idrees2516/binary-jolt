@@ -10,10 +10,10 @@ which is `y` itself or a record that reads the same claims under other names. Th
 of `Stage.Cert.seq` says that the claims under the new names are true exactly when the old ones
 are. It holds by definition in `memory.value` and is a lemma about multilinear polynomials in
 `Examples/EvalThenEval.lean`. In Rust,
-`crates/binary-jolt-verifier/src/verifier/memory/stream.rs::verify` (lines 28-268) runs
+`crates/binary-jolt-verifier/src/verifier/memory/stream.rs::verify` (lines 28-267) runs
 `memory.read` and the stages after it on one transcript channel, and passes the output `read` of
-`memory.read` to `memory.value` (lines 45-54 and 87-104); `memory.image`, the advice reduction and
-the continuation requests run between them (lines 55-80). Inside one stage, the draw followed by
+`memory.read` to `memory.value` (lines 45-54 and 86-103); `memory.image`, the advice reduction and
+the continuation requests run between them (lines 55-79). Inside one stage, the draw followed by
 the batch in `crates/binary-jolt-verifier/src/stages/memory/value/verify.rs::verify_stream`
 (lines 305-314) is the same pattern.
 

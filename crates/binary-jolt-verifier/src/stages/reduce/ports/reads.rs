@@ -13,6 +13,8 @@ use crate::stages::link::pointer::shifted::PointerFactorPlan;
 use crate::stages::link::pointer::{
     AuxRead, MirrorCertificate, MirrorCoefficients, PointerFactor, PointerLayout,
 };
+use binary_jolt_arith::family::capacity::RecordType;
+use binary_jolt_arith::family::dyadic_tiles::DyadicTile;
 use jolt_field::F128;
 use std::borrow::Cow;
 use std::ops::Range;
@@ -381,6 +383,11 @@ impl PortReads {
             .ok_or(PortError::Geometry(
                 "the certificate reads need mirror coefficients",
             ))
+    }
+
+    /// Each straddle tile with its code `K_T`.
+    pub fn straddle_codes(&self) -> Result<&[(DyadicTile<RecordType>, F128)], PortError> {
+        Ok(&self.straddle()?.codes)
     }
 
     pub(super) fn straddle(&self) -> Result<&StraddleReads, PortError> {

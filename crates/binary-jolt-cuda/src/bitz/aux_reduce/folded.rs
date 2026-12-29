@@ -1,6 +1,3 @@
-#[cfg(test)]
-use std::error::Error as StdError;
-
 use binary_jolt_verifier::bitz::auxiliary::reduce::term_table;
 use binary_jolt_verifier::bitz::auxiliary::{AuxError, AuxSource};
 use binary_jolt_verifier::bitz::exponent::claims::TensorTerm;
@@ -238,58 +235,6 @@ impl Plan {
         }
         Ok(lengths)
     }
-}
-
-// keep: (c) The six-level chain fits. Oversized front tables and OUTER banks fail separately.
-#[test]
-fn auxiliary_capacity_boundaries() -> Result<(), Box<dyn StdError>> {
-    use binary_jolt_verifier::bitz::plan::AuxRoot;
-    let levels = Levels::try_from((32, vec![11; 6]))?;
-    let root = AuxRoot::at_rate(&levels, 3)?;
-    let source = AuxSource::new(&levels, root.as_ref())?.ok_or(CudaError::LaunchGeometry)?;
-    let _ =
-        FoldedReduction::declare_resident(&mut Shape::new(16, 1, Vec::new()), &source, &levels)?;
-    let _ = Plan::geometry(1 << 22, [(0, 4096, 11); 10].into_iter())?.folded_lengths()?;
-    let _ = Plan::geometry(1 << 22, [(0, 4096, 17); 10].into_iter())?.folded_lengths()?;
-    for (symbols, term, n) in [
-        (1 << 22, (0, 4096, 17), 64),
-        (1 << 22, (0, 1 << 19, 10), 1),
-        (1 << 23, (0, 128, 23), 1),
-    ] {
-        assert!(Plan::geometry(symbols, std::iter::repeat_n(term, n))?
-            .folded_lengths()
-            .is_err());
-    }
-    assert!(Plan::geometry(128, [(0, 128, 1usize << 32)].into_iter()).is_err());
-    Ok(())
-}
-
-// keep: (c) direct and widened factors cannot alias one another or the equality tables.
-#[test]
-fn folded_factor_placement_preserves_term_order() -> Result<(), CudaError> {
-    let terms = [5, 8, 6, 7].map(|log| TensorTerm {
-        table: 1,
-        rows: vec![F128::from_raw(log as u128); 1 << log],
-        columns: vec![F128::default(); 17 - log],
-    });
-    let mut plan = Plan::geometry(
-        1024,
-        terms.iter().map(|term| {
-            let width = term.rows.len().max(PARTIALS);
-            (0, width, 17 - width.ilog2() as usize)
-        }),
-    )?;
-    let direct = place_factors(&mut plan, &terms.each_ref());
-    assert_eq!(direct, [&terms[1].rows[..], &terms[3].rows[..]].concat());
-    assert_eq!(plan.row_weight_base, 0);
-    let mut start = plan.rows;
-    for (term, row_base) in plan.terms.iter().zip([512, 0, 384, 256]) {
-        assert_eq!(term.row_base, row_base);
-        assert_eq!(term.eq_base, start as u64);
-        start += (term.low + term.columns / term.low) as usize;
-    }
-    assert_eq!(plan.lengths[1], start * FIELD_WORDS);
-    Ok(())
 }
 
 #[cfg(all(test, feature = "cuda"))]

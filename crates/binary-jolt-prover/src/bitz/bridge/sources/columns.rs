@@ -1,5 +1,5 @@
 use crate::bitz::bridge::native::ReflectedPairs;
-use crate::plane::{BinaryJoltWitness, CycleReader, DigitWord, WitnessTrace};
+use crate::plane::{BinaryJoltWitness, DigitWord, WitnessReader, WitnessTrace};
 use crate::public_tables::{advice_imm, fetched_advice, fetched_branch, fetched_imm};
 use binary_jolt_arith::{BitsRow, Chunk, ROW_WORDS, SHEET_COLUMNS};
 use binary_jolt_kernels::source::layout::TraceLayout;
@@ -90,6 +90,16 @@ pub enum Fetched {
     Branch,
     Advice,
     Imm,
+}
+
+impl Fetched {
+    pub(super) const fn row_field(self) -> usize {
+        match self {
+            Self::Advice => 0,
+            Self::Imm => 1,
+            Self::Branch => 2,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -341,34 +351,6 @@ impl NativeColumn {
         }
     }
 
-    fn gather_fetched<D: DigitWord>(
-        &self,
-        trace: &TraceView<D>,
-        field: Fetched,
-        cycles: &[usize],
-        outputs: &mut [u64],
-    ) {
-        // Replay checked the indicator bits when packing the index. A supplied
-        // row can disagree with the replay and must still use the bit decoder.
-        let reader = CycleReader::new(self.witness.view(), trace);
-        let rows = self.witness.bytecode().rows();
-        for (out, &cycle) in outputs.iter_mut().zip(cycles) {
-            let row = reader
-                .bytecode_index(cycle)
-                .and_then(|index| usize::try_from(index).ok())
-                .and_then(|index| rows.get(index))
-                .filter(|row| row.variant.is_some());
-            *out = match row {
-                Some(row) => match field {
-                    Fetched::Branch => u64::from(row.variant.is_some_and(|v| v.branch().is_some())),
-                    Fetched::Advice => advice_imm(row)[0],
-                    Fetched::Imm => advice_imm(row)[1],
-                },
-                None => self.word(cycle),
-            };
-        }
-    }
-
     fn as_slice(&self) -> &[u64] {
         if let Some(values) = self.dense.get() {
             return values;
@@ -598,6 +580,45 @@ impl ColumnValues {
         self.len() == 0
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "the witness replay rejects an invalid fetch at every cycle"
+    )]
+    pub(super) fn fetched_rows<'a>(
+        witness: &'a BinaryJoltWitness,
+        cycles: &'a [usize],
+    ) -> impl Iterator<Item = [u64; 3]> + 'a {
+        // Replay checked the indicator bits when packing the index. A supplied
+        // row can disagree with the replay and must still use the bit decoder.
+        let reader = witness.reader();
+        let rows = witness.bytecode().rows();
+        cycles.iter().map(move |&cycle| {
+            let index = match &reader {
+                WitnessReader::Narrow(r) => r.bytecode_index(cycle),
+                WitnessReader::Wide(r) => r.bytecode_index(cycle),
+            };
+            match index
+                .and_then(|i| usize::try_from(i).ok())
+                .and_then(|i| rows.get(i))
+                .filter(|row| row.variant.is_some())
+            {
+                Some(row) => {
+                    let [advice, imm] = advice_imm(row);
+                    [
+                        advice,
+                        imm,
+                        u64::from(row.variant.is_some_and(|v| v.branch().is_some())),
+                    ]
+                }
+                None => [
+                    fetched_advice(witness.view(), cycle).expect("validated bytecode fetch"),
+                    fetched_imm(witness.view(), cycle).expect("validated bytecode fetch"),
+                    fetched_branch(witness.view(), cycle).expect("validated bytecode fetch"),
+                ],
+            }
+        })
+    }
+
     pub(super) fn gather(&self, cycles: &[usize], outputs: &mut [u64]) {
         let pairs = outputs.iter_mut().zip(cycles);
         if let Storage::Native(column) = &self.0 {
@@ -618,13 +639,12 @@ impl ColumnValues {
             }
             if let NativeKind::Fetched(field) = column.kind {
                 if column.witness.bits.has_replayed_words() {
-                    match &column.witness.trace {
-                        WitnessTrace::Narrow(w) => {
-                            column.gather_fetched(&w.trace, field, cycles, outputs);
-                        }
-                        WitnessTrace::Wide(w) => {
-                            column.gather_fetched(&w.trace, field, cycles, outputs);
-                        }
+                    let slot = field.row_field();
+                    for (out, row) in outputs
+                        .iter_mut()
+                        .zip(Self::fetched_rows(&column.witness, cycles))
+                    {
+                        *out = row[slot];
                     }
                     return;
                 }

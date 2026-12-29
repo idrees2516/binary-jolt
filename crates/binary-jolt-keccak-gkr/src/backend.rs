@@ -11,10 +11,10 @@ use core::ops::Range;
 use jolt_field::{Field, One};
 use jolt_transcript::{ClearDomain, FieldTranscript, ProverTranscript};
 
-use crate::keccak::{BITS, LANES};
+use crate::keccak::{BITS, LANES, LOCAL_VARS};
 use crate::open::{self, OpeningRounds};
 use crate::power::PowerField;
-use crate::primitives::multilinear::{dot, poly_eval};
+use crate::primitives::multilinear::{dot, eq_table, poly_eval};
 use crate::protocol::{mu_at, Claim};
 use crate::prover::{CpuBackend, PositionRounds};
 use crate::schedule::{gkr_schedule, Computed, GkrSchedule, Phase, TranscriptPolicy};
@@ -518,6 +518,61 @@ impl<B: ProverBackend> ProvingClaim<'_, B> {
     pub fn bind_tick_terminal(&mut self, rho: F128) -> Result<(), BackendError<B::Error>> {
         self.bind_tick_round(self.driver.schedule.shape.layer_rounds() - 1, rho)
             .map_err(|kind| self.execution_error(ScheduleError { op_index: 0, kind }))
+    }
+
+    /// Bind externally proved pack/segment and position rounds using the device's
+    /// terminal values, returning the weighted Keccak terminal evaluation for the
+    /// enclosing joint sumcheck check.
+    ///
+    /// # Errors
+    /// Returns a schedule error if the layer is not ticked, the layer claim is
+    /// missing, or `challenges` has the wrong length.
+    pub fn bind_external_tick(
+        &mut self,
+        challenges: &[F128],
+        terminals: [F128; 3],
+    ) -> Result<F128, BackendError<B::Error>> {
+        self.bind_external_tick_inner(challenges, terminals)
+            .map_err(|kind| self.execution_error(ScheduleError { op_index: 0, kind }))
+    }
+
+    fn bind_external_tick_inner(
+        &mut self,
+        challenges: &[F128],
+        terminals: [F128; 3],
+    ) -> Result<F128, Failure> {
+        let shape = self.driver.schedule.shape;
+        let y_vars = shape.y_vars();
+        if self.layer >= shape.depth()
+            || (self.driver.schedule.ticked & (1u32 << self.layer)) == 0
+            || challenges.len() != shape.layer_rounds()
+            || !self.driver.point.is_empty()
+            || self.driver.position.is_some()
+        {
+            return Err(Failure::Sink);
+        }
+        let claim = self.driver.claim.as_ref().ok_or(Failure::Sink)?;
+        if claim.point.len() != y_vars || claim.weights.len() != BITS {
+            return Err(Failure::Sink);
+        }
+        let (pack, local) = challenges.split_at_checked(y_vars).ok_or(Failure::Sink)?;
+        let local: [F128; LOCAL_VARS] = local.try_into().map_err(|_| Failure::Sink)?;
+        let eq_prefix = claim
+            .point
+            .iter()
+            .zip(pack)
+            .fold(F128::one(), |acc, (&tau, &rho)| {
+                acc * (F128::one() + tau + rho)
+            });
+        let eq_local = eq_table(&local);
+        let weight = dot(eq_local.get(..BITS).ok_or(Failure::Sink)?, &claim.weights);
+        let [t0, t1, t2] = terminals;
+        let kappa = self.driver.kappa;
+        let terminal_val = eq_prefix * weight * (kappa * t0 + (kappa + t1) * t2);
+        self.eq_prefix = eq_prefix;
+        self.driver.point = pack.to_vec();
+        self.driver.position = Some(PositionRounds::from_terminals(terminals, local, kappa));
+        Ok(terminal_val)
     }
 
     /// Absorb the completed shared member's terminal openings.

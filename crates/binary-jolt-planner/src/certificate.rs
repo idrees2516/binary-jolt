@@ -282,7 +282,10 @@ pub struct PrivateBounds {
 /// target needs. The root and duplex terms join it when the full account is certified
 /// (milestone M8).
 fn certify_recorded(recorded: &RecordedRow) -> Result<(Row, PrivateBounds), CertificateError> {
-    let RowId::Private { t, carry } = recorded.id else {
+    let RowId::Private {
+        t, carry, sheets, ..
+    } = recorded.id
+    else {
         return Err(CertificateError {
             row: recorded.id,
             what: "not a private row".into(),
@@ -299,7 +302,8 @@ fn certify_recorded(recorded: &RecordedRow) -> Result<(Row, PrivateBounds), Cert
     )?;
     check_rates(&check, recorded.id, levels)?;
     let row = verify_row(recorded)?;
-    let (holds, kappa_milli) = public_floor(&row, &public_front_ends(t));
+    // A row on more sheets composes as the clear row of its row exponent does.
+    let (holds, kappa_milli) = public_floor(&row, &public_front_ends(t + sheets));
     check.ensure(holds, || {
         format!("public kappa_avg {kappa_milli} / 1000 below the floor")
     })?;

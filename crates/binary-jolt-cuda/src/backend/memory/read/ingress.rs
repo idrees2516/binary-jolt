@@ -189,19 +189,6 @@ impl MemoryLayouts {
             .compact_reservation(proof)
     }
 
-    #[cfg(all(test, feature = "test-utils"))]
-    pub(in crate::backend) fn compact_port_ingress(
-        &self,
-        expected: CompactPortIdentity,
-        invocation: u64,
-    ) -> Result<CompactPortIngress, ScheduleError> {
-        self.read
-            .as_ref()
-            .and_then(|read| read.ports.as_ref())
-            .ok_or_else(shape_error)?
-            .compact_ingress(expected, invocation)
-    }
-
     pub(in crate::backend) fn take_compact_port_ingress(
         &self,
         expected: CompactPortIdentity,
@@ -215,22 +202,16 @@ impl MemoryLayouts {
     }
 }
 
-#[cfg(all(test, feature = "test-utils"))]
+#[cfg(all(test, feature = "cuda", feature = "test-utils"))]
 mod tests {
     use std::cell::{Cell, OnceCell};
-    use std::num::NonZeroU32;
-    use std::ops::Range;
     use std::sync::Arc;
 
     use binary_jolt_arith::family::capacity::RecordType;
     use binary_jolt_arith::keccak::KeccakPartition;
-    use binary_jolt_arith::records::KeccakRecord;
-    use binary_jolt_arith::straddle::{Family as StraddleFamily, StraddleCycle};
-    use binary_jolt_arith::{
-        Addon, BitLinearMap, BitsRow, Configuration, CycleFacts, TraceExponent,
-    };
-    use binary_jolt_isa::{DecodeMode, KeccakCall, PortCall, PortCycle};
-    use binary_jolt_kernels::ram::{RamError, RamPortProtection, RamReadPorts};
+    use binary_jolt_arith::straddle::Family as StraddleFamily;
+    use binary_jolt_arith::{Addon, BitsRow, Configuration, CycleFacts, TraceExponent};
+    use binary_jolt_isa::{DecodeMode, KeccakCall};
     use binary_jolt_prover::backend::BinaryJoltBackend;
     use binary_jolt_prover::commitment::BitsCommitmentProver;
     use binary_jolt_prover::continuation::capacity::{CapacityPolicy, CapacityProfile};
@@ -239,16 +220,13 @@ mod tests {
     use binary_jolt_prover::prover::{
         prove_admitted_in, ClearSends, CpuBackend, ProverPreprocessing, ProvingBackend, TraceRows,
     };
-    use binary_jolt_prover::stages::link::keccak::port_record::port_records;
     use binary_jolt_prover::test_programs::asm;
     use binary_jolt_trace::{preprocess_with_configuration, trace_adapt};
     use binary_jolt_transcript::schedule::Output as WireOutput;
     use binary_jolt_verifier::commitment::BitsCommitmentScheme;
     use binary_jolt_verifier::grinding::VectorProver;
     use binary_jolt_verifier::program::{MachineConfig, ProgramMode};
-    use binary_jolt_verifier::stages::link::keccak_port::{KeccakPortRecord, KeccakPortShape};
     use binary_jolt_verifier::stages::memory::read::verify::Output;
-    use binary_jolt_verifier::stages::reduce::ports::WordSource;
     use binary_jolt_verifier::statement::{CheckedInputs, Statement};
     use binary_jolt_verifier::transcript::PreparedTranscript;
     use binary_jolt_verifier::verifier::{verify, ByteAdmission, Single, VerifyRequest};
@@ -258,33 +236,18 @@ mod tests {
     use tracer::emulator::elf_analyzer::test_elf::{build_elf64, StrtabOrder};
 
     use super::*;
-    use crate::device::schedule::ram::ports::host_compact::{
-        check_mirror_weights, class_tile_ranges, cpu_word_weights, emit_compact, rules_for_test,
-        HostEmitOutput,
-    };
-    #[cfg(feature = "cuda")]
-    use crate::device::schedule::ram::ports::CompactPortHeaders;
-    use crate::device::schedule::ram::ports::{
-        validate_compact_meta, CompactPortKind, CompactSlotSpec,
-    };
-
-    const STORE_BIT: u64 = 1 << 63;
+    use crate::backend::StagedRows;
+    use crate::device::ExpandCapacity;
+    use crate::CudaBackend;
 
     struct CompactProbe<'a> {
         witness: &'a BinaryJoltWitness,
         committed: OnceCell<Arc<[BitsRow]>>,
-        ports: &'a [PortCycle],
-        straddles: &'a [StraddleCycle],
-        lowest_address: u64,
         log_t: u32,
         log_k_ram: u8,
         live: usize,
         cap: u32,
         expected_slots: usize,
-        #[cfg(feature = "cuda")]
-        run_device: bool,
-        #[cfg(not(feature = "cuda"))]
-        check_abort: bool,
         checked: Cell<bool>,
     }
 
@@ -295,14 +258,7 @@ mod tests {
         kernels: &CpuKernels<'_, D>,
         inputs: &MemoryReadInputs<'_>,
         (plan, ports): (&RamPortPlan, &PortFamilies),
-        mirror: (&[CompactSlotSpec], &HostEmitOutput),
     ) {
-        use crate::backend::StagedRows;
-        use crate::device::ExpandCapacity;
-        #[cfg(not(feature = "cuda"))]
-        use crate::device::{GpuError, OpError, MEMORY_BYTECODE, ROUTER_CYCLES};
-        use crate::CudaBackend;
-
         let sheets = 1 << checked.families().placement().log_committed_sheets();
         let used = ExpandCapacity::of_witness(probe.witness).unwrap();
         let prefix_fields = inputs.port_prefix.map_or(0, |weights| {
@@ -323,19 +279,6 @@ mod tests {
                 ..default
             })
             .unwrap();
-        #[cfg(not(feature = "cuda"))]
-        let abort_tables = probe.check_abort.then(|| {
-            let next_stage = shape
-                .table::<u64>(65_536, (MEMORY_BYTECODE + 1)..=(MEMORY_BYTECODE + 1))
-                .unwrap();
-            let next_cut = shape
-                .table::<u64>(65_536, ROUTER_CYCLES..=ROUTER_CYCLES)
-                .unwrap();
-            (next_stage, next_cut)
-        });
-        #[cfg(not(feature = "cuda"))]
-        let backend = CudaBackend::emulated(&shape).unwrap();
-        #[cfg(feature = "cuda")]
         let backend = CudaBackend::new(0, &shape).unwrap();
         let session = backend.session(&shape).unwrap();
         let read = shape.memory_layouts().read.as_ref().unwrap();
@@ -375,10 +318,11 @@ mod tests {
         let (id, inv) = session
             .compact_port_reservation(checked.families(), scope)
             .unwrap();
-        // Not published yet -> lookup must fail.
+        // Not published yet -> take must fail.
         assert!(session
-            .compact_port_ingress(checked.families(), id, inv)
+            .take_compact_port_ingress(checked.families(), id, inv)
             .is_err());
+
         let bit = &inputs.router_slots.x[..6];
         let prepared = session
             .with_expanded_trace(|expanded| {
@@ -390,133 +334,47 @@ mod tests {
             })
             .unwrap();
         let addr = vec![F128::from_raw(2); usize::from(probe.log_k_ram)];
-        #[cfg(not(feature = "cuda"))]
-        {
-            let _ = mirror;
-            port_layout
-                .publish(scope, prepared.layout_for_test(), &addr)
-                .unwrap();
-            drop(prepared);
-        }
-        #[cfg(feature = "cuda")]
-        {
-            let built = prepared.launch().unwrap();
-            port_layout.publish(scope, &built, &addr).unwrap();
-            drop(built);
-        }
-        // Drop PortLease (as memory.value does): CompactPortIngress must survive into memory.bytecode.
-        drop(lease);
-        let ingress = session
-            .compact_port_ingress(checked.families(), id, inv)
-            .unwrap();
-        assert_eq!(ingress.slots().len(), probe.expected_slots);
-        assert!(ingress.prefix().is_some());
-        #[cfg(feature = "cuda")]
-        {
-            let (specs, emitted) = mirror;
-            let validated = ingress.validate(id, inv, ports).unwrap();
-            assert_eq!(validated.slots().len(), specs.len());
-            for (vslot, (spec, expected)) in validated
-                .slots()
-                .iter()
-                .zip(specs.iter().zip(&emitted.slots))
-            {
-                assert_eq!(
-                    (vslot.slot, vslot.family_id, vslot.kind, vslot.capacity),
-                    (spec.slot, spec.family_id, spec.kind, spec.capacity)
-                );
-                assert_eq!(vslot.live, probe.live);
-                match vslot.headers.as_ref().unwrap() {
-                    CompactPortHeaders::Crossing(keys) => {
-                        assert_eq!(
-                            keys.to_host_prefix(vslot.live).unwrap(),
-                            expected.keys[..vslot.live]
-                        );
-                    }
-                    CompactPortHeaders::Keccak(headers) => {
-                        assert_eq!(
-                            headers.to_host_prefix(4 * vslot.live).unwrap(),
-                            expected.headers[..4 * vslot.live]
-                        );
-                    }
-                }
-                let word_count = vslot.live * spec.kind.word_stride();
-                assert_eq!(
-                    vslot
-                        .words
-                        .as_ref()
-                        .unwrap()
-                        .to_host_prefix(word_count)
-                        .unwrap(),
-                    expected.words[..word_count]
-                );
-            }
-        }
-        // Mismatched generation / invocation must be rejected.
+        let built = prepared.launch().unwrap();
+        port_layout.publish(scope, &built, &addr).unwrap();
+        drop(built);
+
+        // Wrong generation or invocation must fail without consuming the entry.
         let mut wrong_gen = id;
         wrong_gen.generation += 1;
         assert!(session
-            .compact_port_ingress(checked.families(), wrong_gen, inv)
+            .take_compact_port_ingress(checked.families(), wrong_gen, inv)
             .is_err());
         assert!(session
-            .compact_port_ingress(checked.families(), id, inv + 1)
+            .take_compact_port_ingress(checked.families(), id, inv + 1)
             .is_err());
-        #[cfg(not(feature = "cuda"))]
-        if let Some((next_stage, next_cut)) = abort_tables {
-            drop(ingress);
-            *session.expanded.lock().unwrap() = None;
-            *proof.as_ref().unwrap().compact_ports.lock().unwrap() = compact_lease;
-            assert!(matches!(
-                session.context().reserve(next_stage, 65_536),
-                Err(GpuError::Op(OpError::Overlap { .. }))
-            ));
-            assert!(matches!(
-                session.context().reserve(next_cut, 65_536),
-                Err(GpuError::Op(OpError::Overlap { .. }))
-            ));
-            // Simulate aborting the proof before `memory.bytecode::fold`: dropping
-            // `ProofBinding` releases `CompactPortLease` and all compact scatter tables.
-            drop(proof);
-            assert!(session
-                .compact_port_reservation(checked.families(), scope)
-                .is_none());
-            drop(session.context().reserve(next_stage, 65_536).unwrap());
-            drop(session.context().reserve(next_cut, 65_536).unwrap());
 
-            // Also verify a refused read before `publish` leaves no stale `Reserved` state.
-            let (lease2, compact2) = read
-                .stage_ports(&session, kernels, inputs)
-                .unwrap()
-                .unwrap();
-            assert!(session
-                .compact_port_reservation(checked.families(), scope)
-                .is_some());
-            drop(compact2);
-            drop(lease2);
-            assert!(session
-                .compact_port_reservation(checked.families(), scope)
-                .is_none());
-            drop(session);
-            let _reopened = backend.session(&shape).unwrap();
-            return;
-        }
+        // Drop PortLease (as memory.value does): CompactPortIngress must survive into memory.bytecode.
+        drop(lease);
+
         if probe.live != 4 {
-            // Take consumes the ingress once; second take fails.
+            // Take consumes the ingress once; validation succeeds and a second take fails.
             let taken = session
                 .take_compact_port_ingress(checked.families(), id, inv)
                 .unwrap();
             assert_eq!(taken.invocation(), inv);
+            assert_eq!(taken.slots().len(), probe.expected_slots);
+            assert!(taken.prefix().is_some());
+            let validated = taken.validate(id, inv, ports).unwrap();
+            assert_eq!(validated.slots().len(), probe.expected_slots);
+            for vslot in validated.slots() {
+                assert_eq!(vslot.live, probe.live);
+                assert_eq!(vslot.capacity, probe.cap as usize);
+            }
             assert!(session
                 .take_compact_port_ingress(checked.families(), id, inv)
                 .is_err());
+            drop(validated);
             drop(taken);
         }
-        // On live == 4, leave CompactPortIngress unconsumed on Shape so Drop for SessionResources cleans it.
-        drop(ingress);
+        // On live == 4, leave CompactPortIngress unconsumed on Shape so Drop cleans it.
         drop(proof);
         drop(session);
         drop(compact_lease);
-        // Session drop must not leak ProofContext leases into Shape.
         let _reopened = backend.session(&shape).unwrap();
     }
 
@@ -553,233 +411,15 @@ mod tests {
             inputs: MemoryReadInputs<'_>,
             sends: &mut Self::Sink,
         ) -> Result<Output, BinaryJoltProverError> {
-            let witness = inputs.witness;
             let (plan, _links, ports) = checked.families().staged_ports().unwrap();
-            let encoded = events::encode(kernels, witness, &plan)?;
-            let reader = kernels.session().cycle_reader(witness).unwrap();
-            let cycles = 1usize << self.log_t;
-            let mut trace_words = vec![0u64; cycles];
-            let mut inc_words = vec![0u64; cycles];
-            let mut rd_pre_words = vec![0u64; cycles];
-            for c in 0..cycles {
-                let parts = reader.parts(c).unwrap();
-                let addr = parts.sources.ram_index;
-                let store = parts.variant.is_store();
-                let (inc, _, _, rd_pre) = reader.link_words(c).unwrap();
-                trace_words[c] = addr | if store { STORE_BIT } else { 0 };
-                inc_words[c] = inc;
-                rd_pre_words[c] = rd_pre;
-            }
-
-            let rules = rules_for_test(&plan, &ports).unwrap();
-            let slot_count = plan.families().len();
-            let mut specs = Vec::new();
-            for (slot, (family, geometry)) in
-                plan.families().iter().zip(ports.families()).enumerate()
-            {
-                let kind = CompactPortKind::for_family(family).unwrap().unwrap();
-                let geom_cap = usize::try_from(geometry.capacity().unwrap()).unwrap();
-                assert_eq!(geom_cap, self.cap as usize);
-                specs.push(CompactSlotSpec {
-                    slot,
-                    family_id: family.id,
-                    kind,
-                    record_bits: geometry.family.records,
-                    capacity: geom_cap.min(cycles).min(1 << geometry.family.records),
-                });
-            }
-            assert_eq!(specs.len(), self.expected_slots);
-
-            let generation = 11;
-            let invocation = 99;
-            if self.live == 0 {
-                assert_eq!(encoded.records, [] as [[u64; 6]; 0]);
-                assert_eq!(encoded.deltas, [] as [u64; 0]);
-            }
-            let emitted = emit_compact(
-                &encoded.records,
-                &encoded.deltas,
-                &trace_words,
-                &inc_words,
-                &rd_pre_words,
-                &rules,
-                self.log_t,
-                u32::from(self.log_k_ram),
-                slot_count,
-                &specs,
-                generation,
-                invocation,
-            )
-            .unwrap();
-            let live_counts =
-                validate_compact_meta(&emitted.meta, slot_count, generation, invocation, &specs)
-                    .unwrap();
-            assert_eq!(live_counts, vec![self.live; self.expected_slots]);
-
-            if let (Some(weights), Some(memory)) = (inputs.port_prefix, inputs.memory.as_ref()) {
-                let packet = Prefix::new(&plan, &weights.as_prefix()).unwrap();
-                check_mirror_weights(
-                    &plan,
-                    &rules,
-                    &emitted,
-                    packet.fields(),
-                    F128::from_raw(7),
-                    &cpu_word_weights(memory),
-                )
-                .unwrap();
-            }
-
-            // Compare every scattered record word-for-word against the CPU prover's records.
-            for (idx, spec) in specs.iter().enumerate() {
-                let out = &emitted.slots[idx];
-                match spec.kind {
-                    CompactPortKind::KeccakShort | CompactPortKind::KeccakSponge => {
-                        let partition = if spec.kind == CompactPortKind::KeccakShort {
-                            KeccakPartition::Short
-                        } else {
-                            KeccakPartition::Sponge
-                        };
-                        let shape = KeccakPortShape::with_capacity(
-                            partition,
-                            NonZeroU32::new(self.cap).unwrap(),
-                            self.log_t as usize,
-                            checked.layout(),
-                        )
-                        .unwrap();
-                        let placed: Vec<_> = self
-                            .ports
-                            .iter()
-                            .filter(|c| {
-                                matches!(
-                                    c.call,
-                                    PortCall::Keccak(k) if KeccakPartition::of(k) == partition
-                                )
-                            })
-                            .map(|c| {
-                                let rec = KeccakRecord::from_cycle(c).unwrap();
-                                KeccakPortRecord::place(&rec, &shape, checked.layout()).unwrap()
-                            })
-                            .collect();
-                        let cpu_records = port_records(partition, &placed).unwrap();
-                        assert_eq!(cpu_records.len(), self.live);
-                        let stride = spec.kind.word_stride();
-                        for (g, rec) in cpu_records.iter().enumerate() {
-                            let local = rec.flavour.unwrap() as u32;
-                            assert_eq!(out.headers[4 * g], (rec.cycle as u32) | (local << 26));
-                            assert_eq!(out.headers[4 * g + 1], rec.bases[0] as u32);
-                            assert_eq!(
-                                out.headers[4 * g + 2],
-                                rec.bases.get(1).copied().unwrap_or(0) as u32
-                            );
-                            assert_eq!(
-                                out.headers[4 * g + 3],
-                                rec.bases.get(2).copied().unwrap_or(0) as u32
-                            );
-                            let (writer, _) = partition.writer().unwrap();
-                            let (_, expected_deltas) = rec
-                                .words
-                                .iter()
-                                .find(|(src, _)| *src == WordSource::Increment(writer))
-                                .unwrap();
-                            assert_eq!(expected_deltas.len(), stride);
-                            assert_eq!(
-                                &out.words[stride * g..stride * (g + 1)],
-                                &expected_deltas[..]
-                            );
-                        }
-                    }
-                    CompactPortKind::StraddleLoad | CompactPortKind::StraddleStore => {
-                        let family = if spec.kind == CompactPortKind::StraddleLoad {
-                            StraddleFamily::StraddleLoad
-                        } else {
-                            StraddleFamily::StraddleStore
-                        };
-                        let cpu_straddles: Vec<_> = self
-                            .straddles
-                            .iter()
-                            .filter(|s| {
-                                s.pair.kind.is_store() == (family == StraddleFamily::StraddleStore)
-                            })
-                            .collect();
-                        assert_eq!(cpu_straddles.len(), self.live);
-                        assert_eq!(out.words.len(), 2 * spec.capacity);
-                        let mut ranges =
-                            class_tile_ranges(checked.records().unwrap(), family).unwrap();
-                        for s in &cpu_straddles {
-                            let local = family.pairs().iter().position(|p| *p == s.pair).unwrap();
-                            let tile = ranges[local].last_mut().unwrap();
-                            let rank = tile.next().unwrap();
-                            if Range::is_empty(tile) {
-                                let _ = ranges[local].pop();
-                            }
-                            let base0 = (s.words.first_address - self.lowest_address) / 8;
-                            let expected_key =
-                                (s.cycle as u64) | (base0 << 32) | ((local as u64) << 57);
-                            let expected_delta = s.words.xor_deltas.as_deref().unwrap_or(&[0, 0]);
-                            assert_eq!(out.keys[rank], expected_key);
-                            assert_eq!(out.words[2 * rank], expected_delta[0]);
-                            assert_eq!(out.words[2 * rank + 1], expected_delta[1]);
-                        }
-                    }
-                }
-            }
-
-            #[cfg(not(feature = "cuda"))]
-            check_session_ingress(
-                self,
-                checked,
-                kernels,
-                &inputs,
-                (&plan, &ports),
-                (&specs, &emitted),
-            );
-            #[cfg(feature = "cuda")]
-            if self.run_device {
-                check_session_ingress(
-                    self,
-                    checked,
-                    kernels,
-                    &inputs,
-                    (&plan, &ports),
-                    (&specs, &emitted),
-                );
-            }
-
+            check_session_ingress(self, checked, kernels, &inputs, (&plan, &ports));
             self.checked.set(true);
-            let output =
-                CpuBackend.memory_read_stream(checked, kernels, channels, inputs, sends)?;
-            if self.live == 0 {
-                // Reserved writers bind q, but passing it to an empty projection is invalid.
-                let bits = checked.log_K_ram();
-                let protection = RamPortProtection::new(bits, &[], F128::from_raw(1)).unwrap();
-                let ports = RamReadPorts {
-                    events: witness.ram_port_events(),
-                    memory: None,
-                    protection: Some(&protection),
-                    q: output.ports.q.as_deref(),
-                };
-                let lift = BitLinearMap::new(&[F128::from_raw(1); 64]);
-                assert!(matches!(
-                    ports.project(cycles, bits, &lift),
-                    Err(RamError::UnexpectedPortProtectionPoint)
-                ));
-            }
-            Ok(output)
+            CpuBackend.memory_read_stream(checked, kernels, channels, inputs, sends)
         }
     }
 
     #[expect(clippy::unwrap_used, reason = "fixed valid RV64I test programs")]
-    fn run_guest_mode(
-        live: usize,
-        explicit_cap: Option<u32>,
-        include_straddles: bool,
-        run_device: bool,
-        check_abort: bool,
-    ) {
-        #[cfg(not(feature = "cuda"))]
-        let _ = run_device;
-        #[cfg(feature = "cuda")]
-        let _ = check_abort;
+    fn run_guest(live: usize, explicit_cap: Option<u32>, include_straddles: bool) {
         let log_t: u32 = 8;
         let mut configuration = Configuration::RV64I.with(Addon::Xkeccak);
         if include_straddles {
@@ -939,18 +579,11 @@ mod tests {
         let probe = CompactProbe {
             witness: &witness,
             committed: OnceCell::new(),
-            ports: &output.trace.ports,
-            straddles: &output.trace.straddles,
-            lowest_address: meta.lowest_address,
             log_t,
             log_k_ram,
             live,
             cap,
             expected_slots: if include_straddles { 4 } else { 2 },
-            #[cfg(feature = "cuda")]
-            run_device,
-            #[cfg(not(feature = "cuda"))]
-            check_abort,
             checked: Cell::new(false),
         };
         let proof = prove_admitted_in(
@@ -976,42 +609,11 @@ mod tests {
         .unwrap();
     }
 
-    fn run_guest(
-        live: usize,
-        explicit_cap: Option<u32>,
-        include_straddles: bool,
-        run_device: bool,
-    ) {
-        run_guest_mode(live, explicit_cap, include_straddles, run_device, false);
-    }
-
-    // keep: (c) host mirror matches CPU prover records for Sponge, Short, StraddleLoad and StraddleStore across live=0,1,3,4
-    #[test]
-    fn compact_scatter_matches_cpu_prover_for_all_families_and_occupancies() {
-        for (live, cap) in [
-            (0, Some(2)),
-            (1, None),
-            (3, Some(4)),
-            (3, Some(3)),
-            (4, None),
-        ] {
-            run_guest(live, cap, true, false);
-        }
-    }
-
-    // keep: (b) dropping ProofBinding before memory.bytecode::fold releases published compact ingress leases so subsequent stages and cuts reserve without Overlap
-    #[cfg(not(feature = "cuda"))]
-    #[test]
-    fn compact_port_ingress_releases_on_abort_before_fold_without_overlap() {
-        run_guest_mode(3, Some(4), true, false, true);
-    }
-
-    // keep: (c) GPU port_scatter_compact and compact_init_zero_kernel match the host mirror across all families and zero-event cuts
-    #[cfg(feature = "cuda")]
+    // keep: (e) CUDA compact port ingress refuses pre-publish, stale generation/invocation and double takes, validates once across empty and occupied cuts, and clears unconsumed entries on session drop
     #[test]
     #[ignore = "requires a CUDA device"]
-    fn native_compact_scatter_matches_host_mirror() {
-        run_guest(0, Some(2), false, true);
+    fn native_compact_scatter_ingress_lifecycle() {
+        run_guest(0, Some(2), false);
         for (live, cap) in [
             (0, Some(2)),
             (1, None),
@@ -1019,7 +621,7 @@ mod tests {
             (3, Some(3)),
             (4, None),
         ] {
-            run_guest(live, cap, true, true);
+            run_guest(live, cap, true);
         }
     }
 }

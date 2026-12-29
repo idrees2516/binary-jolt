@@ -47,7 +47,7 @@ use super::CudaSession;
 use crate::device::schedule::ram::address::{AddressLayout, AddressTables, MAX_RANGES};
 use crate::device::schedule::ram::batch::{Batch, BoundMember, LocalStep, Member};
 use crate::device::schedule::ram::cycle::{chunk_fields, cycle_member, CycleTables};
-use crate::device::schedule::ram::joint::{Program, Provider as ReadMember};
+use crate::device::schedule::ram::joint::{validate, Provider as ReadMember};
 use crate::device::schedule::ram::output::{
     output_member, pack_words, reconstruct_words, OutputTables,
 };
@@ -199,7 +199,6 @@ impl PairLayout {
 #[derive(Debug)]
 pub(super) struct ReadLayout {
     batches: [Batch; 2],
-    programs: [Option<Program>; 2],
     pub(super) source: SourceLayout,
     registers: MemberPlan,
     banks: BankLayout<2, 4>,
@@ -273,33 +272,6 @@ impl Shape {
     }
 }
 
-impl CudaSession<'_> {
-    /// The caller selects Output from the admitted statement before graph capture.
-    pub fn memory_programs<S: BitsCommitmentProver>(
-        &self,
-        checked: &CheckedInputs<'_, S>,
-        output: bool,
-    ) -> Result<(&Program, &Program), ScheduleError> {
-        let layouts = self.shape.memory_layouts_for(checked.families());
-        let read = layouts
-            .read
-            .as_ref()
-            .filter(|r| r.holds(checked))
-            .ok_or_else(shape_error)?;
-        let value = layouts
-            .value
-            .as_ref()
-            .filter(|v| v.holds(checked))
-            .ok_or_else(shape_error)?;
-        Ok((
-            read.programs[usize::from(output)]
-                .as_ref()
-                .ok_or_else(shape_error)?,
-            value.program.as_ref().ok_or_else(shape_error)?,
-        ))
-    }
-}
-
 impl ReadLayout {
     pub(super) fn declare(shape: &mut Shape, layout: &Layout) -> Result<Self, ScheduleError> {
         Self::configured(shape, layout, None, None)
@@ -345,21 +317,14 @@ impl ReadLayout {
             let candidate =
                 schedule(relation, &claims, &challenges, kind)?.ok_or_else(shape_error)?;
             let batch = Batch::declare(shape, candidate.schedule, candidate.members, live.clone())?;
-            let program = if (register_bits..=25).contains(&ram_bits) && log_t <= 26 {
-                Some(Program::compile(
-                    ram_bits,
-                    log_t,
-                    &candidate.routes,
-                    &batch,
-                )?)
-            } else {
-                None
-            };
-            Ok::<_, ScheduleError>((batch, program))
+            if (register_bits..=25).contains(&ram_bits) && log_t <= 26 {
+                validate(ram_bits, log_t, &candidate.routes, &batch)?;
+            }
+            Ok::<_, ScheduleError>(batch)
         };
-        let (with_output, with_program) = declare_batch(&relation)?;
+        let with_output = declare_batch(&relation)?;
         relation.ram_output_check = None;
-        let (without_output, without_program) = declare_batch(&relation)?;
+        let without_output = declare_batch(&relation)?;
         let source = SourceLayout::declare(shape, layout, capacity, live.clone())?;
         let (a, b, constants, eq, checkpoint_fields, scratch_fields) = if let Some(cap) = capacity {
             let s = PairedReadSizes::new(log_t, register_bits, cap);
@@ -371,7 +336,6 @@ impl ReadLayout {
         let words = 1 << ram_bits;
         Ok(Self {
             batches: [without_output, with_output],
-            programs: [without_program, with_program],
             source,
             registers,
             banks: BankLayout::declare(shape, capacity.is_some(), a, b, live.clone())?,
@@ -839,5 +803,5 @@ where
     Err(session.fail_device_stage(BATCH))
 }
 
-#[cfg(all(test, feature = "test-utils"))]
-pub(super) mod tests;
+#[cfg(all(test, feature = "cuda", feature = "test-utils"))]
+mod tests;

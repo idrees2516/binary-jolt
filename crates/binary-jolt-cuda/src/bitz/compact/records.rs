@@ -2,8 +2,6 @@
 
 use crate::prime_word::PrimeWord;
 use binary_jolt_arith::integer::{IntegerClass, LinearForm, MOpcode, SliceRead};
-#[cfg(all(test, feature = "test-utils"))]
-use binary_jolt_integer::{ProofPrime, Residue};
 use binary_jolt_verifier::bitz::piop::{slot_form, ClassKind, InField, IntegerLayout, Side};
 use std::ops::Range;
 use thiserror::Error;
@@ -23,7 +21,7 @@ pub(crate) const TERM_WORDS: usize = 4;
 pub(crate) const DUMMY_WORDS: usize = 5;
 
 mod metadata;
-use metadata::{Coefficients, Recipes, Symbolic};
+use metadata::{Recipes, Symbolic};
 pub(crate) use metadata::{RecordMetadata, RecordTables};
 
 /// The only borrowed descriptor constructor. Upload the canonical layout, fill
@@ -41,35 +39,14 @@ pub enum CompactError {
     Shape,
     #[error("the trace domain must be a power of two addressable by u32 cycle pointers")]
     TraceDomain,
-    #[cfg(all(test, feature = "test-utils"))]
-    #[error("cycle pointer {pointer} is outside trace domain {trace_rows}")]
-    Pointer { pointer: u32, trace_rows: u64 },
     #[error("a compact allocation size exceeds the supported address space")]
     Overflow,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "constructed by host fixture packers in tests")
-    )]
-    #[error("the compact ingress host allocation failed")]
-    HostAllocation,
     #[error("a catalogue left or right form can reach 2^126")]
     IntegerBound,
     #[error("the compact record epoch or native source identity differs")]
     Identity,
     #[error("the compact record layout or modulus differs")]
     Binding,
-    #[cfg(all(test, feature = "test-utils"))]
-    #[error("this stage does not support compact bigint records")]
-    Bigint,
-}
-
-/// Live rows in little-endian logical-bit order, with one cycle pointer per row.
-#[cfg(all(test, feature = "test-utils"))]
-#[derive(Clone, Copy)]
-pub struct CompactClassInput<'a> {
-    pub opcode: MOpcode,
-    pub logical: &'a [u8],
-    pub cycles: &'a [u32],
 }
 
 /// The caller's native-source binding for one proof execution. The host adapter
@@ -99,14 +76,6 @@ pub(crate) struct PayloadLayout {
 }
 
 impl PayloadLayout {
-    #[cfg(all(test, feature = "test-utils"))]
-    fn new(layout: &IntegerLayout) -> Result<Self, CompactError> {
-        if layout.is_bigint() {
-            return Err(CompactError::Bigint);
-        }
-        Self::from_counts(layout.m_blocks().map(|(opcode, b)| (opcode, b.records)))
-    }
-
     pub(crate) fn from_counts(
         counts: impl Iterator<Item = (MOpcode, u64)>,
     ) -> Result<Self, CompactError> {
@@ -146,62 +115,6 @@ impl PayloadLayout {
             .ok_or(CompactError::Overflow)?;
         Ok(offset..*end)
     }
-
-    #[cfg(all(test, feature = "test-utils"))]
-    pub(crate) fn pack(
-        &self,
-        trace_rows: u64,
-        inputs: &[CompactClassInput<'_>],
-    ) -> Result<Vec<u8>, CompactError> {
-        check_trace_domain(trace_rows)?;
-        if inputs.len() != self.classes.len() {
-            return Err(CompactError::Shape);
-        }
-        let mut classes = [None; MOpcode::ALL.len()];
-        for input in inputs {
-            if classes[input.opcode as usize].replace(input).is_some() {
-                return Err(CompactError::Shape);
-            }
-        }
-        for span in &self.classes {
-            let input = classes[span.opcode as usize].ok_or(CompactError::Shape)?;
-            if input.cycles.len() != span.records || input.logical.len() != span.logical.len() {
-                return Err(CompactError::Shape);
-            }
-        }
-        let mut payload = Vec::new();
-        payload
-            .try_reserve_exact(self.bytes)
-            .map_err(|_| CompactError::HostAllocation)?;
-        payload.resize(self.bytes, 0);
-        for span in &self.classes {
-            let input = classes[span.opcode as usize].ok_or(CompactError::Shape)?;
-            let used = span.opcode.class().logical_bits() % 8;
-            if used != 0
-                && input
-                    .logical
-                    .chunks_exact(span.stride)
-                    .any(|row| row.last().is_some_and(|byte| byte >> used != 0))
-            {
-                return Err(CompactError::Shape);
-            }
-            payload[span.logical.clone()].copy_from_slice(input.logical);
-            for (&pointer, output) in input
-                .cycles
-                .iter()
-                .zip(payload[span.pointers.clone()].as_chunks_mut::<4>().0)
-            {
-                if u64::from(pointer) >= trace_rows {
-                    return Err(CompactError::Pointer {
-                        pointer,
-                        trace_rows,
-                    });
-                }
-                output.copy_from_slice(&pointer.to_le_bytes());
-            }
-        }
-        Ok(payload)
-    }
 }
 
 fn check_trace_domain(trace_rows: u64) -> Result<(), CompactError> {
@@ -211,15 +124,7 @@ fn check_trace_domain(trace_rows: u64) -> Result<(), CompactError> {
     Ok(())
 }
 
-struct Prepared<P> {
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "only the packed host fixture carries a non-unit payload"
-        )
-    )]
-    payload: P,
+struct Prepared {
     layout: CompactLayout,
     classes: Vec<u64>,
     equations: Vec<u64>,
@@ -230,41 +135,15 @@ struct Prepared<P> {
     initial_words: usize,
 }
 
-#[cfg(all(test, feature = "test-utils"))]
-impl Prepared<Vec<u8>> {
-    fn new(
-        fq: &ProofPrime<'_>,
-        trace_rows: u64,
-        layout: &IntegerLayout,
-        inputs: &[CompactClassInput<'_>],
-    ) -> Result<Self, CompactError> {
-        let rows = PayloadLayout::new(layout)?;
-        let payload = rows.pack(trace_rows, inputs)?;
-        Self::with_payload(fq, layout, &rows, payload)
-    }
-}
-
-impl<P> Prepared<P> {
-    #[cfg(all(test, feature = "test-utils"))]
-    fn with_payload(
-        fq: &ProofPrime<'_>,
-        layout: &IntegerLayout,
-        rows: &PayloadLayout,
-        payload: P,
-    ) -> Result<Self, CompactError> {
-        Self::prepare(Coefficients::Host(fq), layout, rows, payload, None)
-    }
-
+impl Prepared {
     fn prepare(
-        mut coefficients: Coefficients<'_, '_>,
+        recipes: &mut Recipes,
         layout: &IntegerLayout,
         rows: &PayloadLayout,
-        payload: P,
         wide: Option<&BigintPayloadLayout>,
     ) -> Result<Self, CompactError> {
         let compact_layout = CompactLayout::new(layout)?;
         let mut out = Self {
-            payload,
             classes: vec![0; compact_layout.classes.len() * (CLASS_WORDS + DUMMY_WORDS)],
             layout: compact_layout,
             equations: Vec::new(),
@@ -277,10 +156,10 @@ impl<P> Prepared<P> {
         for index in 0..out.layout.classes.len() {
             match out.layout.classes[index].block.kind {
                 ClassKind::M(_) => {
-                    out.append_class(&mut coefficients, index, rows, layout.log_slots())?;
+                    out.append_class(recipes, index, rows, layout.log_slots())?;
                 }
                 ClassKind::Bigint(_) => {
-                    out.append_bigint(&mut coefficients, index, wide, layout.log_slots())?;
+                    out.append_bigint(recipes, index, wide, layout.log_slots())?;
                 }
             }
         }
@@ -310,7 +189,7 @@ impl<P> Prepared<P> {
 
     fn append_class(
         &mut self,
-        coefficients: &mut Coefficients<'_, '_>,
+        recipes: &mut Recipes,
         index: usize,
         rows: &PayloadLayout,
         rounds: usize,
@@ -346,7 +225,7 @@ impl<P> Prepared<P> {
         let first = self.equation_count;
         let live = usize::try_from(block.records).map_err(|_| CompactError::Overflow)?;
         for equation in 0..class.equations().len() {
-            self.append_equation(coefficients, class, equation, live, rounds)?;
+            self.append_equation(recipes, class, equation, live, rounds)?;
         }
         let capacity = 1u64
             .checked_shl(block.log_capacity as u32)
@@ -368,7 +247,7 @@ impl<P> Prepared<P> {
 
     fn append_equation(
         &mut self,
-        coefficients: &mut Coefficients<'_, '_>,
+        recipes: &mut Recipes,
         class: &IntegerClass,
         equation: usize,
         live: usize,
@@ -379,13 +258,7 @@ impl<P> Prepared<P> {
             let form = slot_form(class, equation, side).ok_or(CompactError::Shape)?;
             let start = self.terms.len() / TERM_WORDS;
             let constant = if side == Side::Output {
-                match coefficients {
-                    #[cfg(all(test, feature = "test-utils"))]
-                    Coefficients::Host(fq) => self.residue_form(fq, class, form)?,
-                    Coefficients::Device(recipes, _) => {
-                        self.recipe_form(recipes, form, false, |slice| Self::slice(class, slice))?
-                    }
-                }
+                self.recipe_form(recipes, form, false, |slice| Self::slice(class, slice))?
             } else {
                 self.integer_form(class, form)?
             };
@@ -473,29 +346,4 @@ impl<P> Prepared<P> {
         }
         Ok(PrimeWord::new(constant as u128))
     }
-
-    #[cfg(all(test, feature = "test-utils"))]
-    fn residue_form(
-        &mut self,
-        fq: &ProofPrime<'_>,
-        class: &IntegerClass,
-        form: &LinearForm,
-    ) -> Result<PrimeWord, CompactError> {
-        let lowered = form.lower(&InField(fq));
-        for (coefficient, slice) in lowered.slices {
-            let [offset, width] = Self::slice(class, slice)?;
-            let word = Self::montgomery(fq, coefficient);
-            self.terms.extend([offset, width, word.lo, word.hi]);
-        }
-        Ok(Self::montgomery(fq, lowered.constant))
-    }
-
-    #[cfg(all(test, feature = "test-utils"))]
-    fn montgomery<'q>(fq: &ProofPrime<'q>, value: Residue<'q>) -> PrimeWord {
-        PrimeWord::new(fq.to_canonical(fq.mul(value, fq.radix())))
-    }
 }
-
-#[cfg(all(test, feature = "test-utils"))]
-#[path = "records_tests.rs"]
-mod tests;

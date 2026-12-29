@@ -347,6 +347,7 @@ fn link_addr_takes_the_whole_class_link_target() {
                         read.evaluate(&aux.unwrap()).unwrap()
                     }
                     PortColumn::Mask { .. }
+                    | PortColumn::Codes
                     | PortColumn::JointTile { .. }
                     | PortColumn::TraceWeight
                     | PortColumn::Pushed { .. } => unreachable!("not a link column"),

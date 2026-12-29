@@ -145,14 +145,52 @@ impl DynamicRam {
     }
 
     pub(super) fn apply_delta(&mut self, added: &[i64; 65]) -> bool {
-        let mut next = self.nonzero;
-        for (count, &delta) in next.iter_mut().zip(added).skip(usize::from(self.floor) + 1) {
-            let Some(total) = count.checked_add(delta).filter(|&n| n >= 0) else {
-                return false;
-            };
-            *count = total;
+        let start = usize::from(self.floor) + 1;
+        let Some((nonzero, deltas)) = self.nonzero.get_mut(start..).zip(added.get(start..)) else {
+            return true;
+        };
+        let (nz_chunks, nz_tail) = nonzero.as_chunks_mut::<8>();
+        let (d_chunks, d_tail) = deltas.as_chunks::<8>();
+        let mut failed_at = None;
+        'outer: for (chunk_idx, (nz_chunk, d_chunk)) in
+            nz_chunks.iter_mut().zip(d_chunks).enumerate()
+        {
+            if d_chunk.iter().fold(0_i64, |acc, &v| acc | v) == 0 {
+                continue;
+            }
+            let base = chunk_idx * 8;
+            for (offset, (count, &delta)) in nz_chunk.iter_mut().zip(d_chunk).enumerate() {
+                if delta == 0 {
+                    continue;
+                }
+                if let Some(total) = count.checked_add(delta).filter(|&n| n >= 0) {
+                    *count = total;
+                } else {
+                    failed_at = Some(base + offset);
+                    break 'outer;
+                }
+            }
         }
-        self.nonzero = next;
+        if failed_at.is_none() {
+            let tail_base = nz_chunks.len() * 8;
+            for (offset, (count, &delta)) in nz_tail.iter_mut().zip(d_tail).enumerate() {
+                if delta == 0 {
+                    continue;
+                }
+                if let Some(total) = count.checked_add(delta).filter(|&n| n >= 0) {
+                    *count = total;
+                } else {
+                    failed_at = Some(tail_base + offset);
+                    break;
+                }
+            }
+        }
+        if let Some(i) = failed_at {
+            for (prev, &prev_delta) in nonzero.iter_mut().zip(deltas).take(i) {
+                *prev -= prev_delta;
+            }
+            return false;
+        }
         true
     }
 

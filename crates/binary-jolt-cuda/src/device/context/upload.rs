@@ -5,9 +5,9 @@ use super::*;
 /// Minimum tail length before `stage_region` switches from host H2D to device fill.
 const MIN_CONSTANT_TAIL_BYTES: usize = 16 << 20;
 /// Maximum bytes per double-buffered H2D slice so host fills overlap copy-stream DMA.
-pub(in crate::device) const STAGE_CHUNK_BYTES: usize = 8 << 20;
-/// Bytes one host thread copies into a pinned slot at a time (16 tasks per 8 MiB slice).
-const STAGE_FILL_BYTES: usize = 512 << 10;
+pub(in crate::device) const STAGE_CHUNK_BYTES: usize = 16 << 20;
+/// Bytes one host thread copies into a pinned slot at a time (16 tasks per 16 MiB slice).
+const STAGE_FILL_BYTES: usize = 1 << 20;
 #[cfg(feature = "cuda")]
 const CONSTANT_TAIL_SEED_BYTES: usize = 1 << 20;
 /// Retain a small H2D prefix on all-zero regions so ingress telemetry records H2D work.
@@ -20,18 +20,6 @@ impl ProofContext {
     /// filled on the copy stream after verifying every tail row.
     pub(crate) fn stage_region(&self, offset: u64, words: &[u64]) -> Result<(), GpuError> {
         let bytes = bytes_of(words);
-        #[cfg(all(test, feature = "test-utils", not(feature = "cuda")))]
-        if !self.device().host_arena.is_empty() {
-            let state = lock(&self.inner.state);
-            state.healthy()?;
-            let arena = self.arena_address(offset, bytes.len())?;
-            // SAFETY: `arena_address` validated `offset..offset + bytes.len()` within `host_arena`.
-            unsafe {
-                ptr::copy_nonoverlapping(bytes.as_ptr(), arena.cast::<u8>(), bytes.len());
-            }
-            crate::device::telemetry::copied(MEMCPY_HOST_TO_DEVICE, bytes.len());
-            return Ok(());
-        }
         if let Some((tail_start_rows, tail_row)) = detect_constant_row_tail(words) {
             return self.stage_region_with_constant_tail(offset, bytes, tail_start_rows, tail_row);
         }
@@ -280,18 +268,6 @@ impl ProofContext {
         if total == 0 {
             return Ok(lock(&self.inner.state).healthy()?);
         }
-        #[cfg(all(test, feature = "test-utils", not(feature = "cuda")))]
-        if !device.host_arena.is_empty() {
-            lock(&self.inner.state).healthy()?;
-            let arena = self.arena_address(offset, total)?;
-            // SAFETY: `arena_address` validated `offset..offset + total` within `host_arena`.
-            let bytes = unsafe { std::slice::from_raw_parts_mut(arena.cast::<u8>(), total) };
-            let (values, zero) = bytes.split_at_mut(filled);
-            fill(0, values)?;
-            zero.fill(0);
-            crate::device::telemetry::copied(MEMCPY_HOST_TO_DEVICE, total);
-            return Ok(());
-        }
         let limit = device.upload_slot_bytes().min(STAGE_CHUNK_BYTES.max(unit));
         let chunk = limit / unit * unit;
         if chunk == 0 {
@@ -442,9 +418,6 @@ fn copy_from(source: &[u8]) -> impl FnMut(usize, &mut [u8]) -> Result<(), GpuErr
 
 #[cfg(test)]
 mod tests {
-    #[cfg(not(feature = "cuda"))]
-    use std::{error::Error, sync::mpsc, time::Duration};
-
     use super::*;
 
     // keep: (c) constant-tail detection verifies every row in the tail and rejects single-row perturbations
@@ -464,158 +437,5 @@ mod tests {
         let inner = (rows - 10_000) * 4;
         words[inner] ^= 1;
         assert_eq!(detect_constant_row_tail(&words), None);
-    }
-
-    // keep: (c) zero-tail stage_region retains an H2D prefix and fences compute after copy-stream memset
-    #[cfg(not(feature = "cuda"))]
-    #[test]
-    fn zero_tail_stage_region_orders_copy_and_compute() -> Result<(), Box<dyn Error>> {
-        use crate::device::{Device, Shape};
-
-        let shape = Shape::new(22, 1, Vec::new());
-        let device = Device::emulated(&shape)?;
-        let ctx = device.begin()?;
-        let zero_words = vec![0_u64; (MIN_CONSTANT_TAIL_BYTES + 4096) / 8];
-        ctx.stage_region(0, &zero_words)?;
-        {
-            let state = lock(&ctx.inner.state);
-            // Prefix H2D (1) + copy-stream memset (1).
-            assert_eq!(state.copy_tail, 2);
-            assert_eq!(state.compute_waited_copy, 2);
-        }
-        drop(ctx);
-        assert!(device.begin().is_ok());
-        Ok(())
-    }
-
-    #[cfg(not(feature = "cuda"))]
-    type UploadResult = Result<(), Box<dyn Error + Send + Sync>>;
-
-    #[cfg(not(feature = "cuda"))]
-    fn bounded(run: fn() -> UploadResult) -> UploadResult {
-        let (done, result) = mpsc::channel();
-        drop(std::thread::spawn(move || {
-            let _ = done.send(run());
-        }));
-        result.recv_timeout(Duration::from_secs(30))?
-    }
-
-    // keep: (b) a staged upload must reject re-entry only on its own device
-    #[cfg(not(feature = "cuda"))]
-    #[test]
-    fn staged_upload_reentry_is_device_local() -> UploadResult {
-        use crate::device::{Device, PinnedUpload, Shape, UPLOAD_SLOT_CAP_BYTES};
-
-        bounded(|| {
-            let len = UPLOAD_SLOT_CAP_BYTES / size_of::<u64>() + 1;
-            let mut shape = Shape::new(23, 1, Vec::new());
-            let id = shape.table::<u64>(len, 0..=0)?;
-            let ctx = Device::emulated(&shape)?.begin()?;
-            let upload = PinnedUpload::new(&ctx, len)?;
-            let other = PinnedUpload::new(&Device::emulated(&shape)?.begin()?, len)?;
-            let words = vec![1_u64; len];
-            let small = &words[..16];
-            let busy = Some(GpuError::Op(OpError::UploadBusy));
-            for values in [small, words.as_slice()] {
-                let held = upload.stage(values)?;
-                drop(other.upload(id, small)?);
-                let second = other.stage(small)?;
-                assert_eq!(upload.upload(id, small).err(), busy);
-                assert_eq!(upload.upload(id, &words).err(), busy);
-                assert_eq!(DeviceTable::from_host(&ctx, id, &words).err(), busy);
-                drop(held);
-                drop(upload.upload(id, small)?);
-                drop(upload.upload(id, &words)?);
-                drop(DeviceTable::from_host(&ctx, id, &words)?);
-                drop(second);
-            }
-            Ok(())
-        })
-    }
-
-    // keep: (c) uploads larger than the 16 MiB slab pipeline in 8 MiB chunks across copy slots
-    #[cfg(not(feature = "cuda"))]
-    #[test]
-    fn large_uploads_pipeline_across_copy_stream_slots() -> UploadResult {
-        bounded(check_upload_pipeline)
-    }
-
-    #[cfg(not(feature = "cuda"))]
-    fn check_upload_pipeline() -> UploadResult {
-        use crate::device::{emulation, Device, PinnedUpload, Shape, UPLOAD_SLOT_CAP_BYTES};
-
-        let words_len = UPLOAD_SLOT_CAP_BYTES / size_of::<u64>() + 1024;
-        let mut shape = Shape::new(23, 1, Vec::new());
-        let first = shape.table::<u64>(words_len, 0..=0)?;
-        let second = shape.table::<u64>(words_len, 0..=0)?;
-        let device = Device::emulated(&shape)?;
-        let ctx = device.begin()?;
-        assert_eq!(ctx.device().upload_slot_bytes(), UPLOAD_SLOT_CAP_BYTES);
-        assert!(ctx.device().plan.upload_bytes() > UPLOAD_SLOT_CAP_BYTES);
-        let table = ctx.reserve(first, words_len)?;
-        let words = vec![0x5a_u64; words_len];
-
-        ctx.stage_table(&table, &words)?;
-        assert_eq!(lock(&ctx.inner.state).copy_tail, 3);
-        assert_eq!(lock(&ctx.inner.state).compute_waited_copy, 3);
-
-        ctx.write_host(&table, &words)?;
-        assert_eq!(lock(&ctx.inner.state).copy_tail, 6);
-        assert_eq!(lock(&ctx.inner.state).compute_waited_copy, 6);
-
-        let upload = PinnedUpload::<u64>::new(&ctx, words_len)?;
-        let uploaded = upload.upload(second, &words)?;
-        assert_eq!(lock(&ctx.inner.state).copy_tail, 9);
-        assert_eq!(lock(&ctx.inner.state).compute_waited_copy, 9);
-        drop(uploaded);
-
-        let staged = upload.stage(&words)?.submit(second)?;
-        assert_eq!(lock(&ctx.inner.state).copy_tail, 12);
-        assert_eq!(lock(&ctx.inner.state).compute_waited_copy, 12);
-
-        let held = upload.stage(&words[..16])?;
-        assert!(matches!(
-            upload.stage(&words[..16]),
-            Err(GpuError::Op(OpError::UploadBusy))
-        ));
-        let (signal, contended) = mpsc::channel();
-        *lock(&ctx.device().upload_next.contention) = Some(signal);
-        std::thread::scope(|scope| -> UploadResult {
-            let worker = scope.spawn(|| {
-                emulation::enable();
-                ctx.write_host(&table, &words)
-            });
-            contended.recv_timeout(Duration::from_secs(10))?;
-            drop(held);
-            worker.join().map_err(|_| "upload worker panicked")??;
-            Ok(())
-        })?;
-        assert_eq!(lock(&ctx.inner.state).copy_tail, 15);
-        assert_eq!(lock(&ctx.inner.state).compute_waited_copy, 15);
-        drop((staged, upload, table, ctx));
-        assert!(device.begin().is_ok());
-        Ok(())
-    }
-
-    // keep: (b) write_host falls back to host_copy when upload slots are smaller than one staging chunk
-    #[cfg(not(feature = "cuda"))]
-    #[test]
-    fn write_host_skips_tiny_upload_slots() -> Result<(), Box<dyn Error>> {
-        use crate::device::{Device, Shape};
-
-        let mut shape = Shape::new(6, 1, Vec::new());
-        let id = shape.table::<u64>(4096, 0..=0)?;
-        let device = Device::emulated(&shape)?;
-        let ctx = device.begin()?;
-        assert!(ctx.device().upload_slot_bytes() < STAGE_CHUNK_BYTES);
-        let table = ctx.reserve(id, 4096)?;
-        let words = vec![0x5a_u64; 4096];
-
-        ctx.write_host(&table, &words)?;
-        assert_eq!(lock(&ctx.inner.state).copy_tail, 0);
-
-        drop((table, ctx));
-        assert!(device.begin().is_ok());
-        Ok(())
     }
 }

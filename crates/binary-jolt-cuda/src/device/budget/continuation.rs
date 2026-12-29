@@ -11,6 +11,8 @@ use crate::backend::bitz::{BitzError, BitzLayouts};
 use crate::backend::{JointBatch, MemoryLayouts, ReduceLayouts, RouterLayouts};
 use crate::device::advice::AdviceLayout;
 use crate::device::expand::{ExpandLayout, StreamInputs};
+#[cfg(feature = "cuda")]
+use crate::device::plan::TableId;
 use crate::device::schedule::router_cycles::ResidentProgram;
 use crate::device::schedule::ScheduleError;
 use crate::device::whir::snapshot::ContinuationSlots;
@@ -27,8 +29,6 @@ pub const MAX_CHECKPOINTS_PER_CUT: usize = 65_539;
 pub enum ContinuationPlanError {
     #[error(transparent)]
     Capability(#[from] CapabilityMiss),
-    #[error("a continuation shape requires at least one cut")]
-    NoCuts,
     #[error("continuation cut {index} disagrees with the stream or commitment geometry")]
     CutGeometry { index: usize },
     #[error("cannot plan live cut {index}: {reason}")]
@@ -57,6 +57,8 @@ pub(super) struct ContinuationLayouts {
     pub(super) routers: RouterLayouts,
     pub(super) reduce: ReduceLayouts,
     pub(super) bitz: Option<BitzLayouts>,
+    #[cfg(feature = "cuda")]
+    pub(super) keccak: Option<(TableId<u8>, usize)>,
 }
 
 impl Shape {
@@ -101,6 +103,14 @@ impl Shape {
             cut.bitz.as_ref()
         } else {
             self.bitz_layouts()
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) fn keccak_for(&self, families: &FamilyDescriptor) -> Option<(TableId<u8>, usize)> {
+        match self.continuation_cut(families) {
+            Some(cut) => cut.keccak,
+            None => self.keccak,
         }
     }
 

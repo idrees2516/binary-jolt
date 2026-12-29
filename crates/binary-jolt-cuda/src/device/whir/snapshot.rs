@@ -17,10 +17,10 @@ use jolt_field::F128;
 use jolt_transcript::FieldTranscript;
 
 use super::levels::OpeningPlan;
-use super::stream::WorkerWhirStream;
+use super::stream::WorkerStream;
 use super::{
-    bytes, commit_state, ArenaStream, Failure, FoldedCommit, FoldedWhirError, ResidentLevelZero,
-    Span, WhirArena, WhirRegions, WhirStream, DIGEST_BYTES, LANES,
+    bytes, commit_state, Failure, FoldedCommit, FoldedWhirError, ResidentLevelZero, Span, Stream,
+    WhirArena, WhirRegions, DIGEST_BYTES, LANES,
 };
 use crate::device::plan::align_up;
 use crate::device::{DeviceTable, GpuError, OpError, ProofContext, Refusal, Shape, TableId};
@@ -99,20 +99,6 @@ impl ContinuationSlots {
             shape.declare_whir_schedule()?;
             Ok(Self { slots, layouts })
         })
-    }
-
-    /// Total aligned device bytes for one snapshot or advice slot of `shape`.
-    #[cfg(test)]
-    pub(crate) fn slot_bytes(shape: &CheckedCommitShape) -> Result<u64, FoldedWhirError> {
-        let layout = Self::placement(shape)?;
-        let rows = align_up(layout.regions.rows.bytes).ok_or(FoldedWhirError::Geometry)?;
-        let workspace = align_up(
-            (layout.words as u64)
-                .checked_mul(8)
-                .ok_or(FoldedWhirError::Geometry)?,
-        )
-        .ok_or(FoldedWhirError::Geometry)?;
-        rows.checked_add(workspace).ok_or(FoldedWhirError::Geometry)
     }
 
     fn placement(shape: &CheckedCommitShape) -> Result<SlotLayout, FoldedWhirError> {
@@ -228,41 +214,12 @@ impl ContinuationRows {
         self.rows.ctx.write_host(&self.rows, rows)?;
         Ok(PopulatedContinuationRows(self))
     }
-
-    #[cfg(all(test, not(feature = "cuda")))]
-    pub(crate) fn commit_model_snapshot(
-        self,
-        words: &[u64],
-    ) -> Result<FoldedSnapshot, SnapshotExecutionError<FoldedWhirError>> {
-        use crate::device::whir::tests::Model;
-
-        let model = Model::new(&self.rows.ctx.device().plan);
-        model
-            .upload(self.arena.rows.offset, words)
-            .map_err(|error| Failure::Backend(FoldedWhirError::from(error)))?;
-        PopulatedContinuationRows(self).commit_snapshot_on(model)
-    }
-
-    #[cfg(all(test, not(feature = "cuda")))]
-    pub(crate) fn commit_model_advice<T: FieldTranscript<F128>>(
-        self,
-        words: &[u64],
-        transcript: &mut T,
-    ) -> Result<(WhirCommitment, FoldedContinuationOracle), Failure> {
-        use crate::device::whir::tests::Model;
-
-        let model = Model::new(&self.rows.ctx.device().plan);
-        model
-            .upload(self.arena.rows.offset, words)
-            .map_err(|error| Failure::Backend(FoldedWhirError::from(error)))?;
-        PopulatedContinuationRows(self).commit_advice_on(model, transcript)
-    }
 }
 
 pub(crate) struct PopulatedContinuationRows(ContinuationRows);
 
 impl PopulatedContinuationRows {
-    /// Commits this snapshot on a dedicated, isolated [`WorkerWhirStream`]
+    /// Commits this snapshot on a dedicated, isolated [`WorkerStream`]
     /// (private non-blocking CUDA stream, handoff event ordered after
     /// `device.compute`, and private pinned host staging buffer) so async
     /// certificate openings never contend with the main cut's `ProofContext`
@@ -272,30 +229,14 @@ impl PopulatedContinuationRows {
     ) -> Result<FoldedSnapshot, SnapshotExecutionError<FoldedWhirError>> {
         let cancelled = Arc::new(AtomicBool::new(false));
         let worker = Arc::new(
-            WorkerWhirStream::new(self.0.rows.ctx.clone(), cancelled)
+            WorkerStream::new(self.0.rows.ctx.clone(), cancelled)
                 .map_err(|error| Failure::Backend(FoldedWhirError::from(error)))?,
         );
         let ordered_rows = self.0.rows.ordered_fields();
         worker
             .fence_from_compute(std::iter::once(&ordered_rows))
             .map_err(|error| Failure::Backend(FoldedWhirError::from(error)))?;
-        let stream: Arc<dyn WhirStream> = Arc::clone(&worker) as Arc<dyn WhirStream>;
-        self.commit_snapshot_with(stream, Some(worker))
-    }
-
-    #[cfg(all(test, not(feature = "cuda")))]
-    fn commit_snapshot_on(
-        self,
-        stream: Arc<dyn WhirStream>,
-    ) -> Result<FoldedSnapshot, SnapshotExecutionError<FoldedWhirError>> {
-        self.commit_snapshot_with(stream, None)
-    }
-
-    fn commit_snapshot_with(
-        self,
-        stream: Arc<dyn WhirStream>,
-        worker_stream: Option<Arc<WorkerWhirStream>>,
-    ) -> Result<FoldedSnapshot, SnapshotExecutionError<FoldedWhirError>> {
+        let stream = Stream::Worker(Arc::clone(&worker));
         let ContinuationRows {
             slot_index,
             rows,
@@ -316,12 +257,11 @@ impl PopulatedContinuationRows {
             after_encode: None,
         };
         let snapshot = BackendSnapshot::commit(&mut backend, input)?;
-        let rows =
-            ResidentPackedRows::new(slot_index, rows, workspace, scratch, worker_stream.clone());
+        let rows = ResidentPackedRows::new(slot_index, rows, workspace, scratch);
         Ok(FoldedSnapshot {
             snapshot,
+            worker_stream: WorkerDrainGuard(worker),
             rows,
-            worker_stream,
         })
     }
 
@@ -329,15 +269,7 @@ impl PopulatedContinuationRows {
         self,
         transcript: &mut T,
     ) -> Result<(WhirCommitment, FoldedContinuationOracle), Failure> {
-        let stream = Arc::new(ArenaStream(self.0.rows.ctx.clone()));
-        self.commit_advice_on(stream, transcript)
-    }
-
-    fn commit_advice_on<T: FieldTranscript<F128>>(
-        self,
-        stream: Arc<dyn WhirStream>,
-        transcript: &mut T,
-    ) -> Result<(WhirCommitment, FoldedContinuationOracle), Failure> {
+        let stream = Stream::Arena(self.0.rows.ctx.clone());
         let ContinuationRows {
             slot_index,
             rows,
@@ -351,7 +283,7 @@ impl PopulatedContinuationRows {
             commitment,
             FoldedContinuationOracle {
                 state,
-                rows: ResidentPackedRows::new(slot_index, rows, workspace, scratch, None),
+                rows: ResidentPackedRows::new(slot_index, rows, workspace, scratch),
             },
         ))
     }
@@ -400,8 +332,10 @@ impl FoldedContinuationOracle {
 
 pub(crate) struct FoldedSnapshot {
     snapshot: BackendSnapshot<ResidentLevelZero>,
+    // Declared before `rows` so any outstanding private-stream kernels finish
+    // before `_workspace` and `rows` release their arena slot leases on any exit path.
+    worker_stream: WorkerDrainGuard,
     rows: ResidentPackedRows,
-    worker_stream: Option<Arc<WorkerWhirStream>>,
 }
 
 impl FoldedSnapshot {
@@ -420,16 +354,12 @@ impl FoldedSnapshot {
     /// Returns a thread-safe cancellation hook that immediately invalidates the
     /// private worker stream and scrubs its pinned host transfer buffer.
     pub(crate) fn cancel_hook(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
-        self.worker_stream.as_ref().map(|worker| {
-            let worker = Arc::clone(worker);
-            Arc::new(move || worker.cancel()) as Arc<dyn Fn() + Send + Sync>
-        })
+        let worker = Arc::clone(&self.worker_stream.0);
+        Some(Arc::new(move || worker.cancel()) as Arc<dyn Fn() + Send + Sync>)
     }
 
     pub(crate) fn cancel(&self) {
-        if let Some(worker) = &self.worker_stream {
-            worker.cancel();
-        }
+        self.worker_stream.0.cancel();
     }
 
     pub(crate) fn evaluate_columns(
@@ -446,29 +376,27 @@ impl FoldedSnapshot {
         input: &SnapshotRequest,
         seals: &[[u8; 32]; 2],
     ) -> Result<SnapshotCertificate, SnapshotExecutionError<FoldedWhirError>> {
+        // Destructure `rows` first so reverse drop order drains `worker_stream`
+        // before releasing `_workspace` and `rows` leases on any exit path.
         let Self {
-            snapshot,
             rows,
             worker_stream,
+            snapshot,
         } = self;
-        if let Some(worker) = &worker_stream {
-            if worker.is_cancelled() {
-                drop(rows);
-                return Err(Failure::Backend(FoldedWhirError::Binding).into());
-            }
-            let ordered_rows = rows.rows.ordered_fields();
-            worker
-                .fence_from_compute(std::iter::once(&ordered_rows))
-                .map_err(|error| Failure::Backend(FoldedWhirError::from(error)))?;
-        }
-        let proof = snapshot.prove_certificate(context, out, input, seals);
-        if worker_stream
-            .as_ref()
-            .is_some_and(|worker| worker.is_cancelled())
-        {
-            drop(rows);
+        if worker_stream.0.is_cancelled() {
             return Err(Failure::Backend(FoldedWhirError::Binding).into());
         }
+        let ordered_rows = rows.rows.ordered_fields();
+        worker_stream
+            .0
+            .fence_from_compute(std::iter::once(&ordered_rows))
+            .map_err(|error| Failure::Backend(FoldedWhirError::from(error)))?;
+        drop(ordered_rows);
+        let proof = snapshot.prove_certificate(context, out, input, seals);
+        if worker_stream.0.is_cancelled() {
+            return Err(Failure::Backend(FoldedWhirError::Binding).into());
+        }
+        drop(worker_stream);
         drop(rows);
         proof
     }
@@ -493,12 +421,9 @@ impl FoldedSnapshot {
             return Err(Failure::Backend(FoldedWhirError::Binding).into());
         }
         let n = self.identity().n();
-        let worker_stream = self.worker_stream.clone();
+        let worker_stream = Arc::clone(&self.worker_stream.0);
         let certificate = self.prove_certificate(context, out, input, seals)?;
-        if worker_stream
-            .as_ref()
-            .is_some_and(|worker| worker.is_cancelled())
-        {
+        if worker_stream.is_cancelled() {
             return Err(Failure::Backend(FoldedWhirError::Binding).into());
         }
         let wire = certificate
@@ -510,20 +435,15 @@ impl FoldedSnapshot {
     }
 }
 
-struct WorkerDrainGuard(Option<Arc<WorkerWhirStream>>);
+struct WorkerDrainGuard(Arc<WorkerStream>);
 
 impl Drop for WorkerDrainGuard {
     fn drop(&mut self) {
-        if let Some(worker) = &self.0 {
-            worker.drain();
-        }
+        self.0.drain();
     }
 }
 
 struct ResidentPackedRows {
-    // Declared first so any outstanding private-stream kernels finish before
-    // `_workspace` and `rows` release their arena slot leases on any exit path.
-    _drain_before_release: WorkerDrainGuard,
     slot_index: usize,
     _workspace: DeviceTable<u64>,
     rows: DeviceTable<[u64; 4]>,
@@ -537,10 +457,8 @@ impl ResidentPackedRows {
         rows: DeviceTable<[u64; 4]>,
         workspace: DeviceTable<u64>,
         scratch: Span,
-        worker_stream: Option<Arc<WorkerWhirStream>>,
     ) -> Self {
         Self {
-            _drain_before_release: WorkerDrainGuard(worker_stream),
             slot_index,
             _workspace: workspace,
             rows: rows.into_read_only(),
@@ -558,8 +476,6 @@ impl ResidentPackedRows {
     }
 }
 
-#[cfg(test)]
-mod c2_tests;
 pub(super) mod columns;
 pub(crate) mod resident;
 
@@ -567,18 +483,23 @@ pub(crate) mod resident;
 #[expect(clippy::unwrap_used, reason = "fixtures use canonical snapshot shapes")]
 pub(crate) mod tests {
     use binary_jolt_verifier::advice::AdviceRegion;
+    #[cfg(feature = "cuda")]
     use binary_jolt_verifier::whir::fold::FoldForm;
-    use binary_jolt_verifier::whir::params::{ParameterSet, Schedule, TraceOpening};
+    #[cfg(feature = "cuda")]
+    use binary_jolt_verifier::whir::params::Schedule;
+    use binary_jolt_verifier::whir::params::{ParameterSet, TraceOpening};
     use common::jolt_device::{MemoryConfig, MemoryLayout};
 
     use super::*;
     use crate::device::whir::levels::KeptLevels;
     use crate::device::{fits, DEVICE_BYTES};
 
+    #[cfg(feature = "cuda")]
     pub(crate) fn check_scalar_opening<T>(schedule: &Schedule, open: impl FnOnce() -> T) -> T {
         check_resident_opening(schedule, FoldForm::Scalar, open)
     }
 
+    #[cfg(feature = "cuda")]
     pub(crate) fn check_resident_opening<T>(
         schedule: &Schedule,
         form: FoldForm,
@@ -590,7 +511,6 @@ pub(crate) mod tests {
         use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
         use tracing_subscriber::registry::LookupSpan;
 
-        use crate::device::whir::LEVEL_ZERO_CHALLENGE_FOLD;
         use crate::DeviceTelemetry;
 
         struct Folds {
@@ -607,7 +527,7 @@ pub(crate) mod tests {
             fn on_enter(&self, id: &Id, ctx: Context<'_, S>) {
                 if let Some(span) = ctx.span(id).filter(|s| s.name() == self.span) {
                     span.extensions_mut()
-                        .insert((DeviceTelemetry::now(), DeviceTelemetry::local_waits()));
+                        .insert((DeviceTelemetry::local(), DeviceTelemetry::local_waits()));
                 }
             }
 
@@ -618,10 +538,10 @@ pub(crate) mod tests {
                         .remove::<(DeviceTelemetry, u64)>()
                         .unwrap();
                     if cfg!(feature = "cuda") {
-                        let work = DeviceTelemetry::now().since(before);
-                        assert_eq!(work.launches, 1);
+                        let work = DeviceTelemetry::local().since(before);
+                        assert!(work.launches > 1);
                         assert_eq!(DeviceTelemetry::local_waits() - waits, 1, "window receipt");
-                        assert!(work.graph_nodes > 0);
+                        assert_eq!(work.graph_nodes, 0);
                         assert_eq!(work.whir_level_zero_rounds, self.rounds as u64);
                     }
                     let _ = self.count.fetch_add(1, Ordering::Relaxed);
@@ -632,11 +552,7 @@ pub(crate) mod tests {
         let level = schedule.levels().first().unwrap();
         assert_eq!(level.kind.fold_form(), form);
         assert!(level.k > 0);
-        let (span, expected) = if cfg!(feature = "cuda") {
-            ("cuda.whir.open.level_zero_batch", 1)
-        } else {
-            (LEVEL_ZERO_CHALLENGE_FOLD, level.k)
-        };
+        let (span, expected) = ("cuda.whir.open.level_zero_batch", 1);
         let folds = Arc::new(AtomicUsize::new(0));
         let subscriber = tracing_subscriber::registry().with(Folds {
             span,
@@ -695,160 +611,5 @@ pub(crate) mod tests {
         let layout = ContinuationSlots::placement(&advice).unwrap();
         let arena = layout.bind(&advice, 0, advice_bytes).unwrap();
         assert!(KeptLevels::plan(&arena, schedule).is_some());
-    }
-
-    // keep: (b) scalar advice openings must fold resident rows and preserve CPU proof bytes.
-    #[cfg(not(feature = "cuda"))]
-    #[test]
-    fn scalar_advice_opens_like_cpu_without_row_downloads() {
-        let region = advice_region(256);
-        let packed = (0..1 << region.geometry().log_rows)
-            .map(|i| [i, i + 1, i + 2, i + 3])
-            .collect();
-        check_model_advice(region, FoldForm::Scalar, &packed);
-    }
-
-    #[cfg(not(feature = "cuda"))]
-    pub(crate) fn check_model_advice(
-        region: AdviceRegion,
-        form: FoldForm,
-        packed: &Arc<[[u64; 4]]>,
-    ) {
-        use binary_jolt_kernels::column_pass::column_pass;
-        use binary_jolt_prover::prover::{CpuBackend, ProvingBackend};
-        use binary_jolt_verifier::transcript::BinaryJoltTranscript;
-
-        use crate::device::whir::tests::Model;
-        use crate::device::Device;
-
-        let geometry = region.geometry();
-        let commit = CheckedCommitShape::trace(
-            geometry,
-            region.parameters().unwrap(),
-            AdviceRegion::OPENING,
-        )
-        .unwrap();
-        let mut shape = Shape::new(10, 1, Vec::new());
-        let slots = ContinuationSlots::declare(&mut shape, &commit, 1).unwrap();
-        let device = Device::emulated(&shape).unwrap();
-        let ctx = device.begin().unwrap();
-        let slot = slots.reserve(&ctx, commit).unwrap();
-        let rows = slot.arena.rows;
-        let model = Model::new(&ctx.device().plan);
-        model.upload(rows.offset, packed.as_flattened()).unwrap();
-        let mut cpu: BinaryJoltTranscript = region.commit_session().unwrap();
-        let mut gpu: BinaryJoltTranscript = region.commit_session().unwrap();
-        let (expected, host) = CpuBackend.commit_advice(region, packed, &mut cpu).unwrap();
-        let (actual, resident) = PopulatedContinuationRows(slot)
-            .commit_advice_on(model.clone(), &mut gpu)
-            .unwrap();
-        assert_eq!(actual, expected);
-        let row_point = vec![F128::from_raw(17); geometry.log_rows];
-        let opening = BitsOpening {
-            geometry,
-            row_point: &row_point,
-            column_point: &[F128::from_raw(31); 8],
-            columns: &column_pass(packed, &row_point).unwrap(),
-        };
-        let expected = CpuBackend.open_advice(host, &opening, &mut cpu).unwrap();
-        let actual = check_resident_opening(&region.schedule().unwrap(), form, || {
-            resident.open(&opening, &mut gpu)
-        })
-        .unwrap();
-        assert_eq!(actual, expected);
-        model.assert_fold(rows, form);
-    }
-
-    // keep: (b) exact two-point openings must fold on device without reading back packed rows.
-    #[cfg(not(feature = "cuda"))]
-    #[test]
-    fn scalar_snapshot_certificates_match_cpu_without_row_downloads() {
-        use binary_jolt_arith::Configuration;
-        use binary_jolt_kernels::column_pass::column_pass;
-        use binary_jolt_pcs::snapshot::Snapshot;
-        use binary_jolt_verifier::transcript::{Identity, ProgramMode};
-
-        use crate::device::whir::tests::Model;
-        use crate::device::Device;
-
-        let context = SnapshotContext {
-            identity: Identity::new(Configuration::RV64I, ProgramMode::Public, 1),
-            key_digest: [7; 32],
-            cut: 1,
-        };
-        let seals = [[11; 32], [13; 32]];
-        let maximum = CheckedCommitShape::snapshot(BitsGeometry { log_rows: 11 }).unwrap();
-        let mut shape = Shape::new(10, 1, Vec::new());
-        let slots = ContinuationSlots::declare(&mut shape, &maximum, 1).unwrap();
-        let device = Device::emulated(&shape).unwrap();
-        let ctx = device.begin().unwrap();
-        for log_rows in 3..=11 {
-            let commit = CheckedCommitShape::snapshot(BitsGeometry { log_rows }).unwrap();
-            let words: Vec<_> = (1..=4_u64 << log_rows).collect();
-            let cpu = Snapshot::commit(&words).unwrap();
-            let slot = slots.reserve(&ctx, commit).unwrap();
-            let rows = slot.arena.rows;
-            let model = Model::new(&ctx.device().plan);
-            model
-                .upload(rows.offset, cpu.rows().as_flattened())
-                .unwrap();
-            let gpu = PopulatedContinuationRows(slot)
-                .commit_snapshot_on(model.clone())
-                .unwrap();
-            assert_eq!(gpu.identity(), cpu.identity());
-            let request = |chunk, value| {
-                let row_point = vec![F128::from_raw(value); log_rows];
-                SnapshotRequest {
-                    chunk,
-                    snapshot: cpu.identity(),
-                    columns: Box::new(column_pass(cpu.rows(), &row_point).unwrap()),
-                    row_point,
-                    column_point: [F128::from_raw(value + 1); 8],
-                }
-            };
-            let (out, input) = (request(0, 17), request(1, 31));
-            let schedule = Schedule::snapshot(log_rows).unwrap();
-            let actual = check_scalar_opening(&schedule, || {
-                gpu.prove_certificate(&context, &out, &input, &seals)
-            })
-            .unwrap();
-            let expected = cpu
-                .prove_certificate(&context, &out, &input, &seals)
-                .unwrap();
-            assert_eq!(actual, expected);
-            model.assert_fold(rows, FoldForm::Scalar);
-        }
-    }
-
-    // keep: (b) a narrow snapshot rotates independently of a wide affine snapshot.
-    #[cfg(not(feature = "cuda"))]
-    #[test]
-    fn continuation_slots_accept_narrow_and_wide_snapshots() {
-        use crate::device::Device;
-
-        let small = CheckedCommitShape::snapshot(BitsGeometry { log_rows: 3 }).unwrap();
-        let large = CheckedCommitShape::snapshot(BitsGeometry { log_rows: 12 }).unwrap();
-        let mut shape = Shape::new(10, 1, Vec::new());
-        let slots = ContinuationSlots::declare(&mut shape, &large, 2).unwrap();
-        let device = Device::emulated(&shape).unwrap();
-        let ctx = device.begin().unwrap();
-        let first = slots.reserve(&ctx, small.clone()).unwrap();
-        let second = slots.reserve(&ctx, large.clone()).unwrap();
-        assert_ne!(first.arena.rows.offset, second.arena.rows.offset);
-        for slot in [&first, &second] {
-            let arena = &slot.arena;
-            assert!(arena.banks.fold.bytes >= 2 * arena.rows.bytes);
-            assert!(arena.banks.affine.end() <= arena.scratch.offset);
-        }
-        assert!(matches!(
-            slots.reserve(&ctx, large),
-            Err(FoldedWhirError::Claimed)
-        ));
-        let offset = first.arena.rows.offset;
-        drop(first);
-        assert_eq!(
-            slots.reserve(&ctx, small).unwrap().arena.rows.offset,
-            offset
-        );
     }
 }

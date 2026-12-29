@@ -24,8 +24,8 @@ use super::{
     markers::{
         instant_range_ns, monotonic_ns, ChunkIntervals, RunnerMarkerLedger, RunnerMarkerSession,
     },
-    BlockChunkTiming, BlockProgram, BlockSource, ChunkCut, ChunkPublication, CutPlanner,
-    CutRefusal, PreparedBlock, PreparedChunk, PreparedProgram, ProgramRequest, RamPlan,
+    BaseCounters, BlockChunkTiming, BlockProgram, BlockSource, ChunkCut, ChunkPublication,
+    CutPlanner, CutRefusal, PreparedBlock, PreparedChunk, PreparedProgram, ProgramRequest, RamPlan,
     ScoutSource, StreamEvent, StreamPurpose, StreamResult,
 };
 
@@ -55,6 +55,21 @@ pub(crate) enum TestFault {
     CorruptJoinInput { chunk: usize },
 }
 
+fn read_thp_setting(name: &str) -> String {
+    #[cfg(target_os = "linux")]
+    {
+        use std::fs;
+
+        fs::read_to_string(format!("/sys/kernel/mm/transparent_hugepage/{name}"))
+            .map_or_else(|_| "unavailable".to_owned(), |s| s.trim().to_owned())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = name;
+        "unsupported".to_owned()
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "the shared stream driver keeps request, optional pre-admitted program, callbacks, and markers explicit"
@@ -65,13 +80,21 @@ pub(super) fn prove_inner<'m>(
     admission: &Admission,
     (proving, planner): (&impl ProvingBackend<Sink = ClearSends>, &impl CutPlanner),
     purpose: StreamPurpose<'_>,
+    counters: Option<&BaseCounters>,
     start: impl FnOnce(&BlockSource<'_>, RecordDomains, &[(u64, u64)]) -> StreamResult<Scout> + Send,
     mut publish: impl FnMut(StreamEvent<'_>) -> PipelineResult<()>,
     markers: Option<MarkerOutput<'_, 'm>>,
     #[cfg(test)] fault: TestFault,
 ) -> StreamResult<()> {
-    let setup =
-        tracing::info_span!("continuation.block.setup", start_ns = monotonic_ns()).entered();
+    let thp_enabled = read_thp_setting("enabled");
+    let thp_defrag = read_thp_setting("defrag");
+    let setup = tracing::info_span!(
+        "continuation.block.setup",
+        start_ns = monotonic_ns(),
+        thp_enabled = thp_enabled.as_str(),
+        thp_defrag = thp_defrag.as_str(),
+    )
+    .entered();
     let ProgramRequest {
         program,
         public_input,
@@ -85,44 +108,40 @@ pub(super) fn prove_inner<'m>(
         replay_cuts,
         native_scout,
     } = request;
-    #[cfg(all(feature = "cuda-plan", feature = "test-utils"))]
+    #[cfg(feature = "cuda-plan")]
     let prestarted;
-    let (mut owned_program, borrowed_program, plans, request_program) =
-        if let Some(prepared) = prepared {
-            #[cfg(all(feature = "cuda-plan", feature = "test-utils"))]
-            {
-                prestarted = prepared.prestarted;
-            }
-            let plans = prepared.plans;
-            match prepared.admitted {
-                PreparedProgram::Owned(admitted) => (
-                    Some((*admitted).into_matched(&program, memory, configuration, admission)?),
-                    None,
-                    plans,
-                    Some(program),
-                ),
-                PreparedProgram::Borrowed(admitted) => {
-                    admitted.check_match(&program, memory, configuration, admission)?;
-                    (None, Some(&admitted.program), plans, Some(program))
-                }
-            }
-        } else {
-            #[cfg(all(feature = "cuda-plan", feature = "test-utils"))]
-            {
-                prestarted = None;
-            }
-            (
-                Some(BlockProgram::admit(
-                    program,
-                    memory,
-                    configuration,
-                    admission,
-                )?),
+    let (mut owned_program, borrowed_program, request_program) = if let Some(prepared) = prepared {
+        #[cfg(feature = "cuda-plan")]
+        {
+            prestarted = prepared.prestarted;
+        }
+        match prepared.admitted {
+            PreparedProgram::Owned(admitted) => (
+                Some((*admitted).into_matched(&program, memory, configuration, admission)?),
                 None,
-                None,
-                None,
-            )
-        };
+                Some(program),
+            ),
+            PreparedProgram::Borrowed(admitted) => {
+                admitted.check_match(&program, memory, configuration, admission)?;
+                (None, Some(&admitted.program), Some(program))
+            }
+        }
+    } else {
+        #[cfg(feature = "cuda-plan")]
+        {
+            prestarted = None;
+        }
+        (
+            Some(BlockProgram::admit(
+                program,
+                memory,
+                configuration,
+                admission,
+            )?),
+            None,
+            None,
+        )
+    };
     let (mut owned_source, owned_statics, memory) = if let Some(owned) = owned_program.take() {
         let BlockProgram {
             source,
@@ -447,7 +466,14 @@ pub(super) fn prove_inner<'m>(
             planned.push_back((cut, declared));
             failure_stage = "continuation.seal";
             failure_cut = index;
-            let ready = planner.push(plan, preprocessing, &mut stream, &mut sealer, witness)?;
+            let ready = planner.push(
+                plan,
+                preprocessing,
+                &mut stream,
+                &mut sealer,
+                witness,
+                counters,
+            )?;
             if let Some(ready) = ready {
                 let common = sealer
                     .advised_execution()
@@ -466,18 +492,18 @@ pub(super) fn prove_inner<'m>(
             Ok(())
         };
         let expected = replay_cuts.map(|(_, cuts)| cuts);
-        let plans = (plans, planner);
         // Host sealing and expansion share Rayon and each needs a full witness slab.
         // Keep only the compact scout plan ahead. Resident snapshots can overlap both.
         let run = if proving.continuation_snapshots().is_none() {
-            trace.assemble(
+            trace.assemble_stream(
                 builder,
                 start,
-                plans,
-                #[cfg(all(feature = "cuda-plan", feature = "test-utils"))]
+                planner,
+                #[cfg(feature = "cuda-plan")]
                 prestarted,
                 purpose,
                 expected,
+                counters,
                 &mut consume,
             )
         } else {
@@ -485,14 +511,15 @@ pub(super) fn prove_inner<'m>(
             handoff::run(
                 move |publish| {
                     tracing::dispatcher::with_default(&dispatch, || {
-                        trace.assemble(
+                        trace.assemble_stream(
                             builder,
                             start,
-                            plans,
-                            #[cfg(all(feature = "cuda-plan", feature = "test-utils"))]
+                            planner,
+                            #[cfg(feature = "cuda-plan")]
                             prestarted,
                             purpose,
                             expected,
+                            counters,
                             publish,
                         )
                     })

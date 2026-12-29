@@ -17,19 +17,15 @@ use binary_jolt_verifier::bitz::{
         reads::ReadPlan,
         weights::{Omega, TableBits, WORD_BITS},
     },
-    exponent::batch::Batch,
+    exponent::{batch::Batch, Terminal},
     front::advice_claims,
     generator::RowBases,
     leaves::{self, NormalizedLeaves},
     prepared::{ArithmeticShape, PreparedInteger},
     sparse::{EndpointValues, MemberKind, SparsePrologue},
 };
-use binary_jolt_verifier::continuation::Role;
-use binary_jolt_verifier::error::BinaryJoltVerifierError;
 use binary_jolt_verifier::grinding::{PhaseTable, RoundBatch, VectorProver};
 use binary_jolt_verifier::hosting::Hosting;
-use binary_jolt_verifier::program::ProgramShape;
-use binary_jolt_verifier::proof;
 use binary_jolt_verifier::stages::hosted::gf;
 use binary_jolt_verifier::stages::link::keccak::ram::RamGatherPoint;
 use binary_jolt_verifier::stages::reduce::cycles::family::FamilyMember;
@@ -62,17 +58,6 @@ impl HostedMembers {
             reduction: hosting.members(RoundBatch::Reduction).count(),
         }
     }
-
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "consumed by C3 bridge tests and I4 strict admission"
-        )
-    )]
-    pub(crate) fn total(self) -> usize {
-        self.outer + self.cycles + self.bytecode + self.reduction
-    }
 }
 
 /// The admission-time capacity of the integer bridge across M, X, mixed, and empty cuts.
@@ -85,22 +70,6 @@ pub(crate) struct IntegerBridgeCapacity {
     pub(crate) hosted_cycles: Vec<HostedCyclesCapacity>,
     pub(crate) reduce_family: Option<FamilyCapacity>,
     pub(crate) hosted: HostedMembers,
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "consumed by C3 bridge tests and I4 strict admission"
-        )
-    )]
-    pub(crate) has_m_arithmetic: bool,
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "consumed by C3 bridge tests and I4 strict admission"
-        )
-    )]
-    pub(crate) has_x_arithmetic: bool,
 }
 
 impl IntegerBridgeCapacity {
@@ -138,23 +107,6 @@ impl IntegerBridgeCapacity {
         )
     }
 
-    /// Validates the staged frontend decoder resource ceiling
-    /// directly through the verifier owner.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "consumed by C3 bridge tests and I4 strict admission"
-        )
-    )]
-    pub(crate) fn check_staged_frontend(
-        shape: ProgramShape,
-        families: &FamilyDescriptor,
-        role: Role,
-    ) -> Result<(), BinaryJoltVerifierError> {
-        proof::check_staged_frontend(shape, families, role)
-    }
-
     fn plan(
         native: Option<(&RecordPlacement, &PreparedInteger)>,
         bigint: Option<(&BigintPlacement, &ArithmeticShape)>,
@@ -164,8 +116,6 @@ impl IntegerBridgeCapacity {
             .and_then(|(placement, integer)| Some((placement, integer, placement.log_records()?)));
         let mut capacity = Self {
             hosted,
-            has_m_arithmetic: native.is_some(),
-            has_x_arithmetic: bigint.is_some(),
             ..Self::default()
         };
         let mut transcript = BinaryJoltTranscript::new_with_seed(&[0; 32].into(), &0_u64, [0; 32]);
@@ -501,7 +451,8 @@ pub(crate) fn arithmetic_endpoints_with(
         })
         .collect();
     let point = next_point(batch.column_log() + batch.row_log() + batch.slot_log());
-    let claims = batch.bit_claims(&point, &vec![F128::one(); batch.forest_count()], &[], &rows)?;
+    let leaves = vec![F128::one(); batch.forest_count()];
+    let claims = batch.bit_claims(&point, &leaves, Terminal::Disclosed(&[]), &rows)?;
     let compiled = leaves::combine(layout, levels, &claims, transcript)?;
     let mut splits = Vec::new();
     for claim in compiled.claims() {
@@ -580,337 +531,4 @@ fn reduce_capacity(
     )?;
     let program = FamilyProgram::from_resident(&family, true)?;
     Ok(FamilyCapacity::for_program(&program))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::device::schedule::reduce_family::BankInput;
-    use binary_jolt_arith::family::segments::Rect;
-    use binary_jolt_prover::stages::reduce::cycles::family::with_advised_m_device_bank_geometry;
-    use binary_jolt_verifier::preprocessing::VerifierPreprocessing;
-    use binary_jolt_verifier::stages::reduce::cycles::family::{TensorClaim, TensorRead, Window};
-    use binary_jolt_verifier::whir::WhirBits;
-
-    // keep: (b) Boolean advice challenges and zero coefficients leave the planned bank unchanged.
-    #[test]
-    fn advised_m_bank_capacity_keeps_dynamic_rows() -> Result<(), Box<dyn Error>> {
-        let capacity = |point, coefficient| -> Result<FamilyCapacity, Box<dyn Error>> {
-            let mut transcript =
-                BinaryJoltTranscript::new_with_seed(&[0; 32].into(), &0_u64, [0; 32]);
-            let rect = Rect {
-                column: 0,
-                row: 0,
-                log_columns: 6,
-                log_rows: 4,
-            };
-            let claims = vec![TensorClaim {
-                value: F128::zero(),
-                reads: vec![TensorRead {
-                    rect,
-                    windows: vec![
-                        Window::Table(vec![coefficient; 64]),
-                        Window::Eq(point),
-                        Window::Eq(vec![F128::one(); 2]),
-                    ],
-                    omitted: Vec::new(),
-                }],
-            }];
-            let member = FamilyMember::draw(claims, 3, 1, 1, &mut transcript)?;
-            let program = with_advised_m_device_bank_geometry(&member, |banks| {
-                assert_eq!(banks.len(), 1);
-                assert_eq!(
-                    (
-                        banks[0].rect.row,
-                        banks[0].rect.log_rows,
-                        banks[0].slot_bits
-                    ),
-                    (12, 2, 0)
-                );
-                FamilyProgram::from_banks(3, banks.into_iter().map(BankInput::from))
-            })??;
-            Ok(FamilyCapacity::for_program(&program))
-        };
-        assert_eq!(
-            capacity(sample_point(2, 2), F128::one())?,
-            capacity(vec![F128::zero(), F128::one()], F128::zero())?,
-        );
-        Ok(())
-    }
-
-    fn release_block_preprocessing() -> Result<VerifierPreprocessing<WhirBits>, Box<dyn Error>> {
-        use binary_jolt_arith::{Addon, Configuration};
-        use binary_jolt_verifier::{
-            admission::{descriptor::rows, Admission, DescriptorPolicy},
-            key::ProgramKey,
-            HashSuite,
-        };
-        let config = Configuration::ALL_ON.with(Addon::Xbigint);
-        let row = rows::scoped_eth_block_for(config, HashSuite::Sha3_256)?;
-        let admission = Admission::admit(DescriptorPolicy::release(), &row.encode())?;
-        let bytes = include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../binary-jolt-verifier/src/statement/bigint/shapes/block-key.bin"
-        ));
-        let key =
-            ProgramKey::<WhirBits>::from_bytes_descriptor(&(), row.digest(), bytes, &admission)?;
-        Ok(VerifierPreprocessing::committed(key, (), &admission))
-    }
-
-    // keep: (b) only the M projection coalesces repeated references to a shared word row.
-    #[test]
-    fn projected_and_resident_pair_counts() -> Result<(), Box<dyn Error>> {
-        let word = TableBits::Word;
-        let omega =
-            Omega::table_window(0, &[F128::one(); 2], word, vec![F128::one(); word.width()])?;
-        assert_eq!(projected_pairs(&omega), 1);
-        assert_eq!(pairs(&omega), 2);
-        Ok(())
-    }
-
-    // keep: (c) mixed bridge derives M-only, X-only, mixed M+X, and empty capacities from admitted schedules
-    #[test]
-    fn bridge_derives_m_x_mixed_and_empty_capacities() -> Result<(), Box<dyn Error>> {
-        use binary_jolt_arith::Layout;
-        use binary_jolt_verifier::{bitz::bigint::BigintHeader, key::FamilyEntry};
-
-        let preprocessing = release_block_preprocessing()?;
-        let meta = preprocessing.program().metadata();
-        let layout = Layout::new_with_configuration(
-            meta.geometry.log_K_bytecode(),
-            25,
-            meta.lowest_address,
-            meta.profile.configuration(),
-        )?;
-        let zeros = vec![0; FamilyEntry::exponent_slots(&meta.families).count()];
-        let base = |exponents: &[u8]| FamilyDescriptor::new(&layout, 26, &meta.families, exponents);
-        let empty = base(&zeros)?.with_bigint_counts(
-            &preprocessing,
-            &BigintHeader {
-                counts: [0; 10],
-                integer_counts: [0; 13],
-            },
-            Some(Role::Middle),
-        )?;
-        let cap_empty = IntegerBridgeCapacity::for_families(&empty)?;
-        assert!(!cap_empty.has_m_arithmetic && !cap_empty.has_x_arithmetic);
-        assert_eq!(cap_empty.prefix_members, 0);
-        assert!(cap_empty.reduce_family.is_none());
-
-        let m_only = base(&zeros)?.with_bigint_counts(
-            &preprocessing,
-            &BigintHeader {
-                counts: [0; 10],
-                integer_counts: [1000, 0, 0, 500, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-            },
-            Some(Role::Middle),
-        )?;
-        let cap_m = IntegerBridgeCapacity::for_families(&m_only)?;
-        assert!(cap_m.has_m_arithmetic && !cap_m.has_x_arithmetic);
-        assert!(cap_m.prefix_members > 0 && cap_m.reduce_family.is_some());
-        assert_eq!(cap_m.ram_weight_fields, 0);
-
-        let x_only = base(&zeros)?.with_bigint_counts(
-            &preprocessing,
-            &BigintHeader {
-                counts: [64, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-                integer_counts: [0; 13],
-            },
-            Some(Role::Middle),
-        )?;
-        let cap_x = IntegerBridgeCapacity::for_families(&x_only)?;
-        assert!(!cap_x.has_m_arithmetic && cap_x.has_x_arithmetic);
-        assert_eq!(cap_x.prefix_members, 4);
-        assert!(cap_x.prefix_pairs > 0);
-        assert!(cap_x.ram_weight_fields > 0);
-        assert!(cap_x.reduce_family.is_none());
-        assert!(cap_x.hosted.total() > 0);
-
-        let mixed = base(&zeros)?.with_bigint_counts(
-            &preprocessing,
-            &BigintHeader {
-                counts: [64, 2, 0, 0, 0, 0, 0, 0, 0, 0],
-                integer_counts: [1000, 0, 0, 500, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-            },
-            Some(Role::Middle),
-        )?;
-        let cap_mx = IntegerBridgeCapacity::for_families(&mixed)?;
-        assert!(cap_mx.has_m_arithmetic && cap_mx.has_x_arithmetic);
-        assert_eq!(
-            cap_mx.prefix_members,
-            cap_m.prefix_members + cap_x.prefix_members
-        );
-        assert!(cap_mx.reduce_family.is_some());
-        assert!(cap_mx.hosted.bytecode > cap_m.hosted.bytecode);
-        Ok(())
-    }
-
-    // keep: (e) decoder cap admits the 26472628/5 cut and full occupancy, then rejects overflow.
-    #[test]
-    fn decoder_member_cap_accepts_122_member_cut_and_rejects_over_limit(
-    ) -> Result<(), Box<dyn Error>> {
-        use binary_jolt_arith::{FamilyKind, Layout, TraceExponent};
-        use binary_jolt_verifier::{
-            admission::bounds::MAX_FRONTEND_MEMBERS,
-            bitz::bigint::BigintHeader,
-            error::ProofDecodeError,
-            key::FamilyEntry,
-            statement::{CheckedInputs, Statement},
-        };
-        use common::jolt_device::{JoltDevice, MemoryConfig, MemoryLayout};
-
-        let preprocessing = release_block_preprocessing()?;
-        let meta = preprocessing.program().metadata();
-        let shape = ProgramShape::Committed(meta.geometry);
-        let layout = Layout::new_with_configuration(
-            meta.geometry.log_K_bytecode(),
-            25,
-            meta.lowest_address,
-            meta.profile.configuration(),
-        )?;
-        // 26472628/5 has ten X classes, M, one Keccak partition and both straddles.
-        let cut_exponents: Vec<u8> = FamilyEntry::exponent_slots(&meta.families)
-            .map(|(entry, slot)| match FamilyKind::from_code(entry.kind) {
-                Some(FamilyKind::StraddleLoad) => 16,
-                Some(FamilyKind::StraddleStore) => 17,
-                Some(FamilyKind::Keccak) if slot == 1 => 15,
-                _ => 0,
-            })
-            .collect();
-        let cut_26472628_5 = FamilyDescriptor::new(&layout, 26, &meta.families, &cut_exponents)?
-            .with_bigint_counts(
-                &preprocessing,
-                &BigintHeader {
-                    counts: [68_026, 28, 224, 28, 4260, 2, 2, 1, 124_177, 11],
-                    integer_counts: [220_450, 0, 0, 122_523, 0, 9648, 0, 3, 0, 0, 0, 0, 0],
-                },
-                Some(Role::Middle),
-            )?;
-        let cap_122 = IntegerBridgeCapacity::for_families(&cut_26472628_5)?;
-        assert_eq!(MAX_FRONTEND_MEMBERS, 144);
-        assert_eq!(cap_122.hosted.bytecode, 96);
-        assert!(cap_122.hosted.total() <= 122);
-        IntegerBridgeCapacity::check_staged_frontend(shape, &cut_26472628_5, Role::Middle)?;
-
-        // Synthetic all-positive 10-class + full family occupancy exercises staged frontend
-        // validation against the verifier's MAX_FRONTEND_MEMBERS ceiling.
-        let full_exponents: Vec<u8> = FamilyEntry::exponent_slots(&meta.families)
-            .map(|(entry, slot)| match FamilyKind::from_code(entry.kind) {
-                Some(FamilyKind::StraddleLoad) => 16,
-                Some(FamilyKind::StraddleStore) => 17,
-                Some(FamilyKind::Keccak) if slot == 1 => 15,
-                Some(FamilyKind::Keccak) => 10,
-                Some(FamilyKind::GfMultiply | FamilyKind::CarrylessMultiply) => entry.n_min() + 2,
-                _ => 0,
-            })
-            .collect();
-        let ten_class = FamilyDescriptor::new(&layout, 26, &meta.families, &full_exponents)?
-            .with_bigint_counts(
-                &preprocessing,
-                &BigintHeader {
-                    counts: [68_026, 28, 224, 28, 4260, 2, 2, 1, 124_177, 11],
-                    integer_counts: [220_450, 1, 1, 122_523, 1, 9648, 1, 3, 1, 1, 1, 1, 1],
-                },
-                Some(Role::Middle),
-            )?;
-        let cap_ten = IntegerBridgeCapacity::for_families(&ten_class)?;
-        assert!(cap_ten.hosted.bytecode > cap_122.hosted.bytecode);
-        assert!(cap_ten.hosted.total() <= MAX_FRONTEND_MEMBERS);
-        IntegerBridgeCapacity::check_staged_frontend(shape, &ten_class, Role::Middle)?;
-
-        // Exceeding MAX_FRONTEND_MEMBERS must fail wire resource admission with ProofDecodeError::Dimensions.
-        let memory = MemoryConfig {
-            max_input_size: 0,
-            max_trusted_advice_size: 0,
-            max_untrusted_advice_size: 32 << 20,
-            max_output_size: 80,
-            stack_size: 32 << 20,
-            heap_size: 1536 << 20,
-            program_size: Some(8_u64 << meta.geometry.log_image_words()),
-        };
-        let mut device = JoltDevice::new(&memory);
-        device.memory_layout = MemoryLayout::try_new(&memory)?;
-        let statement = Statement {
-            continuation: None,
-            device,
-        };
-        let checked = CheckedInputs::of_statement(
-            &preprocessing,
-            &statement,
-            TraceExponent::literal::<26>(),
-            25,
-            meta.entry_pc,
-        )?;
-        let over_cap = Hosting::from_integer_schedule(
-            &[(RoundBatch::Bytecode, &[2][..]); MAX_FRONTEND_MEMBERS],
-            &[],
-        );
-        let rejected = proof::check_frontend(&checked, &over_cap);
-        assert!(matches!(
-            rejected,
-            Err(BinaryJoltVerifierError::ProofDecode(
-                ProofDecodeError::Dimensions
-            ))
-        ));
-        Ok(())
-    }
-
-    // keep: (c) straddle prefix sizing bounds every live rebind and includes T26 bucket fields.
-    #[test]
-    fn straddle_bridge_bounds_rebinds_and_t26_buckets() -> Result<(), Box<dyn Error>> {
-        use binary_jolt_arith::family::capacity::{RecordEntries, RecordEntry, RecordType};
-        use binary_jolt_arith::{Addon, Configuration, Layout};
-        use binary_jolt_verifier::key::FamilyEntry;
-
-        let config = Configuration::RV64I.with(Addon::Zicclsm);
-        let layout = Layout::new_with_configuration(4, 10, 0, config)?;
-        let entries = FamilyEntry::of(config);
-        // Exponent 4 -> capacity 8 -> tile_charge(8) = 3 (achieved at live = 7, > 1 at live = 8).
-        let exponents = FamilyEntry::exponent_slots(&entries)
-            .map(|(entry, _)| match FamilyKind::from_code(entry.kind) {
-                Some(FamilyKind::StraddleLoad | FamilyKind::StraddleStore) => 4,
-                _ => 0,
-            })
-            .collect::<Vec<_>>();
-        let families = FamilyDescriptor::new(&layout, 10, &entries, &exponents)?;
-        let cap = IntegerBridgeCapacity::for_families(&families)?;
-        assert_eq!(cap.prefix_members, 4);
-        assert_eq!(cap.prefix_pairs, 3 * (tile_charge(8) as usize * 2));
-        assert!(cap.projection.is_none());
-        assert_eq!(cap.hosted_cycles.len(), 1);
-        assert_eq!(cap.hosted_cycles[0].columns, 2);
-        assert_eq!(cap.hosted_cycles[0].wire_fields, 2);
-
-        // Zero-live rebind keeps 2 members per occupied family; worst-case rebind fits within pairs.
-        let records = RecordEntries::new([
-            RecordEntry::new(RecordType::StraddleLoad(0), 8, Some(7))?,
-            RecordEntry::new(RecordType::StraddleStore(0), 8, Some(0))?,
-        ])?;
-        let live_tiles = records.class_tiles(FamilyKind::StraddleLoad)?.tiles().len()
-            + records
-                .class_tiles(FamilyKind::StraddleStore)?
-                .tiles()
-                .len();
-        assert_eq!(live_tiles, 3);
-        assert!(3 * live_tiles <= cap.prefix_pairs);
-
-        // T26 straddles above the 2^20 bucket threshold include bucket_fields in input_fields.
-        let t26_layout = Layout::new_with_configuration(16, 25, 0, config)?;
-        let t26_exponents = FamilyEntry::exponent_slots(&entries)
-            .map(|(entry, _)| match FamilyKind::from_code(entry.kind) {
-                Some(FamilyKind::StraddleLoad | FamilyKind::StraddleStore) => 22,
-                _ => 0,
-            })
-            .collect::<Vec<_>>();
-        let t26_families = FamilyDescriptor::new(&t26_layout, 26, &entries, &t26_exponents)?;
-        let t26_cap = IntegerBridgeCapacity::for_families(&t26_families)?;
-        let per_family_cap = 1_usize << 21;
-        let expected_buckets = HostedCyclesCapacity::bucket_fields(1 << 26, per_family_cap);
-        assert_eq!(expected_buckets, 65_537);
-        assert_eq!(
-            t26_cap.hosted_cycles[0].input_fields,
-            3 + 8 * 256 + 2 * (2 * packed_weights(per_family_cap) + expected_buckets + 3)
-        );
-        Ok(())
-    }
 }

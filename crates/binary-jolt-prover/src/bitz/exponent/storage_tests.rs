@@ -30,7 +30,9 @@ fn partial_tables_share_zero_padded_rows_and_terminal_storage_moves() {
         assert_eq!(store.rows.is_some(), source.is_some());
         for index in 0..store.tables.len() {
             let range = store.tables[index].clone();
-            let (previous, output) = store.nonterminal_io(index, &input).unwrap();
+            let (previous, output) = store
+                .nonterminal_io(index, index.checked_sub(1), &input)
+                .unwrap();
             assert_eq!(output.as_ptr(), base.unwrap().wrapping_add(range.start));
             assert_eq!(output.len(), range.len());
             if index == 0 {

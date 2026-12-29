@@ -172,17 +172,7 @@ pub(super) fn static_source<'a>(
     }
     let _ = bytecode.pop();
     let _ = image.pop();
-    let values = match &state.shared.codeword {
-        Some(codeword) => OracleValues::Shared(codeword),
-        None => OracleValues::Deferred(DeferredRows::borrowed(
-            state.shared.core.rows.as_slice(),
-            CommitPlan::new(
-                state.shared.core.geometry,
-                state.shared.core.context.clone(),
-            )?
-            .with_hash_suite(state.shared.core.suite),
-        )),
-    };
+    let values = retained_values(state)?;
     Ok(Source {
         context: OracleContext::Geometry(schedule),
         suite: state.shared.core.suite,
@@ -209,4 +199,33 @@ pub(super) fn check_static_geometry(
         });
     }
     Ok(())
+}
+
+/// The retained static codeword, or its rows to reencode when the commit
+/// streamed it.
+fn retained_values(state: &StaticProverState) -> Result<OracleValues<'_>, WhirError> {
+    let core = &state.shared.core;
+    Ok(match &state.shared.codeword {
+        Some(codeword) => OracleValues::Shared(codeword),
+        None => OracleValues::Deferred(DeferredRows::borrowed(
+            core.rows.as_slice(),
+            CommitPlan::new(core.geometry, core.context.clone())?.with_hash_suite(core.suite),
+        )),
+    })
+}
+
+/// The static table's leaves and sibling digests at `positions` of its level
+/// 0 `level`.
+pub(super) fn static_queries(
+    state: &StaticProverState,
+    level: &Level,
+    positions: &[usize],
+) -> Result<(Leaves, Vec<DigestLanes>), WhirError> {
+    let capacity = LevelZeroQueryCapacity::new(level)?;
+    let plan = QueryPlan::with_capacity(level, 0, positions, capacity)?;
+    let oracle = Oracle {
+        values: retained_values(state)?,
+        tree: OracleTree::Shared(&state.shared.tree),
+    };
+    oracle.query(state.shared.core.suite, &plan)
 }

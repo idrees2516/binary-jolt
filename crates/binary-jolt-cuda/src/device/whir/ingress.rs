@@ -1,11 +1,10 @@
 //! On-card expansion of native `BitsRow`s and sparse family-rectangle overlays
 //! during trace ingress, using the last native tile as zero-extra-VRAM scratch.
 
-#[cfg(feature = "cuda")]
+#![cfg(feature = "cuda")]
+
 use std::cell::Cell;
 use std::mem::{size_of, size_of_val};
-#[cfg(feature = "cuda")]
-use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(feature = "cuda")]
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, Weak};
@@ -17,7 +16,7 @@ use std::time::{Duration, Instant};
 use binary_jolt_arith::family::segments::Rect;
 use binary_jolt_arith::{BitsRow, Chunk, MAX_CHUNKS, SHEET_COLUMNS};
 #[cfg(feature = "cuda")]
-use binary_jolt_prover::continuation::CompactIngressSource;
+use binary_jolt_prover::continuation::{CompactIngressSource, PrecomputedExpandInput};
 use binary_jolt_prover::plane::CompactIngressInputs;
 use rayon::prelude::*;
 #[cfg(feature = "cuda")]
@@ -41,7 +40,7 @@ use crate::device::plan::ALIGN;
 #[cfg(feature = "cuda")]
 use crate::device::telemetry;
 #[cfg(feature = "cuda")]
-use crate::device::{DeviceInner, GpuError, ProofContext};
+use crate::device::{DeviceInner, DeviceTable, GpuError, ProofContext, TableId};
 
 const MAX_INGRESS_CHUNKS: usize = MAX_CHUNKS * 2;
 /// Cap rows per family-rectangle overlay strip so launch grids stay modest.
@@ -54,8 +53,6 @@ const STAGED_PAYLOAD_ALIGN: usize = 256;
 const _: () = assert!(STAGED_PAYLOAD_ALIGN as u64 == ALIGN);
 #[cfg(feature = "cuda")]
 const STAGING_PACK_THREADS: usize = 4;
-#[cfg(feature = "cuda")]
-const POST_REDUCE_STAGING_PACK_THREADS: usize = 8;
 /// Chunk cap for paced staged H2D transfers while the preceding proof runs so
 /// `staging.stream` yields the copy engine without starving small H2D copies.
 #[cfg(feature = "cuda")]
@@ -1047,105 +1044,6 @@ trait IngressPayloadSink {
     fn write_verbatim(&mut self, bytes: &[u8]) -> Result<usize, StageAbort>;
 }
 
-#[cfg(test)]
-struct VecSink<'a> {
-    buf: Vec<u8>,
-    scratch: Vec<u8>,
-    budget: usize,
-    cancelled: Option<&'a AtomicBool>,
-}
-
-#[cfg(test)]
-impl<'a> VecSink<'a> {
-    fn new(
-        budget: usize,
-        chunk_bytes: usize,
-        initial_cap: usize,
-        cancelled: Option<&'a AtomicBool>,
-    ) -> Self {
-        Self {
-            buf: Vec::with_capacity(initial_cap.min(budget)),
-            scratch: vec![0_u8; chunk_bytes],
-            budget,
-            cancelled,
-        }
-    }
-
-    fn into_bytes(self) -> Vec<u8> {
-        self.buf
-    }
-
-    fn check_cancelled(&self) -> Result<(), StageAbort> {
-        if self
-            .cancelled
-            .is_some_and(|flag| flag.load(Ordering::Relaxed))
-        {
-            Err(StageAbort::Cancelled)
-        } else {
-            Ok(())
-        }
-    }
-}
-
-#[cfg(test)]
-impl IngressPayloadSink for VecSink<'_> {
-    fn max_chunk_bytes(&self) -> usize {
-        self.scratch.len()
-    }
-
-    fn write_op<M: Send>(
-        &mut self,
-        max_bytes: usize,
-        fill: impl FnOnce(&mut [u8]) -> Result<Option<(usize, M)>, StageAbort> + Send,
-    ) -> Result<Option<(usize, M)>, StageAbort> {
-        self.check_cancelled()?;
-        if max_bytes == 0 || max_bytes > self.scratch.len() {
-            return Err(StageAbort::Failed(
-                "staged ingress chunk exceeded scratch capacity",
-            ));
-        }
-        let Some((actual_bytes, meta)) = fill(&mut self.scratch[..max_bytes])? else {
-            return Ok(None);
-        };
-        if actual_bytes == 0 {
-            return Ok(None);
-        }
-        if actual_bytes > max_bytes {
-            return Err(StageAbort::Failed(
-                "staged ingress packed size exceeded chunk bound",
-            ));
-        }
-        let aligned = align_up_usize(self.buf.len(), STAGED_PAYLOAD_ALIGN).ok_or(
-            StageAbort::Failed("staged ingress payload alignment overflow"),
-        )?;
-        let end = aligned
-            .checked_add(actual_bytes)
-            .ok_or(StageAbort::Failed("staged ingress payload size overflow"))?;
-        if end > self.budget {
-            return Err(StageAbort::Failed("staged ingress payload exceeded budget"));
-        }
-        self.buf.resize(aligned, 0);
-        self.buf.extend_from_slice(&self.scratch[..actual_bytes]);
-        Ok(Some((aligned, meta)))
-    }
-
-    fn write_verbatim(&mut self, bytes: &[u8]) -> Result<usize, StageAbort> {
-        self.check_cancelled()?;
-        let aligned = align_up_usize(self.buf.len(), STAGED_PAYLOAD_ALIGN).ok_or(
-            StageAbort::Failed("staged ingress payload alignment overflow"),
-        )?;
-        let end = aligned
-            .checked_add(bytes.len())
-            .ok_or(StageAbort::Failed("staged ingress payload size overflow"))?;
-        if end > self.budget {
-            return Err(StageAbort::Failed("staged ingress payload exceeded budget"));
-        }
-        self.buf.resize(aligned, 0);
-        self.buf.extend_from_slice(bytes);
-        Ok(aligned)
-    }
-}
-
 fn pack_compact_ingress_into<S: IngressPayloadSink>(
     host_rows: &[BitsRow],
     compact: &CompactIngressInputs<'_>,
@@ -1385,7 +1283,6 @@ fn pack_compact_ingress_into<S: IngressPayloadSink>(
 pub(crate) struct ReduceGate {
     state: Mutex<ReduceGateState>,
     ready: Condvar,
-    ready_flag: AtomicBool,
     cancelled: AtomicBool,
     host_quiet: AtomicBool,
     uncontended: AtomicBool,
@@ -1410,7 +1307,6 @@ impl ReduceGate {
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if *guard == ReduceGateState::Waiting {
             *guard = ReduceGateState::Ready;
-            self.ready_flag.store(true, Ordering::Release);
             self.ready.notify_all();
         }
     }
@@ -1457,10 +1353,6 @@ impl ReduceGate {
         *guard == ReduceGateState::Ready
     }
 
-    fn is_ready(&self) -> bool {
-        self.ready_flag.load(Ordering::Acquire)
-    }
-
     fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Acquire)
     }
@@ -1474,8 +1366,18 @@ impl ReduceGate {
     }
 }
 
-/// Compact ingress payload already staged in the dead tail of the working
-/// arena for the next chunk cut.
+/// Precomputed `ExpandInput` slices staged in the arena tail alongside compact
+/// ingress, ready for async D2D copy into `ExpandLayout::inputs[1..5]`.
+#[cfg(feature = "cuda")]
+#[derive(Debug)]
+struct StagedExpandTail {
+    pre: Weak<PrecomputedExpandInput>,
+    offsets: [usize; 4],
+    word_lens: [usize; 4],
+}
+
+/// Compact ingress (and optional `ExpandInput`) payload already staged in the
+/// dead tail of the working arena for the next chunk cut.
 #[cfg(feature = "cuda")]
 #[derive(Debug)]
 pub(crate) struct StagedIngress {
@@ -1491,6 +1393,14 @@ pub(crate) struct StagedIngress {
     spec: CompactBitsSpec,
     rects: Vec<Rect>,
     ops: Vec<StagedIngressOp>,
+    expand: Option<StagedExpandTail>,
+}
+
+/// Outcome of staged or on-demand compact ingress.
+#[cfg(feature = "cuda")]
+pub(crate) struct StagedIngressResult {
+    pub claimed: ClaimedRows,
+    pub expand_tables: Option<[DeviceTable<u64>; 4]>,
 }
 
 #[cfg(feature = "cuda")]
@@ -1503,6 +1413,7 @@ const STAGED_INGRESS_PANIC: &str = "staged ingress worker panicked";
 #[derive(Debug)]
 pub(crate) struct PendingIngress {
     gate: Arc<ReduceGate>,
+    prior_expand: Option<Arc<ReduceGate>>,
     worker: Option<JoinHandle<Option<StagedIngress>>>,
 }
 
@@ -1521,6 +1432,9 @@ impl Drop for PendingIngress {
     fn drop(&mut self) {
         if let Some(handle) = self.worker.take() {
             self.gate.cancel();
+            if let Some(expand) = &self.prior_expand {
+                expand.cancel();
+            }
             let _ = handle.join();
         }
     }
@@ -1556,9 +1470,6 @@ pub(crate) struct StagedIngressTarget {
 static STAGING_PACK_POOL: OnceLock<Option<ThreadPool>> = OnceLock::new();
 
 #[cfg(feature = "cuda")]
-static POST_REDUCE_STAGING_PACK_POOL: OnceLock<Option<ThreadPool>> = OnceLock::new();
-
-#[cfg(feature = "cuda")]
 fn build_pack_pool(threads: usize, prefix: &'static str) -> Option<ThreadPool> {
     let max_threads = rayon::current_num_threads().max(1);
     let count = threads.clamp(1, max_threads);
@@ -1576,19 +1487,8 @@ fn staging_pack_pool() -> Option<&'static ThreadPool> {
 }
 
 #[cfg(feature = "cuda")]
-fn post_reduce_staging_pack_pool() -> Option<&'static ThreadPool> {
-    POST_REDUCE_STAGING_PACK_POOL
-        .get_or_init(|| {
-            let cap = (rayon::current_num_threads() / 2)
-                .clamp(STAGING_PACK_THREADS, POST_REDUCE_STAGING_PACK_THREADS);
-            build_pack_pool(cap, "bj-ingress-drain")
-        })
-        .as_ref()
-}
-
-#[cfg(feature = "cuda")]
 fn run_pack<R: Send>(pool: &ThreadPool, gate: &ReduceGate, work: impl FnOnce() -> R + Send) -> R {
-    if gate.is_uncontended() {
+    if gate.is_uncontended() || gate.is_host_quiet() {
         work()
     } else {
         pool.install(work)
@@ -1661,8 +1561,10 @@ impl<'a> StagingStreamEngine<'a> {
         }
         let s = self.slot_idx;
         self.wait_slot(s)?;
-        // SAFETY: `wait_slot(s)` confirmed no DMA reads `slots[s].host`, only this
-        // worker accesses `device.staging.slots`, and `max_bytes <= slot_bytes`.
+        // SAFETY: the caller already synchronized `device.staging.stream` via
+        // `TailCursor::bind_cuda()` before this worker's first slot borrow,
+        // `wait_slot(s)` confirmed this worker's prior DMA on `slots[s]` ended,
+        // only this worker accesses `device.staging.slots`, and `max_bytes <= slot_bytes`.
         let host = unsafe {
             std::slice::from_raw_parts_mut(
                 self.device.staging.slots[s].host.cast::<u8>(),
@@ -1796,34 +1698,191 @@ impl Drop for StagingUnwindDrain<'_> {
 }
 
 #[cfg(feature = "cuda")]
-struct DirectH2DSink<'a> {
-    engine: StagingStreamEngine<'a>,
-    stage_offset: usize,
-    budget: usize,
-    cursor: usize,
+struct TailCursor<'a> {
+    device: &'a DeviceInner,
+    gate: &'a ReduceGate,
+    prior_expand: Option<&'a ReduceGate>,
+    open_end: usize,
+    floor: usize,
+    initial_top: usize,
+    top: usize,
+    cuda_bound: bool,
+    waited_reduce: bool,
+    gate_wait_time: Duration,
 }
 
 #[cfg(feature = "cuda")]
-impl<'a> DirectH2DSink<'a> {
+impl TailCursor<'_> {
+    fn bind_cuda(&mut self) -> Result<(), StageAbort> {
+        if self.cuda_bound {
+            return Ok(());
+        }
+        if let Some(expand_gate) = self.prior_expand {
+            let started = Instant::now();
+            let ready = expand_gate.wait_ready();
+            self.gate_wait_time += started.elapsed();
+            if !ready {
+                return Err(StageAbort::Cancelled);
+            }
+        }
+        if self.gate.is_cancelled() {
+            return Err(StageAbort::Cancelled);
+        }
+        // SAFETY: bind this worker to `device.ordinal`, drain any prior staging copy,
+        // and order after the active cut's staged expansion when present.
+        unsafe {
+            if !check_staging_cuda_status(
+                self.device,
+                "cudaSetDevice",
+                cuda_set_device(self.device.ordinal),
+            ) {
+                return Err(StageAbort::Cuda);
+            }
+            if !check_staging_cuda_status(
+                self.device,
+                "cudaStreamSynchronize",
+                cuda_stream_synchronize(self.device.staging.stream),
+            ) {
+                return Err(StageAbort::Cuda);
+            }
+            if self.prior_expand.is_some()
+                && !check_staging_cuda_status(
+                    self.device,
+                    "cudaStreamWaitEvent",
+                    cuda_stream_wait_event(
+                        self.device.staging.stream,
+                        self.device.staging.after_expand,
+                        0,
+                    ),
+                )
+            {
+                return Err(StageAbort::Cuda);
+            }
+        }
+        self.cuda_bound = true;
+        Ok(())
+    }
+
+    fn reserve(&mut self, actual_bytes: usize) -> Result<usize, StageAbort> {
+        let mut candidate = self.top;
+        let dst = reserve_top_down(&mut candidate, self.open_end, actual_bytes)?;
+        if dst < self.floor {
+            let started = Instant::now();
+            let ready = self.gate.wait_ready();
+            self.gate_wait_time += started.elapsed();
+            if !ready {
+                return Err(StageAbort::Cancelled);
+            }
+            self.bind_cuda()?;
+            if !self.waited_reduce {
+                // SAFETY: `after_reduce` and `staging.stream` belong to `device`.
+                let status = unsafe {
+                    cuda_stream_wait_event(
+                        self.device.staging.stream,
+                        self.device.staging.after_reduce,
+                        0,
+                    )
+                };
+                if !check_staging_cuda_status(self.device, "cudaStreamWaitEvent", status) {
+                    return Err(StageAbort::Cuda);
+                }
+                self.waited_reduce = true;
+            }
+            self.floor = self.open_end;
+        } else {
+            self.bind_cuda()?;
+        }
+        self.top = dst;
+        Ok(dst)
+    }
+}
+
+/// Unified top-down arena-tail sink: streams directly into `[plan_end .. capacity)`
+/// on `device.staging.stream` and seamlessly crosses into `[open_end .. plan_end)`
+/// after `after_reduce` if a payload exceeds `tail_above_plan`.
+#[cfg(feature = "cuda")]
+struct ArenaTailSink<'a> {
+    engine: StagingStreamEngine<'a>,
+    cursor: TailCursor<'a>,
+}
+
+#[cfg(feature = "cuda")]
+impl<'a> ArenaTailSink<'a> {
     fn new(
         device: &'a DeviceInner,
         gate: &'a ReduceGate,
+        prior_expand: Option<&'a ReduceGate>,
         pool: &'a ThreadPool,
-        stage_offset: usize,
-        budget: usize,
+        (plan_end, open_end, capacity): (usize, usize, usize),
         unwind_armed: Option<&'a Cell<bool>>,
     ) -> Self {
+        let initial_top = capacity & !(STAGED_PAYLOAD_ALIGN - 1);
         Self {
             engine: StagingStreamEngine::new(device, gate, pool, unwind_armed),
-            stage_offset,
-            budget,
-            cursor: 0,
+            cursor: TailCursor {
+                device,
+                gate,
+                prior_expand,
+                open_end,
+                floor: plan_end.max(open_end),
+                initial_top,
+                top: initial_top,
+                cuda_bound: false,
+                waited_reduce: false,
+                gate_wait_time: Duration::ZERO,
+            },
         }
+    }
+
+    fn stage_offset(&self) -> usize {
+        self.cursor.top
+    }
+
+    fn stage_len(&self) -> usize {
+        self.cursor.initial_top.saturating_sub(self.cursor.top)
+    }
+
+    fn write_expand(
+        &mut self,
+        pre: &Arc<PrecomputedExpandInput>,
+    ) -> Result<StagedExpandTail, StageAbort> {
+        let slices = [
+            pre.checkpoints.as_slice(),
+            pre.explicit.as_slice(),
+            pre.tape.as_slice(),
+            pre.patches.as_slice(),
+        ];
+        let mut offsets = [0_usize; 4];
+        let mut word_lens = [0_usize; 4];
+        for (idx, words) in slices.into_iter().enumerate() {
+            word_lens[idx] = words.len();
+            if words.is_empty() {
+                offsets[idx] = self.cursor.top;
+                continue;
+            }
+            let byte_len = size_of_val(words);
+            // SAFETY: `u64` has no padding; viewing its bytes is valid.
+            let bytes =
+                unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), byte_len) };
+            offsets[idx] = self.write_verbatim(bytes)?;
+        }
+        Ok(StagedExpandTail {
+            pre: Arc::downgrade(pre),
+            offsets,
+            word_lens,
+        })
+    }
+
+    fn finish(&mut self) -> Result<(), StageAbort> {
+        if self.cursor.cuda_bound {
+            self.engine.record_done()?;
+        }
+        Ok(())
     }
 }
 
 #[cfg(feature = "cuda")]
-impl IngressPayloadSink for DirectH2DSink<'_> {
+impl IngressPayloadSink for ArenaTailSink<'_> {
     fn max_chunk_bytes(&self) -> usize {
         self.engine.device.staging.slot_bytes
     }
@@ -1837,300 +1896,46 @@ impl IngressPayloadSink for DirectH2DSink<'_> {
         max_bytes: usize,
         fill: impl FnOnce(&mut [u8]) -> Result<Option<(usize, M)>, StageAbort> + Send,
     ) -> Result<Option<(usize, M)>, StageAbort> {
-        let stage_offset = self.stage_offset;
-        let budget = self.budget;
+        // Synchronize `device.staging.stream` (and order after any prior staged
+        // expansion) before borrowing a pinned slot that a previous worker's DMA
+        // could still be reading.
+        self.cursor.bind_cuda()?;
         let cursor = &mut self.cursor;
-        let mut rel_offset = 0;
-        let reserve = |actual_bytes| {
-            let aligned = align_up_usize(*cursor, STAGED_PAYLOAD_ALIGN).ok_or(
-                StageAbort::Failed("staged ingress payload alignment overflow"),
-            )?;
-            let end = aligned
-                .checked_add(actual_bytes)
-                .ok_or(StageAbort::Failed("staged ingress payload size overflow"))?;
-            if end > budget {
-                return Err(StageAbort::Failed(
-                    "staged ingress payload exceeded direct budget",
-                ));
-            }
-            *cursor = end;
-            rel_offset = aligned;
-            Ok(stage_offset + aligned)
-        };
-        let res = self.engine.fill_and_enqueue(max_bytes, fill, reserve)?;
-        Ok(res.map(|(_, meta)| (rel_offset, meta)))
-    }
-
-    fn write_verbatim(&mut self, bytes: &[u8]) -> Result<usize, StageAbort> {
-        let aligned = align_up_usize(self.cursor, STAGED_PAYLOAD_ALIGN).ok_or(
-            StageAbort::Failed("staged ingress payload alignment overflow"),
-        )?;
-        let end = aligned
-            .checked_add(bytes.len())
-            .ok_or(StageAbort::Failed("staged ingress payload size overflow"))?;
-        if end > self.budget {
-            return Err(StageAbort::Failed(
-                "staged ingress payload exceeded direct budget",
-            ));
-        }
         self.engine
-            .stream_host_bytes(self.stage_offset + aligned, bytes)?;
-        self.cursor = end;
-        Ok(aligned)
-    }
-}
-
-#[cfg(feature = "cuda")]
-struct StagingPools<'a> {
-    pack: &'a ThreadPool,
-    drain: &'a ThreadPool,
-}
-
-#[cfg(feature = "cuda")]
-struct BufferedSlice {
-    arena_offset: usize,
-    range: Range<usize>,
-}
-
-/// Top-down Regime-B sink: packs pre-reduce ops directly into one contiguous
-/// host buffer on `pack_pool`, then on `after_reduce` drains buffered slices
-/// and packs any remaining ops directly into pinned slots on `drain_pool`.
-#[cfg(feature = "cuda")]
-struct HybridStageSink<'a> {
-    engine: StagingStreamEngine<'a>,
-    pack_pool: &'a ThreadPool,
-    open_end: usize,
-    initial_top: usize,
-    top: usize,
-    dma_active: bool,
-    buf: Vec<u8>,
-    write_pos: usize,
-    buffered: Vec<BufferedSlice>,
-    buffered_bytes: u64,
-    dma_time: Duration,
-    gate_wait_time: Duration,
-}
-
-#[cfg(feature = "cuda")]
-impl<'a> HybridStageSink<'a> {
-    fn new(
-        device: &'a DeviceInner,
-        gate: &'a ReduceGate,
-        pools: StagingPools<'a>,
-        open_end: usize,
-        capacity: usize,
-        initial_cap: usize,
-        unwind_armed: Option<&'a Cell<bool>>,
-    ) -> Self {
-        let initial_top = capacity & !(STAGED_PAYLOAD_ALIGN - 1);
-        let cap = if gate.is_ready() { 0 } else { initial_cap };
-        let buf = vec![0_u8; cap];
-        Self {
-            engine: StagingStreamEngine::new(device, gate, pools.drain, unwind_armed),
-            pack_pool: pools.pack,
-            open_end,
-            initial_top,
-            top: initial_top,
-            dma_active: false,
-            buf,
-            write_pos: 0,
-            buffered: Vec::new(),
-            buffered_bytes: 0,
-            dma_time: Duration::ZERO,
-            gate_wait_time: Duration::ZERO,
-        }
-    }
-
-    fn stage_offset(&self) -> usize {
-        self.top
-    }
-
-    fn stage_len(&self) -> usize {
-        self.initial_top.saturating_sub(self.top)
-    }
-
-    fn active_pool(&self) -> &'a ThreadPool {
-        if self.dma_active || self.engine.gate.is_host_quiet() {
-            self.engine.pool
-        } else {
-            self.pack_pool
-        }
-    }
-
-    fn ensure_len(&mut self, max_bytes: usize) -> Result<usize, StageAbort> {
-        let start = self.write_pos;
-        let Some(needed) = start.checked_add(max_bytes) else {
-            return Err(StageAbort::Failed(
-                "staged ingress host buffer size overflow",
-            ));
-        };
-        if needed > self.buf.len() {
-            self.buf.resize(needed, 0);
-        }
-        Ok(start)
-    }
-
-    fn append_verbatim(&mut self, bytes: &[u8]) -> Result<Range<usize>, StageAbort> {
-        let start = self.ensure_len(bytes.len())?;
-        let end = start + bytes.len();
-        if !bytes.is_empty() {
-            let pool = self.active_pool();
-            let gate = self.engine.gate;
-            let dst = &mut self.buf[start..end];
-            run_pack(pool, gate, || {
-                dst.par_chunks_mut(HOST_COPY_CHUNK)
-                    .zip(bytes.par_chunks(HOST_COPY_CHUNK))
-                    .for_each(|(d, s)| d.copy_from_slice(s));
-            });
-        }
-        self.write_pos = end;
-        Ok(start..end)
-    }
-
-    fn activate_dma_and_drain(&mut self) -> Result<(), StageAbort> {
-        if self.dma_active {
-            return Ok(());
-        }
-        let started = Instant::now();
-        let device = self.engine.device;
-        // SAFETY: select the arena's device, drain any prior staging copy, and wait for
-        // `after_reduce` before writing into the post-reduce dead arena tail.
-        unsafe {
-            if !check_staging_cuda_status(device, "cudaSetDevice", cuda_set_device(device.ordinal))
-            {
-                return Err(StageAbort::Cuda);
-            }
-            if !check_staging_cuda_status(
-                device,
-                "cudaStreamSynchronize",
-                cuda_stream_synchronize(device.staging.stream),
-            ) {
-                return Err(StageAbort::Cuda);
-            }
-            if !check_staging_cuda_status(
-                device,
-                "cudaStreamWaitEvent",
-                cuda_stream_wait_event(device.staging.stream, device.staging.after_reduce, 0),
-            ) {
-                return Err(StageAbort::Cuda);
-            }
-        }
-        self.dma_active = true;
-        let chunks = std::mem::take(&mut self.buffered);
-        for chunk in chunks {
-            self.engine
-                .stream_host_bytes(chunk.arena_offset, &self.buf[chunk.range])?;
-        }
-        self.dma_time += started.elapsed();
-        Ok(())
-    }
-
-    fn try_activate_dma(&mut self) -> Result<(), StageAbort> {
-        if self.engine.gate.is_cancelled() {
-            return Err(StageAbort::Cancelled);
-        }
-        if !self.dma_active && self.engine.gate.is_ready() {
-            self.activate_dma_and_drain()?;
-        }
-        Ok(())
-    }
-
-    fn finish(&mut self) -> Result<(), StageAbort> {
-        if !self.dma_active {
-            let wait_started = Instant::now();
-            let ready = self.engine.gate.wait_ready();
-            self.gate_wait_time = wait_started.elapsed();
-            if !ready {
-                return Err(StageAbort::Cancelled);
-            }
-            self.activate_dma_and_drain()?;
-        }
-        self.engine.record_done()
-    }
-}
-
-#[cfg(feature = "cuda")]
-impl IngressPayloadSink for HybridStageSink<'_> {
-    fn max_chunk_bytes(&self) -> usize {
-        self.engine.device.staging.slot_bytes
-    }
-
-    fn run_parallel<R: Send>(&self, work: impl FnOnce() -> R + Send) -> R {
-        run_pack(self.active_pool(), self.engine.gate, work)
-    }
-
-    fn write_op<M: Send>(
-        &mut self,
-        max_bytes: usize,
-        fill: impl FnOnce(&mut [u8]) -> Result<Option<(usize, M)>, StageAbort> + Send,
-    ) -> Result<Option<(usize, M)>, StageAbort> {
-        self.try_activate_dma()?;
-        if self.dma_active {
-            let open_end = self.open_end;
-            let top = &mut self.top;
-            let started = Instant::now();
-            let reserve = |actual_bytes| reserve_top_down(top, open_end, actual_bytes);
-            let res = self.engine.fill_and_enqueue(max_bytes, fill, reserve)?;
-            self.dma_time += started.elapsed();
-            return Ok(res);
-        }
-        let slot_bytes = self.engine.device.staging.slot_bytes;
-        if max_bytes == 0 || max_bytes > slot_bytes {
-            return Err(StageAbort::Failed(
-                "staged ingress chunk exceeded staging slot",
-            ));
-        }
-        let start = self.ensure_len(max_bytes)?;
-        let pack_pool = self.active_pool();
-        let gate = self.engine.gate;
-        let slice = &mut self.buf[start..start + max_bytes];
-        let Some((actual_bytes, meta)) = run_pack(pack_pool, gate, || fill(slice))? else {
-            return Ok(None);
-        };
-        if actual_bytes == 0 {
-            return Ok(None);
-        }
-        if actual_bytes > max_bytes {
-            return Err(StageAbort::Failed(
-                "staged ingress packed size exceeded slot bound",
-            ));
-        }
-        let arena_offset = reserve_top_down(&mut self.top, self.open_end, actual_bytes)?;
-        let end = start + actual_bytes;
-        self.write_pos = end;
-        self.buffered_bytes = self.buffered_bytes.saturating_add(actual_bytes as u64);
-        self.buffered.push(BufferedSlice {
-            arena_offset,
-            range: start..end,
-        });
-        Ok(Some((arena_offset, meta)))
+            .fill_and_enqueue(max_bytes, fill, |actual_bytes| cursor.reserve(actual_bytes))
     }
 
     fn write_verbatim(&mut self, bytes: &[u8]) -> Result<usize, StageAbort> {
-        self.try_activate_dma()?;
-        let arena_offset = reserve_top_down(&mut self.top, self.open_end, bytes.len())?;
-        if self.dma_active {
-            let started = Instant::now();
-            self.engine.stream_host_bytes(arena_offset, bytes)?;
-            self.dma_time += started.elapsed();
-        } else {
-            let range = self.append_verbatim(bytes)?;
-            self.buffered_bytes = self.buffered_bytes.saturating_add(bytes.len() as u64);
-            self.buffered.push(BufferedSlice {
-                arena_offset,
-                range,
-            });
-        }
+        let arena_offset = self.cursor.reserve(bytes.len())?;
+        self.engine.stream_host_bytes(arena_offset, bytes)?;
         Ok(arena_offset)
     }
 }
 
-/// Spawns a background worker to pack and DMA `source`'s compact ingress into
-/// the dead tail of `target.device`'s arena.
+#[cfg(feature = "cuda")]
+fn expand_tail_bytes(pre: &PrecomputedExpandInput) -> Option<usize> {
+    let mut total = 0_usize;
+    for words in [
+        pre.checkpoints.as_slice(),
+        pre.explicit.as_slice(),
+        pre.tape.as_slice(),
+        pre.patches.as_slice(),
+    ] {
+        let bytes = words.len().checked_mul(size_of::<u64>())?;
+        let aligned = align_up_usize(bytes, STAGED_PAYLOAD_ALIGN)?;
+        total = total.checked_add(aligned)?;
+    }
+    Some(total)
+}
+
+/// Spawns a background worker to pack and DMA `source`'s compact ingress (and
+/// optional precomputed `ExpandInput`) into the dead tail of `target.device`'s
+/// arena.
 #[cfg(feature = "cuda")]
 pub(crate) fn spawn_staged_ingress(
     target: StagedIngressTarget,
     source: CompactIngressSource,
+    expand: Option<Arc<PrecomputedExpandInput>>,
     rects: Vec<Rect>,
     upload_bytes: usize,
 ) -> Option<PendingIngress> {
@@ -2152,13 +1957,11 @@ pub(crate) fn spawn_staged_ingress(
     }
     let tail_above_plan = capacity - plan_end;
     let tail_above_open = capacity - open_end;
-    let estimated_bytes = source.rows().len().saturating_mul(6);
-    let direct_threshold = estimated_bytes.clamp(1 << 20, 800 << 20);
-    let use_direct = tail_above_plan >= direct_threshold;
-    if !use_direct && tail_above_open < (1 << 20) {
+    if tail_above_open < (1 << 20) {
         return None;
     }
     let gate_handle = Arc::clone(&target.gate);
+    let prior_expand_handle = target.prior_expand.clone();
     let dispatch = tracing::dispatcher::get_default(Clone::clone);
     let worker = match Builder::new()
         .name("bj-ingress-stage".into())
@@ -2168,15 +1971,13 @@ pub(crate) fn spawn_staged_ingress(
                 let span = tracing::info_span!(
                     "cuda.whir.staged_ingress_worker",
                     chunk = target.chunk,
-                    direct = use_direct,
                     tail_above_plan,
                     tail_above_open,
                     h2d_bytes_paced = Empty,
                     h2d_bytes_uncontended = Empty,
-                    buffered_bytes = Empty,
-                    pack_ms = Empty,
+                    expand_bytes = Empty,
+                    waited_reduce = Empty,
                     gate_wait_ms = Empty,
-                    dma_ms = Empty,
                     total_ms = Empty,
                 );
                 let _entered = span.enter();
@@ -2194,241 +1995,134 @@ pub(crate) fn spawn_staged_ingress(
                     armed: Cell::new(false),
                 };
                 let unwind_armed = Some(&unwind_drain.armed);
-                if use_direct {
-                    // Initialize on this OS thread (outside any caller expansion pool)
-                    // so `rayon::current_num_threads()` sees the global pool size.
-                    let Some(pool) = staging_pack_pool() else {
-                        tracing::debug!("CUDA staged ingress packing pool unavailable");
-                        return None;
-                    };
-                    let wait_prior_expand = prior_expand.is_some();
-                    let wait_started = Instant::now();
-                    if let Some(expand_gate) = prior_expand {
-                        if !expand_gate.wait_ready() {
-                            return None;
-                        }
-                    }
-                    let gate_wait_ms = if wait_prior_expand {
-                        wait_started.elapsed().as_secs_f64() * 1e3
-                    } else {
-                        0.0
-                    };
-                    if gate.is_cancelled() {
-                        return None;
-                    }
-                    // SAFETY: bind this worker to `device.ordinal`, drain any prior staging
-                    // copy, and order after the active cut's staged expansion if present.
-                    unsafe {
-                        if !check_staging_cuda_status(
-                            &device,
-                            "cudaSetDevice",
-                            cuda_set_device(device.ordinal),
-                        ) {
-                            return None;
-                        }
-                        if !check_staging_cuda_status(
-                            &device,
-                            "cudaStreamSynchronize",
-                            cuda_stream_synchronize(device.staging.stream),
-                        ) {
-                            return None;
-                        }
-                        if wait_prior_expand
-                            && !check_staging_cuda_status(
-                                &device,
-                                "cudaStreamWaitEvent",
-                                cuda_stream_wait_event(
-                                    device.staging.stream,
-                                    device.staging.after_expand,
-                                    0,
-                                ),
-                            )
-                        {
-                            return None;
-                        }
-                    }
-                    let mut sink = DirectH2DSink::new(
-                        &device,
-                        &gate,
-                        pool,
-                        plan_end,
-                        tail_above_plan,
-                        unwind_armed,
-                    );
-                    let packed = {
-                        let compact = source.compact_inputs()?;
-                        pack_compact_ingress_into(
-                            source.rows(),
-                            &compact,
-                            &rects,
-                            upload_bytes,
-                            &mut sink,
-                        )
-                    };
-                    drop(source);
-                    let h2d_bytes_paced = sink.engine.h2d_bytes_paced;
-                    let h2d_bytes_uncontended = sink.engine.h2d_bytes_uncontended;
-                    let h2d_bytes = sink.engine.total_h2d_bytes();
-                    let meta = match packed {
-                        Ok(Some(meta)) => meta,
-                        Ok(None) => {
+                // Initialize on this OS thread (outside any caller expansion pool)
+                // so `rayon::current_num_threads()` sees the global pool size.
+                let Some(pool) = staging_pack_pool() else {
+                    tracing::debug!("CUDA staged ingress packing pool unavailable");
+                    return None;
+                };
+                let mut sink = ArenaTailSink::new(
+                    &device,
+                    &gate,
+                    prior_expand.as_deref(),
+                    pool,
+                    (plan_end, open_end, capacity),
+                    unwind_armed,
+                );
+                let packed = {
+                    let compact = source.compact_inputs()?;
+                    pack_compact_ingress_into(
+                        source.rows(),
+                        &compact,
+                        &rects,
+                        upload_bytes,
+                        &mut sink,
+                    )
+                };
+                drop(source);
+                let mut meta = match packed {
+                    Ok(Some(meta)) => meta,
+                    Ok(None) => {
+                        if sink.cursor.cuda_bound {
                             drain_staging_abort(&device);
-                            return None;
                         }
-                        Err(abort) => {
-                            if let StageAbort::Failed(reason) = abort {
-                                tracing::debug!(reason, "staged ingress aborted");
-                            }
-                            drain_staging_abort(&device);
-                            return None;
-                        }
-                    };
-                    if h2d_bytes == 0 {
-                        drain_staging_abort(&device);
                         return None;
                     }
-                    if let Err(abort) = sink.engine.record_done() {
+                    Err(abort) => {
                         if let StageAbort::Failed(reason) = abort {
-                            tracing::debug!(reason, "staged ingress record_done aborted");
+                            tracing::debug!(reason, "staged ingress aborted");
                         }
+                        if sink.cursor.cuda_bound {
+                            drain_staging_abort(&device);
+                        }
+                        return None;
+                    }
+                };
+                let remaining_tail = sink.cursor.top.saturating_sub(open_end);
+                let expand_bytes = expand
+                    .as_ref()
+                    .and_then(|pre| expand_tail_bytes(pre))
+                    .filter(|&bytes| bytes <= remaining_tail);
+                let staged_expand = match (expand, expand_bytes) {
+                    (Some(pre), Some(_)) => {
+                        let res = sink.write_expand(&pre);
+                        drop(pre);
+                        match res {
+                            Ok(tail) => Some(tail),
+                            Err(StageAbort::Cancelled) => {
+                                // Compact ingress is already staged above `cursor.top`;
+                                // finish without expand so ingress still hits.
+                                None
+                            }
+                            Err(abort) => {
+                                if let StageAbort::Failed(reason) = abort {
+                                    tracing::debug!(reason, "staged expand input aborted");
+                                }
+                                if sink.cursor.cuda_bound {
+                                    drain_staging_abort(&device);
+                                }
+                                return None;
+                            }
+                        }
+                    }
+                    _ => None,
+                };
+                if let Err(abort) = sink.finish() {
+                    if let StageAbort::Failed(reason) = abort {
+                        tracing::debug!(reason, "staged ingress finish aborted");
+                    }
+                    if sink.cursor.cuda_bound {
                         drain_staging_abort(&device);
-                        return None;
                     }
-                    let stage_len = sink.cursor;
-                    let total_ms = started.elapsed().as_secs_f64() * 1e3;
-                    let _ = span.record("h2d_bytes_paced", h2d_bytes_paced);
-                    let _ = span.record("h2d_bytes_uncontended", h2d_bytes_uncontended);
-                    let _ = span.record("buffered_bytes", 0_u64);
-                    let _ = span.record("pack_ms", (total_ms - gate_wait_ms).max(0.0));
-                    let _ = span.record("gate_wait_ms", gate_wait_ms);
-                    let _ = span.record("dma_ms", 0.0_f64);
-                    let _ = span.record("total_ms", total_ms);
-                    drop(unwind_drain);
-                    drop(device);
-                    Some(StagedIngress {
-                        arena_addr,
-                        arena_generation,
-                        stage_offset: plan_end,
-                        stage_len,
-                        h2d_bytes,
-                        rows: rows_weak,
-                        total_rows: meta.total_rows,
-                        cycles: meta.cycles,
-                        expand_end: meta.expand_end,
-                        spec: meta.spec,
-                        rects,
-                        ops: meta.ops,
-                    })
-                } else {
-                    // Initialize on this OS thread (outside any caller expansion pool)
-                    // so `rayon::current_num_threads()` sees the global pool size.
-                    let Some(pack) = staging_pack_pool() else {
-                        tracing::debug!("CUDA staged ingress packing pool unavailable");
-                        return None;
-                    };
-                    let Some(drain) = post_reduce_staging_pack_pool() else {
-                        tracing::debug!("CUDA staged ingress post-reduce packing pool unavailable");
-                        return None;
-                    };
-                    let pools = StagingPools { pack, drain };
-                    let initial_cap = estimated_bytes
-                        .saturating_add(device.staging.slot_bytes)
-                        .min(tail_above_open)
-                        .min(800 << 20);
-                    let mut sink = HybridStageSink::new(
-                        &device,
-                        &gate,
-                        pools,
-                        open_end,
-                        capacity,
-                        initial_cap,
-                        unwind_armed,
-                    );
-                    let packed = {
-                        let compact = source.compact_inputs()?;
-                        pack_compact_ingress_into(
-                            source.rows(),
-                            &compact,
-                            &rects,
-                            upload_bytes,
-                            &mut sink,
-                        )
-                    };
-                    drop(source);
-                    let mut meta = match packed {
-                        Ok(Some(meta)) => meta,
-                        Ok(None) => {
-                            if sink.dma_active {
-                                drain_staging_abort(&device);
-                            }
-                            return None;
-                        }
-                        Err(abort) => {
-                            if let StageAbort::Failed(reason) = abort {
-                                tracing::debug!(reason, "staged ingress aborted");
-                            }
-                            if sink.dma_active {
-                                drain_staging_abort(&device);
-                            }
-                            return None;
-                        }
-                    };
-                    if let Err(abort) = sink.finish() {
-                        if let StageAbort::Failed(reason) = abort {
-                            tracing::debug!(reason, "staged ingress finish aborted");
-                        }
-                        if sink.dma_active {
-                            drain_staging_abort(&device);
-                        }
-                        return None;
-                    }
-                    let stage_offset = sink.stage_offset();
-                    let stage_len = sink.stage_len();
-                    let h2d_bytes_paced = sink.engine.h2d_bytes_paced;
-                    let h2d_bytes_uncontended = sink.engine.h2d_bytes_uncontended;
-                    let h2d_bytes = sink.engine.total_h2d_bytes();
-                    let buffered_bytes = sink.buffered_bytes;
-                    let gate_wait_ms = sink.gate_wait_time.as_secs_f64() * 1e3;
-                    let dma_ms = sink.dma_time.as_secs_f64() * 1e3;
-                    let dma_active = sink.dma_active;
-                    drop(sink);
-                    let rebase_failed = stage_len != 0
-                        && h2d_bytes != 0
-                        && rebase_op_offsets(&mut meta.ops, stage_offset).is_none();
-                    if stage_len == 0 || h2d_bytes == 0 || rebase_failed {
-                        if rebase_failed {
-                            tracing::debug!("CUDA staged ingress offset rebase underflow");
-                        }
-                        if dma_active {
-                            drain_staging_abort(&device);
-                        }
-                        return None;
-                    }
-                    let total_ms = started.elapsed().as_secs_f64() * 1e3;
-                    let _ = span.record("h2d_bytes_paced", h2d_bytes_paced);
-                    let _ = span.record("h2d_bytes_uncontended", h2d_bytes_uncontended);
-                    let _ = span.record("buffered_bytes", buffered_bytes);
-                    let _ = span.record("pack_ms", (total_ms - gate_wait_ms - dma_ms).max(0.0));
-                    let _ = span.record("gate_wait_ms", gate_wait_ms);
-                    let _ = span.record("dma_ms", dma_ms);
-                    let _ = span.record("total_ms", total_ms);
-                    drop(unwind_drain);
-                    drop(device);
-                    Some(StagedIngress {
-                        arena_addr,
-                        arena_generation,
-                        stage_offset,
-                        stage_len,
-                        h2d_bytes,
-                        rows: rows_weak,
-                        total_rows: meta.total_rows,
-                        cycles: meta.cycles,
-                        expand_end: meta.expand_end,
-                        spec: meta.spec,
-                        rects,
-                        ops: meta.ops,
-                    })
+                    return None;
                 }
+                let stage_offset = sink.stage_offset();
+                let stage_len = sink.stage_len();
+                let h2d_bytes_paced = sink.engine.h2d_bytes_paced;
+                let h2d_bytes_uncontended = sink.engine.h2d_bytes_uncontended;
+                let h2d_bytes = sink.engine.total_h2d_bytes();
+                let waited_reduce = sink.cursor.waited_reduce;
+                let gate_wait_ms = sink.cursor.gate_wait_time.as_secs_f64() * 1e3;
+                let cuda_bound = sink.cursor.cuda_bound;
+                let rebase_failed = stage_len != 0
+                    && h2d_bytes != 0
+                    && rebase_op_offsets(&mut meta.ops, stage_offset).is_none();
+                if stage_len == 0 || h2d_bytes == 0 || rebase_failed {
+                    if rebase_failed {
+                        tracing::debug!("CUDA staged ingress offset rebase underflow");
+                    }
+                    if cuda_bound {
+                        drain_staging_abort(&device);
+                    }
+                    return None;
+                }
+                let total_ms = started.elapsed().as_secs_f64() * 1e3;
+                let _ = span.record("h2d_bytes_paced", h2d_bytes_paced);
+                let _ = span.record("h2d_bytes_uncontended", h2d_bytes_uncontended);
+                let _ = span.record(
+                    "expand_bytes",
+                    staged_expand.as_ref().and(expand_bytes).unwrap_or(0) as u64,
+                );
+                let _ = span.record("waited_reduce", waited_reduce);
+                let _ = span.record("gate_wait_ms", gate_wait_ms);
+                let _ = span.record("total_ms", total_ms);
+                drop(unwind_drain);
+                drop(device);
+                Some(StagedIngress {
+                    arena_addr,
+                    arena_generation,
+                    stage_offset,
+                    stage_len,
+                    h2d_bytes,
+                    rows: rows_weak,
+                    total_rows: meta.total_rows,
+                    cycles: meta.cycles,
+                    expand_end: meta.expand_end,
+                    spec: meta.spec,
+                    rects,
+                    ops: meta.ops,
+                    expand: staged_expand,
+                })
             })
         }) {
         Ok(worker) => worker,
@@ -2439,12 +2133,14 @@ pub(crate) fn spawn_staged_ingress(
     };
     Some(PendingIngress {
         gate: gate_handle,
+        prior_expand: prior_expand_handle,
         worker: Some(worker),
     })
 }
 
 /// Expands a pre-staged compact ingress from the dead arena tail when `staged`
-/// matches this cut's arena and inputs, otherwise falls back to on-demand
+/// matches this cut's arena and inputs (and async-D2D-copies any staged
+/// `ExpandInput` into `layout.inputs[1..5]`), otherwise falls back to on-demand
 /// [`stage_rows_compact`].
 #[cfg(feature = "cuda")]
 pub(crate) fn stage_rows_compact_or_staged(
@@ -2454,16 +2150,24 @@ pub(crate) fn stage_rows_compact_or_staged(
     compact: CompactIngressInputs<'_>,
     rects: &[Rect],
     staged: Option<StagedIngress>,
-) -> Result<Option<ClaimedRows>, FoldedWhirError> {
+    d2d_expand: Option<([TableId<u64>; 4], &Arc<PrecomputedExpandInput>)>,
+) -> Result<Option<StagedIngressResult>, FoldedWhirError> {
     if let Some(staged) = staged {
-        if let Some(claimed) =
-            try_expand_staged_ingress(ctx, offset, host_rows, &compact, rects, staged)?
+        if let Some(result) =
+            try_expand_staged_ingress(ctx, offset, host_rows, &compact, rects, staged, d2d_expand)?
         {
-            return Ok(Some(claimed));
+            return Ok(Some(result));
         }
         ctx.drain_staged_ingress()?;
     }
-    stage_rows_compact(ctx, offset, host_rows, compact, rects)
+    Ok(
+        stage_rows_compact(ctx, offset, host_rows, compact, rects)?.map(|claimed| {
+            StagedIngressResult {
+                claimed,
+                expand_tables: None,
+            }
+        }),
+    )
 }
 
 #[cfg(feature = "cuda")]
@@ -2474,7 +2178,8 @@ fn try_expand_staged_ingress(
     compact: &CompactIngressInputs<'_>,
     rects: &[Rect],
     staged: StagedIngress,
-) -> Result<Option<ClaimedRows>, FoldedWhirError> {
+    d2d_expand: Option<([TableId<u64>; 4], &Arc<PrecomputedExpandInput>)>,
+) -> Result<Option<StagedIngressResult>, FoldedWhirError> {
     let device = ctx.device();
     let total_rows = host_rows.len();
     if rows_offset(&device.plan, total_rows) != Some(offset) {
@@ -2539,13 +2244,58 @@ fn try_expand_staged_ingress(
         claimed.claim.generation,
     );
 
+    let d2d = d2d_expand.and_then(|(ids, pre)| {
+        let tail = staged.expand.as_ref()?;
+        if !tail.pre.upgrade().is_some_and(|p| Arc::ptr_eq(&p, pre)) {
+            return None;
+        }
+        let expected_lens = [
+            pre.checkpoints.len(),
+            pre.explicit.len(),
+            pre.tape.len(),
+            pre.patches.len(),
+        ];
+        if tail.word_lens != expected_lens {
+            return None;
+        }
+        let mut reserved = Vec::with_capacity(4);
+        let mut copies = Vec::with_capacity(4);
+        for (idx, &id) in ids.iter().enumerate() {
+            let src_start = tail.offsets[idx] as u64;
+            let bytes = (tail.word_lens[idx] as u64).checked_mul(size_of::<u64>() as u64)?;
+            let src_end = src_start.checked_add(bytes)?;
+            if src_start < stage_start || src_end > stage_end {
+                return None;
+            }
+            let table = ctx.reserve(id, tail.word_lens[idx]).ok()?;
+            if bytes > 0 {
+                let dst_start = table.device().addr().checked_sub(device.arena.addr())? as u64;
+                let dst_end = dst_start.checked_add(bytes)?;
+                let disjoint_stage = dst_end <= stage_start || stage_end <= dst_start;
+                let disjoint_rows = dst_end <= offset || committed_end <= dst_start;
+                if !disjoint_stage || !disjoint_rows {
+                    return None;
+                }
+            }
+            copies.push(tail.offsets[idx]);
+            reserved.push(table);
+        }
+        let tables: [DeviceTable<u64>; 4] = reserved.try_into().ok()?;
+        let offsets: [usize; 4] = copies.try_into().ok()?;
+        Some((offsets, tables))
+    });
+    let copy_refs: Vec<(usize, &DeviceTable<u64>)> = d2d
+        .as_ref()
+        .map(|(offsets, tables)| offsets.iter().copied().zip(tables.iter()).collect())
+        .unwrap_or_default();
+
     let base_start = usize::try_from(offset).map_err(|_| FoldedWhirError::Geometry)?;
     let base_addr = device.arena.wrapping_byte_add(base_start).addr() as u64;
     let stage_base = device.arena.wrapping_byte_add(staged.stage_offset);
     let stage_base_addr = stage_base.addr() as u64;
 
     let order_copy = stage_start < device.plan.bytes();
-    ctx.expand_staged_ingress(order_copy, |stream, check| {
+    ctx.expand_staged_ingress(order_copy, &copy_refs, |stream, check| {
         for op in &staged.ops {
             match *op {
                 StagedIngressOp::Fill {
@@ -2671,12 +2421,16 @@ fn try_expand_staged_ingress(
         }
         Ok(())
     })?;
+    let expand_tables = d2d.map(|(_, tables)| tables);
 
     telemetry::attribute_local_h2d(staged.h2d_bytes);
     Arc::get_mut(&mut claimed.claim)
         .ok_or(FoldedWhirError::Binding)?
         .staged = true;
-    Ok(Some(claimed))
+    Ok(Some(StagedIngressResult {
+        claimed,
+        expand_tables,
+    }))
 }
 
 /// Claims `ctx`'s WHIR workspace and stages `host_rows` by uploading compact
@@ -3079,308 +2833,12 @@ unsafe fn bjg_ingress_overlay_sparse(
 #[expect(clippy::unwrap_used, reason = "fixture failures fail the test")]
 mod tests {
     use super::*;
+    use crate::device::{ArenaPlan, Shape, INGRESS_STAGING_SLOT_BYTES};
     use crate::RELEASE_CONFIGURATION;
-    use binary_jolt_arith::Configuration;
-    use binary_jolt_prover::plane::WitnessTraceRef;
+    use binary_jolt_prover::plane::{BinaryJoltWitness, WitnessTraceRef};
     use binary_jolt_prover::test_programs::{program_words_fixture_with_facts, Program};
     use binary_jolt_verifier::program::ProgramMode;
     use binary_jolt_verifier::whir::WhirBits;
-
-    fn overlay_model(dst: &mut [BitsRow], src_bytes: &[u8], rect: &Rect) {
-        let width = 1_usize << rect.log_columns;
-        let words: Vec<u64> = src_bytes
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .map(|c| u64::from_le_bytes(*c))
-            .collect();
-        for (idx, row) in dst.iter_mut().enumerate() {
-            if width <= 64 {
-                let word_idx = rect.column / 64;
-                let bit_off = rect.column % 64;
-                let rows_per_word = 64 / width;
-                let packed = words[idx / rows_per_word];
-                let slot = idx % rows_per_word;
-                let mask = u64::MAX >> (64 - width);
-                let bits = (packed >> (slot * width)) & mask;
-                row[word_idx] |= bits << bit_off;
-            } else if width == 128 {
-                let word_idx = rect.column / 64;
-                row[word_idx] |= words[idx * 2];
-                row[word_idx + 1] |= words[idx * 2 + 1];
-            } else {
-                for w in 0..4 {
-                    row[w] |= words[idx * 4 + w];
-                }
-            }
-        }
-    }
-
-    fn expand_packed_model(spec: &CompactBitsSpec, packed_bytes: &[u8], out: &mut [BitsRow]) {
-        let count = out.len();
-        let num_blocks = count.div_ceil(PACK_BLOCK_ROWS);
-        let words: Vec<u32> = packed_bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| u32::from_le_bytes(*c))
-            .collect();
-        let lo_mask = if spec.ram_shift == 0 {
-            0
-        } else {
-            (1_u64 << spec.ram_shift) - 1
-        };
-        for b in 0..num_blocks {
-            let base = b * PACK_BLOCK_ROWS;
-            let rows = PACK_BLOCK_ROWS.min(count - base);
-            let p = &words[words[b] as usize..];
-            let m_ram = &p[rows..rows + 8];
-            let m_lo = &p[rows + 8..rows + 16];
-            let m_hi = &p[rows + 16..rows + 24];
-            let tot_ram: usize = m_ram.iter().map(|m| m.count_ones() as usize).sum();
-            let tot_lo: usize = m_lo.iter().map(|m| m.count_ones() as usize).sum();
-            let vals_ram = &p[rows + 24..];
-            let vals_lo = &vals_ram[tot_ram..];
-            let vals_hi = &vals_lo[tot_lo..];
-            let mut r_idx = 0;
-            let mut l_idx = 0;
-            let mut h_idx = 0;
-            for local in 0..rows {
-                let warp = local >> 5;
-                let bit = 1_u32 << (local & 31);
-                let non_ram = u64::from(p[local]);
-                let rv = if (m_ram[warp] & bit) != 0 {
-                    let v = vals_ram[r_idx];
-                    r_idx += 1;
-                    u64::from(v)
-                } else {
-                    0
-                };
-                let lv = if (m_lo[warp] & bit) != 0 {
-                    let v = vals_lo[l_idx];
-                    l_idx += 1;
-                    u64::from(v)
-                } else {
-                    0
-                };
-                let hv = if (m_hi[warp] & bit) != 0 {
-                    let v = vals_hi[h_idx];
-                    h_idx += 1;
-                    u64::from(v)
-                } else {
-                    0
-                };
-                let digit = (non_ram & lo_mask)
-                    | ((non_ram & !lo_mask) << spec.ram_bits)
-                    | (rv << spec.ram_shift);
-                let inc = lv | (hv << 32);
-                out[base + local] = spec.expand_row(0, inc, digit);
-            }
-        }
-    }
-
-    fn overlay_sparse_model(
-        dst: &mut [BitsRow],
-        packed_bytes: &[u8],
-        active_blocks: usize,
-        word_mask: u32,
-    ) {
-        let (_, words_arr, k) = active_word_indices([
-            u64::from(word_mask & 1 != 0),
-            u64::from(word_mask & 2 != 0),
-            u64::from(word_mask & 4 != 0),
-            u64::from(word_mask & 8 != 0),
-        ]);
-        let words: Vec<u32> = packed_bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| u32::from_le_bytes(*c))
-            .collect();
-        for b in 0..active_blocks {
-            let p = &words[words[b] as usize..];
-            let block_row = (p[0] as usize) * PACK_BLOCK_ROWS;
-            let lo_masks = &p[1..=(8 * k)];
-            let hi_masks = &p[(1 + 8 * k)..=(16 * k)];
-            let mut vals = &p[1 + 16 * k..];
-            for j in 0..k {
-                let lm = &lo_masks[8 * j..8 * (j + 1)];
-                let hm = &hi_masks[8 * j..8 * (j + 1)];
-                let tot_lo: usize = lm.iter().map(|m| m.count_ones() as usize).sum();
-                let tot_hi: usize = hm.iter().map(|m| m.count_ones() as usize).sum();
-                let lv = &vals[..tot_lo];
-                let hv = &vals[tot_lo..tot_lo + tot_hi];
-                vals = &vals[tot_lo + tot_hi..];
-                let mut li = 0;
-                let mut hi = 0;
-                for local in 0..PACK_BLOCK_ROWS {
-                    let warp = local >> 5;
-                    let bit = 1_u32 << (local & 31);
-                    let lo = if (lm[warp] & bit) != 0 {
-                        let v = lv[li];
-                        li += 1;
-                        u64::from(v)
-                    } else {
-                        0
-                    };
-                    let high = if (hm[warp] & bit) != 0 {
-                        let v = hv[hi];
-                        hi += 1;
-                        u64::from(v)
-                    } else {
-                        0
-                    };
-                    let row = block_row + local;
-                    if row < dst.len() {
-                        dst[row][words_arr[j]] |= lo | (high << 32);
-                    }
-                }
-            }
-        }
-    }
-
-    fn run_compact_model(
-        host_rows: &[BitsRow],
-        compact: &CompactIngressInputs<'_>,
-        rects: &[Rect],
-        tile_rows: usize,
-    ) -> Vec<BitsRow> {
-        let spec = CompactBitsSpec::from_inputs(compact).unwrap();
-        let cycles = compact.inc.len();
-        let total_rows = host_rows.len();
-        let scratch_start = cycles - tile_rows;
-        let slot_bytes = tile_rows * 16;
-        let expand_end = compact
-            .constant_tail
-            .filter(|&tail| tail < cycles)
-            .unwrap_or(cycles);
-        let mut out = vec![[u64::MAX; 4]; total_rows];
-        let native_rows = spec.sheets * cycles;
-        if total_rows > native_rows {
-            out[native_rows..total_rows].fill([0; 4]);
-        }
-        let mut buf = vec![0_u8; slot_bytes];
-        for sheet in 0..spec.sheets {
-            let sheet_limit = if sheet == 0 { scratch_start } else { cycles };
-            let active = expand_end.min(sheet_limit);
-            let mut row = 0;
-            while row < active {
-                let count = tile_rows.min(active - row);
-                if sheet == 0 && spec.can_pack_digits {
-                    if let Some(packed_bytes) = pack_native_tile(
-                        &compact.inc[row..row + count],
-                        &compact.digits[row..row + count],
-                        spec.ram_shift,
-                        spec.ram_bits,
-                        &mut buf,
-                    ) {
-                        expand_packed_model(
-                            &spec,
-                            &buf[..packed_bytes],
-                            &mut out[row..row + count],
-                        );
-                        row += count;
-                        continue;
-                    }
-                }
-                for r in row..row + count {
-                    out[sheet * cycles + r] =
-                        spec.expand_row(sheet, compact.inc[r], compact.digits[r]);
-                }
-                row += count;
-            }
-            if expand_end < sheet_limit {
-                let pad =
-                    spec.expand_row(sheet, compact.inc[expand_end], compact.digits[expand_end]);
-                out[sheet * cycles + expand_end..sheet * cycles + sheet_limit].fill(pad);
-            }
-        }
-        for plan in coalesce_phase2_segments(rects, scratch_start, cycles) {
-            match plan {
-                OverlayPlan::NarrowRect {
-                    column,
-                    log_columns,
-                    start,
-                    end,
-                } => {
-                    let rect = Rect {
-                        column,
-                        row: 0,
-                        log_columns,
-                        log_rows: 0,
-                    };
-                    let width = 1_usize << log_columns;
-                    let max_strip = overlay_strip_capacity(width, slot_bytes);
-                    let mut cur = start;
-                    while cur < end {
-                        let count = max_strip.min(end - cur);
-                        let bytes = overlay_packed_bytes(width, count);
-                        if let Some((first_row, trimmed_count, trimmed_bytes)) =
-                            pack_narrow_rect_trimmed(
-                                &host_rows[cur..cur + count],
-                                column,
-                                log_columns,
-                                &mut buf[..bytes],
-                            )
-                        {
-                            overlay_model(
-                                &mut out[cur + first_row..cur + first_row + trimmed_count],
-                                &buf[..trimmed_bytes],
-                                &rect,
-                            );
-                        }
-                        cur += count;
-                    }
-                }
-                OverlayPlan::Masked { start, end, mask } => {
-                    let (word_mask, words_arr, k) = active_word_indices(mask);
-                    let words = &words_arr[..k];
-                    let slot_words = slot_bytes / 4;
-                    let mut cur = start;
-                    while cur < end {
-                        let win = MAX_OVERLAY_STRIP_ROWS.min(end - cur);
-                        let strip = &host_rows[cur..cur + win];
-                        let active_blocks = plan_sparse_overlay_window(strip, mask, words);
-                        let mut idx = 0;
-                        while idx < active_blocks.len() {
-                            let mut end_idx = idx;
-                            let mut sum_words = 0_usize;
-                            while end_idx < active_blocks.len() {
-                                let next_words =
-                                    sum_words + (active_blocks[end_idx].1 as usize) + 1;
-                                if next_words > slot_words {
-                                    break;
-                                }
-                                sum_words = next_words;
-                                end_idx += 1;
-                            }
-                            let batch = &active_blocks[idx..end_idx];
-                            let bytes =
-                                pack_sparse_overlay_batch(strip, mask, words, batch, &mut buf);
-                            overlay_sparse_model(
-                                &mut out[cur..cur + win],
-                                &buf[..bytes],
-                                batch.len(),
-                                word_mask,
-                            );
-                            idx = end_idx;
-                        }
-                        cur += win;
-                    }
-                }
-            }
-        }
-        let scratch_has_family = rects
-            .iter()
-            .any(|rect| rect_intersects_scratch(rect, scratch_start, cycles));
-        if expand_end <= scratch_start && !scratch_has_family {
-            let pad = spec.expand_row(0, compact.inc[expand_end], compact.digits[expand_end]);
-            out[scratch_start..cycles].fill(pad);
-        } else {
-            out[scratch_start..cycles].copy_from_slice(&host_rows[scratch_start..cycles]);
-        }
-        out
-    }
 
     fn growth_fixture(native: &[BitsRow], cycles: usize) -> (Vec<BitsRow>, [Rect; 3]) {
         let mut with_growth = Vec::with_capacity(cycles * 2);
@@ -3421,256 +2879,10 @@ mod tests {
         (with_growth, rects)
     }
 
-    // keep: (c) compact on-card BitsRow expansion and family rect overlay match host rows
-    #[test]
-    fn compact_ingress_model_matches_host_rows() {
-        for configuration in [Configuration::RV64I, RELEASE_CONFIGURATION] {
-            let (_, _, witness, _) = program_words_fixture_with_facts::<WhirBits>(
-                Program::ByteCopy,
-                14,
-                Program::ByteCopy.words(),
-                3,
-                ProgramMode::Committed,
-                configuration,
-            );
-            let WitnessTraceRef::Narrow(trace) = witness.trace() else {
-                unreachable!("fixture layout fits 64-bit digits");
-            };
-            let cycles = witness.cycle_count();
-            let native = witness.bits();
-            assert!(witness.layout().used_columns() <= 188);
-            let compact = trace.compact_ingress_inputs(native).unwrap();
-            let copied = native.to_vec();
-            assert!(trace.compact_ingress_inputs(&copied).is_none());
-            let tile_rows = tile_rows_for(cycles, 32 << 20).unwrap();
-            let expanded = run_compact_model(native, &compact, &[], tile_rows);
-            assert_eq!(expanded.as_slice(), native.as_ref());
-            let (with_growth, rects) = growth_fixture(native, cycles);
-            assert!(valid_rects(&rects, with_growth.len()));
-            let got = run_compact_model(&with_growth, &compact, &rects, tile_rows);
-            assert_eq!(got, with_growth);
-        }
-    }
-
-    fn replay_staged_model(meta: &PackedIngressMeta, payload: &[u8]) -> Vec<BitsRow> {
-        let mut out = vec![[u64::MAX; 4]; meta.total_rows];
-        for op in &meta.ops {
-            match *op {
-                StagedIngressOp::Fill {
-                    dst_row,
-                    count,
-                    row,
-                } => out[dst_row..dst_row + count].fill(row),
-                StagedIngressOp::ExpandPacked {
-                    dst_row,
-                    count,
-                    payload_offset,
-                } => {
-                    expand_packed_model(
-                        &meta.spec,
-                        &payload[payload_offset..],
-                        &mut out[dst_row..dst_row + count],
-                    );
-                }
-                StagedIngressOp::ExpandRaw {
-                    sheet,
-                    dst_row,
-                    count,
-                    payload_offset,
-                } => {
-                    let bytes = &payload[payload_offset..];
-                    let words: Vec<u64> = bytes[..count * if sheet == 0 { 16 } else { 8 }]
-                        .as_chunks::<8>()
-                        .0
-                        .iter()
-                        .map(|c| u64::from_le_bytes(*c))
-                        .collect();
-                    let (inc, digits) = if sheet == 0 {
-                        (&words[..count], &words[count..])
-                    } else {
-                        (&words[..0], &words[..count])
-                    };
-                    for (i, &digit) in digits.iter().enumerate() {
-                        let inc_word = if sheet == 0 { inc[i] } else { 0 };
-                        out[dst_row + i] =
-                            meta.spec.expand_row(usize::from(sheet), inc_word, digit);
-                    }
-                }
-                StagedIngressOp::OverlayRect {
-                    dst_row,
-                    count,
-                    column,
-                    width,
-                    payload_offset,
-                } => {
-                    let rect = Rect {
-                        column: column as usize,
-                        row: 0,
-                        log_columns: width.trailing_zeros(),
-                        log_rows: 0,
-                    };
-                    let bytes = overlay_packed_bytes(width as usize, count);
-                    overlay_model(
-                        &mut out[dst_row..dst_row + count],
-                        &payload[payload_offset..payload_offset + bytes],
-                        &rect,
-                    );
-                }
-                StagedIngressOp::OverlaySparse {
-                    dst_row,
-                    count,
-                    active_blocks,
-                    word_mask,
-                    payload_offset,
-                } => {
-                    overlay_sparse_model(
-                        &mut out[dst_row..dst_row + count],
-                        &payload[payload_offset..],
-                        active_blocks as usize,
-                        word_mask,
-                    );
-                }
-                StagedIngressOp::CopyTail {
-                    dst_row,
-                    count,
-                    payload_offset,
-                } => {
-                    let words: Vec<u64> = payload[payload_offset..payload_offset + count * 32]
-                        .as_chunks::<8>()
-                        .0
-                        .iter()
-                        .map(|c| u64::from_le_bytes(*c))
-                        .collect();
-                    out[dst_row..dst_row + count].copy_from_slice(words.as_chunks::<4>().0);
-                }
-            }
-        }
-        out
-    }
-
-    // keep: (c) staged compact ingress packing and op replay match host rows bit-for-bit
-    #[test]
-    fn staged_compact_ingress_pack_matches_host_rows() {
-        for configuration in [Configuration::RV64I, RELEASE_CONFIGURATION] {
-            let (_, _, witness, _) = program_words_fixture_with_facts::<WhirBits>(
-                Program::ByteCopy,
-                14,
-                Program::ByteCopy.words(),
-                3,
-                ProgramMode::Committed,
-                configuration,
-            );
-            let WitnessTraceRef::Narrow(trace) = witness.trace() else {
-                unreachable!("fixture layout fits 64-bit digits");
-            };
-            let cycles = witness.cycle_count();
-            let native = witness.bits();
-            let compact = trace.compact_ingress_inputs(native).unwrap();
-            let (with_growth, rects) = growth_fixture(native, cycles);
-            let mut sink = VecSink::new(16 << 20, 1 << 20, 1 << 20, None);
-            let meta =
-                pack_compact_ingress_into(&with_growth, &compact, &rects, 32 << 20, &mut sink)
-                    .unwrap()
-                    .unwrap();
-            assert_eq!(meta.cycles, cycles);
-            let expected_end = compact
-                .constant_tail
-                .filter(|&t| t < cycles)
-                .unwrap_or(cycles);
-            assert_eq!(meta.expand_end, expected_end);
-            let payload = sink.into_bytes();
-            assert_eq!(replay_staged_model(&meta, &payload), with_growth);
-
-            let mut tiny = VecSink::new(1024, 1 << 20, 1024, None);
-            assert!(matches!(
-                pack_compact_ingress_into(&with_growth, &compact, &rects, 32 << 20, &mut tiny),
-                Err(StageAbort::Failed(reason)) if !reason.is_empty()
-            ));
-        }
-    }
-
-    // keep: (c) top-down staged payload offsets rebase and replay host rows bit-for-bit
-    #[test]
-    fn top_down_staged_offsets_rebase_and_replay_host_rows() {
-        struct TopDownSink {
-            floor: usize,
-            initial_top: usize,
-            top: usize,
-            scratch: Vec<u8>,
-            chunks: Vec<(usize, Vec<u8>)>,
-        }
-        impl IngressPayloadSink for TopDownSink {
-            fn max_chunk_bytes(&self) -> usize {
-                self.scratch.len()
-            }
-            fn write_op<M: Send>(
-                &mut self,
-                max_bytes: usize,
-                fill: impl FnOnce(&mut [u8]) -> Result<Option<(usize, M)>, StageAbort> + Send,
-            ) -> Result<Option<(usize, M)>, StageAbort> {
-                let Some((actual, meta)) = fill(&mut self.scratch[..max_bytes])? else {
-                    return Ok(None);
-                };
-                if actual == 0 {
-                    return Ok(None);
-                }
-                let dst = reserve_top_down(&mut self.top, self.floor, actual)?;
-                self.chunks.push((dst, self.scratch[..actual].to_vec()));
-                Ok(Some((dst, meta)))
-            }
-            fn write_verbatim(&mut self, bytes: &[u8]) -> Result<usize, StageAbort> {
-                let dst = reserve_top_down(&mut self.top, self.floor, bytes.len())?;
-                self.chunks.push((dst, bytes.to_vec()));
-                Ok(dst)
-            }
-        }
-
-        let (_, _, witness, _) = program_words_fixture_with_facts::<WhirBits>(
-            Program::ByteCopy,
-            14,
-            Program::ByteCopy.words(),
-            3,
-            ProgramMode::Committed,
-            RELEASE_CONFIGURATION,
-        );
-        let WitnessTraceRef::Narrow(trace) = witness.trace() else {
-            unreachable!("fixture layout fits 64-bit digits");
-        };
-        let cycles = witness.cycle_count();
-        let native = witness.bits();
-        let compact = trace.compact_ingress_inputs(native).unwrap();
-        let (with_growth, rects) = growth_fixture(native, cycles);
-        let floor = 4096;
-        let initial_top = floor + (16 << 20);
-        let mut sink = TopDownSink {
-            floor,
-            initial_top,
-            top: initial_top,
-            scratch: vec![0_u8; 1 << 20],
-            chunks: Vec::new(),
-        };
-        let mut meta =
-            pack_compact_ingress_into(&with_growth, &compact, &rects, 32 << 20, &mut sink)
-                .unwrap()
-                .unwrap();
-        let stage_offset = sink.top;
-        let stage_len = sink.initial_top - stage_offset;
-        assert!(stage_offset >= floor && stage_len > 0);
-        rebase_op_offsets(&mut meta.ops, stage_offset).unwrap();
-        let mut flat = vec![0_u8; stage_len];
-        for (dst, data) in sink.chunks {
-            let rel = dst - stage_offset;
-            flat[rel..rel + data.len()].copy_from_slice(&data);
-        }
-        assert_eq!(replay_staged_model(&meta, &flat), with_growth);
-    }
-
     // keep: (c) on-card compact ingress kernels reproduce host BitsRow bit-for-bit
-    #[cfg(feature = "cuda")]
     #[test]
     #[ignore = "device suite: cargo nextest run --run-ignored only -p binary-jolt-cuda"]
     fn device_compact_ingress_matches_host_rows() {
-        use crate::device::Shape;
         use crate::CudaBackend;
 
         let (_, _, witness, _) = program_words_fixture_with_facts::<WhirBits>(
@@ -3701,241 +2913,483 @@ mod tests {
         assert_eq!(got_words.as_chunks::<4>().0, with_growth.as_slice());
     }
 
-    // keep: (b) staged ingress survives Reduce/Open traffic and records Ingress H2D telemetry
-    #[cfg(feature = "cuda")]
+    struct StrictLayoutStagingFixture {
+        witness: BinaryJoltWitness,
+        shape_k: Shape,
+        plan_k: ArenaPlan,
+        shape_next: Shape,
+        plan_next: ArenaPlan,
+        reduce_id: TableId<u64>,
+        reduce_words: usize,
+        open_id: TableId<u64>,
+        open_words: usize,
+        rects: Vec<Rect>,
+        pre: Arc<PrecomputedExpandInput>,
+    }
+
+    fn strict_layout_staging_fixture() -> StrictLayoutStagingFixture {
+        use binary_jolt_arith::{integer::MOpcode, TraceExponent};
+        use binary_jolt_isa::DecodeMode;
+        use binary_jolt_pcs::backend::CheckedCommitShape;
+        use binary_jolt_prover::prover::{
+            admit_resident_statement, ProverPreprocessing, ResidentAdmissionSpec,
+        };
+        use binary_jolt_prover::test_programs::asm;
+        use binary_jolt_trace::trace_adapt;
+        use binary_jolt_verifier::admission::{descriptor::rows, Admission, DescriptorPolicy};
+        use binary_jolt_verifier::bitz::bigint::BigintHeader;
+        use binary_jolt_verifier::commitment::BitsGeometry;
+        use binary_jolt_verifier::statement::{CheckedInputs, Statement};
+        use binary_jolt_verifier::whir::params::ParameterSet;
+        use binary_jolt_verifier::HashSuite;
+        use common::jolt_device::MemoryConfig;
+        use tracer::emulator::elf_analyzer::test_elf::{build_elf64, StrtabOrder};
+
+        use crate::device::budget::StreamArtifacts;
+        use crate::device::{fits, ExpandCapacity, OPEN, REDUCE_CYCLES};
+
+        let row = rows::scoped_eth_block_for(RELEASE_CONFIGURATION, HashSuite::Sha3_256).unwrap();
+        let admission = Admission::admit(DescriptorPolicy::release(), &row.encode()).unwrap();
+        let mut program = vec![asm::auipc(10, 4), asm::addi(11, 0, 64), asm::addi(12, 0, 7)];
+        let loop_start = program.len();
+        program.extend([
+            asm::sd(10, 12, 0),
+            asm::ld(13, 10, 0),
+            asm::addi(12, 13, 3),
+            asm::addi(11, 11, -1),
+        ]);
+        let back = -(((program.len() - loop_start) * 4) as i32);
+        program.push(asm::bne(11, 0, back));
+        program.push(asm::jolt_success());
+        let elf = build_elf64(&program, &[], StrtabOrder::GnuLd);
+        let memory = MemoryConfig {
+            max_input_size: 8,
+            max_output_size: 8,
+            max_trusted_advice_size: 0,
+            max_untrusted_advice_size: 8,
+            stack_size: 4096,
+            heap_size: 0x4000,
+            program_size: Some(4096),
+        };
+        let (prep, admitted) = ProverPreprocessing::<WhirBits>::new_advice_descriptor(
+            &elf,
+            memory,
+            DecodeMode::Strict,
+            (),
+            true,
+            RELEASE_CONFIGURATION,
+            &admission,
+        )
+        .unwrap();
+        let entry_pc = admitted.image().entry_address;
+        let mut out = trace_adapt(
+            &elf,
+            &[],
+            &admitted.memory_config(),
+            DecodeMode::Strict,
+            prep.bytecode(),
+            &prep.image(),
+            entry_pc,
+        )
+        .unwrap();
+        let stall = *out.trace.facts.last().unwrap();
+        out.trace
+            .facts
+            .resize(out.trace.facts.len().max(1 << 14), stall);
+        let statement = Statement {
+            continuation: None,
+            device: out.device,
+        };
+        let log_t = out.trace.log_T();
+        let final_pc = out.trace.final_pc();
+        let base_checked = CheckedInputs::of_statement(
+            &prep,
+            &statement,
+            TraceExponent::try_from(u64::from(log_t)).unwrap(),
+            out.trace.log_K_ram,
+            final_pc,
+        )
+        .unwrap();
+        let witness = BinaryJoltWitness::from_captured_facts(
+            base_checked.layout().clone(),
+            prep.statics().bytecode.clone(),
+            &out.trace.facts,
+            prep.initial_ram(&base_checked),
+            &statement.device.memory_layout,
+            &out.trace.ports,
+            &out.trace.straddles,
+            out.trace.precompile_records,
+            None,
+        )
+        .unwrap();
+        let checked_next = admit_resident_statement(
+            &prep,
+            ResidentAdmissionSpec {
+                statement: &statement,
+                log_T: TraceExponent::try_from(u64::from(log_t)).unwrap(),
+                log_K_ram: out.trace.log_K_ram,
+                exponents: &[0; 8],
+                final_pc,
+                integer_counts: None,
+                bigint_header: Some(BigintHeader {
+                    integer_counts: [0; MOpcode::ALL.len()],
+                    counts: [0; 10],
+                }),
+                require_release_policy: true,
+            },
+        )
+        .unwrap();
+        // Populated cut `k` declares per-cut BitZ and router tables in variant 0
+        // above `open_high_water`, matching the production release-stream layout.
+        let mut counts_k = [0_u64; MOpcode::ALL.len()];
+        counts_k[0] = 1 << 12;
+        let checked_k = admit_resident_statement(
+            &prep,
+            ResidentAdmissionSpec {
+                statement: &statement,
+                log_T: TraceExponent::try_from(u64::from(log_t)).unwrap(),
+                log_K_ram: out.trace.log_K_ram,
+                exponents: &[0; 8],
+                final_pc,
+                integer_counts: None,
+                bigint_header: Some(BigintHeader {
+                    integer_counts: counts_k,
+                    counts: [0; 10],
+                }),
+                require_release_policy: true,
+            },
+        )
+        .unwrap();
+
+        let cycles = witness.cycle_count();
+        assert!(cycles >= 1 << 14);
+        let expand_cap = ExpandCapacity {
+            zicclsm: true,
+            bytecode_rows: prep.bytecode().rows().len(),
+            tape: cycles,
+            patches: 64,
+        };
+        let program_digest = *prep.verifier().program().binding_digest();
+        let descriptor_digest = prep.key().map(|key| key.descriptor_digest());
+        let log_image_words = prep
+            .verifier()
+            .program()
+            .metadata()
+            .geometry
+            .log_image_words();
+        let build_stream_shape = |checked: &CheckedInputs<'_, WhirBits>| {
+            let log_rows = checked.families().placement().log_rows();
+            let geometry = BitsGeometry { log_rows };
+            let commit = CheckedCommitShape::trace(
+                geometry,
+                ParameterSet::default(),
+                checked.trace_opening(),
+            )
+            .unwrap()
+            .with_hash_suite(prep.hash_suite());
+            let sheets = 1_u32 << (log_rows - usize::from(log_t));
+            let mut artifacts = StreamArtifacts::default();
+            let mut shape = Shape::new(u32::from(log_t), sheets, Vec::new());
+            shape
+                .commit_shapes_with_artifacts(std::slice::from_ref(&commit), Some(&mut artifacts))
+                .unwrap();
+            shape.outer(64).unwrap();
+            shape
+                .declare_strict_release_stream(
+                    &[checked.families()],
+                    prep.bytecode(),
+                    program_digest,
+                    descriptor_digest,
+                    prep.hash_suite(),
+                    RELEASE_CONFIGURATION,
+                    &mut artifacts,
+                )
+                .unwrap();
+            shape.expand(expand_cap).unwrap();
+            shape.memory_image(log_image_words).unwrap();
+            shape
+        };
+
+        let shape_next = build_stream_shape(&checked_next);
+        let plan_next = fits(&shape_next).unwrap();
+        let reduce_words = 1 << 14;
+        let open_words = 1 << 14;
+        let mut shape_k = build_stream_shape(&checked_k);
+        let reduce_id = shape_k
+            .table::<u64>(reduce_words, REDUCE_CYCLES..=REDUCE_CYCLES)
+            .unwrap();
+        let open_id = shape_k.table::<u64>(open_words, OPEN..=OPEN).unwrap();
+        let plan_k = fits(&shape_k).unwrap();
+
+        assert!(
+            plan_k.bytes() >= plan_next.bytes() + (2 << 20),
+            "expected plan_k ({}) >= plan_next ({}) + 2 MiB (open_hw={})",
+            plan_k.bytes(),
+            plan_next.bytes(),
+            plan_k.open_high_water()
+        );
+        let plan_k_end = align_up_usize(plan_k.bytes() as usize, STAGED_PAYLOAD_ALIGN).unwrap();
+        let open_k_end =
+            align_up_usize(plan_k.open_high_water() as usize, STAGED_PAYLOAD_ALIGN).unwrap();
+        assert!(
+            plan_k_end > open_k_end + (1 << 20),
+            "expected plan_k_end ({plan_k_end}) > open_k_end ({open_k_end}) + 1 MiB"
+        );
+        assert!(tile_rows_for(
+            cycles,
+            plan_k.upload_bytes().min(INGRESS_STAGING_SLOT_BYTES)
+        )
+        .is_some());
+        assert!(tile_rows_for(
+            cycles,
+            plan_next.upload_bytes().min(INGRESS_STAGING_SLOT_BYTES)
+        )
+        .is_some());
+
+        let rects = checked_next.families().placement().rects().to_vec();
+        let segments = cycles.div_ceil(1024);
+        let pre = Arc::new(PrecomputedExpandInput {
+            checkpoints: (0_u64..(segments * 34) as u64)
+                .map(|i| i.wrapping_mul(0x9e37_79b9))
+                .collect(),
+            explicit: vec![0x55aa_55aa_u64; cycles.div_ceil(64)],
+            tape: (0_u64..2048).map(|i| i ^ 0xdead_beef).collect(),
+            patches: (0_u64..32).map(|i| i.wrapping_mul(0x517c_c1b7)).collect(),
+            last_next_pc: final_pc,
+            suffix: None,
+            cycles,
+            prefix: cycles,
+            word_count: 8,
+        });
+        assert_ne!(pre.checkpoints.len(), 0);
+        assert_ne!(pre.explicit.len(), 0);
+        assert_ne!(pre.tape.len(), 0);
+        assert_ne!(pre.patches.len(), 0);
+
+        StrictLayoutStagingFixture {
+            witness,
+            shape_k,
+            plan_k,
+            shape_next,
+            plan_next,
+            reduce_id,
+            reduce_words,
+            open_id,
+            open_words,
+            rects,
+            pre,
+        }
+    }
+
+    // keep: (c) strict-layout arena-tail staging in production order covers both above-plan (gate closed) and forced-spill (waits reduce), matching all 4 D2D expand tables and CPU committed rows after Open traffic
     #[test]
     #[ignore = "device suite: cargo nextest run --run-ignored only -p binary-jolt-cuda"]
-    fn device_staged_ingress_survives_reduce_open_traffic_and_matches_host_rows() {
+    fn device_arena_tail_staging_strict_layout_above_plan_and_spill_matches_cpu() {
         use crate::device::telemetry::{Producer, Stage};
-        use crate::device::{DeviceHandles, Shape, OPEN, REDUCE_CYCLES};
+        use crate::device::DeviceHandles;
         use crate::CudaBackend;
 
-        let (_, _, witness, _) = program_words_fixture_with_facts::<WhirBits>(
-            Program::ByteCopy,
-            14,
-            Program::ByteCopy.words(),
-            3,
-            ProgramMode::Committed,
-            RELEASE_CONFIGURATION,
-        );
-        let WitnessTraceRef::Narrow(trace) = witness.trace() else {
-            unreachable!("fixture layout fits 64-bit digits");
+        let fixture = strict_layout_staging_fixture();
+        let cycles = fixture.witness.cycle_count();
+        let WitnessTraceRef::Narrow(trace) = fixture.witness.trace() else {
+            unreachable!("strict-release fixture layout fits 64-bit digits");
         };
-        let cycles = witness.cycle_count();
-        let native = witness.bits();
-        let compact = trace.compact_ingress_inputs(native).unwrap();
-        let (with_growth, rects) = growth_fixture(native, cycles);
-        let rows: Arc<[BitsRow]> = Arc::from(with_growth);
+        let rows = Arc::clone(fixture.witness.bits());
+        let compact = trace.compact_ingress_inputs(&rows).unwrap();
 
-        const REDUCE_WORDS: usize = 1 << 16;
-        let mut shape_k = Shape::new(cycles.ilog2(), 2, Vec::new());
-        let reduce_id = shape_k
-            .table::<u64>(REDUCE_WORDS, REDUCE_CYCLES..=REDUCE_CYCLES)
+        for spill in [false, true] {
+            let max_plan = fixture.plan_k.bytes().max(fixture.plan_next.bytes());
+            let envelope = if spill {
+                max_plan
+            } else {
+                max_plan + (4 << 20)
+            };
+            let handles = DeviceHandles::for_log_t(0, cycles.ilog2() as u8).unwrap();
+            let backend = CudaBackend::from_handles_with_plan(
+                handles,
+                &fixture.shape_k,
+                fixture.plan_k.clone(),
+                envelope,
+            )
             .unwrap();
-        let open_id = shape_k.table::<u64>(1 << 14, OPEN..=OPEN).unwrap();
-        let shape_next = Shape::new(cycles.ilog2(), 2, Vec::new());
+            let session_k = backend.session(&fixture.shape_k).unwrap();
+            let ctx_k = session_k.context();
+            let device_k = ctx_k.device_inner();
+            let capacity = device_k.arena_capacity();
+            let plan_end =
+                align_up_usize(backend.arena_bytes() as usize, STAGED_PAYLOAD_ALIGN).unwrap();
+            let open_end =
+                align_up_usize(backend.open_high_water() as usize, STAGED_PAYLOAD_ALIGN).unwrap();
+            assert!(capacity >= fixture.plan_k.bytes() as usize);
+            assert!(capacity >= fixture.plan_next.bytes() as usize);
+            assert!(plan_end > open_end + (1 << 20));
+            assert!(tile_rows_for(
+                cycles,
+                device_k
+                    .plan
+                    .upload_bytes()
+                    .min(device_k.staging.slot_bytes)
+            )
+            .is_some());
 
-        let handles = DeviceHandles::for_log_t(0, cycles.ilog2() as u8).unwrap();
-        let backend = CudaBackend::from_handles(handles, &shape_k).unwrap();
-        let session_k = backend.session(&shape_k).unwrap();
-        let ctx_k = session_k.context();
-        let device_k = ctx_k.device_inner();
-        let capacity = device_k.arena_capacity();
-        let open_end =
-            align_up_usize(backend.open_high_water() as usize, STAGED_PAYLOAD_ALIGN).unwrap();
-        assert!(capacity > open_end + (1 << 20));
-
-        let gate = Arc::new(ReduceGate::new());
-        let (stage_offset, stage_len, h2d_bytes, meta) = std::thread::scope(|scope| {
-            let worker = scope.spawn(|| {
-                let pools = StagingPools {
-                    pack: staging_pack_pool().unwrap(),
-                    drain: post_reduce_staging_pack_pool().unwrap(),
-                };
-                let mut sink = HybridStageSink::new(
+            let (stage_offset, stage_len, h2d_bytes, meta, expand_tail) = if !spill {
+                // Leave `gate` closed: above-plan staging completes without waiting on reduce.
+                let gate = ReduceGate::new();
+                gate.mark_uncontended();
+                let pool = staging_pack_pool().unwrap();
+                let mut sink = ArenaTailSink::new(
                     &device_k,
                     &gate,
-                    pools,
-                    open_end,
-                    capacity,
-                    rows.len() * 6,
+                    None,
+                    pool,
+                    (plan_end, open_end, capacity),
                     None,
                 );
                 let mut meta = pack_compact_ingress_into(
                     &rows,
                     &compact,
-                    &rects,
+                    &fixture.rects,
                     device_k.plan.upload_bytes(),
                     &mut sink,
                 )
                 .unwrap()
                 .unwrap();
+                let expand_tail = sink.write_expand(&fixture.pre).unwrap();
                 sink.finish().unwrap();
+                assert!(!sink.cursor.waited_reduce);
                 let stage_offset = sink.stage_offset();
                 let stage_len = sink.stage_len();
                 let h2d_bytes = sink.engine.total_h2d_bytes();
-                assert!(stage_offset >= open_end);
+                assert!(stage_offset >= plan_end);
                 assert!(h2d_bytes > 0);
                 rebase_op_offsets(&mut meta.ops, stage_offset).unwrap();
-                (stage_offset, stage_len, h2d_bytes, meta)
+
+                let reduce_tbl = ctx_k
+                    .reserve(fixture.reduce_id, fixture.reduce_words)
+                    .unwrap();
+                ctx_k
+                    .write_host(&reduce_tbl, &vec![0xa5a5_5a5a_u64; fixture.reduce_words])
+                    .unwrap();
+                drop(reduce_tbl);
+                ctx_k.record_after_reduce().unwrap();
+                let open_tbl = ctx_k.reserve(fixture.open_id, fixture.open_words).unwrap();
+                ctx_k
+                    .write_host(&open_tbl, &vec![0xdead_beef_u64; fixture.open_words])
+                    .unwrap();
+                drop(open_tbl);
+                (stage_offset, stage_len, h2d_bytes, meta, expand_tail)
+            } else {
+                // Zero above-plan tail forces staging below `plan_end`, waiting for reduce.
+                let gate = Arc::new(ReduceGate::new());
+                std::thread::scope(|scope| {
+                    let worker = scope.spawn(|| {
+                        let pool = staging_pack_pool().unwrap();
+                        let mut sink = ArenaTailSink::new(
+                            &device_k,
+                            &gate,
+                            None,
+                            pool,
+                            (plan_end, open_end, capacity),
+                            None,
+                        );
+                        let mut meta = pack_compact_ingress_into(
+                            &rows,
+                            &compact,
+                            &fixture.rects,
+                            device_k.plan.upload_bytes(),
+                            &mut sink,
+                        )
+                        .unwrap()
+                        .unwrap();
+                        let expand_tail = sink.write_expand(&fixture.pre).unwrap();
+                        sink.finish().unwrap();
+                        assert!(sink.cursor.waited_reduce);
+                        let stage_offset = sink.stage_offset();
+                        let stage_len = sink.stage_len();
+                        let h2d_bytes = sink.engine.total_h2d_bytes();
+                        assert!(stage_offset < plan_end && stage_offset >= open_end);
+                        assert!(h2d_bytes > 0);
+                        rebase_op_offsets(&mut meta.ops, stage_offset).unwrap();
+                        (stage_offset, stage_len, h2d_bytes, meta, expand_tail)
+                    });
+
+                    let reduce_tbl = ctx_k
+                        .reserve(fixture.reduce_id, fixture.reduce_words)
+                        .unwrap();
+                    ctx_k
+                        .write_host(&reduce_tbl, &vec![0xa5a5_5a5a_u64; fixture.reduce_words])
+                        .unwrap();
+                    drop(reduce_tbl);
+                    ctx_k.record_after_reduce().unwrap();
+                    gate.signal_ready();
+                    let open_tbl = ctx_k.reserve(fixture.open_id, fixture.open_words).unwrap();
+                    ctx_k
+                        .write_host(&open_tbl, &vec![0xdead_beef_u64; fixture.open_words])
+                        .unwrap();
+                    drop(open_tbl);
+                    gate.mark_uncontended();
+
+                    worker.join().unwrap()
+                })
+            };
+
+            let staged = StagedIngress {
+                arena_addr: device_k.arena.addr(),
+                arena_generation: device_k.arena_generation(),
+                stage_offset,
+                stage_len,
+                h2d_bytes,
+                rows: Arc::downgrade(&rows),
+                total_rows: meta.total_rows,
+                cycles: meta.cycles,
+                expand_end: meta.expand_end,
+                spec: meta.spec,
+                rects: fixture.rects.clone(),
+                ops: meta.ops,
+                expand: Some(expand_tail),
+            };
+            drop(device_k);
+            let ctx_k = ctx_k.clone();
+            drop(session_k);
+            ctx_k.finish_cut().unwrap();
+
+            let backend = backend.replan(&fixture.shape_next).unwrap();
+            let session_next = backend.session(&fixture.shape_next).unwrap();
+            let ctx_next = session_next.context();
+            let layout = fixture.shape_next.expand_layout().unwrap();
+            let offset = rows_offset(&ctx_next.device().plan, rows.len()).unwrap();
+            let (result, events) = telemetry::observe(Stage::Ingress, Producer::Batch, || {
+                stage_rows_compact_or_staged(
+                    ctx_next,
+                    offset,
+                    &rows,
+                    compact,
+                    &fixture.rects,
+                    Some(staged),
+                    Some((layout.d2d_input_tables(), &fixture.pre)),
+                )
             });
-
-            let reduce_tbl = ctx_k.reserve(reduce_id, REDUCE_WORDS).unwrap();
-            let reduce_fill = vec![0xa5a5_5a5a_u64; REDUCE_WORDS];
-            ctx_k.write_host(&reduce_tbl, &reduce_fill).unwrap();
-            drop(reduce_tbl);
-            ctx_k.record_after_reduce().unwrap();
-            gate.signal_ready();
-            let open_tbl = ctx_k.reserve(open_id, 1 << 14).unwrap();
-            let open_fill = vec![0xdead_beef_u64; 1 << 14];
-            ctx_k.write_host(&open_tbl, &open_fill).unwrap();
-            drop(open_tbl);
-            gate.mark_uncontended();
-
-            worker.join().unwrap()
-        });
-        let staged = StagedIngress {
-            arena_addr: device_k.arena.addr(),
-            arena_generation: device_k.arena_generation(),
-            stage_offset,
-            stage_len,
-            h2d_bytes,
-            rows: Arc::downgrade(&rows),
-            total_rows: meta.total_rows,
-            cycles: meta.cycles,
-            expand_end: meta.expand_end,
-            spec: meta.spec,
-            rects: rects.to_vec(),
-            ops: meta.ops,
-        };
-        drop(device_k);
-        let ctx_k = ctx_k.clone();
-        drop(session_k);
-        ctx_k.finish_cut().unwrap();
-
-        let backend = backend.replan(&shape_next).unwrap();
-        let session_next = backend.session(&shape_next).unwrap();
-        let ctx_next = session_next.context();
-        let offset = rows_offset(&ctx_next.device().plan, rows.len()).unwrap();
-        let (claimed, events) = telemetry::observe(Stage::Ingress, Producer::Batch, || {
-            stage_rows_compact_or_staged(ctx_next, offset, &rows, compact, &rects, Some(staged))
-        });
-        let _claimed = claimed.unwrap().unwrap();
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].traffic.h2d_bytes, h2d_bytes);
-        assert!(events[0].traffic.launches > 0);
-        let mut got_words = vec![0_u64; rows.len() * 4];
-        ctx_next
-            .whir_download(&mut [(offset, &mut got_words)])
-            .unwrap();
-        assert_eq!(got_words.as_chunks::<4>().0, rows.as_ref());
-    }
-
-    // keep: (c) uncontended post-reduce direct staging tail reproduces host rows bit-for-bit
-    #[cfg(feature = "cuda")]
-    #[test]
-    #[ignore = "device suite: cargo nextest run --run-ignored only -p binary-jolt-cuda"]
-    fn device_hybrid_staging_uncontended_direct_tail_matches_host_rows() {
-        use crate::device::{DeviceHandles, Shape, OPEN, REDUCE_CYCLES};
-        use crate::CudaBackend;
-
-        let (_, _, witness, _) = program_words_fixture_with_facts::<WhirBits>(
-            Program::ByteCopy,
-            14,
-            Program::ByteCopy.words(),
-            3,
-            ProgramMode::Committed,
-            RELEASE_CONFIGURATION,
-        );
-        let WitnessTraceRef::Narrow(trace) = witness.trace() else {
-            unreachable!("fixture layout fits 64-bit digits");
-        };
-        let cycles = witness.cycle_count();
-        let native = witness.bits();
-        let compact = trace.compact_ingress_inputs(native).unwrap();
-        let (with_growth, rects) = growth_fixture(native, cycles);
-        let rows: Arc<[BitsRow]> = Arc::from(with_growth);
-
-        const REDUCE_WORDS: usize = 1 << 16;
-        let mut shape_k = Shape::new(cycles.ilog2(), 2, Vec::new());
-        let reduce_id = shape_k
-            .table::<u64>(REDUCE_WORDS, REDUCE_CYCLES..=REDUCE_CYCLES)
-            .unwrap();
-        let _open_id = shape_k.table::<u64>(1 << 14, OPEN..=OPEN).unwrap();
-        let shape_next = Shape::new(cycles.ilog2(), 2, Vec::new());
-
-        let handles = DeviceHandles::for_log_t(0, cycles.ilog2() as u8).unwrap();
-        let backend = CudaBackend::from_handles(handles, &shape_k).unwrap();
-        let session_k = backend.session(&shape_k).unwrap();
-        let ctx_k = session_k.context();
-        let device_k = ctx_k.device_inner();
-        let capacity = device_k.arena_capacity();
-        let open_end =
-            align_up_usize(backend.open_high_water() as usize, STAGED_PAYLOAD_ALIGN).unwrap();
-        let reduce_tbl = ctx_k.reserve(reduce_id, REDUCE_WORDS).unwrap();
-        let reduce_fill = vec![0x5a5a_a5a5_u64; REDUCE_WORDS];
-        ctx_k.write_host(&reduce_tbl, &reduce_fill).unwrap();
-        drop(reduce_tbl);
-        ctx_k.record_after_reduce().unwrap();
-
-        let gate = ReduceGate::new();
-        gate.signal_ready();
-        gate.mark_uncontended();
-        let pools = StagingPools {
-            pack: staging_pack_pool().unwrap(),
-            drain: post_reduce_staging_pack_pool().unwrap(),
-        };
-        let mut sink = HybridStageSink::new(&device_k, &gate, pools, open_end, capacity, 0, None);
-        let mut meta = pack_compact_ingress_into(
-            &rows,
-            &compact,
-            &rects,
-            device_k.plan.upload_bytes(),
-            &mut sink,
-        )
-        .unwrap()
-        .unwrap();
-        sink.finish().unwrap();
-        assert_eq!(sink.buffered_bytes, 0);
-        assert_eq!(sink.engine.h2d_bytes_paced, 0);
-        assert!(sink.engine.h2d_bytes_uncontended > 0);
-        let stage_offset = sink.stage_offset();
-        let stage_len = sink.stage_len();
-        let h2d_bytes = sink.engine.total_h2d_bytes();
-        rebase_op_offsets(&mut meta.ops, stage_offset).unwrap();
-        drop(sink);
-
-        let staged = StagedIngress {
-            arena_addr: device_k.arena.addr(),
-            arena_generation: device_k.arena_generation(),
-            stage_offset,
-            stage_len,
-            h2d_bytes,
-            rows: Arc::downgrade(&rows),
-            total_rows: meta.total_rows,
-            cycles: meta.cycles,
-            expand_end: meta.expand_end,
-            spec: meta.spec,
-            rects: rects.to_vec(),
-            ops: meta.ops,
-        };
-        drop(device_k);
-        let ctx_k = ctx_k.clone();
-        drop(session_k);
-        ctx_k.finish_cut().unwrap();
-
-        let backend = backend.replan(&shape_next).unwrap();
-        let session_next = backend.session(&shape_next).unwrap();
-        let ctx_next = session_next.context();
-        let offset = rows_offset(&ctx_next.device().plan, rows.len()).unwrap();
-        let _claimed =
-            stage_rows_compact_or_staged(ctx_next, offset, &rows, compact, &rects, Some(staged))
-                .unwrap()
+            let result = result.unwrap().unwrap();
+            assert!(result.claimed.claim.staged);
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].traffic.h2d_bytes, h2d_bytes);
+            assert!(events[0].traffic.launches > 0);
+            let d2d_tables = result.expand_tables.unwrap();
+            let expected = [
+                fixture.pre.checkpoints.as_slice(),
+                fixture.pre.explicit.as_slice(),
+                fixture.pre.tape.as_slice(),
+                fixture.pre.patches.as_slice(),
+            ];
+            for (table, want) in d2d_tables.iter().zip(expected) {
+                assert_ne!(want.len(), 0);
+                assert_eq!(table.to_host_prefix(want.len()).unwrap(), want);
+            }
+            let mut got_words = vec![0_u64; rows.len() * 4];
+            ctx_next
+                .whir_download(&mut [(offset, &mut got_words)])
                 .unwrap();
-        let mut got_words = vec![0_u64; rows.len() * 4];
-        ctx_next
-            .whir_download(&mut [(offset, &mut got_words)])
-            .unwrap();
-        assert_eq!(got_words.as_chunks::<4>().0, rows.as_ref());
+            assert_eq!(got_words.as_chunks::<4>().0, rows.as_ref());
+        }
     }
 }

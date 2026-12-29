@@ -1,6 +1,4 @@
+#[path = "tree/joint/abi.rs"]
+mod abi;
 pub(crate) mod batch;
-mod joint;
-pub(crate) use self::joint::abi::{AbsenceReceipt, BridgeExit, RegistrationReceipt};
-pub(crate) use self::joint::plan::JointPlan;
-mod ticks;
-pub(crate) use self::ticks::Front;
+pub(crate) use self::abi::{AbsenceReceipt, BridgeExit, RegistrationReceipt};

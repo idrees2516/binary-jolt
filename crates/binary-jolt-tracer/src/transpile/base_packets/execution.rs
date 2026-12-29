@@ -18,6 +18,7 @@ use crate::source_trace::{ram::AccessWidth, InstructionTable, SourceCpu, SourceE
 mod inline_calls;
 use inline_calls::InlineCalls;
 mod segment;
+pub(crate) use segment::{NativeOutcome, NativeSegmentSession};
 pub use segment::{
     NativeSegmentOptimization, NativeSegmentOptions, NativeSegmentProgram, PrebuiltScoutArtifact,
 };
@@ -96,7 +97,7 @@ impl NativeBasePacket {
     }
 }
 
-pub(super) fn check_row_bound(limit: usize) -> Result<(), TranspileError> {
+pub(in crate::transpile) fn check_row_bound(limit: usize) -> Result<(), TranspileError> {
     if limit > usize::MAX / (1 + MAX_OVERSHOOT as usize) {
         return Err(TranspileError::TraceLog("invalid native base row bound"));
     }

@@ -7,12 +7,14 @@ use crate::{segment::PAGE_WORDS, transpile::base_packets::WRITE};
 
 #[expect(clippy::unwrap_used, reason = "writing into a String cannot fail")]
 pub(super) fn write_base_preamble(output: &mut String, allow_misaligned: bool, segment: bool) {
+    debug_assert!(PAGE_WORDS.is_power_of_two());
     writeln!(
         output,
-        "#define BASE_RAM_START {}\n#define BASE_WRITE {}\n#define SCOUT_PAGE_BYTES {}\n#define BASE_MISALIGNED {}",
+        "#define BASE_RAM_START {}\n#define BASE_WRITE {}\n#define SCOUT_PAGE_BYTES {}\n#define SCOUT_PAGE_WORD_SHIFT {}\n#define BASE_MISALIGNED {}",
         literal(RAM_START_ADDRESS),
         literal(WRITE),
         PAGE_WORDS * size_of::<u64>() as u64,
+        PAGE_WORDS.trailing_zeros(),
         u8::from(allow_misaligned),
     )
     .unwrap();

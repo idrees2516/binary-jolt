@@ -162,10 +162,14 @@ impl CudaSession<'_> {
         let resident_members = has_resident_cycle(members);
         let hosted = self.measure(CYCLES, || {
             let terms = kernels.session().device_cycle_terms();
+            let projections = kernels.session().device_cycle_projections();
             let links = kernels.session().device_cycle_links();
-            let programs = layout.hosted_programs(
+            let programs = layout.hosted_programs_with_projections(
                 members,
                 terms,
+                projections
+                    .as_ref()
+                    .map(|(regs, unproj)| (regs.as_slice(), unproj.as_slice())),
                 links.as_ref(),
                 checked.log_T(),
                 projected_weights.as_ref(),
@@ -211,13 +215,7 @@ impl CudaSession<'_> {
                         }
                         self.take_resident_cycles(proof)
                     };
-                    CyclesLayout::prepare_hosted(
-                        self,
-                        &programs,
-                        projected_weights.as_ref(),
-                        resident,
-                    )
-                    .map_err(device)
+                    CyclesLayout::prepare_hosted(self, &programs, None, resident).map_err(device)
                 })
                 .transpose()
         });

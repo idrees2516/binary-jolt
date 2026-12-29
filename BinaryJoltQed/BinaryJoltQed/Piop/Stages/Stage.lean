@@ -93,7 +93,7 @@ stage. The eight stage scripts of the RV64I PIOP (`rv64iStage`) contain none, on
 and challenges, and every run of each keeps the committed data (`Stage.Cert.keeps`). Binary Jolt has
 no stage that commits after the first stage starts: the verifier reads the one trace commitment at
 the start of the execution body
-(`crates/binary-jolt-verifier/src/verifier/commitments/stream.rs:307`, `read_execution`), and in the
+(`crates/binary-jolt-verifier/src/verifier/commitments/stream.rs:317`, `read_execution`), and in the
 protocol the witness message is the only oracle message and comes first
 (`Composition.Full.withMessage`). The folded oracles of the WHIR opening belong to the commitment
 scheme, not to a stage.

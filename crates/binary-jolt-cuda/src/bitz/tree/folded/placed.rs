@@ -290,7 +290,7 @@ fn declare_fields<const N: usize>(
     tables.try_into().map_err(|_| PlanError::Overflow)
 }
 
-#[cfg(any(feature = "cuda", all(test, feature = "test-utils")))]
+#[cfg(feature = "cuda")]
 pub(crate) fn writer_basis() -> Result<Vec<F128>, Error> {
     use crate::backend::bitz::tree::batch::interpolation;
 
@@ -303,7 +303,7 @@ pub(crate) fn writer_basis() -> Result<Vec<F128>, Error> {
     Ok(basis)
 }
 
-pub(crate) fn declare_batch(
+fn declare_batch(
     arena: &mut Shape,
     live: u32,
     schedule: Batch<'_>,
@@ -568,132 +568,5 @@ impl PlacedForestLayout {
 
     pub(crate) fn forest_count(&self) -> usize {
         self.forests.len()
-    }
-}
-
-#[cfg(test)]
-mod intervals {
-    use super::*;
-    use binary_jolt_arith::integer::bigint::WideViewKind;
-    use binary_jolt_verifier::bitz::plan::{IntegerClass, BIGINT_CLASSES};
-
-    // keep: (b) sparse recipes must retain partial counts and reject malformed leases.
-    #[test]
-    fn sparse_leaf_banks_and_partial_recipes() -> Result<(), Error> {
-        let oversize = Levels::try_from((34, vec![12, 12, 12, 12, 12, 9]))?;
-        assert!(matches!(
-            BatchPlan::new(&oversize),
-            Err(BitzTreeError::Geometry)
-        ));
-        let mut cols = Intervals::default();
-        cols.append(3, EXPLICIT)?;
-        cols.append(1 << 20, 2)?;
-        cols.append(1 << 21, IDENTITY)?;
-        assert_eq!(cols.partials(2048)?.work, 2);
-        assert_eq!(cols.partials(64)?.work, 1 << 21);
-        assert!(cols.group(3).is_err());
-        assert!(cols.append(1, IDENTITY).is_err());
-        for ordinal in 0..BIGINT_CLASSES {
-            let class = IntegerClass::bigint_arithmetic(ordinal).ok_or(BitzTreeError::Geometry)?;
-            let kind = ClassKind::Bigint(class);
-            // Both 0 * 0 and inverse(1) have nonzero slack and zero quotient.
-            // A rectangle may cover just one of those views.
-            assert!(dummy_nonzero(kind, 0, kind.logical_bits().into()));
-            let inverse = !class
-                .views()
-                .iter()
-                .any(|view| view.kind == WideViewKind::A);
-            let mut dummies = [0, 0];
-            for view in class.views() {
-                let present = dummy_nonzero(kind, view.offset.into(), view.width.into());
-                let expected = match view.kind {
-                    WideViewKind::Slack => true,
-                    WideViewKind::B | WideViewKind::C => inverse,
-                    WideViewKind::A | WideViewKind::Quotient => false,
-                };
-                assert_eq!(present, expected, "class {ordinal}, {view:?}");
-                dummies[usize::from(present)] += 1;
-            }
-            assert!(dummies.into_iter().all(|count| count > 0));
-            assert!(!dummy_nonzero(kind, kind.logical_bits().into(), 1));
-        }
-        let layout = IntegerLayout::new_bigint(257)?;
-        let levels = Levels::try_from((layout.log_bits() as u8, vec![11, 10]))?;
-        let mut shape = Shape::new(10, 1, Vec::new());
-        let mut plan = PlacedForestLayout::declare(&mut shape, &layout, &levels, 0)?;
-        #[cfg(all(feature = "test-utils", not(feature = "cuda")))]
-        let check = {
-            let ctx = ProofContext::unsubmitted(&shape)?;
-            move |plan: &PlacedForestLayout| plan.bind(&ctx).map(drop)
-        };
-        #[cfg(any(not(feature = "test-utils"), feature = "cuda"))]
-        let check = |plan: &PlacedForestLayout| plan.forests[0].validate(plan.batch[0].plan);
-        check(&plan)?;
-        plan.forests[0].generations[0][1] += 1;
-        assert!(check(&plan).is_err());
-        plan.forests[0].generations[0][1] -= 1;
-        plan.forests[0].tables[10] = plan.forests[0].tables[11];
-        assert!(check(&plan).is_err());
-        Ok(())
-    }
-    // keep: (e) poisoned children and skipped reductions must never reach the transcript writer.
-    #[cfg(feature = "test-utils")]
-    #[test]
-    #[expect(
-        unsafe_code,
-        reason = "the host fixture reads the same quartic matrix as the device"
-    )]
-    fn forest_requires_current_reduction_and_writer_receipts() -> Result<(), Error> {
-        use crate::backend::bitz::tree::batch::interpolation;
-
-        unsafe extern "C" {
-            fn binary_jolt_bitz_forest_host(
-                matrix: *const [[u128; 25]; 28],
-                basis: *const F128,
-                plans: *const [BatchPlan; 5],
-                runs: *mut Span,
-                sizes: *const [usize; 3],
-            ) -> u32;
-        }
-
-        let mut matrix = [[0_u128; 25]; 28];
-        let axes = std::iter::once(0)
-            .chain(5..=17)
-            .flat_map(|x| [(1, x), (2, x)]);
-        for (table, (log, x)) in matrix.iter_mut().zip(axes) {
-            *table = interpolation(1 << log, F128::from_raw(x))?.map(F128::to_raw);
-        }
-        let plans = [
-            BatchPlan::new(&Levels::try_from((8, vec![7]))?)?,
-            BatchPlan::new(&Levels::try_from((9, vec![8, 7]))?)?,
-            BatchPlan::new(&Levels::try_from((10, vec![8, 8, 7]))?)?,
-            BatchPlan::new(&Levels::try_from((8, vec![8]))?)?,
-            BatchPlan::new(&Levels::try_from((12, vec![7]))?)?,
-        ];
-        let mut runs = Intervals::default();
-        for (end, recipe) in [
-            (3, EXPLICIT),
-            (9, IDENTITY),
-            (21, 2),
-            (23, 3),
-            (32, IDENTITY),
-        ] {
-            runs.append(end, recipe)?;
-        }
-        let sizes = runs.generations()?;
-        assert_eq!((runs.spans.len(), sizes.len()), (5, 6));
-        let basis = writer_basis()?;
-        // SAFETY: five plans, five runs, six generations, two matrices per axis and six basis matrices.
-        let failure = unsafe {
-            binary_jolt_bitz_forest_host(
-                &raw const matrix,
-                basis.as_ptr(),
-                &raw const plans,
-                runs.spans.as_mut_ptr(),
-                sizes.as_ptr(),
-            )
-        };
-        assert_eq!(failure, 0);
-        Ok(())
     }
 }

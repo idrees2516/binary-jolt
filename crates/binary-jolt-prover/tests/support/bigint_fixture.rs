@@ -1,6 +1,7 @@
 use binary_jolt_arith::integer::bigint::BigintInput;
 use binary_jolt_arith::{Addon, Configuration, KeccakCall};
 use binary_jolt_isa::BigintFlavour;
+use binary_jolt_prover::commitment::driver::{BitsCommitmentDriver, VerifierSetup};
 use binary_jolt_verifier::admission::descriptor::{rows, RegistrationDescriptor};
 use binary_jolt_verifier::admission::Admission;
 use binary_jolt_verifier::bitz::plan::IntegerClass;
@@ -112,14 +113,19 @@ pub fn trace_repeated_call(
     )
 }
 
-fn trace_calls_impl(
+/// The guest of `calls` under the commitment scheme `S`, with the M block `m`, looped
+/// `repetitions` times when given.
+pub fn trace_calls_impl<S: BitsCommitmentDriver<ProverSetup = ()>>(
     log_t: u8,
     calls: &[Call],
     configuration: Configuration,
     m: MBlock<'_>,
     repetitions: Option<u64>,
     admission: &Admission,
-) -> Prepared<WhirBits> {
+) -> Prepared<S>
+where
+    VerifierSetup<S>: Clone,
+{
     let memory = MemoryConfig {
         max_input_size: (64 * calls.len() as u64).max(256),
         max_output_size: if configuration.m() { 40 } else { 32 },
@@ -178,7 +184,7 @@ fn trace_calls_impl(
     }
     words.push(asm::jolt_success());
     let elf = build_elf64(&words, &[], StrtabOrder::GnuLd);
-    prepare_elf_configured_with_scheme::<WhirBits>(
+    prepare_elf_configured_with_scheme::<S>(
         &elf,
         configuration,
         ProgramMode::Public,

@@ -14,7 +14,7 @@
 //! Add `--trace PATH` to write a Chrome trace with the `trace.scout` spans.
 //! Add `--lock-command PATH` to acquire the benchmark lock after native compilation.
 //! The command must accept `--wait-quiet -- COMMAND` and run COMMAND while it holds the lock.
-//! Native compilation defaults to `-O1` with shared RAM access code and tunes
+//! Native compilation defaults to `-O2` with shared RAM access code and tunes
 //! for the host CPU by default on arm64. Use `--native-tuning` to override this.
 //! Pass `--hot-pcs PATH` with one decimal guest PC per line from an earlier
 //! profile to inline RAM accesses in those regions at the selected optimization

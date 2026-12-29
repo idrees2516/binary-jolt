@@ -5,7 +5,6 @@
 #include <cuda_runtime.h>
 
 #include "equality.cuh"
-#include "preload.cuh"
 
 #include "f128.cuh"
 #include "reduce.cuh"
@@ -234,41 +233,25 @@ __global__ void binary_jolt_outer_round_message(OuterMessageArgs args) {
   args.out[3] = f128_mul(c, f128_add(f128_mul(l0, b), f128_mul(s, q0)));
 }
 
-extern "C" int binary_jolt_launch_outer_round(cudaStream_t stream, const OuterRoundArgs* args) {
-  if (args->fused)
-    binary_jolt_outer_round_fused<<<args->blocks, THREADS, 0, stream>>>(*args);
-  else
-    binary_jolt_outer_round<<<args->blocks, THREADS, 0, stream>>>(*args);
-  return int(cudaGetLastError());
-}
-
-extern "C" int binary_jolt_launch_outer_terminal(cudaStream_t stream,
-                                                 const OuterTerminalArgs* args) {
-  binary_jolt_outer_terminal<<<1, 32, 0, stream>>>(*args);
-  return int(cudaGetLastError());
-}
-
 extern "C" int bjg_outer_round(const OuterRoundArgs* args, bool zero_high, cudaStream_t stream) {
-  if (!zero_high) return binary_jolt_launch_outer_round(stream, args);
+  if (!zero_high) {
+    if (args->fused)
+      binary_jolt_outer_round_fused<<<args->blocks, THREADS, 0, stream>>>(*args);
+    else
+      binary_jolt_outer_round<<<args->blocks, THREADS, 0, stream>>>(*args);
+    return int(cudaGetLastError());
+  }
   if (args->pairs != 1 || args->fused != 1) return int(cudaErrorInvalidValue);
   binary_jolt_outer_round_zero_high<<<args->blocks, THREADS, 0, stream>>>(*args);
   return int(cudaGetLastError());
 }
 
 extern "C" int bjg_outer_terminal(const OuterTerminalArgs* args, cudaStream_t stream) {
-  return binary_jolt_launch_outer_terminal(stream, args);
+  binary_jolt_outer_terminal<<<1, 32, 0, stream>>>(*args);
+  return int(cudaGetLastError());
 }
 
 extern "C" int bjg_outer_round_message(const OuterMessageArgs* args, cudaStream_t stream) {
   binary_jolt_outer_round_message<<<1, THREADS, 0, stream>>>(*args);
   return int(cudaGetLastError());
-}
-
-extern "C" int binary_jolt_preload_outer() {
-  return binary_jolt_preload(
-      binary_jolt_outer_round_fused,
-      binary_jolt_outer_round,
-      binary_jolt_outer_round_zero_high,
-      binary_jolt_outer_terminal,
-      binary_jolt_outer_round_message);
 }

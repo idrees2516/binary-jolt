@@ -1,14 +1,30 @@
 //! Device grinds from a prepared Keccak predicate in the "WHIR open" region's
 //! grind part.
 
+use std::ops::Range;
+
 use binary_jolt_pcs::opening_search::GrindSite;
 use binary_jolt_transcript::PreparedPow;
 
 use super::{
-    backend, geometry, refuse, run, ArenaLaunch, Failure, FoldedWhirError, WhirArena, WhirStream,
+    backend, geometry, refuse, run, ArenaLaunch, Failure, FoldedWhirError, Stream, WhirArena,
 };
-use crate::device::launch::blocks_for;
-use crate::device::whir::nonce_search::{grind_cursor_bound, GRIND_BATCH, GRIND_BLOCKS};
+use crate::device::launch::{blocks_for, THREADS};
+
+/// The grid cap of a grinding search: enough 256-thread blocks to fill every SM.
+pub(super) const GRIND_BLOCKS: u32 = 1024;
+/// Nonces per lane per claim of a production search.
+pub(super) const GRIND_BATCH: u32 = 8;
+/// Lanes sharing a claim in `cuda/whir/grind.cu`.
+const GRIND_WARP_THREADS: u64 = 32;
+
+pub(super) fn grind_cursor_bound(range: Range<u64>, blocks: u32, batch: u32) -> u64 {
+    let span = u64::from(batch) * GRIND_WARP_THREADS;
+    let warps = u64::from(blocks) * (THREADS / GRIND_WARP_THREADS);
+    // The partial final claim advances by a full span. Each warp can make
+    // one more claim before observing exhaustion.
+    range.start + (range.end - range.start).next_multiple_of(span) + warps * span
+}
 
 /// The Keccak-f lanes of a prepared grind predicate (`cuda/whir/grind.cuh`).
 pub(super) const GRIND_INPUT_WORDS: usize = 25;
@@ -25,7 +41,7 @@ pub(crate) const GRIND_FIELDS: usize = (GRIND_INPUT_WORDS + GRIND_CONTROL_WORDS)
 /// grind part: one launch finds the least passing nonce in
 /// `[0, bits.nonce_bound())`, and a 24-byte readback returns the control words.
 pub(super) fn grind_on(
-    stream: &dyn WhirStream,
+    stream: &Stream,
     arena: &WhirArena,
     site: GrindSite,
     snapshot: &PreparedPow,

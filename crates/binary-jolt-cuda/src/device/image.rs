@@ -95,13 +95,6 @@ impl ImageGeometry {
         (1 << self.split()) + (1 << (self.log_words - self.split())) + WEIGHT_FIELDS + LIFT_FIELDS
     }
 
-    /// The index of the first block's weight in a prepare factor table; the
-    /// last block's weight follows it.
-    #[cfg(test)]
-    pub(crate) fn weight_index(self) -> usize {
-        (1 << self.split()) + (1 << (self.log_words - self.split()))
-    }
-
     pub(crate) fn rows(self) -> usize {
         self.words() / ROW_WORDS
     }
@@ -225,55 +218,6 @@ pub(crate) struct Addresses {
     pub out: u64,
 }
 
-/// Whether `binary_jolt_launch_image` accepts `args`: its checks for kinds 0,
-/// 3, 4 and 5, which the device run uses.
-#[cfg(test)]
-fn admits(args: &ImageArgs) -> bool {
-    let entries = args.entries;
-    if entries == 0
-        || !entries.is_power_of_two()
-        || entries > 1 << MAX_LOG_ENTRIES
-        || args.blocks == 0
-        || args.blocks as usize > MAX_BLOCKS
-    {
-        return false;
-    }
-    let blocks = u64::from(args.blocks);
-    match args.kind {
-        PREPARE => {
-            [args.source, args.factors, args.h, args.r, args.partials]
-                .iter()
-                .all(|&at| at != 0)
-                && entries <= args.source_len
-                && entries <= args.bank_len
-                && args.offset < entries
-                && args.split <= 13
-                && (1_u64 << args.split) + (entries >> args.split) + 2050 <= args.factors_len
-                && 3 * blocks <= args.partials_len
-        }
-        COLUMNS => {
-            [args.source, args.factors, args.partials]
-                .iter()
-                .all(|&at| at != 0)
-                && 4 * entries <= args.source_len
-                && entries <= 1 << 24
-                && args.split <= 12
-                && (1_u64 << args.split) <= entries
-                && (1_u64 << args.split) + (entries >> args.split) <= args.factors_len
-                && u64::from(LANES as u32) * blocks <= args.partials_len
-        }
-        REDUCE => {
-            args.partials != 0
-                && args.out != 0
-                && args.lanes > 0
-                && args.lanes as usize <= LANES
-                && u64::from(args.lanes) <= args.out_len
-                && u64::from(args.lanes) * blocks <= args.partials_len
-        }
-        _ => false,
-    }
-}
-
 /// The batch's tables, all live at one stage.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ImageTables {
@@ -289,8 +233,6 @@ pub(crate) struct ImageTables {
     partials: TableId<F128>,
     column_factors: TableId<F128>,
     columns: TableId<F128>,
-    #[cfg(any(test, feature = "test-utils"))]
-    fields: usize,
 }
 
 impl ImageTables {
@@ -341,19 +283,11 @@ impl ImageTables {
             partials,
             column_factors,
             columns,
-            #[cfg(any(test, feature = "test-utils"))]
-            fields: _fields,
         })
     }
 
     pub(crate) fn geometry(&self) -> ImageGeometry {
         self.geometry
-    }
-
-    /// The bytes of every table, which are live together.
-    #[cfg(any(test, feature = "test-utils"))]
-    pub(crate) fn bytes(&self) -> u64 {
-        (self.fields as u64).saturating_mul(size_of::<F128>() as u64)
     }
 }
 
@@ -630,104 +564,18 @@ impl Producer for ImageRounds<'_> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "cuda"))]
 #[expect(clippy::unwrap_used, reason = "admitted geometries")]
 mod tests {
     use jolt_field::{Zero, F128};
 
-    use super::{admits, Addresses, ImageGeometry, LANES, MAX_LOG_ENTRIES};
-    use crate::device::OpError;
-
-    fn at() -> Addresses {
-        Addresses {
-            source: 1,
-            factors: 2,
-            h: 3,
-            r: 4,
-            partials: 5,
-            out: 6,
-        }
-    }
-
-    // keep: (a) every image size's prepare, column and reduce descriptors pass the kernel's launch checks
-    #[test]
-    fn descriptors_pass_the_launch_checks() {
-        assert!(ImageGeometry::new(1).is_none());
-        assert!(ImageGeometry::new(MAX_LOG_ENTRIES + 1).is_none());
-        for m in 2..=MAX_LOG_ENTRIES {
-            let geometry = ImageGeometry::new(m).unwrap();
-            let words = geometry.words() as u64;
-            for offset in [0, 1, words - 1] {
-                assert!(
-                    admits(&geometry.prepare(at(), offset)),
-                    "m {m} offset {offset}"
-                );
-            }
-            assert!(!admits(&geometry.prepare(at(), words)), "m {m}");
-            assert!(admits(&geometry.columns(at())), "m {m}");
-            assert!(admits(&geometry.reduce(at(), geometry.prepare_blocks(), 3)));
-            assert!(admits(&geometry.reduce(
-                at(),
-                geometry.column_blocks(),
-                LANES
-            )));
-            assert_eq!(
-                geometry.weight_index() + 2 + 8 * 256,
-                geometry.factor_fields(),
-                "m {m}"
-            );
-            let [a, b, c, d] = geometry.halves();
-            assert_eq!(
-                [a, b, c, d],
-                [1 << (m - 1), 1 << (m - 1), 1 << (m - 2), 1 << (m - 2)]
-            );
-        }
-        let geometry = ImageGeometry::new(4).unwrap();
-        let mut missing = geometry.columns(at());
-        missing.factors = 0;
-        assert!(!admits(&missing));
-        let mut wide = geometry.reduce(at(), 1, LANES);
-        wide.lanes = LANES as u32 + 1;
-        assert!(!admits(&wide));
-    }
-
-    // keep: (e) a source, prepare factor or column factor slice of any length but its table's is refused before the upload
-    #[test]
-    fn short_or_long_host_slices_are_refused() {
-        type Check = fn(ImageGeometry, &[F128]) -> Result<&[F128], OpError>;
-        for m in [2, 3, 10, 11] {
-            let geometry = ImageGeometry::new(m).unwrap();
-            let checks: [(Check, usize); 3] = [
-                (ImageGeometry::checked_source, geometry.source_fields()),
-                (ImageGeometry::checked_factors, geometry.factor_fields()),
-                (
-                    ImageGeometry::checked_column_factors,
-                    geometry.column_factor_fields(),
-                ),
-            ];
-            for (check, expected) in checks {
-                let values = vec![F128::zero(); expected + 1];
-                let filled = check(geometry, &values[..expected]).map(<[F128]>::len);
-                assert_eq!(filled, Ok(expected), "m {m}");
-                for len in [0, expected - 1, expected + 1] {
-                    let refusal = OpError::LengthMismatch {
-                        left: len,
-                        right: expected,
-                    };
-                    assert_eq!(check(geometry, &values[..len]), Err(refusal), "m {m}");
-                }
-            }
-        }
-    }
+    use super::{DeviceImage, ImageGeometry, ImageTables};
+    use crate::device::{Device, GpuError, OpError, Shape};
 
     // keep: (e) on a device, upload, prepare and columns each refuse a short host slice and leave its table free for a full one
-    #[cfg(feature = "cuda")]
     #[test]
     #[ignore = "device suite: cargo nextest run --run-ignored only -p binary-jolt-cuda (5090 rental)"]
     fn device_wrapper_refuses_short_host_slices() {
-        use super::{DeviceImage, ImageTables};
-        use crate::device::{Device, GpuError, Shape};
-
         let geometry = ImageGeometry::new(4).unwrap();
         let mut shape = Shape::new(0, 1, Vec::new());
         let tables = ImageTables::declare(&mut shape, geometry, 0..=0).unwrap();

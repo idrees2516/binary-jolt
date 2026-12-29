@@ -29,13 +29,13 @@ use products::{
 };
 
 use crate::basis::{carry, PolyEval};
-use crate::keccak::{along, BITS, LANES};
+use crate::keccak::{along, shifted_lanes, BITS, LANES};
 use crate::kernels::{
     embed, fold_group, mixed_points, mixed_slot, SkipBlock, SkipWeights, GROUP, MIXED, PACKS, SKIP,
     TERNARY,
 };
 use crate::parallel::SendPtr;
-use crate::power::{add_mul, get, set, Element, PowerField};
+use crate::power::{add_mul, get, set, DicksonWeights, Element, PowerField};
 use crate::rmfe::PROD_BITS;
 use crate::witness::{transpose64_rows, BoundaryView, Extent, Shape, Witness, BLOCK_WORDS};
 use crate::{LayerChallenge, ProveError, ProverBackend, RoundEvaluations};
@@ -404,6 +404,7 @@ pub(super) struct Round {
     eval: PolyEval,
     pub(super) weights: Vec<u64>,
     pub(super) constant: Vec<u64>,
+    dickson: Option<DicksonWeights>,
 }
 
 impl Round {
@@ -415,21 +416,21 @@ impl Round {
         kappa: F128,
     ) -> Self {
         let (mut weights, mut constant) = (vec![0u64; ROW], vec![0u64; ROW]);
+        let mut const_field = vec![F128::zero(); BITS];
         for (j, poly) in polys[..BITS].iter().enumerate() {
             set(&mut weights, BITS, j, poly);
-            set(
-                &mut constant,
-                BITS,
-                j,
-                &field.encode(kappa * (inputs.weights[j] + inputs.weights[along(j, 2)])),
-            );
+            let c = kappa * (inputs.weights[j] + inputs.weights[along(j, 2)]);
+            const_field[j] = c;
+            set(&mut constant, BITS, j, &field.encode(c));
         }
+        let dickson = DicksonWeights::try_new(&field, &inputs.weights[..BITS], &const_field);
         let weights = field.split_row(&weights, BITS);
         Self {
             field,
             eval,
             weights,
             constant,
+            dickson,
         }
     }
 
@@ -452,7 +453,7 @@ impl Round {
         }
         let group = if point.len() == 1 { 2 } else { 4 };
         let eq = try_eq_table(&point[point.len().min(2)..])?;
-        let shifted: [_; BITS / 64] = std::array::from_fn(|i| (along(64 * i, 1), along(64 * i, 2)));
+        let shifted = shifted_lanes();
         let first_direct = point[0] == F128::zero();
         let second_direct = point.get(1) == Some(&F128::zero());
         assert_eq!(dst.len(), eq.len() * group * ROW);
@@ -531,9 +532,13 @@ impl Round {
                 &rows[slot * ROW..][..ROW]
             }
         });
-        let terms =
-            self.field
-                .quad_sums(&self.weights, &self.constant, row_refs, BITS, 64, shifted);
+        let terms = match &self.dickson {
+            Some(dickson) => self.field.quad_sums_dickson(dickson, &self.eval, row_refs),
+            None => {
+                self.field
+                    .quad_sums(&self.weights, &self.constant, row_refs, BITS, 64, shifted)
+            }
+        };
         for (sum, term) in sums.terms.iter_mut().zip(&terms) {
             add_mul(sum, term, weight);
         }

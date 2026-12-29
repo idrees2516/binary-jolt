@@ -872,6 +872,16 @@ jobs:
       - name: Test selected Keccak-f backend against scalar
         if: steps.cpu.outputs.mode != 'skip' && matrix.task == 'pcs'
         run: cargo nextest run --target ${{ matrix.target }} -p binary-jolt-keccak-f --lib -E 'test(=tests::scalar_and_selected_backend_match_for_identical_states)'
+      - name: Test Keccak GKR NEON kernels
+        if: steps.cpu.outputs.mode != 'skip' && matrix.task == 'pcs' && startsWith(matrix.lane, 'aarch64')
+        run: cargo nextest run --target ${{ matrix.target }} -p binary-jolt-keccak-gkr --features prover,test-utils --lib
+      # This lane always has AVX-512, natively or under Intel SDE. Compile-time GFNI would replace
+      # the CLMUL Skip kernels, so the step builds without it.
+      - name: Test Keccak GKR CLMUL kernels
+        if: steps.cpu.outputs.mode != 'skip' && matrix.task == 'pcs' && matrix.lane == 'x86_64-avx512'
+        env:
+          RUSTFLAGS: -D warnings -C target-feature=+avx2,+pclmulqdq
+        run: cargo nextest run --target ${{ matrix.target }} -p binary-jolt-keccak-gkr --features prover,test-utils --lib
       - name: Test plain NEON Keccak-f on pull requests
         if: steps.cpu.outputs.plain_neon == 'true'
         env:

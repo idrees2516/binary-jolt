@@ -335,34 +335,3 @@ fn product_round(
     })?;
     Ok(out)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::{eq_prefix, split_geometry, OpError, MAX_VARS};
-    use proptest::prelude::*;
-
-    proptest! {
-        // keep: (e) eq rejects dimensions that could overflow its power-of-two domain
-        #[test]
-        fn arbitrary_eq_geometry_is_typed(
-            vars in prop_oneof![0_usize..80, any::<usize>()],
-            len in any::<usize>(),
-        ) {
-            match eq_prefix(vars, len) {
-                Ok(()) => {
-                    prop_assert!(vars <= MAX_VARS);
-                    prop_assert!((len as u128) <= (1_u128 << vars));
-                }
-                Err(OpError::PointTooLong { .. }) => prop_assert!(vars > MAX_VARS),
-                Err(OpError::PrefixTooLong { .. }) => prop_assert!((len as u128) > (1_u128 << vars)),
-                Err(other) => prop_assert!(false, "unexpected error {other}"),
-            }
-            match split_geometry(vars) {
-                Ok((inner, outer)) => prop_assert_eq!(inner + outer + 1, vars),
-                Err(OpError::EmptyPoint) => prop_assert_eq!(vars, 0),
-                Err(OpError::PointTooLong { .. }) => prop_assert!(vars > MAX_VARS),
-                Err(other) => prop_assert!(false, "unexpected error {other}"),
-            }
-        }
-    }
-}

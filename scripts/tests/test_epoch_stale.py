@@ -276,27 +276,28 @@ class EpochStaleTests(unittest.TestCase):
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn(error, result.stderr)
 
-    # keep: (b) a PR that skips mock-cuda still needs every other receipt and stale-row match.
+    # keep: (b) a PR that skips a suite still needs every other receipt and stale-row match.
     def test_reconcile_excuses_only_the_skipped_suite(self):
-        gpu = dict(ROW, package="binary-jolt-cuda", binary="capability", test="gpu_case")
+        planner = dict(ROW, package="binary-jolt-planner", binary="binary_jolt_planner",
+                       test="planner_case", features="")
         self.inventory.write_text(json.dumps([ELIGIBLE_ROW, {**ELIGIBLE_ROW, **{
-            key: gpu[key] for key in ("package", "binary", "test")}}]))
+            key: planner[key] for key in ("package", "binary", "test", "features")}}]))
         feat = self.record_inventory(self.feat_base)
         for ref in ("HEAD", FEAT_REF):
             self.git("update-ref", ref, feat)
         receipts = [{"selection": row, "executed_filter": row["filter"], "nextest_exit": 0, "excluded": []}
                     for row in json.loads((self.checkout / MANIFEST).read_text())]
-        cpu = [r for r in receipts if r["selection"]["suite"] != "mock-cuda"]
+        kept = [r for r in receipts if r["selection"]["suite"] != "verifier"]
         path = self.directory / "receipts.jsonl"
-        skip = ("--skipped-suite", "mock-cuda")
+        skip = ("--skipped-suite", "verifier")
         for label, rows, cases, args, error in (
-            ("skipped", [], cpu, skip, None),
-            ("not declared", [], cpu, (), "missing proof selections"),
+            ("skipped", [], kept, skip, None),
+            ("not declared", [], kept, (), "missing proof selections"),
             ("ran anyway", [], receipts, skip, "unknown proof selection"),
-            ("CPU receipt missing", [], cpu[1:], skip, "missing proof selections"),
-            ("unknown suite", [], cpu, ("--skipped-suite", "mock"), "unknown skipped suites"),
-            ("stale CUDA row", [gpu], cpu, skip, None),
-            ("stale CPU row", [ROW], cpu, skip, "unknown stale tests"),
+            ("kept receipt missing", [], kept[1:], skip, "missing proof selections"),
+            ("unknown suite", [], kept, ("--skipped-suite", "mock"), "unknown skipped suites"),
+            ("stale skipped-only row", [planner], kept, skip, None),
+            ("stale required row", [ROW], kept, skip, "unknown stale tests"),
         ):
             with self.subTest(label=label):
                 path.write_text("".join(json.dumps(r) + "\n" for r in cases))

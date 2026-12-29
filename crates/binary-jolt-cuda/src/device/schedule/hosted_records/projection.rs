@@ -114,17 +114,10 @@ impl HostedRecordProjectionPlan {
                             return Err(invalid());
                         }
                         let columns = link_member_columns(member, &wire);
-                        let leaf = LeafShape {
-                            binds: rounds,
-                            prefix: domain,
-                            period: 1,
-                            lookup: 0,
-                            index_bytes: 0,
-                        };
                         let terms = check.terms();
                         MemberShape {
                             rounds,
-                            leaves: vec![leaf; columns.len()],
+                            leaves: vec![LeafShape::dense(rounds, domain); columns.len()],
                             columns: columns.len(),
                             terms: terms.len(),
                             term_factors: terms.iter().map(|term| term.factors.len()).sum(),
@@ -174,29 +167,14 @@ impl HostedRecordProjectionPlan {
                 {
                     return Err(invalid());
                 }
-                let chunks = binary_equality_chunks(rounds);
                 let full_columns = (RecordReduction::PUBLIC - 1) + output_count;
-                let mut leaves = Vec::with_capacity(chunks.len() + full_columns);
-                for range in chunks {
-                    let bits = range.len();
-                    leaves.push(LeafShape {
-                        binds: bits,
-                        prefix: 1_usize << bits,
-                        period: 1,
-                        lookup: 0,
-                        index_bytes: 0,
-                    });
-                }
+                let mut leaves: Vec<_> = binary_equality_chunks(rounds)
+                    .map(|range| LeafShape::dense(range.len(), 1_usize << range.len()))
+                    .collect();
+                // A full RecordColumn stores its last value in the tail.
                 leaves.resize(
                     leaves.len() + full_columns,
-                    LeafShape {
-                        binds: rounds,
-                        // A full RecordColumn stores its last value in the tail.
-                        prefix: domain - 1,
-                        period: 1,
-                        lookup: 0,
-                        index_bytes: 0,
-                    },
+                    LeafShape::dense(rounds, domain - 1),
                 );
                 let terms = reduction.terms();
                 let caps = MemberShape {
@@ -273,6 +251,8 @@ impl ProjectionPlan for HostedRecordProjectionPlan {
         sources: Sources<'a>,
         members: &'a [Box<dyn HostedProver>],
     ) -> Result<Box<dyn ResidentProjection + 'a>, BinaryJoltProverError> {
+        let _span = tracing::info_span!("cuda.memory.bytecode.record_check.upload.hosted_records")
+            .entered();
         if members.len() != self.members.len() {
             return Err(device_err("hosted record member count mismatch"));
         }
@@ -316,37 +296,50 @@ impl ProjectionPlan for HostedRecordProjectionPlan {
                 }
                 _ => return Err(device_err("hosted record spec family mismatch")),
             }
-            let image = RecordImage::lower_strict(&spec, degrees)
-                .map_err(|e| BinaryJoltProverError::Device(Box::new(e)))?;
-            let actual = image.caps();
-            if !slot.caps.fits(actual) || actual.scratch > self.scratch_cap {
-                return Err(device_err(
-                    "lowered hosted record exceeds declared arena caps",
-                ));
-            }
-            let input_slice = if image.inputs.is_empty() {
-                std::slice::from_ref(&ZERO)
-            } else {
-                &image.inputs
-            };
-            let meta_slice = if image.meta.is_empty() {
-                std::slice::from_ref(&ZERO)
-            } else {
-                &image.meta
-            };
-            let inputs = DeviceTable::from_host(ctx, slot.inputs, input_slice)
-                .map_err(to_err)?
-                .into_read_only();
-            let meta = DeviceTable::from_host(ctx, slot.meta, meta_slice)
-                .map_err(to_err)?
-                .into_read_only();
-            let levels = ctx.reserve(slot.levels, actual.levels).map_err(to_err)?;
-            prepared.push(PreparedMember {
-                image,
-                inputs,
-                meta,
-                levels,
-            });
+            let prepared_member = RecordImage::lower_with_inputs(
+                &spec,
+                degrees,
+                |e| BinaryJoltProverError::Device(Box::new(e)),
+                |image, input_slices| {
+                    let actual = image.caps();
+                    if !slot.caps.fits(actual) || actual.scratch > self.scratch_cap {
+                        return Err(device_err(
+                            "lowered hosted record exceeds declared arena caps",
+                        ));
+                    }
+                    let inputs = if input_slices.len() == 0 {
+                        DeviceTable::from_host(ctx, slot.inputs, std::slice::from_ref(&ZERO))
+                            .map_err(to_err)?
+                    } else {
+                        let table = ctx
+                            .reserve(slot.inputs, input_slices.len())
+                            .map_err(to_err)?;
+                        ctx.stage_with(&table, input_slices.len(), |first, dst| {
+                            input_slices.copy_into(first, dst);
+                            Ok::<_, GpuError>(())
+                        })
+                        .map_err(to_err)?;
+                        table
+                    }
+                    .into_read_only();
+                    let meta_slice = if image.meta.is_empty() {
+                        std::slice::from_ref(&ZERO)
+                    } else {
+                        &image.meta
+                    };
+                    let meta = DeviceTable::from_host(ctx, slot.meta, meta_slice)
+                        .map_err(to_err)?
+                        .into_read_only();
+                    let levels = ctx.reserve(slot.levels, actual.levels).map_err(to_err)?;
+                    Ok(PreparedMember {
+                        image,
+                        inputs,
+                        meta,
+                        levels,
+                    })
+                },
+            )?;
+            prepared.push(prepared_member);
         }
         let scratch = ctx
             .reserve(self.scratch, self.scratch_cap)

@@ -291,16 +291,6 @@ BJC_BC_INLINE void build_nibble_from_bit_eq(const F128 eq_bit[64], F128 nibble[2
   }
 }
 
-BJC_BC_INLINE void stage_nibble_from_image_host(const F128* image, uint64_t bytes_off,
-                                                F128 nibble[256]) {
-  for (uint32_t i = 0; i < 256; ++i) {
-    const uint32_t b = i >> 5;
-    const uint32_t hi = (i >> 4) & 1u;
-    const uint32_t v = i & 15u;
-    nibble[i] = image[bytes_off + uint64_t(b) * 256ull + (hi ? (v << 4) : v)];
-  }
-}
-
 BJC_BC_INLINE F128 lift_nibble(const F128* nibble, uint64_t word) {
   uint64_t lo = 0, hi = 0;
   if (uint32_t w0 = static_cast<uint32_t>(word)) {

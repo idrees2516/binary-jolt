@@ -368,8 +368,8 @@ reduction are those records' columns at the reduced point. `portBatchTestsOneHot
 (`PortBatchTests.lean`) proves it when the rest tests its hosted claims, as the port batch does
 (`Schedule.portBatchScript_tests`), and hosts the member at target zero.
 
-`crates/binary-jolt-verifier/src/verifier/memory/stream.rs::verify`, `:187-196` (the early inputs),
-`:208` (the batch),
+`crates/binary-jolt-verifier/src/verifier/memory/stream.rs::verify`, `:186-195` (the early inputs),
+`:207` (the batch),
 `crates/binary-jolt-verifier/src/stages/link/keccak_port/link/members.rs:240-264` (the `OneHot`
 member) -/
 def PortBatchTestsOneHot {O M : OracleBundle} {A : Type} {p : OracleProtocolSpec}

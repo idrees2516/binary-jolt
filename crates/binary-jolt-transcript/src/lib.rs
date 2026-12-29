@@ -55,7 +55,7 @@ pub use lane::{
     SuffixChecker, SuffixViolation, TraceError, TraceSummary,
 };
 #[cfg(feature = "prover-grinding")]
-pub use lane::{prepare_public_grind, PreparedPow};
+pub use lane::{prepare_public_grind, public_replica, PreparedPow};
 pub use lane::{LaneKeccak, LANE_RATE_BYTES};
 #[cfg(feature = "lane-cursor")]
 pub use lane_cursor::{LaneCursor, LaneTranscript};

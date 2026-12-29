@@ -3,11 +3,7 @@
 #include "round/recipe_fields.cuh"
 #include "placed.cuh"
 
-#ifdef __CUDACC__
 #define BJC_PROJECTION_INLINE __host__ __device__ __forceinline__
-#else
-#define BJC_PROJECTION_INLINE inline
-#endif
 
 namespace bjc_projection {
 using U = uint64_t;
@@ -137,17 +133,6 @@ BJC_PROJECTION_INLINE F128 split_partial(const Args& a, U task, U lane, U step) 
     sum.add(dot, eq_column);
   }
   return f128_mul(sum.reduce(), t.coefficient);
-}
-
-BJC_PROJECTION_INLINE F128 split_reply(const Args& a, U job, U lane, U step) {
-  if (!a.count) return {};
-  const auto* ends = a.words(Descriptors) + a.count * (sizeof(SplitTerm) / sizeof(U));
-  const U first = (job == 0 ? 0 : ends[job - 1]) * a.tiles;
-  const U end = ends[job] * a.tiles;
-  F128 sum{};
-  for (U task = first + lane; task < end; task += step)
-    sum = f128_add(sum, a.scratch()[task]);
-  return sum;
 }
 
 }

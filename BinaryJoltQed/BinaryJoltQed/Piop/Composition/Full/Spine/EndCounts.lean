@@ -130,7 +130,7 @@ def bigintRecordOutputCount (pointerWidths : ℕ → List ℕ) (logT : ℕ) : �
 
 /-- **An Xbigint endpoint has the output count of its shape**: every record endpoint reports
 one value per call pointer digit, plus one.
-`crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs:749-755` (the Xbigint record
+`crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs:778-784` (the Xbigint record
 member sends `read_count()` fields) -/
 def BigintReduceEnd.WellFormed (mirrors : _root_.BinaryJoltQed.Full.Epoch1.Mirrors)
     (s : Shape) (e : BigintReduceEnd) : Prop :=

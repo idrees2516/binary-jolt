@@ -551,33 +551,6 @@ mod raw {
     }
 }
 
-#[cfg(feature = "test-utils")]
-mod raw_host {
-    use super::{
-        CompactDictFoldArgs, CompactFamilyRoundArgs, CompactMaterializeFold2Args,
-        CompactPingPongBindArgs, CompactPushedPrebankArgs, CompactSenderEndpointArgs, Status,
-    };
-
-    extern "C" {
-        pub(super) fn bjc_compact_port_dict_fold_host(args: *const CompactDictFoldArgs) -> Status;
-        pub(super) fn bjc_compact_port_family_round_host(
-            args: *const CompactFamilyRoundArgs,
-        ) -> Status;
-        pub(super) fn bjc_compact_port_materialize_fold2_host(
-            args: *const CompactMaterializeFold2Args,
-        ) -> Status;
-        pub(super) fn bjc_compact_port_pingpong_bind_host(
-            args: *const CompactPingPongBindArgs,
-        ) -> Status;
-        pub(super) fn bjc_compact_port_sender_endpoint_host(
-            args: *const CompactSenderEndpointArgs,
-        ) -> Status;
-        pub(super) fn bjc_compact_port_pushed_prebank_host(
-            args: *const CompactPushedPrebankArgs,
-        ) -> Status;
-    }
-}
-
 /// Launches `port_dict_fold` on `stream`.
 ///
 /// # Safety
@@ -722,66 +695,6 @@ pub unsafe fn launch_compact_port_pushed_prebank(
     ERROR_NO_DEVICE
 }
 
-/// Runs the C++17 host mirror of `port_dict_fold`.
-///
-/// # Safety
-/// Every host pointer in `args` must be valid for the ranges described by `args`.
-#[cfg(feature = "test-utils")]
-pub unsafe fn compact_port_dict_fold_host(args: &CompactDictFoldArgs) -> Status {
-    // SAFETY: forwarded from caller contract.
-    unsafe { raw_host::bjc_compact_port_dict_fold_host(args) }
-}
-
-/// Runs the C++17 host mirror of `port_family_round`.
-///
-/// # Safety
-/// Every host pointer in `args` must be valid for the ranges described by `args`.
-#[cfg(feature = "test-utils")]
-pub unsafe fn compact_port_family_round_host(args: &CompactFamilyRoundArgs) -> Status {
-    // SAFETY: forwarded from caller contract.
-    unsafe { raw_host::bjc_compact_port_family_round_host(args) }
-}
-
-/// Runs the C++17 host mirror of `port_materialize_fold2`.
-///
-/// # Safety
-/// Every host pointer in `args` must be valid for the ranges described by `args`.
-#[cfg(feature = "test-utils")]
-pub unsafe fn compact_port_materialize_fold2_host(args: &CompactMaterializeFold2Args) -> Status {
-    // SAFETY: forwarded from caller contract.
-    unsafe { raw_host::bjc_compact_port_materialize_fold2_host(args) }
-}
-
-/// Runs the C++17 host mirror of `port_pingpong_bind`.
-///
-/// # Safety
-/// Every host pointer in `args` must be valid for the ranges described by `args`.
-#[cfg(feature = "test-utils")]
-pub unsafe fn compact_port_pingpong_bind_host(args: &CompactPingPongBindArgs) -> Status {
-    // SAFETY: forwarded from caller contract.
-    unsafe { raw_host::bjc_compact_port_pingpong_bind_host(args) }
-}
-
-/// Runs the C++17 host mirror of `port_sender_endpoint`.
-///
-/// # Safety
-/// Every host pointer in `args` must be valid for the ranges described by `args`.
-#[cfg(feature = "test-utils")]
-pub unsafe fn compact_port_sender_endpoint_host(args: &CompactSenderEndpointArgs) -> Status {
-    // SAFETY: forwarded from caller contract.
-    unsafe { raw_host::bjc_compact_port_sender_endpoint_host(args) }
-}
-
-/// Runs the C++17 host mirror of `port_pushed_prebank`.
-///
-/// # Safety
-/// Every host pointer in `args` must be valid for the ranges described by `args`.
-#[cfg(feature = "test-utils")]
-pub unsafe fn compact_port_pushed_prebank_host(args: &CompactPushedPrebankArgs) -> Status {
-    // SAFETY: forwarded from caller contract.
-    unsafe { raw_host::bjc_compact_port_pushed_prebank_host(args) }
-}
-
-#[cfg(all(test, feature = "test-utils"))]
+#[cfg(all(test, feature = "cuda", feature = "test-utils"))]
 #[expect(clippy::expect_used, reason = "test fixture setup fails the test")]
 pub(super) mod tests;

@@ -31,7 +31,7 @@ stage is the RV64I stage of `Memory/Bytecode.lean` with three changes.
   (`Configuration::bytecode_coefficients`,
   `crates/binary-jolt-arith/src/configuration.rs:194-196`).
 * The membership term sums the configured variant lanes, `45 + adv` of them
-  (`crates/binary-jolt-verifier/src/claims/bytecode_read.rs:513-526`, `membership`).
+  (`crates/binary-jolt-verifier/src/claims/bytecode_read.rs:517-530`, `membership`).
 
 The added terms are a finite family `A` with row values `addedRow`, and every added term joins
 the router fold (`configuredGroup`). RV64IM takes one term, the `Advice` consumer, which Rust
@@ -42,7 +42,7 @@ not give. The draw of the coefficients is one uniform draw of
 `γ : BytecodeTerm ⊕ A → F`, which charges `1 / |F|` whatever the number of coefficients.
 
 The batch may host members of other parts of the protocol, such as the record reduction of the
-integer multiplication rows (`crates/binary-jolt-verifier/src/verifier/memory/stream.rs:193-198`,
+integer multiplication rows (`crates/binary-jolt-verifier/src/verifier/memory/stream.rs:192-197`,
 the senders of `memory_bytecode::verify::verify`). `configuredHostedAddressStage` extends the
 batch by a hosted group (`hostExtend`), with the native block at the native offset
 `max b n_h − b`; with no hosted member the stage is `configuredBytecodeStage`.
@@ -373,7 +373,7 @@ def configuredBytecodeStage {In : Type} (next : In → ConfiguredBytecodeInput a
 /-- **The address reduction with a hosted group `G`**: the draw of the coefficients, which
 passes the group's input claims on, then the native batch extended by `G` (`hostExtend`), with
 the native block at the native offset `max b n_h − b`, and the mirror side of the native batch.
-`crates/binary-jolt-verifier/src/verifier/memory/stream.rs:193-198` builds the senders that
+`crates/binary-jolt-verifier/src/verifier/memory/stream.rs:192-197` builds the senders that
 `memory_bytecode::verify::verify` hosts. -/
 def configuredHostedAddressStage {In₁ Out₁ : Type} (G : HostedGroup O In₁ Out₁) :
     Stage O (ConfiguredBytecodeInput admitted A × In₁)
@@ -411,7 +411,7 @@ reserved ranks (`OccupiedLinks::of_families` and `OccupiedLinks::advice`,
 has no `Advice` summand (`BytecodeConsumer::producer`,
 `crates/binary-jolt-verifier/src/claims/bytecode_read.rs:92-97`), while the coefficient is still
 drawn (`draw_challenges`,
-`crates/binary-jolt-verifier/src/stages/memory/bytecode/bytecode_read.rs:364-372`). A reservation
+`crates/binary-jolt-verifier/src/stages/memory/bytecode/bytecode_read.rs:393-401`). A reservation
 with zero live records keeps its record pointer (`RecordPlacement::pointer`,
 `crates/binary-jolt-arith/src/integer/placement.rs:368-371`), so it sends `Advice` and this stage
 does not describe it. -/

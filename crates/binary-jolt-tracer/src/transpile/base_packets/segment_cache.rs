@@ -25,8 +25,8 @@ use super::{
 use crate::{
     segment::{RecordDomains, PAGE_WORDS, SEGMENT_ROWS},
     transpile::{
-        generate::BASE_REGION_SHIFT, node::cache::TranslationCache, CompileTimings, Optimization,
-        TranspileError, TranspiledProgram,
+        generate::SEGMENT_REGION_SHIFT, node::cache::TranslationCache, CompileTimings,
+        Optimization, TranspileError, TranspiledProgram,
     },
     BinaryJoltProgram,
 };
@@ -130,7 +130,7 @@ impl NativeSegmentOptions<'_> {
         let mut regions: Vec<_> = self
             .hot_pcs
             .iter()
-            .map(|pc| pc >> BASE_REGION_SHIFT)
+            .map(|pc| pc >> SEGMENT_REGION_SHIFT)
             .collect();
         regions.sort_unstable();
         regions.dedup();
@@ -203,23 +203,6 @@ impl SegmentKey {
         let (native, timings, _) = SEGMENTS.get_or_load(self, Instant::now(), load)?;
         Ok((native, timings))
     }
-}
-
-pub(super) fn is_safe_cached_library(path: &Path) -> bool {
-    let euid = current_euid();
-    let Some(parent) = path.parent() else {
-        return false;
-    };
-    let Ok(parent_meta) = fs::symlink_metadata(parent) else {
-        return false;
-    };
-    if !parent_meta.is_dir() || parent_meta.uid() != euid || parent_meta.mode() & 0o022 != 0 {
-        return false;
-    }
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return false;
-    };
-    meta.is_file() && meta.uid() == euid && meta.mode() & 0o022 == 0
 }
 
 pub(super) const fn segment_optimization(optimization: NativeSegmentOptimization) -> Optimization {

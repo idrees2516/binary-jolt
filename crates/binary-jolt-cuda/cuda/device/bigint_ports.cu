@@ -10,7 +10,6 @@ using ArgsPrefix = bjc::bigint_ports::BigintPrefixArgs;
 using ArgsRam = bjc::bigint_ports::BigintRamClaimsArgs;
 using ArgsCommittedInd = bjc::bigint_ports::BigintCommittedIndicatorArgs;
 using ArgsProjInd = bjc::bigint_ports::BigintProjectIndicatorArgs;
-using ArgsBind = bjc::bigint_ports::BigintSumcheckBindArgs;
 using ArgsRound = bjc::bigint_ports::BigintSumcheckRoundArgs;
 using ArgsOutputs = bjc::bigint_ports::BigintSumcheckOutputsArgs;
 
@@ -173,70 +172,325 @@ __global__ void committed_indicators_kernel(ArgsCommittedInd a, uint64_t zero) {
   if (threadIdx.x == 0) a.out[col] = to_wire(acc[0]);
 }
 
-__global__ void project_indicator_kernel(ArgsProjInd a) {
-  for (uint64_t r = global_thread(); r < a.records; r += grid_stride()) {
-    bool bad = false;
-    bjc::F128 acc = a.constant;
-    for (uint32_t k = 0; k < a.read_len && !bad; ++k) {
-      if (bjc::bigint_ports::read_committed_indicator(a.committed_words, a.committed_rows, a.blocks,
-                                                      a.block_count, static_cast<uint32_t>(r),
-                                                      a.read_cols[k], &bad)) {
-        acc = bjc::f128_add(acc, a.read_weights[k]);
-      }
+__global__ void project_indicator_kernel(ArgsProjInd a, uint64_t zero) {
+  const uint32_t col = blockIdx.y;
+  if (col >= a.read_len + 3u) return;
+  const uint32_t* meta = a.read_cols;
+  const uint32_t lo_bits = meta[0];
+  if (lo_bits > 15u) return;
+  const uint32_t eq_lo_len = 1u << lo_bits;
+  const uint32_t lo_mask = eq_lo_len - 1u;
+  const uint32_t live = a.reserved;
+  const bjc::F128* f128_base = a.read_weights;
+  bjc::F128* dst = a.dest + uint64_t(col) * a.records;
+  if (col == 0u) {
+    const bjc::F128* eq_hi = f128_base + eq_lo_len;
+    for (uint64_t r = global_thread(); r < a.records; r += grid_stride()) {
+      dst[r] = bjc::f128_mul(f128_base[r & lo_mask], eq_hi[r >> lo_bits], zero);
     }
-    a.dest[r] = bad ? bjc::F128{0, 0} : acc;
-  }
-}
-
-__global__ void sumcheck_bind_kernel(ArgsBind a, uint64_t zero) {
-  const uint64_t total = uint64_t(a.num_cols) * a.pairs;
-  const bjc::F128 r = *a.challenge;
-  for (uint64_t idx = global_thread(); idx < total; idx += grid_stride()) {
-    const uint32_t c = static_cast<uint32_t>(idx / a.pairs);
-    const uint32_t j = static_cast<uint32_t>(idx % a.pairs);
-    const bjc::F128* s = a.src + uint64_t(c) * a.src_stride;
-    bjc::F128* d = a.dst + uint64_t(c) * a.dst_stride;
-    const bjc::F128 v0 = s[2ull * j];
-    const bjc::F128 v1 = s[2ull * j + 1ull];
-    d[j] = bjc::f128_add(v0, bjc::f128_mul(bjc::f128_add(v0, v1), r, zero));
+  } else if (col <= a.read_len) {
+    const uint32_t idx = col - 1u;
+    const uint32_t off = meta[3u + 2u * idx];
+    const uint32_t len = meta[4u + 2u * idx];
+    const bjc::F128 c0 = f128_base[meta[1] + idx];
+    const uint32_t* ids = meta + 3u + 2u * a.read_len + off;
+    const bjc::F128* ws = f128_base + meta[2] + off;
+    for (uint64_t r = global_thread(); r < a.records; r += grid_stride()) {
+      bool bad = false;
+      bjc::F128 acc = c0;
+      for (uint32_t k = 0; k < len && !bad; ++k) {
+        if (bjc::bigint_ports::read_committed_indicator(a.committed_words, a.committed_rows,
+                                                        a.blocks, a.block_count,
+                                                        static_cast<uint32_t>(r), ids[k], &bad)) {
+          acc = bjc::f128_add(acc, ws[k]);
+        }
+      }
+      dst[r] = bad ? bjc::F128{0, 0} : acc;
+    }
+  } else if (col == a.read_len + 1u) {
+    for (uint64_t r = global_thread(); r < a.records; r += grid_stride()) {
+      dst[r] = (r < live) ? bjc::F128{1, 0} : bjc::F128{0, 0};
+    }
+  } else {
+    const bjc::F128* w_lo = f128_base + eq_lo_len + (a.records >> lo_bits);
+    const bjc::F128* w_hi = w_lo + eq_lo_len;
+    for (uint64_t r = global_thread(); r < a.records; r += grid_stride()) {
+      dst[r] = (r < live)
+                   ? bjc::f128_add(a.constant,
+                                   bjc::f128_mul(w_lo[r & lo_mask], w_hi[r >> lo_bits], zero))
+                   : bjc::F128{0, 0};
+    }
   }
 }
 
 constexpr uint32_t kMaxSumcheckRoundBlocks = 512;
+constexpr uint32_t kCachedBankCols = 4;
 
-template <uint32_t MaxDeg>
-__global__ void sumcheck_round_kernel(ArgsRound a, uint64_t zero) {
-  static_assert(sizeof(unsigned long long) == sizeof(uint64_t), "64-bit atomicXor limb");
-  bjc::F128 local[MaxDeg + 1];
-#pragma unroll
-  for (uint32_t p = 0; p <= MaxDeg; ++p) local[p] = {0, 0};
-  for (uint64_t j = global_thread(); j < a.pairs; j += grid_stride()) {
-    bjc::bigint_ports::accumulate_pair_poly<MaxDeg>(a, static_cast<uint32_t>(j), local, zero);
+template <int N>
+__device__ __forceinline__ bool reduce_grid_fast(F128 (&v)[N], Scratch scratch) {
+  if constexpr (N <= 4) {
+    if (gridDim.x == 1u) {
+      block_reduce<N>(v);
+      return threadIdx.x == 0u;
+    }
+    return grid_xor<N>(v, scratch);
   }
-  F128 acc[MaxDeg + 1];
+  if (gridDim.x == 1u) {
+    for (int base = 0; base < N; base += 4) {
+      F128 t[4];
 #pragma unroll
-  for (uint32_t p = 0; p <= MaxDeg; ++p) acc[p] = to_aligned(local[p]);
-  block_reduce<int(MaxDeg + 1)>(acc);
-  if (threadIdx.x == 0) {
-    const bjc::F128 alpha = *a.coefficient;
-    for (uint32_t j = 0; j <= a.degree; ++j) {
-      const uint32_t from = j == 0 ? 0u : (j == a.degree ? 1u : j + 1u);
-      const bjc::F128 term = bjc::f128_mul(to_wire(acc[from]), alpha, zero);
-      if (term.lo != 0ull) {
-        atomicXor(reinterpret_cast<unsigned long long*>(&a.out[j].lo),
-                  static_cast<unsigned long long>(term.lo));
+      for (int k = 0; k < 4; ++k) t[k] = (base + k < N) ? v[base + k] : F128{0, 0};
+      block_reduce<4>(t);
+      if (threadIdx.x == 0u) {
+#pragma unroll
+        for (int k = 0; k < 4; ++k)
+          if (base + k < N) v[base + k] = t[k];
       }
-      if (term.hi != 0ull) {
-        atomicXor(reinterpret_cast<unsigned long long*>(&a.out[j].hi),
-                  static_cast<unsigned long long>(term.hi));
+    }
+    return threadIdx.x == 0u;
+  }
+  __shared__ bool last;
+  for (int base = 0; base < N; base += 4) {
+    F128 t[4];
+#pragma unroll
+    for (int k = 0; k < 4; ++k) t[k] = (base + k < N) ? v[base + k] : F128{0, 0};
+    block_reduce<4>(t);
+    if (threadIdx.x == 0u) {
+#pragma unroll
+      for (int k = 0; k < 4; ++k)
+        if (base + k < N) scratch.partials[blockIdx.x * N + base + k] = t[k];
+    }
+  }
+  __syncthreads();
+  if (threadIdx.x == 0u) {
+    cuda::atomic_ref<unsigned, cuda::thread_scope_device> counter(*scratch.counter);
+    last = counter.fetch_add(1u, cuda::memory_order_acq_rel) == gridDim.x - 1u;
+  }
+  __syncthreads();
+  if (!last) return false;
+  for (int base = 0; base < N; base += 4) {
+    F128 s[4] = {{0, 0}, {0, 0}, {0, 0}, {0, 0}};
+    for (unsigned b = threadIdx.x; b < gridDim.x; b += blockDim.x) {
+#pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        if (base + k < N) {
+          ulonglong2 p = __ldcg(
+              reinterpret_cast<const ulonglong2*>(&scratch.partials[b * N + base + k]));
+          s[k] = f128_add(s[k], F128{p.x, p.y});
+        }
       }
+    }
+    block_reduce<4>(s);
+    if (threadIdx.x == 0u) {
+#pragma unroll
+      for (int k = 0; k < 4; ++k)
+        if (base + k < N) v[base + k] = s[k];
+    }
+  }
+  if (threadIdx.x == 0u) {
+    cuda::atomic_ref<unsigned, cuda::thread_scope_device> counter(*scratch.counter);
+    counter.store(0u, cuda::memory_order_relaxed);
+    return true;
+  }
+  return false;
+}
+
+template <uint32_t MaxDeg, int MinBlocks>
+__global__ void __launch_bounds__(kBlockThreads, MinBlocks)
+    sumcheck_round_kernel(ArgsRound a, uint64_t zero) {
+  __shared__ F128 smem_v0[kCachedBankCols][kBlockThreads];
+  __shared__ F128 smem_sl[kCachedBankCols][kBlockThreads];
+
+  const unsigned tid = threadIdx.x;
+  const bool do_bind = a.challenge != nullptr;
+  const bjc::F128 ch = do_bind ? *a.challenge : bjc::F128{0, 0};
+  const bjc::F128* active_bank = do_bind ? a.dst : a.src;
+  const uint32_t active_stride = do_bind ? a.dst_stride : a.src_stride;
+
+  constexpr int kTotal = int(MaxDeg + 1u + 4u);
+  F128 acc[kTotal];
+#pragma unroll
+  for (int p = 0; p < kTotal; ++p) acc[p] = {0, 0};
+
+  for (uint64_t j = global_thread(); j < a.pairs; j += grid_stride()) {
+    bjc::F128 eq_v0{0, 0}, eq_sl{0, 0};
+
+    if (do_bind) {
+      for (uint32_t c = 0u; c < a.num_cols; ++c) {
+        const bjc::F128* s = a.src + uint64_t(c) * a.src_stride + 4ull * j;
+        const bjc::F128 s0 = s[0], s1 = s[1], s2 = s[2], s3 = s[3];
+        const bjc::F128 v0 = bjc::f128_add(s0, bjc::f128_mul(bjc::f128_add(s0, s1), ch, zero));
+        const bjc::F128 v1 = bjc::f128_add(s2, bjc::f128_mul(bjc::f128_add(s2, s3), ch, zero));
+        bjc::F128* d = a.dst + uint64_t(c) * a.dst_stride + 2ull * j;
+        d[0] = v0;
+        d[1] = v1;
+        const bjc::F128 sl = bjc::f128_add(v0, v1);
+        if (c == 0u) {
+          eq_v0 = v0;
+          eq_sl = sl;
+        } else if (c <= kCachedBankCols) {
+          smem_v0[c - 1u][tid] = to_aligned(v0);
+          smem_sl[c - 1u][tid] = to_aligned(sl);
+        }
+      }
+    } else {
+      const auto cache_col = [&](uint32_t c, bjc::F128& v0, bjc::F128& sl) {
+        const bjc::F128* s = a.src + uint64_t(c) * a.src_stride + 2ull * j;
+        v0 = s[0];
+        sl = bjc::f128_add(v0, s[1]);
+      };
+      if (a.num_cols > 0u) cache_col(0u, eq_v0, eq_sl);
+      const uint32_t lim = a.num_cols - 1u < kCachedBankCols ? a.num_cols - 1u : kCachedBankCols;
+      for (uint32_t c = 1u; c <= lim; ++c) {
+        bjc::F128 v0, sl;
+        cache_col(c, v0, sl);
+        smem_v0[c - 1u][tid] = to_aligned(v0);
+        smem_sl[c - 1u][tid] = to_aligned(sl);
+      }
+    }
+
+    const auto load_col = [&](uint32_t c, bjc::F128& v0, bjc::F128& sl) {
+      if (c == 0u) {
+        v0 = eq_v0;
+        sl = eq_sl;
+      } else if (c <= kCachedBankCols) {
+        v0 = to_wire(smem_v0[c - 1u][tid]);
+        sl = to_wire(smem_sl[c - 1u][tid]);
+      } else {
+        const bjc::F128* s = active_bank + uint64_t(c) * active_stride + 2ull * j;
+        v0 = s[0];
+        sl = bjc::f128_add(v0, s[1]);
+      }
+    };
+
+    bjc::F128 q0{0, 0}, q1{0, 0}, q2{0, 0};
+    bool has_cert = false;
+
+    for (uint32_t t = 0u; t < a.num_terms; ++t) {
+      const bjc::bigint_ports::BigintProductTerm& term = a.terms[t];
+      if (term.num_factors > bjc::bigint_ports::kMaxSumcheckFactors) continue;
+      if (term.num_factors >= 1u && term.num_factors <= 3u && term.factors[0] == 0u) {
+        has_cert = true;
+        if (term.num_factors == 1u) {
+          q0 = bjc::f128_add(q0, term.coeff);
+          q1 = bjc::f128_add(q1, term.coeff);
+          q2 = bjc::f128_add(q2, term.coeff);
+        } else if (term.num_factors == 2u) {
+          bjc::F128 a0, asl;
+          load_col(term.factors[1], a0, asl);
+          q0 = bjc::f128_add(q0, bjc::f128_mul(term.coeff, a0, zero));
+          q1 = bjc::f128_add(q1, bjc::f128_mul(term.coeff, bjc::f128_add(a0, asl), zero));
+          q2 = bjc::f128_add(
+              q2, bjc::f128_mul(term.coeff, bjc::f128_add(a0, bjc::bigint_ports::mul_zk<1>(asl)),
+                                zero));
+        } else {
+          bjc::F128 a0, asl, b0, bsl;
+          load_col(term.factors[1], a0, asl);
+          load_col(term.factors[2], b0, bsl);
+          q0 = bjc::f128_add(q0, bjc::f128_mul(term.coeff, bjc::f128_mul(a0, b0, zero), zero));
+          q1 = bjc::f128_add(
+              q1, bjc::f128_mul(
+                      term.coeff,
+                      bjc::f128_mul(bjc::f128_add(a0, asl), bjc::f128_add(b0, bsl), zero), zero));
+          q2 = bjc::f128_add(
+              q2,
+              bjc::f128_mul(
+                  term.coeff,
+                  bjc::f128_mul(bjc::f128_add(a0, bjc::bigint_ports::mul_zk<1>(asl)),
+                                bjc::f128_add(b0, bjc::bigint_ports::mul_zk<1>(bsl)), zero),
+                  zero));
+        }
+        continue;
+      }
+
+      if (term.num_factors == 0u) {
+#pragma unroll
+        for (uint32_t x = 0u; x <= MaxDeg; ++x) {
+          if (x <= a.degree) acc[x] = f128_add(acc[x], to_aligned(term.coeff));
+        }
+        continue;
+      }
+
+      bjc::F128 f0_v0, f0_sl;
+      load_col(term.factors[0], f0_v0, f0_sl);
+      if ((f0_v0.lo | f0_v0.hi | f0_sl.lo | f0_sl.hi) == 0ull) continue;
+
+      for (uint32_t xb = 0u; xb <= a.degree; xb += 4u) {
+        bjc::F128 p[4];
+#pragma unroll
+        for (uint32_t q = 0u; q < 4u; ++q) {
+          const uint32_t x = xb + q;
+          p[q] = x <= a.degree
+                     ? bjc::f128_mul(
+                           term.coeff,
+                           bjc::f128_add(f0_v0, bjc::bigint_ports::mul_small(f0_sl, x)), zero)
+                     : bjc::F128{0, 0};
+        }
+        for (uint32_t k = 1u; k < term.num_factors; ++k) {
+          bjc::F128 v0, sl;
+          load_col(term.factors[k], v0, sl);
+#pragma unroll
+          for (uint32_t q = 0u; q < 4u; ++q) {
+            const uint32_t x = xb + q;
+            if (x <= a.degree) {
+              const bjc::F128 fx = bjc::f128_add(v0, bjc::bigint_ports::mul_small(sl, x));
+              p[q] = bjc::f128_mul(p[q], fx, zero);
+            }
+          }
+        }
+#pragma unroll
+        for (uint32_t q = 0u; q < 4u; ++q) {
+          const uint32_t x = xb + q;
+          if (x <= a.degree) acc[x] = f128_add(acc[x], to_aligned(p[q]));
+        }
+      }
+    }
+
+    if (has_cert) {
+      // q(X) has degree <= 2, so in characteristic 2 q(3) = q(0) ^ q(1) ^ q(2).
+      const bjc::F128 q3 = bjc::f128_add(bjc::f128_add(q0, q1), q2);
+      acc[MaxDeg + 1u] = f128_add(acc[MaxDeg + 1u], to_aligned(bjc::f128_mul(eq_v0, q0, zero)));
+      acc[MaxDeg + 2u] = f128_add(
+          acc[MaxDeg + 2u], to_aligned(bjc::f128_mul(bjc::f128_add(eq_v0, eq_sl), q1, zero)));
+      const bjc::F128 eq2 = bjc::f128_add(eq_v0, bjc::bigint_ports::mul_zk<1>(eq_sl));
+      acc[MaxDeg + 3u] = f128_add(acc[MaxDeg + 3u], to_aligned(bjc::f128_mul(eq2, q2, zero)));
+      acc[MaxDeg + 4u] = f128_add(
+          acc[MaxDeg + 4u], to_aligned(bjc::f128_mul(bjc::f128_add(eq2, eq_sl), q3, zero)));
+    }
+  }
+
+  if (reduce_grid_fast<kTotal>(acc, scratch_at(a.scratch, a.scratch_partials))) {
+    const F128Mul mul{zero};
+    bjc::bigint_ports::interpolate_small_points(acc, a.degree, mul);
+    bjc::bigint_ports::interpolate_small_points(acc + MaxDeg + 1u, 3u, mul);
+    const uint32_t cert_deg = a.degree < 3u ? a.degree : 3u;
+    for (uint32_t p = 0u; p <= cert_deg; ++p) {
+      acc[p] = f128_add(acc[p], acc[MaxDeg + 1u + p]);
+    }
+    const F128 alpha = to_aligned(*a.coefficient);
+    for (uint32_t j = 0u; j <= a.degree; ++j) {
+      const uint32_t from = j == 0u ? 0u : (j == a.degree ? 1u : j + 1u);
+      a.out[j] = to_wire(mul(acc[from], alpha));
     }
   }
 }
 
-__global__ void sumcheck_outputs_kernel(ArgsOutputs a, uint64_t zero) {
-  for (uint64_t i = global_thread(); i < a.count; i += grid_stride()) {
-    a.out[i] = bjc::bigint_ports::sumcheck_output(a, static_cast<uint32_t>(i), zero);
+__global__ void __launch_bounds__(kBlockThreads, 2)
+    sumcheck_outputs_kernel(ArgsOutputs a, uint64_t zero) {
+  const bjc::F128* bank = a.src;
+  if (a.challenge != nullptr) {
+    const bjc::F128 ch = *a.challenge;
+    for (uint32_t c = threadIdx.x; c < a.num_cols; c += blockDim.x) {
+      const bjc::F128 v0 = a.src[2ull * c];
+      const bjc::F128 v1 = a.src[2ull * c + 1ull];
+      a.dst[c] = bjc::f128_add(v0, bjc::f128_mul(bjc::f128_add(v0, v1), ch, zero));
+    }
+    __syncthreads();
+    bank = a.dst;
+  }
+  for (uint32_t i = threadIdx.x; i < a.count; i += blockDim.x) {
+    a.out[i] = bjc::bigint_ports::sumcheck_output_from_bank(a.certificate, a.certificate_len, bank,
+                                                            a.count, i, zero);
   }
 }
 
@@ -364,61 +618,58 @@ extern "C" int bjg_bigint_committed_indicators(
 
 extern "C" int bjg_bigint_project_indicator(
     const bjc::bigint_ports::BigintProjectIndicatorArgs* args, void* stream) {
-  if (!args || !args->dest) return int(cudaErrorInvalidValue);
+  if (!args || !args->dest || !args->read_cols || !args->read_weights) {
+    return int(cudaErrorInvalidValue);
+  }
   if (args->records == 0) return int(cudaSuccess);
-  bjg::bigint_ports::project_indicator_kernel<<<bjg::grid_for(args->records), bjg::kBlockThreads, 0,
-                                                static_cast<cudaStream_t>(stream)>>>(*args);
+  const uint32_t num_cols = args->read_len + 3u;
+  if (num_cols < 3u || num_cols > 65535u) return int(cudaErrorInvalidValue);
+  const dim3 grid(bjg::grid_for(args->records), num_cols, 1u);
+  bjg::bigint_ports::project_indicator_kernel<<<grid, bjg::kBlockThreads, 0,
+                                                static_cast<cudaStream_t>(stream)>>>(*args, 0ull);
   return int(cudaGetLastError());
 }
 
-extern "C" int bjg_bigint_sumcheck_bind(const bjc::bigint_ports::BigintSumcheckBindArgs* args,
-                                        void* stream) {
-  if (!args || !args->src || !args->dst || !args->challenge) return int(cudaErrorInvalidValue);
-  const uint64_t total = uint64_t(args->num_cols) * args->pairs;
-  if (total == 0) return int(cudaSuccess);
-  bjg::bigint_ports::sumcheck_bind_kernel<<<bjg::grid_for(total), bjg::kBlockThreads, 0,
-                                            static_cast<cudaStream_t>(stream)>>>(*args, 0ull);
+template <uint32_t MaxDeg, int MinBlocks>
+int launch_sumcheck_round(const bjc::bigint_ports::BigintSumcheckRoundArgs* args,
+                          cudaStream_t stream) {
+  const uint32_t slots = MaxDeg + 5u;
+  if (args->scratch_partials < slots) return int(cudaErrorInvalidValue);
+  uint32_t blocks = bjg::reduction_grid(args->pairs, args->scratch_partials, slots);
+  if (blocks > bjg::bigint_ports::kMaxSumcheckRoundBlocks) {
+    blocks = bjg::bigint_ports::kMaxSumcheckRoundBlocks;
+  }
+  bjg::bigint_ports::sumcheck_round_kernel<MaxDeg, MinBlocks>
+      <<<blocks, bjg::kBlockThreads, 0, stream>>>(*args, 0ull);
   return int(cudaGetLastError());
 }
 
 extern "C" int bjg_bigint_sumcheck_round(const bjc::bigint_ports::BigintSumcheckRoundArgs* args,
                                          void* stream) {
-  if (!args || !args->bank || !args->coefficient || !args->out) return int(cudaErrorInvalidValue);
-  if (args->degree == 0 || args->degree > bjc::bigint_ports::kMaxSumcheckDegree) {
+  if (!args || !args->src || !args->coefficient || !args->out || !args->scratch) {
+    return int(cudaErrorInvalidValue);
+  }
+  if (args->challenge != nullptr && !args->dst) return int(cudaErrorInvalidValue);
+  if (args->degree == 0 || args->degree > bjc::bigint_ports::kMaxSumcheckDegree ||
+      args->num_cols == 0u) {
     return int(cudaErrorInvalidValue);
   }
   if (args->num_terms != 0u && !args->terms) return int(cudaErrorInvalidValue);
   const cudaStream_t s = static_cast<cudaStream_t>(stream);
-  if (args->accumulate == 0u) {
-    const cudaError_t err =
-        cudaMemsetAsync(args->out, 0, size_t(args->degree + 1u) * sizeof(bjc::F128), s);
-    if (err != cudaSuccess) return int(err);
+  if (args->pairs == 0u || (args->num_terms == 0u && args->challenge == nullptr)) {
+    return int(cudaMemsetAsync(args->out, 0, size_t(args->degree + 1u) * sizeof(bjc::F128), s));
   }
-  if (args->pairs == 0u || args->num_terms == 0u) return int(cudaSuccess);
-  uint32_t blocks = bjg::grid_for(args->pairs);
-  if (blocks > bjg::bigint_ports::kMaxSumcheckRoundBlocks) {
-    blocks = bjg::bigint_ports::kMaxSumcheckRoundBlocks;
-  }
-  if (args->degree <= 4u) {
-    bjg::bigint_ports::sumcheck_round_kernel<4u><<<blocks, bjg::kBlockThreads, 0, s>>>(*args, 0ull);
-  } else if (args->degree <= 8u) {
-    bjg::bigint_ports::sumcheck_round_kernel<8u><<<blocks, bjg::kBlockThreads, 0, s>>>(*args, 0ull);
-  } else if (args->degree <= 16u) {
-    bjg::bigint_ports::sumcheck_round_kernel<16u><<<blocks, bjg::kBlockThreads, 0, s>>>(*args,
-                                                                                        0ull);
-  } else {
-    bjg::bigint_ports::sumcheck_round_kernel<bjc::bigint_ports::kMaxSumcheckDegree>
-        <<<blocks, bjg::kBlockThreads, 0, s>>>(*args, 0ull);
-  }
-  return int(cudaGetLastError());
+  if (args->degree <= 8u) return launch_sumcheck_round<8u, 2>(args, s);
+  if (args->degree <= 16u) return launch_sumcheck_round<16u, 1>(args, s);
+  return launch_sumcheck_round<bjc::bigint_ports::kMaxSumcheckDegree, 1>(args, s);
 }
 
 extern "C" int bjg_bigint_sumcheck_outputs(const bjc::bigint_ports::BigintSumcheckOutputsArgs* args,
                                            void* stream) {
-  if (!args || !args->bank || !args->out) return int(cudaErrorInvalidValue);
+  if (!args || !args->src || !args->out || !args->certificate) return int(cudaErrorInvalidValue);
+  if (args->challenge != nullptr && !args->dst) return int(cudaErrorInvalidValue);
   if (args->count == 0) return int(cudaSuccess);
-  if (!args->col_indices && !args->certificate) return int(cudaErrorInvalidValue);
-  bjg::bigint_ports::sumcheck_outputs_kernel<<<bjg::grid_for(args->count), bjg::kBlockThreads, 0,
+  bjg::bigint_ports::sumcheck_outputs_kernel<<<1, bjg::kBlockThreads, 0,
                                                static_cast<cudaStream_t>(stream)>>>(*args, 0ull);
   return int(cudaGetLastError());
 }

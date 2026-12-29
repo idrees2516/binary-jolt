@@ -3,7 +3,7 @@
 use super::super::builder::{MemberPlan, Shared};
 use super::super::check::MemberEnds;
 use super::super::endpoint::{Constants, DeferredEnd, EndpointField, EndpointPlan};
-use super::super::family::{PortError, PortFamily, PortPoints};
+use super::super::family::{PortError, PortFamily, PortPoints, Selector};
 use super::super::members::{missing, MemberValues};
 use super::super::reads::PortTables;
 use super::draws::FamilyDraws;
@@ -13,7 +13,7 @@ use super::members::{
     member_point, member_target, reads_pushed, validate_values, FamilyBound,
 };
 use crate::bitz::bridge::ports::PortView;
-use crate::domain::{StageDomain, Sum};
+use crate::domain::{StageDomain, Sum, TraceRead};
 use crate::error::{BinaryJoltVerifierError, ProofDecodeError};
 use crate::stages::memory::bytecode::verify::Sender;
 use crate::stages::link::record::RecordRelation;
@@ -67,6 +67,7 @@ struct CompiledEnd {
     record: Vec<F128>,
     constants: Constants,
     width: usize,
+    codes: Option<F128>,
     coefficients: Vec<F128>,
     lane_prefixes: Vec<F128>,
 }
@@ -139,7 +140,9 @@ impl<V: Clone> FamilyEnd<'_, V> {
             mass += weight;
             lane_prefixes.push(mass);
         }
-        let (fields, deferred, constants, width) = if self.keep_functionals {
+        let activity = matches!(&self.family.selector, Selector::Tiles(tiles) if tiles.activity());
+        let codes = activity.then(|| reads.straddle()?.codes_at(record)).transpose()?;
+        let (fields, deferred, mut constants, mut width) = if self.keep_functionals {
             let fields = self
                 .family
                 .endpoint_with_groups(&reads, Some(self.groups.as_ref()))?;
@@ -155,12 +158,18 @@ impl<V: Clone> FamilyEnd<'_, V> {
                 self.family.endpoint_values_for_verifier(reads, self.groups)?;
             (Vec::new(), Some(deferred), constants, width)
         };
+        // The activity follows the endpoint fields; it is obliged to the trace.
+        if activity {
+            constants.push((width, F128::zero()));
+            width += 1;
+        }
         Ok(self.endpoint.get_or_init(|| CompiledEnd {
             fields,
             deferred,
             record: record.to_vec(),
             constants,
             width,
+            codes,
             coefficients,
             lane_prefixes,
         }))
@@ -218,6 +227,7 @@ impl<V: Clone + 'static> FamilyCheck<'_, V> {
                     points.r_bit.as_slice(),
                 ))
             }),
+            codes: endpoint.codes,
             member: self.point,
             point,
         };
@@ -472,8 +482,14 @@ pub(super) fn with_port_members<D: StageDomain, R>(
     let endpoints = ends
         .into_iter()
         .map(|end| {
-            let values = end.sent.get().ok_or_else(missing)?.clone();
+            let mut values = end.sent.get().ok_or_else(missing)?.clone();
             let endpoint = end.endpoint.into_inner().ok_or_else(missing)?;
+            if let Selector::Tiles(tiles) = &end.family.selector {
+                if let Some(runs) = tiles.activity_runs(&endpoint.record)? {
+                    let activity = values.pop().ok_or_else(missing)?;
+                    domain.oblige_trace(|_| (activity, TraceRead::Activity { runs }));
+                }
+            }
             let fields = match endpoint.deferred {
                 Some(deferred) => vec![EndpointField::deferred(deferred)],
                 None => endpoint.fields,

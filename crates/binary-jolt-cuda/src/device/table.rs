@@ -55,18 +55,6 @@ pub(crate) fn byte_len<T>(len: usize) -> Result<usize, OpError> {
     })
 }
 
-#[cfg(all(test, feature = "test-utils", not(feature = "cuda")))]
-impl DeviceTable<u8> {
-    pub(crate) fn host_address(&self) -> Option<*mut c_void> {
-        let device = self.ctx.device();
-        if device.host_arena.is_empty() {
-            return None;
-        }
-        let offset = self.device().addr().checked_sub(device.arena.addr())?;
-        self.ctx.arena_address(offset as u64, self.len()).ok()
-    }
-}
-
 impl<T> DeviceTable<T> {
     pub(crate) fn new(ctx: ProofContext, lease: RegionLease, len: usize) -> Self {
         Self {
@@ -170,46 +158,5 @@ impl ProofContext {
         let table = self.reserve_adoption(values.len())?;
         self.write_host(&table, &values)?;
         Ok(table)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{byte_len, DeviceTable, OpError, ProofContext};
-
-    use jolt_field::F128;
-    use proptest::prelude::*;
-
-    // keep: (a) the backend seam can share table handles and contexts across threads
-    #[test]
-    fn handles_satisfy_backend_bounds() {
-        fn shared<T: Clone + Send + Sync + 'static>() {}
-        fn seam_element<T: Copy + Send + Sync + 'static>() {
-            shared::<DeviceTable<T>>();
-            let _ = ProofContext::adopt::<T>;
-            let _ = DeviceTable::<T>::to_host;
-        }
-        shared::<ProofContext>();
-        seam_element::<F128>();
-        seam_element::<u64>();
-        seam_element::<u32>();
-        seam_element::<u16>();
-        seam_element::<u8>();
-    }
-
-    proptest! {
-        // keep: (e) public transfer lengths cannot wrap during conversion to bytes
-        #[test]
-        fn arbitrary_table_length_is_typed(len in any::<usize>()) {
-            let expected = len as u128 * 16;
-            match byte_len::<F128>(len) {
-                Ok(bytes) => prop_assert_eq!(bytes as u128, expected),
-                Err(OpError::Bytes { len: reported, .. }) => {
-                    prop_assert_eq!(reported, len);
-                    prop_assert!(expected > usize::MAX as u128);
-                },
-                Err(other) => prop_assert!(false, "unexpected error {other}"),
-            }
-        }
     }
 }

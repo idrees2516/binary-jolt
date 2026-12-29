@@ -2,6 +2,9 @@
 //! All validated fields are private and bound to an active `HistoryIdentity`, `invocation`,
 //! and mandatory Z2 fault latch, with zero legacy context or host-witness dependency.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
 use binary_jolt_arith::family::segments::Rect;
 use binary_jolt_isa::{BigintFlavour, PortCall};
 use binary_jolt_prover::prover::bigint::ports::class_flavour;
@@ -36,18 +39,7 @@ pub struct PortScheduleHandlesInput {
 /// Validated, immutable device handles bound at their schedule sites for one Xbigint class.
 #[derive(Clone, Debug, Default)]
 pub struct PortScheduleHandles {
-    class_tau: Option<DeviceTable<F128>>,
-    pushed_weights: Option<DeviceTable<F128>>,
-    memory_fold: Option<DeviceTable<F128>>,
-    target: Option<DeviceTable<F128>>,
-    r_bit: Option<DeviceTable<F128>>,
-    r_3: Option<DeviceTable<F128>>,
-    r_4: Option<DeviceTable<F128>>,
-    r_5: Option<DeviceTable<F128>>,
-    a_ram: Option<DeviceTable<F128>>,
-    r_link: Option<DeviceTable<F128>>,
-    protected_mu: Option<DeviceTable<F128>>,
-    residual_mu_prime: Option<DeviceTable<F128>>,
+    inner: PortScheduleHandlesInput,
 }
 
 impl PortScheduleHandles {
@@ -58,87 +50,70 @@ impl PortScheduleHandles {
         log_t: usize,
         address_bits: usize,
     ) -> Result<Self, BigintScheduleError> {
-        let check = |table: &Option<DeviceTable<F128>>, expected: Option<usize>, name| {
-            let Some(table) = table else {
-                return Ok(());
-            };
-            if !anchor.ctx.same_context(&table.ctx) {
-                return Err(BigintScheduleError::Shape(name));
-            }
-            if let Some(len) = expected {
-                if table.len() != len {
+        for (table, expected, name) in [
+            (&input.class_tau, Some(record_bits), "class_tau handle"),
+            (&input.pushed_weights, None, "pushed_weights handle"),
+            (&input.memory_fold, Some(1), "memory_fold handle"),
+            (&input.target, Some(1), "target handle"),
+            (&input.r_bit, Some(6), "r_bit handle"),
+            (&input.r_3, Some(log_t), "r_3 handle"),
+            (&input.r_4, Some(log_t), "r_4 handle"),
+            (&input.r_5, Some(log_t), "r_5 handle"),
+            (&input.a_ram, Some(address_bits), "a_ram handle"),
+            (&input.r_link, Some(record_bits), "r_link handle"),
+            (&input.protected_mu, Some(1), "protected_mu handle"),
+            (
+                &input.residual_mu_prime,
+                Some(1),
+                "residual_mu_prime handle",
+            ),
+        ] {
+            if let Some(table) = table {
+                if !anchor.ctx.same_context(&table.ctx)
+                    || expected.is_some_and(|n| table.len() != n)
+                {
                     return Err(BigintScheduleError::Shape(name));
                 }
             }
-            Ok(())
-        };
-        check(&input.class_tau, Some(record_bits), "class_tau handle")?;
-        check(&input.pushed_weights, None, "pushed_weights handle")?;
-        check(&input.memory_fold, Some(1), "memory_fold handle")?;
-        check(&input.target, Some(1), "target handle")?;
-        check(&input.r_bit, Some(6), "r_bit handle")?;
-        check(&input.r_3, Some(log_t), "r_3 handle")?;
-        check(&input.r_4, Some(log_t), "r_4 handle")?;
-        check(&input.r_5, Some(log_t), "r_5 handle")?;
-        check(&input.a_ram, Some(address_bits), "a_ram handle")?;
-        check(&input.r_link, Some(record_bits), "r_link handle")?;
-        check(&input.protected_mu, Some(1), "protected_mu handle")?;
-        check(
-            &input.residual_mu_prime,
-            Some(1),
-            "residual_mu_prime handle",
-        )?;
-        Ok(Self {
-            class_tau: input.class_tau,
-            pushed_weights: input.pushed_weights,
-            memory_fold: input.memory_fold,
-            target: input.target,
-            r_bit: input.r_bit,
-            r_3: input.r_3,
-            r_4: input.r_4,
-            r_5: input.r_5,
-            a_ram: input.a_ram,
-            r_link: input.r_link,
-            protected_mu: input.protected_mu,
-            residual_mu_prime: input.residual_mu_prime,
-        })
+        }
+        Ok(Self { inner: input })
     }
 
     pub fn class_tau(&self) -> Option<&DeviceTable<F128>> {
-        self.class_tau.as_ref()
+        self.inner.class_tau.as_ref()
     }
     pub fn pushed_weights(&self) -> Option<&DeviceTable<F128>> {
-        self.pushed_weights.as_ref()
+        self.inner.pushed_weights.as_ref()
     }
     pub fn memory_fold(&self) -> Option<&DeviceTable<F128>> {
-        self.memory_fold.as_ref()
+        self.inner.memory_fold.as_ref()
     }
     pub fn target(&self) -> Option<&DeviceTable<F128>> {
-        self.target.as_ref()
+        self.inner.target.as_ref()
     }
     pub fn r_bit(&self) -> Option<&DeviceTable<F128>> {
-        self.r_bit.as_ref()
+        self.inner.r_bit.as_ref()
     }
     pub fn r_3(&self) -> Option<&DeviceTable<F128>> {
-        self.r_3.as_ref()
+        self.inner.r_3.as_ref()
     }
     pub fn r_4(&self) -> Option<&DeviceTable<F128>> {
-        self.r_4.as_ref()
+        self.inner.r_4.as_ref()
     }
     pub fn r_5(&self) -> Option<&DeviceTable<F128>> {
-        self.r_5.as_ref()
+        self.inner.r_5.as_ref()
     }
     pub fn a_ram(&self) -> Option<&DeviceTable<F128>> {
-        self.a_ram.as_ref()
+        self.inner.a_ram.as_ref()
     }
     pub fn r_link(&self) -> Option<&DeviceTable<F128>> {
-        self.r_link.as_ref()
+        self.inner.r_link.as_ref()
     }
     pub fn protected_mu(&self) -> Option<&DeviceTable<F128>> {
-        self.protected_mu.as_ref()
+        self.inner.protected_mu.as_ref()
     }
     pub fn residual_mu_prime(&self) -> Option<&DeviceTable<F128>> {
-        self.residual_mu_prime.as_ref()
+        self.inner.residual_mu_prime.as_ref()
     }
 }
 
@@ -166,6 +141,7 @@ pub struct ResidentBigintPortView {
     old: Option<DeviceTable<u64>>,
     deltas: DeviceTable<u64>,
     fault: DeviceTable<u32>,
+    fault_dirty: Arc<AtomicBool>,
     handles: PortScheduleHandles,
 }
 
@@ -184,100 +160,62 @@ impl ResidentBigintPortView {
             old,
             deltas,
         } = history;
-        Self::build(
-            identity,
-            invocation,
-            class,
-            headers,
-            Some(old),
-            deltas,
-            fault,
-        )
-    }
-
-    fn build(
-        identity: HistoryIdentity,
-        invocation: u64,
-        class: &BigintClassPlacement,
-        headers: DeviceTable<u32>,
-        old: Option<DeviceTable<u64>>,
-        deltas: DeviceTable<u64>,
-        fault: DeviceTable<u32>,
-    ) -> Result<Self, BigintScheduleError> {
+        let shape = BigintScheduleError::Shape;
         identity.check()?;
         if invocation == 0 {
-            return Err(BigintScheduleError::Shape(
+            return Err(shape(
                 "bigint port view requires a nonzero replay invocation",
             ));
         }
-        let flavour = class_flavour(class)
-            .map_err(|_| BigintScheduleError::Shape("invalid bigint class ordinal"))?;
+        let flavour = class_flavour(class).map_err(|_| shape("invalid bigint class ordinal"))?;
         let call = PortCall::Bigint(flavour);
         let family_id = RamPortPlan::family(call);
-        let tiles = class.ports().ok_or(BigintScheduleError::Shape(
-            "bigint class placement lacks port tiles",
-        ))?;
+        let tiles = class
+            .ports()
+            .ok_or(shape("bigint class placement lacks port tiles"))?;
         let cycle_pointer = class
             .pointer()
-            .ok_or(BigintScheduleError::Shape(
-                "bigint class placement lacks cycle pointer",
-            ))?
+            .ok_or(shape("bigint class placement lacks cycle pointer"))?
             .clone();
-        let live = usize::try_from(class.live())
-            .map_err(|_| BigintScheduleError::Shape("live count overflow"))?;
+        let live = usize::try_from(class.live()).map_err(|_| shape("live count overflow"))?;
         let record_log = tiles.capacity_log() as usize;
-        let port_exponent = u8::try_from(record_log + 1)
-            .map_err(|_| BigintScheduleError::Shape("port exponent overflow"))?;
+        let port_exponent =
+            u8::try_from(record_log + 1).map_err(|_| shape("port exponent overflow"))?;
         if live > (1usize << record_log) {
-            return Err(BigintScheduleError::Shape("live count outside record cube"));
+            return Err(shape("live count outside record cube"));
         }
 
-        let mut readers = Vec::new();
-        let mut accessors = Vec::new();
-        let mut writer = None;
+        let (mut readers, mut accessors, mut writer) = (Vec::new(), Vec::new(), None);
         for (port_idx, spec) in call.ports().enumerate() {
             if spec.words != tiles.words() {
-                return Err(BigintScheduleError::Shape(
-                    "port word width disagrees with ISA spec",
-                ));
+                return Err(shape("port word width disagrees with ISA spec"));
             }
             accessors.push(port_idx);
             if spec.access.writes() {
                 if writer.replace(port_idx).is_some() {
-                    return Err(BigintScheduleError::Shape("multiple writer ports"));
+                    return Err(shape("multiple writer ports"));
                 }
             } else {
                 readers.push(port_idx);
             }
         }
-        let writer = writer.ok_or(BigintScheduleError::Shape("missing writer port"))?;
+        let writer = writer.ok_or(shape("missing writer port"))?;
         if writer != tiles.writer() || tiles.bases().len() != accessors.len() {
-            return Err(BigintScheduleError::Shape(
-                "writer or base count disagrees with placement",
-            ));
+            return Err(shape("writer or base count disagrees with placement"));
         }
-
         if headers.len() != live * 4 {
-            return Err(BigintScheduleError::Shape("headers length mismatch"));
+            return Err(shape("headers length mismatch"));
         }
         if deltas.len() != live * tiles.words() || !headers.ctx.same_context(&deltas.ctx) {
-            return Err(BigintScheduleError::Shape(
-                "deltas length or context mismatch",
-            ));
+            return Err(shape("deltas length or context mismatch"));
         }
-        if let Some(old) = &old {
-            if old.len() != live * accessors.len() * tiles.words()
-                || !headers.ctx.same_context(&old.ctx)
-            {
-                return Err(BigintScheduleError::Shape(
-                    "old words length or context mismatch",
-                ));
-            }
+        if old.len() != live * accessors.len() * tiles.words()
+            || !headers.ctx.same_context(&old.ctx)
+        {
+            return Err(shape("old words length or context mismatch"));
         }
         if fault.is_empty() || !headers.ctx.same_context(&fault.ctx) {
-            return Err(BigintScheduleError::Shape(
-                "fault latch empty or foreign context",
-            ));
+            return Err(shape("fault latch empty or foreign context"));
         }
 
         let view = Self {
@@ -299,9 +237,10 @@ impl ResidentBigintPortView {
             delta_rect: tiles.delta(),
             advice_rects: class.rects().to_vec(),
             headers,
-            old,
+            old: Some(old),
             deltas,
             fault,
+            fault_dirty: Arc::new(AtomicBool::new(true)),
             handles: PortScheduleHandles::default(),
         };
         view.check_fault()?;
@@ -312,7 +251,9 @@ impl ResidentBigintPortView {
         mut self,
         handles: PortScheduleHandlesInput,
     ) -> Result<Self, BigintScheduleError> {
-        self.check_fault()?;
+        if self.fault_dirty.load(Ordering::Acquire) {
+            self.check_fault()?;
+        }
         self.handles = PortScheduleHandles::validate(
             handles,
             &self.headers,
@@ -338,21 +279,27 @@ impl ResidentBigintPortView {
     }
 
     /// Verifies that this view is bound to the exact active `(identity, invocation)` and
-    /// that Z2's fault latch is clear.
+    /// that Z2's fault latch is clear, skipping the D2H sync when no kernel has borrowed
+    /// `fault` since the last clean read.
     pub fn verify_binding(
         &self,
         expected: HistoryIdentity,
         invocation: u64,
     ) -> Result<(), BigintScheduleError> {
         self.verify_metadata(expected, invocation)?;
-        self.check_fault()
+        if self.fault_dirty.load(Ordering::Acquire) {
+            self.check_fault()?;
+        }
+        Ok(())
     }
 
     pub fn check_fault(&self) -> Result<(), BigintScheduleError> {
         let words = self.fault.to_host()?;
         if words.first().copied().unwrap_or(0) != 0 {
+            self.fault_dirty.store(true, Ordering::Release);
             return Err(BigintScheduleError::DeviceFault);
         }
+        self.fault_dirty.store(false, Ordering::Release);
         Ok(())
     }
 
@@ -424,6 +371,7 @@ impl ResidentBigintPortView {
         &self.deltas
     }
     pub(crate) fn fault(&self) -> &DeviceTable<u32> {
+        self.fault_dirty.store(true, Ordering::Release);
         &self.fault
     }
 }

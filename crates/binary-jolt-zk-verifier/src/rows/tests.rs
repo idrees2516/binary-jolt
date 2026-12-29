@@ -1,5 +1,6 @@
 use super::{Counting, Recorded, Recording};
-use binary_jolt_verifier::{domain::StageDomain, transcript::recorded_fixture, ClaimDomain};
+use binary_jolt_verifier::domain::{StageDomain, TraceRead};
+use binary_jolt_verifier::{transcript::recorded_fixture, ClaimDomain};
 use binary_jolt_zk_common::rows::{affine_batch, Counter, Event, RowError};
 use binary_jolt_zk_common::{
     Action, AffineRow, Encoding, EventId, Message, PadIndex, ResidualVar, F128,
@@ -203,19 +204,30 @@ fn obligations_come_from_producers() {
         recording
     };
     let claim = || AffineRow::constant(f(1));
+    let trace = || TraceRead::Increment { point: Vec::new() };
     let mut omitted = ready();
     for producer in [1, 1] {
-        assert!(omitted.oblige(&event(producer), claim()).is_ok());
+        assert!(omitted.oblige(&event(producer), claim(), trace()).is_ok());
     }
     let last = Err(RowError::Missing(plan.obligations[2].clone()));
     assert_eq!(omitted.finish(), last);
     let mut recording = ready();
     let missing = Err(RowError::Missing(plan.obligations[0].clone()));
-    assert_eq!(recording.oblige(&event(0), claim()).map(|_| ()), missing);
+    assert_eq!(
+        recording.oblige(&event(0), claim(), trace()).map(|_| ()),
+        missing
+    );
     let unproduced = Err(RowError::Unproduced(Event::from(&event(2))));
-    assert_eq!(recording.oblige(&event(2), claim()).map(|_| ()), unproduced);
+    assert_eq!(
+        recording.oblige(&event(2), claim(), trace()).map(|_| ()),
+        unproduced
+    );
     let ids: Vec<_> = [1, 1, 0]
-        .map(|producer| recording.oblige(&event(producer), claim()).unwrap())
+        .map(|producer| {
+            recording
+                .oblige(&event(producer), claim(), trace())
+                .unwrap()
+        })
         .into_iter()
         .map(|id| (id.producer().occurrence, id.ordinal()))
         .collect();
@@ -225,7 +237,10 @@ fn obligations_come_from_producers() {
         planned: 3,
         recorded: 4,
     });
-    assert_eq!(recording.oblige(&event(1), claim()).map(|_| ()), extra);
+    assert_eq!(
+        recording.oblige(&event(1), claim(), trace()).map(|_| ()),
+        extra
+    );
     assert!(recording.finish().is_ok());
 }
 

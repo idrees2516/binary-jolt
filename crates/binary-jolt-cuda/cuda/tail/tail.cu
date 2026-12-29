@@ -1,8 +1,6 @@
 #include <cstdint>
 #include <cuda_runtime.h>
 
-#include "preload.cuh"
-
 #include "f128.cuh"
 #include "reduce.cuh"
 
@@ -151,8 +149,4 @@ extern "C" int binary_jolt_launch_bits_columns_reduce(cudaStream_t stream, const
     return int(cudaErrorInvalidValue);
   binary_jolt_bits_columns_reduce<<<THREADS, THREADS, 0, stream>>>(*args);
   return int(cudaGetLastError());
-}
-
-extern "C" int binary_jolt_preload_tail() {
-  return binary_jolt_preload(binary_jolt_bits_columns, binary_jolt_bits_columns_reduce);
 }

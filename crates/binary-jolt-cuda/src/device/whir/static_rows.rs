@@ -8,8 +8,8 @@ use binary_jolt_verifier::commitment::{Face, StaticGeometry};
 use binary_jolt_verifier::whir::merkle::Digest;
 
 use super::{
-    lock, ArenaStream, FoldedWhirError, Span, StaticKey, WhirStream, WhirWorkspace,
-    STATIC_CODEWORD, STATIC_ROWS, STATIC_TREE,
+    lock, FoldedWhirError, Span, StaticKey, Stream, WhirWorkspace, STATIC_CODEWORD, STATIC_ROWS,
+    STATIC_TREE,
 };
 use crate::device::{telemetry, ArenaPlan, ProofContext};
 
@@ -56,15 +56,13 @@ impl StaticCache {
         ctx.device().reconcile_static_whir(&ctx.device().plan);
     }
 
-    pub(super) fn invalidate_context(ctx: Option<&ProofContext>) {
-        if let Some(ctx) = ctx {
-            ctx.device().invalidate_static_whir();
-        }
+    pub(super) fn invalidate_context(ctx: &ProofContext) {
+        ctx.device().invalidate_static_whir();
     }
 
     pub(super) fn try_reuse(
         cache: &mut Option<Self>,
-        stream: &dyn WhirStream,
+        stream: &Stream,
         plan: &ArenaPlan,
         key: &StaticKey,
         rows: &[BitsRow],
@@ -74,10 +72,7 @@ impl StaticCache {
         if cache.is_some() {
             return false;
         }
-        let Some(ctx) = stream.context() else {
-            return false;
-        };
-        let device = ctx.device();
+        let device = stream.context().device();
         if device.arena.is_null() {
             return false;
         }
@@ -100,15 +95,8 @@ impl StaticCache {
         }
     }
 
-    pub(super) fn record_authenticated(
-        stream: &dyn WhirStream,
-        spans: StaticSpans,
-        key: &StaticKey,
-    ) {
-        let Some(ctx) = stream.context() else {
-            return;
-        };
-        let device = ctx.device();
+    pub(super) fn record_authenticated(stream: &Stream, spans: StaticSpans, key: &StaticKey) {
+        let device = stream.context().device();
         if device.arena.is_null() || !plan_preserves_spans(&device.plan, spans) {
             device.invalidate_static_whir();
             return;
@@ -121,7 +109,7 @@ impl StaticCache {
 
     pub(super) fn stage(
         cache: &mut Option<Self>,
-        stream: &dyn WhirStream,
+        stream: &Stream,
         offset: u64,
         key: &StaticKey,
         rows: &[BitsRow],
@@ -134,9 +122,7 @@ impl StaticCache {
             None => {
                 Self::invalidate_context(stream.context());
                 stream.upload(offset, rows.as_flattened())?;
-                if stream.context().is_some() {
-                    telemetry::static_rows_h2d(size_of_val(rows) as u64);
-                }
+                telemetry::static_rows_h2d(size_of_val(rows) as u64);
                 *cache = Some(Self::Staged(key.clone()));
                 Ok(())
             }
@@ -195,7 +181,7 @@ impl StaticRows {
         digest: Digest,
     ) -> Result<Option<ImageFace<'a>>, FoldedWhirError> {
         let Some(start) = self.stage_image(
-            &ArenaStream(ctx.clone()),
+            &Stream::Arena(ctx.clone()),
             &ctx.device().plan,
             ctx.whir_workspace(),
             digest,
@@ -214,7 +200,7 @@ impl StaticRows {
 
     pub(super) fn stage_image(
         &self,
-        stream: &dyn WhirStream,
+        stream: &Stream,
         plan: &ArenaPlan,
         workspace: &WhirWorkspace,
         digest: Digest,
@@ -224,9 +210,7 @@ impl StaticRows {
             .iter()
             .find(|(region, _)| region.name == STATIC_ROWS)
         else {
-            if let Some(ctx) = stream.context() {
-                StaticCache::reconcile_plan(ctx);
-            }
+            StaticCache::reconcile_plan(stream.context());
             return Ok(None);
         };
         if workspace
@@ -266,7 +250,7 @@ mod tests {
     use binary_jolt_verifier::commitment::{
         BitsGeometry, BitsOpening, FaceClaim, StaticGeometry, StaticOpening,
     };
-    use binary_jolt_verifier::transcript::recorded_fixture;
+    use binary_jolt_verifier::transcript::{recorded_fixture, PreparedTranscript};
     use binary_jolt_verifier::whir::join::CommittedOpeningProof;
     use binary_jolt_verifier::whir::join_schedule::Selection;
     use binary_jolt_verifier::whir::params::{ParameterSet, TraceOpening};
@@ -276,8 +260,8 @@ mod tests {
     use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
     use tracing_subscriber::registry::LookupSpan;
 
-    use super::super::{commit, FoldedWhirOracle, WhirArena};
-    use super::{ArenaStream, BitsRow, StaticRows, WhirStream};
+    use super::super::{commit_claimed_with, stage_rows, FoldedWhirOracle, WhirArena};
+    use super::{BitsRow, StaticRows};
     use crate::device::budget::OPEN;
     use crate::device::{Device, DeviceTelemetry, Shape};
 
@@ -429,9 +413,13 @@ mod tests {
         let commit_shape = case.commit_shape();
         let ctx = device.begin().unwrap();
         let arena = WhirArena::new(device.plan(), &commit_shape).unwrap();
-        ArenaStream(ctx.clone())
-            .upload(arena.rows.offset, case.trace_rows.as_flattened())
-            .unwrap();
+        let staged_trace = stage_rows(
+            &ctx,
+            arena.rows.offset,
+            case.trace_rows.len(),
+            case.trace_rows.as_flattened(),
+        )
+        .unwrap();
         ctx.whir_workspace()
             .bind_program(
                 case.program_digest,
@@ -448,8 +436,14 @@ mod tests {
         let (proof, state) = tracing::subscriber::with_default(subscriber, || {
             let _image = staged.borrow_image(&ctx, case.program_digest).unwrap();
             let mut transcript = recorded_fixture(b"device-static-reuse-open");
-            let resident = ctx.resident_rows(case.trace_rows.len());
-            let (_, oracle) = commit(&ctx, resident, commit_shape, &mut transcript).unwrap();
+            let (_, oracle) = commit_claimed_with(
+                &ctx,
+                staged_trace,
+                commit_shape,
+                transcript.integer_prover_transcript(),
+                None,
+            )
+            .unwrap();
             let FoldedWhirOracle { state, claim, .. } = oracle;
             let (trace, statics) = case.opening();
             let proof = open_committed_backend_oracle_with_selection(
@@ -458,7 +452,7 @@ mod tests {
                 &trace,
                 &statics,
                 case.selection.clone(),
-                &mut transcript,
+                transcript.integer_prover_transcript(),
             )
             .unwrap();
             drop(claim);

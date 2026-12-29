@@ -163,6 +163,16 @@ impl BitzVersion {
         self.xbigint
     }
 
+    /// The provisional work cap of a zero-knowledge proof under this version's configuration
+    /// (`specs/zk-bitz.md`, "Planner and admission"), until S3, S4 and S7 derive it.
+    pub const fn zk_work_cap(self) -> u64 {
+        if self.xbigint {
+            160_000
+        } else {
+            Self::DEFAULT.work_budget
+        }
+    }
+
     pub(in crate::bitz) fn bigint_record_layout(
         self,
         log_T: u32,

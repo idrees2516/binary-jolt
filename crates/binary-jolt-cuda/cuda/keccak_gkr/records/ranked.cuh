@@ -6,9 +6,6 @@ namespace ranked {
 #define BJK_RANKED
 #endif
 constexpr unsigned cycle_bits = 26;
-BJK_RANKED constexpr uint32_t call_header(uint32_t cycle, unsigned flavour) {
-  return cycle | (flavour << cycle_bits);
-}
 BJK_RANKED constexpr unsigned cycle(uint32_t header) {
   return header & ((1u << cycle_bits) - 1);
 }

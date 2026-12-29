@@ -237,18 +237,17 @@ pub(super) fn classes_for_tables(
         }
         seen.push(table);
         let keys = if table == 0 {
-            if levels
-                .first()
-                .is_none_or(|first| usize::from(first.n()) != layout.log_bits())
-            {
+            if levels.input_logs()[0].map(usize::from) != Some(layout.log_bits()) {
                 return Err(LeavesError::Dimension);
             }
             original_sizes(layout, original_row_logs)?
                 .into_iter()
                 .map(|source| source.class)
                 .collect()
+        } else if levels.pads().is_some_and(|(pads, _)| pads == table) {
+            vec![PieceClass::Pads]
         } else {
-            if auxiliary.tables().get(table - 1).is_none() {
+            if auxiliary.table(table).is_none() {
                 return Err(LeavesError::Table);
             }
             vec![PieceClass::Auxiliary(table)]
@@ -712,13 +711,20 @@ fn claim<R: AsRef<[F128]> + Into<Vec<F128>>, C: AsRef<[F128]> + Into<Vec<F128>>,
     let mut pieces = classes.iter().copied().map(Piece::new).collect::<Vec<_>>();
     let mut constant = F128::zero();
     let auxiliary = levels.aux_layout();
+    let pads = levels.pads().map(|(table, _)| table);
     for term in terms {
+        let class = if pads == Some(term.table) {
+            PieceClass::Pads
+        } else {
+            PieceClass::Auxiliary(term.table)
+        };
         let expected = if term.table == 0 {
             layout.log_bits()
+        } else if class == PieceClass::Pads {
+            levels.input_logs()[1].map_or(0, usize::from)
         } else {
             auxiliary
-                .tables()
-                .get(term.table - 1)
+                .table(term.table)
                 .map(|table| usize::from(table.log_bits()))
                 .ok_or(LeavesError::Table)?
         };
@@ -736,7 +742,7 @@ fn claim<R: AsRef<[F128]> + Into<Vec<F128>>, C: AsRef<[F128]> + Into<Vec<F128>>,
         } else {
             let piece = pieces
                 .iter_mut()
-                .find(|piece| piece.class == PieceClass::Auxiliary(term.table))
+                .find(|piece| piece.class == class)
                 .ok_or(LeavesError::Table)?;
             let PieceWeight::Auxiliary(terms) = &mut piece.weight else {
                 return Err(LeavesError::Table);
@@ -783,8 +789,9 @@ pub(super) fn from_combined_terms<V>(
     mut terms: Vec<TensorTerm>,
     value: V,
 ) -> Result<CompiledClaim<V>, LeavesError> {
-    // Batch::combine_opened emits terms in table order. The preceding
-    // level's right leaf and this level's left leaf can have the same point.
+    // Batch::combine_opened emits terms in level order. The preceding level's right leaf and
+    // this level's left leaf can have the same point. When `X` splits, the merged terminal
+    // revisits `Xf` after the pad block, so that term stays separate.
     terms.dedup_by(|next, previous| {
         if next.table != previous.table
             || next.rows.len() != previous.rows.len()

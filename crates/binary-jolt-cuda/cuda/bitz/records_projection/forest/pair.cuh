@@ -124,7 +124,8 @@ BJC_BATCH bool forest_row_step(ForestWriter& w, unsigned* fault, F128* tile) {
 }
 
 __global__ void forest_row_pair(ForestWriter* w, unsigned* fault, uint64_t index, F128 rho,
-                                unsigned count) {
+                                unsigned count, const F128* rho_dev = nullptr) {
+  if (rho_dev) rho = *rho_dev;
   __shared__ F128 tile[2048];
   if (!forest_admit(*w,fault,index,rho) || !forest_row_step<false>(*w,fault,tile)) return;
   if (count == 2) {
@@ -133,12 +134,15 @@ __global__ void forest_row_pair(ForestWriter* w, unsigned* fault, uint64_t index
   }
 }
 
-__global__ void forest_bind_publish(ForestWriter* w, unsigned* fault, uint64_t index, F128 rho) {
+__global__ void forest_bind_publish(ForestWriter* w, unsigned* fault, uint64_t index, F128 rho,
+                                    const F128* rho_dev = nullptr) {
+  if (rho_dev) rho = *rho_dev;
   if (forest_admit(*w,fault,index,rho)) forest_row_step<true>(*w,fault,nullptr);
 }
 
 __global__ void forest_slot_suffix(ForestWriter* w, unsigned* fault, uint64_t index, F128 rho,
-                                   unsigned count) {
+                                   unsigned count, const F128* rho_dev = nullptr) {
+  if (rho_dev) rho = *rho_dev;
   __shared__ F128 tile[4*16];
   for (unsigned i = 0; i < count; ++i) {
     if (!forest_admit(*w,fault,index+i,rho)) return;

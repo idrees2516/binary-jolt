@@ -254,6 +254,8 @@ pub struct RecordBudget {
     domain_types: Arc<[RecordType]>,
     /// The domain index of each M opcode, in opcode order.
     m_domains: [Option<usize>; MOpcode::ALL.len()],
+    /// Bit `d` is set iff domain `d` is an M opcode domain (`RecordType::COUNT <= 128`).
+    m_mask: u128,
     /// The domain index of each bigint fixture class, in ordinal order.
     bigint_domains: [Option<usize>; BIGINT_CLASSES],
     /// The GF and carryless domain indices.
@@ -341,6 +343,12 @@ impl RecordBudget {
                 .collect()
         };
         let m_domains = MOpcode::ALL.map(|op| domains.get(RecordType::M(op)));
+        let mut m_mask = 0_u128;
+        for domain in m_domains.into_iter().flatten() {
+            if domain < u128::BITS as usize {
+                m_mask |= 1_u128 << domain;
+            }
+        }
         let bigint_domains = std::array::from_fn(|i| {
             BigintFlavour::from_index(i as u8).and_then(|f| domains.get(RecordType::Bigint(f)))
         });
@@ -356,6 +364,7 @@ impl RecordBudget {
             starts,
             domain_types: domains.types.into(),
             m_domains,
+            m_mask,
             bigint_domains,
             binary_domains,
             keccak_domains,
@@ -467,8 +476,9 @@ impl RecordBudget {
         )
     }
 
+    #[inline]
     fn is_m(&self, domain: usize) -> bool {
-        matches!(self.domain_types.get(domain), Some(RecordType::M(_)))
+        domain < u128::BITS as usize && (self.m_mask & (1_u128 << domain)) != 0
     }
 
     fn is_bigint(&self, domain: usize) -> bool {
@@ -697,9 +707,101 @@ impl RecordBudget {
         true
     }
 
+    pub(super) fn try_fast_accept_segment(
+        &mut self,
+        census: &Census,
+        added: &[u64],
+        joint: &mut JointBudget,
+    ) -> Option<bool> {
+        if !joint.checked {
+            return None;
+        }
+        let r = self.reservation.as_ref()?;
+        let next_ram = match &joint.ram {
+            JointRam::Pinned(_) => 0,
+            JointRam::Dynamic(ram) => {
+                let next = ram.access.max(DynamicRam::word_bits(census.highest_word));
+                if next != ram.access && ram.select(next) != ram.select(ram.access) {
+                    return None;
+                }
+                next
+            }
+        };
+        let any_added = added.iter().fold(0_u64, |acc, &v| acc | v) != 0;
+        let mut m_added = 0_u64;
+        if any_added {
+            for (domain, ((&count, &limit), &delta)) in self
+                .counts
+                .iter()
+                .zip(&self.limits.domains)
+                .zip(added)
+                .enumerate()
+            {
+                if delta == 0 {
+                    continue;
+                }
+                let total = count.checked_add(delta)?;
+                if total > r.capacity(domain) || total > limit {
+                    return None;
+                }
+                if self.is_m(domain) {
+                    m_added = m_added.checked_add(delta)?;
+                }
+            }
+            if self
+                .m_records
+                .checked_add(m_added)
+                .is_none_or(|total| total > self.limits.m_records)
+            {
+                return None;
+            }
+        }
+        if let JointRam::Dynamic(ram) = &mut joint.ram {
+            if !ram.apply_delta(&census.nonzero_delta) {
+                return None;
+            }
+            ram.access = next_ram;
+        }
+        if any_added {
+            for (count, &delta) in self.counts.iter_mut().zip(added) {
+                *count += delta;
+            }
+            self.m_records += m_added;
+        }
+        Some(any_added)
+    }
+
     pub(super) fn check_added(&self, added: &[u64], stable_bucket: bool) -> Option<u64> {
         if added.len() != self.counts.len() {
             return None;
+        }
+        if stable_bucket {
+            if let Some(r) = &self.reservation {
+                let mut m_added = 0_u64;
+                for (domain, ((&count, &limit), &delta)) in self
+                    .counts
+                    .iter()
+                    .zip(&self.limits.domains)
+                    .zip(added)
+                    .enumerate()
+                {
+                    if delta == 0 {
+                        continue;
+                    }
+                    let total = count.checked_add(delta)?;
+                    if total > r.capacity(domain) || total > limit {
+                        return None;
+                    }
+                    if self.is_m(domain) {
+                        m_added = m_added.checked_add(delta)?;
+                    }
+                }
+                return self
+                    .m_records
+                    .checked_add(m_added)
+                    .filter(|&total| total <= self.limits.m_records)
+                    .map(|_| m_added);
+            }
         }
         let mut m_added = 0_u64;
         let mut growth = 0;
@@ -712,6 +814,9 @@ impl RecordBudget {
             .zip(added)
             .enumerate()
         {
+            if added == 0 {
+                continue;
+            }
             if count.checked_add(added).is_none_or(|total| total > limit)
                 || (stable_bucket
                     && self.reservation.is_none()
@@ -731,7 +836,7 @@ impl RecordBudget {
                 if delta != 0 && self.is_integer(domain) {
                     integer_grew = true;
                 }
-            } else if added != 0 && self.is_integer(domain) {
+            } else if self.is_integer(domain) {
                 integer_grew = true;
             }
             if self.is_m(domain) {
@@ -760,7 +865,10 @@ impl RecordBudget {
     }
 
     fn add_counts(&mut self, added: &[u64], m_added: u64) {
-        for (d, (count, added)) in self.counts.iter_mut().zip(added).enumerate() {
+        for (d, (count, &added)) in self.counts.iter_mut().zip(added).enumerate() {
+            if added == 0 {
+                continue;
+            }
             *count += added;
             if let Some(r) = &mut self.reservation {
                 r.commit(d, *count);

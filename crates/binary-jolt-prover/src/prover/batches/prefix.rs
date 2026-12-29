@@ -1,18 +1,16 @@
 //! The prover of a zero-knowledge advised genesis's advice host, after the
 //! endpoint lookup.
 
+use super::lookup::{grind, send_round};
 use crate::bitz::front::shape;
 use crate::error::BinaryJoltProverError;
 use binary_jolt_kernels::round::{bind_pair, multiply_linear, quadratic};
 use binary_jolt_transcript::event::{Encoding, Message, Numbered, Sends};
 use binary_jolt_transcript::schedule::Output as Wire;
-use binary_jolt_verifier::error::BinaryJoltVerifierError;
 use binary_jolt_verifier::points::equality_table;
 use binary_jolt_verifier::stages::memory::prefix::{draw, loss, DEGREE, LANES, STAGE};
 use binary_jolt_verifier::transcript::{absorb_send, PreparedTranscript};
 use jolt_field::{One, Zero, F128};
-use jolt_prover::ProverError;
-use jolt_sumcheck::grind_round;
 
 /// Grinds the initial group, then sends `log₂ A` rounds of `eq(τ,·)` times the
 /// raw-byte equations, low variable first, then `z(r)`, `z⁺(r)` and the packed
@@ -26,7 +24,7 @@ pub(super) fn prove(
         return Ok(());
     };
     let variables = advice.len().trailing_zeros() as usize;
-    grind(loss(variables), 0, (transcript, wire))?;
+    grind(STAGE, (loss(variables), 0), (transcript, wire))?;
     let (tau, [c0, c1, c2, c3]) = draw(transcript, variables)?;
     let next = |i: usize| advice.get(i + 1).map_or(F128::zero(), |[z, _]| *z);
     let mut rows: Vec<[F128; 5]> = (equality_table(&tau)?.into_iter().zip(&advice).enumerate())
@@ -47,13 +45,8 @@ pub(super) fn prove(
             }
         }
         let [constant, _, square, cube] = sums;
-        let coefficients = [constant, square, cube];
-        let event = events.next(Message::Round, Encoding::Vector, DEGREE);
-        let sent = sends.send(&event, &coefficients);
-        wire.fields(STAGE, &sent);
-        absorb_send(transcript, &sent);
-        grind(DEGREE, round, (transcript, wire))?;
-        let r = (transcript.challenge()).map_err(BinaryJoltVerifierError::from)?;
+        let at = (events.next(Message::Round, Encoding::Vector, DEGREE), round);
+        let r = send_round(at, &[constant, square, cube], (transcript, wire), sends)?;
         rows = (rows.as_chunks::<2>().0.iter())
             .map(|[low, high]| std::array::from_fn(|k| bind_pair(low[k], high[k], r)))
             .collect();
@@ -69,26 +62,13 @@ pub(super) fn prove(
     Ok(())
 }
 
-/// Grinds a site of `loss` and writes its nonce when the difficulty is positive.
-fn grind(
-    loss: usize,
-    round: usize,
-    (transcript, wire): (&mut impl PreparedTranscript, &mut Wire),
-) -> Result<(), BinaryJoltProverError> {
-    let mut nonce = Vec::new();
-    grind_round::<F128, _>(loss, round, &mut nonce, transcript).map_err(ProverError::from)?;
-    for word in nonce {
-        wire.append(STAGE, "nonce", &word.to_le_bytes());
-    }
-    Ok(())
-}
-
 #[cfg(all(test, feature = "test-utils"))]
 #[expect(clippy::unwrap_used, reason = "a panic is how a test fails")]
 mod tests {
     use super::*;
     use binary_jolt_transcript::event::ClearSends;
     use binary_jolt_verifier::advice::AdviceRegion;
+    use binary_jolt_verifier::error::BinaryJoltVerifierError;
     use binary_jolt_verifier::proof::stream::{ProofChannel, Stream};
     use binary_jolt_verifier::stages::memory::prefix::verify_stream;
     use binary_jolt_verifier::transcript::recorded_fixture;

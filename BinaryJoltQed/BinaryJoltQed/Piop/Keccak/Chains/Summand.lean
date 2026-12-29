@@ -47,7 +47,7 @@ def tickLocal (z : Fin (shape.yVars + localVars) → F) : Fin localVars → F :=
 
 /-- **The equality polynomial of two points**: the product over coordinates of
 `a i · b i + (1 - a i) · (1 - b i)`. On Boolean points it is one when they agree and zero
-otherwise. `crates/binary-jolt-verifier/src/points.rs:85` (`eq`) -/
+otherwise. `crates/binary-jolt-verifier/src/points.rs:86` (`eq`) -/
 def eqPoints {n : ℕ} (a b : Fin n → F) : F :=
   ∏ i, (a i * b i + (1 - a i) * (1 - b i))
 

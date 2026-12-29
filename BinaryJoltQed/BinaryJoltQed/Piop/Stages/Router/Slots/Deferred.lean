@@ -86,9 +86,9 @@ lines 35-91), and folds the protected writes into the RAM read claim with the co
 (`crates/binary-jolt-verifier/src/stages/memory/read/verify.rs::RamProtection::draw`,
 lines 158-216). `memory.bytecode` reads
 the bit point from `router_slots.x`
-(`crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs:170`) and forms the
+(`crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs:177`) and forms the
 claim `lift(entry, p)` of its entry term
-(`crates/binary-jolt-verifier/src/stages/memory/bytecode/bytecode_read.rs:66`,
+(`crates/binary-jolt-verifier/src/stages/memory/bytecode/bytecode_read.rs:67`,
 in `BytecodeReadAddress::new`). `reduce.cycles` reads the digit points of `Pos₀` and `Pos₁`
 as slices of `x`
 (`crates/binary-jolt-verifier/src/stages/reduce/cycles/chunk_mirror.rs::ChunkMirror::new_shared`,

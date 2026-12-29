@@ -135,7 +135,7 @@ class RustReadSpecTests(unittest.TestCase):
         for pattern in (*changes.MARKDOWN_INPUTS, *changes.LEAN_ONLY, *changes.CUDA_INPUTS, *("BinaryJoltQed/" + p for p in changes.LEAN_INPUTS)):
             self.assertTrue(any(REPOSITORY.glob(pattern)), pattern)
 
-    # keep: (b) Lean, Sail and non-CUDA Rust PRs used to run the nvcc build and the mock-cuda suite.
+    # keep: (b) Lean, Sail and non-CUDA Rust PRs used to run the nvcc build.
     def test_gates_for_each_kind_of_change(self) -> None:
         sail = "third-party/sail-riscv-lean/"
         lean = ["BinaryJoltQed/BinaryJoltQed/Hart/Agreement.lean", sail + "LeanRV64D/Vmem.lean",
@@ -187,7 +187,7 @@ class FastGateTests(unittest.TestCase):
     def test_fast_gates(self) -> None:
         for filename, gate, always, cuda_jobs in (
                 ("binary-jolt-cuda-pr.yml", "cuda-gate", set(), {"toolkit"}),
-                ("rust-binary-jolt-pr.yml", "epoch-gate", {"quick-lints"}, {"binary-mock-cuda-tests"})):
+                ("rust-binary-jolt-pr.yml", "epoch-gate", {"quick-lints"}, set())):
             workflow = (REPOSITORY / ".github/workflows" / filename).read_text()
             self.assertIn("scripts/ci/binary_jolt_changes.py paths", job_block("changes", workflow))
             block = job_block(gate, workflow)
@@ -207,9 +207,16 @@ class FastGateTests(unittest.TestCase):
                 enabled = always | (cuda_jobs if cuda == "true" else set())
                 enabled |= jobs - cuda_jobs if code == "true" else set()
                 passing = {job: {"result": "success" if job in enabled else "skipped"} for job in jobs}
-                passing["changes"] = {"result": "success", "outputs": {"code": code, "cuda": cuda}}
+                passing["changes"] = {
+                    "result": "success",
+                    "outputs": {"code": code, "cuda": cuda} if cuda_jobs else {"code": code},
+                }
                 self.assertEqual(run(passing), 0)
-                for outputs in ({"code": code}, {"cuda": cuda}, {"code": code, "cuda": ""}):
+                bad_outputs = (
+                    ({"code": code}, {"cuda": cuda}, {"code": code, "cuda": ""})
+                    if cuda_jobs else ({}, {"code": ""})
+                )
+                for outputs in bad_outputs:
                     self.assertNotEqual(run(passing | {"changes": {"result": "success", "outputs": outputs}}), 0)
                 for job, value in passing.items():
                     with self.subTest(gate=gate, code=code, cuda=cuda, job=job):

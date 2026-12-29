@@ -179,23 +179,6 @@ impl RowPatches {
     }
 }
 
-#[cfg(test)]
-#[path = "lookup_tests.rs"]
-mod lookup_tests;
-
-/// The flags packed sixteen to a field, low byte first: the bytes of the flag
-/// table as [`RowPatches::upload`] stages them.
-#[cfg(test)]
-pub(crate) fn packed_flags(flags: &[u8]) -> Vec<F128> {
-    flags
-        .chunks(16)
-        .map(|bytes| {
-            let low_first = bytes.iter().rev();
-            F128::from_raw(low_first.fold(0, |field, &byte| field << 8 | u128::from(byte)))
-        })
-        .collect()
-}
-
 impl<T> RowPatches<T> {
     /// Requires exactly one patch, of 64 rows per lane, for each cycle flagged
     /// [`IRREGULAR`] and no other bit, in increasing cycle order. Only then does

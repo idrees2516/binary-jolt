@@ -93,10 +93,6 @@ pub struct Args {
     /// Prove base chunks and recursion nodes sequentially on CUDA.
     #[arg(long)]
     pub cuda: bool,
-    /// Keep all replay data and RAM snapshots through CUDA setup to avoid a second
-    /// execution. Host memory then grows with the entire block during base proving.
-    #[arg(long, requires = "cuda")]
-    pub retain_scout: bool,
     #[arg(long, value_parser = clap::value_parser!(u8).range(1..=i64::from(LOG_T_MAX)))]
     pub log_t: Option<u8>,
     /// Both rows have certified continuation profiles.
@@ -299,21 +295,12 @@ mod tests {
         );
         assert!(args.supported_policy(&row, 25).is_err());
         assert!(Args::try_parse_from(run.clone().chain(["--export", "proofs"])).is_err());
-        assert!(!args.retain_scout);
         assert!(Args::try_parse_from(
             ["prove_block", "--retain-scout"]
                 .into_iter()
-                .chain(run.clone().skip(1))
+                .chain(run.skip(1))
         )
         .is_err());
-        assert!(
-            Args::try_parse_from(
-                ["prove_block", "--cuda", "--retain-scout"]
-                    .into_iter()
-                    .chain(run.skip(1))
-            )?
-            .retain_scout
-        );
         let build = BuildNodeGuestArgs::try_parse_from([
             "prove_block build-node-guest",
             "--chunk-cap",

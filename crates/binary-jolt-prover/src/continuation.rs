@@ -13,6 +13,8 @@ use binary_jolt_verifier::{
     statement::{code_ram_end, CheckedInputs, Statement},
     transcript::Identity,
 };
+#[cfg(feature = "test-utils")]
+use common::jolt_device::MemoryConfig;
 use jolt_field::F128;
 use rayon::prelude::{
     IndexedParallelIterator, IntoParallelRefIterator, ParallelExtend, ParallelIterator,
@@ -104,6 +106,7 @@ struct BuiltChunk<B> {
     witness: BinaryJoltWitness,
     snapshot_out: Option<B>,
     admission: Option<WitnessAdmission>,
+    expand_input: Option<Arc<PrecomputedExpandInput>>,
 }
 
 impl From<BuiltChunk<Snapshot>> for ChunkWitness {
@@ -113,6 +116,7 @@ impl From<BuiltChunk<Snapshot>> for ChunkWitness {
             witness,
             snapshot_out,
             admission,
+            expand_input: _,
         } = chunk;
         Self {
             statement,
@@ -120,6 +124,43 @@ impl From<BuiltChunk<Snapshot>> for ChunkWitness {
             snapshot_out,
             admission,
         }
+    }
+}
+
+/// Constant padding tail matching the device expansion suffix contract.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrecomputedConstantSuffix {
+    pub start: usize,
+    pub index: u32,
+    pub words: [u64; 8],
+}
+
+/// Compact device trace-expansion inputs emitted during `trace.expand`, ready
+/// for direct arena-tail DMA or pinned upload without a second CPU replay.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrecomputedExpandInput {
+    pub checkpoints: Vec<u64>,
+    pub explicit: Vec<u64>,
+    pub tape: Vec<u64>,
+    pub patches: Vec<u64>,
+    pub last_next_pc: u64,
+    pub suffix: Option<PrecomputedConstantSuffix>,
+    pub cycles: usize,
+    pub prefix: usize,
+    pub word_count: usize,
+}
+
+impl PrecomputedExpandInput {
+    pub fn patch_count(&self) -> usize {
+        self.patches.len() / 2
+    }
+
+    pub fn raw_bytes(&self) -> u64 {
+        let words = self.checkpoints.len() as u64
+            + self.explicit.len() as u64
+            + self.tape.len() as u64
+            + self.patches.len() as u64;
+        words.saturating_mul(mem::size_of::<u64>() as u64)
     }
 }
 
@@ -167,6 +208,37 @@ impl AssembledChunk {
         &self.0.witness
     }
 
+    pub fn precomputed_expand_input(&self) -> Option<&Arc<PrecomputedExpandInput>> {
+        self.0.expand_input.as_ref()
+    }
+
+    /// The committed row slab passed to WHIR commit and trace expansion
+    /// (the admitted family rows when present, otherwise `witness.bits()`).
+    pub fn committed_bits(&self) -> &Arc<[BitsRow]> {
+        self.0
+            .admission
+            .as_ref()
+            .and_then(|admission| admission.family_rows())
+            .unwrap_or_else(|| self.0.witness.bits())
+    }
+
+    /// First cycle from which the chunk's trace words and digits repeat,
+    /// combining `replay_constant_tail` and `TraceView::constant_tail`.
+    pub fn constant_tail(&self) -> Option<usize> {
+        let trace_tail = match &self.0.witness.trace {
+            WitnessTrace::Narrow(packed) => packed.trace.constant_tail(),
+            WitnessTrace::Wide(packed) => packed.trace.constant_tail(),
+        };
+        self.0
+            .witness
+            .view()
+            .replay_constant_tail
+            .into_iter()
+            .chain(trace_tail)
+            .min()
+            .filter(|&start| start < self.0.witness.cycle_count())
+    }
+
     /// Returns the admitted committed rows and canonical compact native inputs
     /// when the chunk did not require layout recoding.
     pub fn compact_ingress_source(&self) -> Option<CompactIngressSource> {
@@ -201,6 +273,7 @@ impl From<ChunkWitness> for AssembledChunk {
                 .snapshot_out
                 .map(|snapshot| SealSnapshot::Host(Box::new(snapshot))),
             admission: chunk.admission,
+            expand_input: None,
         })
     }
 }
@@ -747,14 +820,19 @@ impl<S: BitsCommitmentProver> ChunkAssembler<'_, S> {
             Some((real_cycles, pc_out, identity, snapshot))
         };
         let declared = cut.sizing.and_then(|s| s.declared);
-        let built = self.finish_built(witness, declared, r_in, pc_out, outgoing, false)?;
+        let built = self.finish_built(witness, None, declared, r_in, pc_out, outgoing, false)?;
         successor?;
         Ok(built)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "assembles the final admitted chunk from witness, precomputed expand input, and boundary metadata"
+    )]
     fn finish_built<B>(
         &mut self,
         witness: BinaryJoltWitness,
+        expand_input: Option<Arc<PrecomputedExpandInput>>,
         declared: Option<CapacityProfile>,
         r_in: Vec<u64>,
         pc_out: u64,
@@ -789,6 +867,7 @@ impl<S: BitsCommitmentProver> ChunkAssembler<'_, S> {
             witness,
             snapshot_out: output,
             admission,
+            expand_input,
         })
     }
 
@@ -900,14 +979,6 @@ impl<S: BitsCommitmentProver> ChunkAssembler<'_, S> {
             }
             None => WitnessAdmission::admit(self.preprocessing, statement, witness, pool)?,
         };
-        let witness = if let Some(snapshots) = self.snapshots.filter(|_| index > 0) {
-            self.run_in_expansion_pool(|| {
-                snapshots.prebuild_expansion(index, &witness);
-                witness
-            })
-        } else {
-            witness
-        };
         Ok((witness, Some(admission)))
     }
 }
@@ -982,4 +1053,51 @@ fn replay_chunk(
         events,
         gf_pairs,
     )?)
+}
+
+/// Scouts and assembles every continuation chunk of an ELF image through the
+/// production admitting `ChunkBuilder` / `ScoutCutter` / `ChunkAssembler` path
+/// with chunk-0 streaming enabled.
+#[cfg(feature = "test-utils")]
+pub fn scout_elf_chunks<S: BitsCommitmentProver>(
+    preprocessing: &ProverPreprocessing<S>,
+    statement: &Statement,
+    elf: Vec<u8>,
+    memory: MemoryConfig,
+    log_T: TraceExponent,
+    log_K_ram: Option<u8>,
+) -> Result<Vec<AssembledChunk>, ChunkingError>
+where
+    S::TraceParameters: Default,
+{
+    use binary_jolt_isa::DecodeMode;
+    use binary_jolt_tracer::{BinaryJoltProgram, SourceTracerBackend};
+    use jolt_program::execution::TraceInputs;
+
+    let params = S::TraceParameters::default();
+    let mut builder =
+        ChunkBuilder::new(preprocessing, statement, log_T, None, &params)?.admitting();
+    if let Some(ram) = log_K_ram {
+        builder = builder.with_ram_exponent(ram)?;
+    }
+    let (cutter, mut assembler) = builder.into_scout_stages()?;
+    let cutter = cutter.with_chunk0_streaming();
+    let cfg = preprocessing.bytecode().configuration();
+    let source = BinaryJoltProgram::from_elf_bytes_with_profile(elf, cfg.source_profile());
+    let tracer = SourceTracerBackend::for_bytecode(preprocessing.bytecode(), DecodeMode::Strict);
+    let mut chunks = Vec::new();
+    let _ = cutter.plan_execution(
+        |domains, image| {
+            let inputs = TraceInputs::new(Vec::new(), Vec::new(), Vec::new(), memory);
+            tracer
+                .start_scout_with_ram(&source, inputs, domains, Some(image))
+                .map_err(ChunkingError::from)
+        },
+        |_| Ok(()),
+        |plan| {
+            chunks.push(assembler.assemble_planned(plan, || {})?);
+            Ok(true)
+        },
+    )?;
+    Ok(chunks)
 }

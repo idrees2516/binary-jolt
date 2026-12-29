@@ -64,7 +64,7 @@ image (`ImageInRam`), and let the Sail state `s` agree with `σ`. Then every byt
 Why the premises are there: `base` puts the run's RAM at the key's lowest address. `fits` is
 the shape check on the key. Its image-end field keeps the image inside the `2^a` RAM words, as
 Rust's `ImageOutsideRam` check does.
-`crates/binary-jolt-verifier/src/statement.rs:114-116` -/
+`crates/binary-jolt-verifier/src/statement.rs:116-118` -/
 theorem mem_of_committedImage {key : Spec.Full.Epoch1.ValidMetadata cfg}
     {program : CommittedProgram I} {logKRam logKBytecode : ℕ}
     {records : BinaryJoltQed.Full.Epoch1.RecordEntries} {w : Window (2 ^ logKRam)}

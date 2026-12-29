@@ -11,14 +11,14 @@ SPARSE_HD void comparison_histogram_add(F128* output, F128 value) {
 #endif
 }
 
-template <bool IsSigned>
+template <bool IsSigned, class Ops = bjc_recipe::BinaryOps>
 SPARSE_HD F128 comparison_value_kind(const F128 (&masses)[3],
                                      const F128 (&coefficients)[4], const F128 (&values)[8]) {
   F128 output[1];
   if constexpr (IsSigned)
-    bjc_recipe::comparison_signed(bjc_recipe::BinaryOps{}, masses, coefficients, values, output);
+    bjc_recipe::comparison_signed(Ops{}, masses, coefficients, values, output);
   else
-    bjc_recipe::comparison_unsigned(bjc_recipe::BinaryOps{}, masses, coefficients, values, output);
+    bjc_recipe::comparison_unsigned(Ops{}, masses, coefficients, values, output);
   return output[0];
 }
 
@@ -110,7 +110,7 @@ SPARSE_HD void comparison_position_coefficients(const Args& a, const Member& m,
     for (unsigned side = 0; side < 2; ++side) {
       for (uint64_t low = 0; low < width; ++low) {
         const uint64_t k = (uint64_t(position >> (bound + 1)) * 2 + side) * width + low;
-        const F128 weight = f128_mul(bit_weight, eq_at(bound_point(a) + 6, bound, low));
+        const F128 weight = f128_mul_guarded(bit_weight, eq_at(bound_point(a) + 6, bound, low));
         for (unsigned i = 0; i < 2; ++i)
           pair[side][i] = f128_add(pair[side][i], comparison_weight(bit, k, i, weight));
       }
@@ -126,7 +126,7 @@ SPARSE_HD void comparison_position_zero(const Args& a, const Member& m,
   const uint64_t width = uint64_t(1) << bound;
   for (unsigned side = 0; side < 2; ++side) {
     for (uint64_t low = 0; low < width; ++low) {
-      pair[side] = f128_add(pair[side], f128_mul(eq_at(bound_point(a) + 6, bound, low),
+      pair[side] = f128_add(pair[side], f128_mul_guarded(eq_at(bound_point(a) + 6, bound, low),
           vertices[side * width + low]));
     }
   }
@@ -139,13 +139,13 @@ SPARSE_HD F128 comparison_aggregate_kind(const F128 (&coefficients)[4],
   const F128 masses[3] = {one(), position_mass, zero()};
   F128 values[8]{};
   values[0] = same;
-  F128 sum = comparison_value_kind<IsSigned>(masses, coefficients, values);
+  F128 sum = comparison_value_kind<IsSigned, GuardedBinaryOps>(masses, coefficients, values);
   F128 selected[4] = {coefficients[0], f128_mul(coefficients[1], different_mass),
                        coefficients[2], coefficients[3]};
   values[0] = different;
   values[2] = right;
   values[5] = one();
-  return f128_add(sum, comparison_value_kind<IsSigned>(masses, selected, values));
+  return f128_add(sum, comparison_value_kind<IsSigned, GuardedBinaryOps>(masses, selected, values));
 }
 
 SPARSE_HD F128 comparison_aggregate(unsigned kind, const F128 (&coefficients)[4],
@@ -367,9 +367,9 @@ SPARSE_HD Endpoint comparison_expand(const Args& a, const Member& m, Packed pack
 SPARSE_HD F128 comparison_record_prefix(const Args& a, const Member& m, uint64_t depth) {
   const F128* tau = fields(a);
   const F128* pt = bound_point(a) + record_start(m);
-  F128 prefix = one();
+  F128 prefix = guarded_one();
   for (uint64_t i = 0; i < depth; ++i)
-    prefix = f128_mul(prefix, f128_add(one(), f128_add(tau[i], pt[i])));
+    prefix = f128_mul_guarded(prefix, f128_add(one(), f128_add(tau[i], pt[i])));
   return prefix;
 }
 
@@ -384,16 +384,17 @@ SPARSE_HD F128 comparison_node_weight(F128 pair_weight, F128 w0, unsigned node) 
 
 template <bool IsSigned>
 SPARSE_HD void comparison_body_weighted(F128 pair_weight, F128 tau_depth,
-                                        const F128 (&coefficients)[4], F128 position_zero,
+                                        const F128* coefficients, F128 position_zero,
                                         const Endpoint& low, const Endpoint& high, F128* sums) {
-  const F128 w0 = f128_mul(pair_weight, f128_add(one(), tau_depth));
+  const F128 w0 = f128_mul_guarded(pair_weight, f128_add(one(), tau_depth));
+  const F128 coeffs[4] = {coefficients[0], coefficients[1], coefficients[2], coefficients[3]};
 #pragma unroll 1
   for (unsigned node = 0; node < 6; ++node) {
     F128 values[8];
     for (unsigned i = 0; i < 8; ++i) values[i] = trial(low.values[i], high.values[i], node);
     const F128 masses[3] = {comparison_node_weight(pair_weight, w0, node),
                             f128_mul(values[3], values[4]), position_zero};
-    sums[node] = f128_add(sums[node], comparison_value_kind<IsSigned>(masses, coefficients, values));
+    sums[node] = f128_add(sums[node], comparison_value_kind<IsSigned>(masses, coeffs, values));
   }
 }
 
@@ -401,7 +402,7 @@ SPARSE_HD void comparison_body(const Args& a, const Member& m, uint64_t pair,
                               Endpoint low, Endpoint high, F128 (&sums)[8]) {
   const uint64_t depth = a.round - record_start(m);
   const F128* tau = fields(a);
-  const F128 pair_weight = f128_mul(comparison_record_prefix(a, m, depth),
+  const F128 pair_weight = f128_mul_guarded(comparison_record_prefix(a, m, depth),
       eq_at(tau + depth + 1, m.log_capacity - depth - 1, pair));
   const F128* prepared = history(a, m);
   F128 coefficients[4];
@@ -420,8 +421,8 @@ SPARSE_HD void comparison_tail_kind(const Args& a, const Member& m, uint64_t act
   const F128* tau = fields(a);
   const F128 tail = f128_add(one(), eq_prefix_mass(tau + depth + 1,
       m.log_capacity - depth - 1, active_pairs));
-  const F128 tail_weight = f128_mul(prefix, tail);
-  const F128 w0 = f128_mul(tail_weight, f128_add(one(), tau[depth]));
+  const F128 tail_weight = f128_mul_guarded(prefix, tail);
+  const F128 w0 = f128_mul_guarded(tail_weight, f128_add(one(), tau[depth]));
   const Endpoint dummy = comparison_expand_from(comparison_pack_from(a, m, m.live, prepared), prepared);
   F128 values[8], coefficients[4];
   for (unsigned i = 0; i < 8; ++i) values[i] = dummy.values[i];

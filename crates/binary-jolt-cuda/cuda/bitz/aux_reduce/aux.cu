@@ -1,5 +1,4 @@
 #include "aux.cuh"
-#include "preload.cuh"
 #include "reduce.cuh"
 
 using namespace bjc_aux;
@@ -148,12 +147,4 @@ extern "C" int binary_jolt_launch_bitz_aux_folded_round(cudaStream_t stream, con
     default: return int(cudaErrorInvalidValue);
   }
   return int(cudaGetLastError());
-}
-
-extern "C" int binary_jolt_preload_bitz_aux_reduce() {
-  return int(binary_jolt_preload(binary_jolt_aux_project, binary_jolt_aux_write<Assemble>,
-      binary_jolt_aux_write<Partials>, binary_jolt_aux_write<CompactWeights>, binary_jolt_aux_write<Expand>,
-      binary_jolt_aux_round<false>, binary_jolt_aux_round<true>, binary_jolt_aux_reduce<2>,
-      binary_jolt_aux_round<false, 3>, binary_jolt_aux_round<true, 3>, binary_jolt_aux_reduce<3>,
-      binary_jolt_bitz_aux_scale, binary_jolt_aux_lift, binary_jolt_aux_weights));
 }

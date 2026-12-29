@@ -146,6 +146,11 @@ pub enum BinaryJoltProverError {
         bits: usize,
         words: usize,
     },
+    /// The records host's classes reserve more records than the Classes allowance `A_t`.
+    #[error(
+        "the records host's classes hold {records} records, above the allowance of {allowance}"
+    )]
+    CrossingAllowance { records: usize, allowance: usize },
     #[error("cycle {cycle} selects an invalid bytecode index {index}")]
     InvalidBytecode { cycle: usize, index: u64 },
     #[error("cycle {cycle} has multiple stored indicators in chunk {start}")]

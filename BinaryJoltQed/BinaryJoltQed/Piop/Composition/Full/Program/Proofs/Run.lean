@@ -57,7 +57,7 @@ initial byte at the same address.
 
 Why the premises are there: `lowest` puts the run's RAM at the key's lowest address, as
 `Instance.keyMatches` does. `fits` keeps the image inside RAM, as `KeyFits.imageEnd` does.
-`crates/binary-jolt-verifier/src/statement.rs:114-116` (`ImageOutsideRam`) -/
+`crates/binary-jolt-verifier/src/statement.rs:116-118` (`ImageOutsideRam`) -/
 theorem ramImage_of_committedImage {frame : Frame} {key : ValidMetadata cfg}
     {program : CommittedProgram I} {memory : ℕ → BitVec 64}
     (lowest : key.lowestAddress = frame.lowestAddress)
@@ -92,7 +92,7 @@ Why the premises are there:
 * `hadvice`: the advice region sits where `Instance.adviceMatches` puts it.
 * `hfloor`, `aboveIo`: the image starts at or above the RAM start's word `floor`. Below it lie
   the input and advice words. The instance carries this fact as `Instance.keyAboveIo`.
-`crates/binary-jolt-verifier/src/statement.rs:111-113` (`ImageInsideIo`),
+`crates/binary-jolt-verifier/src/statement.rs:113-115` (`ImageInsideIo`),
 `common/src/jolt_device.rs::validate_io_segments` -/
 theorem EncodesSource.codeAt_ramImage {frame : Frame} {key : ValidMetadata cfg}
     {table : CommittedTable (StaticShape.ofKey key)} {source : CommittedSource I}
@@ -122,7 +122,7 @@ theorem EncodesSource.codeAt_ramImage {frame : Frame} {key : ValidMetadata cfg}
 /-- **Each listed instruction is encoded in the run's initial memory, for an instance.** This is
 `EncodesSource.codeAt_ramImage` with the frame facts that the instance carries. The table can be
 any table the source is encoded in.
-`crates/binary-jolt-verifier/src/statement.rs:111-113` (`ImageInsideIo`) -/
+`crates/binary-jolt-verifier/src/statement.rs:113-115` (`ImageInsideIo`) -/
 theorem codeAt_ramImage_of_instance {oracle : CommittedOracle I} {s : Shape}
     (inst : Instance I oracle s) {key : ValidMetadata s.configuration}
     (hidx : s.index = .committed key) {table : CommittedTable (StaticShape.ofKey key)}

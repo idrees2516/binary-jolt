@@ -5,7 +5,7 @@ import BinaryJoltQed.Piop.Composition.Full.Spine.SegmentLift
 # The lone Xbigint tail on the joined bundle
 
 After its head, the BitZ front commits the auxiliary payload and runs the exponent forest
-(`crates/binary-jolt-verifier/src/bitz/front.rs:439` and `:388`). The payload is committed after
+(`crates/binary-jolt-verifier/src/bitz/front.rs:463` and `:391`). The payload is committed after
 the head's prime and bit query, so it is not among the commitments the host supplies; the later
 openings read it beside them. So the tail hands on more than it reads: the host's bundle joined
 with the payload's oracles. `FrontTail.loneExchange` drops the payload (`Integer.onHost`); this
@@ -71,7 +71,7 @@ variable {J : OracleBundle} {full : Ledger.Full.FullShape} {front : Ledger.Epoch
 the host's bundle through `configured`, and maps the claims it returns with `result`, as
 `loneExchange` does. Unlike `loneExchange` it ends with `glue` of the host's bundle and the
 front's output oracles, so the auxiliary payload it commits
-(`crates/binary-jolt-verifier/src/bitz/front.rs:439`) stays for the later openings. Its
+(`crates/binary-jolt-verifier/src/bitz/front.rs:463`) stays for the later openings. Its
 challenges are the library's uniform draws (`loneUniform`). The route does not change it. -/
 def loneJoinExchange {R Out : Type} {Post : OracleBundle} (lone : T.Lone)
     (bits : front.plan.logBits = T.sources.system.logBits)
@@ -126,7 +126,7 @@ library's (`FrontTail.loneUniform`), and the error is the one the ledger charges
 The proof chains the library's soundness (`Integer.exponentFront_round_by_round_sound`), the lift
 to the host (`Integer.onHostJoin_checked`) and the price bound
 (`BigintParts.loneTail_chargedBelow`).
-`crates/binary-jolt-verifier/src/bitz/front.rs:439` (`auxiliary::commit_stream`),
+`crates/binary-jolt-verifier/src/bitz/front.rs:463` (`auxiliary::commit_stream`),
 `crates/binary-jolt-verifier/src/bitz/front.rs::verify_exponent` -/
 theorem loneJoin_checked {s : Shape} (runs : frontRuns s = true) (lone : (C.tailParts s).Lone)
     (bits : (xbigintArithmeticFront s).front.plan.logBits =

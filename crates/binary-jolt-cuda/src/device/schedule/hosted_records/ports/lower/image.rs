@@ -4,7 +4,6 @@
 use binary_jolt_arith::family::capacity::tile_charge;
 use binary_jolt_arith::straddle::{Family as StraddleFamily, WORDS};
 use binary_jolt_kernels::link::RecordProductNode;
-use binary_jolt_kernels::round::eq::eq_table;
 use binary_jolt_prover::stages::hosted::device::{
     HostedDeviceSpec, PortReplaySpec, PortSendSpec, SymbolicPortFactor, SymbolicPortSpec,
     SymbolicPortTable,
@@ -13,7 +12,7 @@ use binary_jolt_prover::stages::hosted::HostedProver;
 use binary_jolt_verifier::bitz::bridge::ports::PortView;
 use binary_jolt_verifier::points::equality_table;
 use binary_jolt_verifier::stages::reduce::ports::{
-    Functional, Pointer, PortFamily, PortReads, Selector, WordSource,
+    Functional, Pointer, PortColumn, PortFamily, PortReads, Selector, WordSource,
 };
 use jolt_field::{One, Zero, F128};
 
@@ -71,10 +70,10 @@ fn rank_column(
     send: &PortSendSpec<'_>,
     live: usize,
     bank_col: u32,
-    find_split_eq: impl Fn(&[F128]) -> Option<(u32, u32)>,
+    find_split_eq: impl Fn(&[F128]) -> Option<usize>,
     meta: &mut Meta,
     public: &mut Vec<F128>,
-) -> Result<CompactColDesc, HostedRecordError> {
+) -> Result<(CompactColDesc, Option<usize>), HostedRecordError> {
     let invalid = || HostedRecordError::Shape("invalid scalar port weight");
     let kind = send.family.lowering.straddle_family().ok_or_else(invalid)?;
     let m = send.family.records;
@@ -91,25 +90,37 @@ fn rank_column(
             return Err(invalid());
         }
         let half = m / 2;
-        let (lo_off, hi_off) = if let Some(pair) = find_split_eq(record_point) {
-            pair
-        } else {
-            let lo = offset(public.len())?;
-            public.extend_from_slice(&eq_table(&record_point[..half], None));
-            let hi = offset(public.len())?;
-            public.extend_from_slice(&eq_table(&record_point[half..], None));
-            (lo, hi)
-        };
-        return Ok(CompactColDesc {
-            kind: CompactFactorClass::RankWeight as u32,
-            lane_window: 0,
-            bank_col,
-            data_offset: lo_off,
-            aux1: hi_off,
-            aux2: ((half as u32) << 1) | 1,
-            aux3: offset(live)?,
-            reserved: 0,
-        });
+        if m == 0 {
+            let unit_off = offset(public.len())?;
+            public.push(F128::one());
+            return Ok((
+                CompactColDesc {
+                    kind: CompactFactorClass::RankWeight as u32,
+                    lane_window: 0,
+                    bank_col,
+                    data_offset: unit_off,
+                    aux1: unit_off,
+                    aux2: 1,
+                    aux3: offset(live)?,
+                    reserved: 0,
+                },
+                None,
+            ));
+        }
+        let split_id = find_split_eq(record_point).ok_or_else(invalid)?;
+        return Ok((
+            CompactColDesc {
+                kind: CompactFactorClass::RankWeight as u32,
+                lane_window: 0,
+                bank_col,
+                data_offset: 0,
+                aux1: 0,
+                aux2: ((half as u32) << 1) | 1,
+                aux3: offset(live)?,
+                reserved: 0,
+            },
+            Some(split_id),
+        ));
     }
     let data_offset = meta.at()?;
     let mut previous_end = 0;
@@ -164,16 +175,19 @@ fn rank_column(
         }
         _ => return Err(invalid()),
     };
-    Ok(CompactColDesc {
-        kind: CompactFactorClass::RankWeight as u32,
-        lane_window: 0,
-        bank_col,
-        data_offset,
-        aux1: count,
-        aux2: 0,
-        aux3: 0,
-        reserved: 0,
-    })
+    Ok((
+        CompactColDesc {
+            kind: CompactFactorClass::RankWeight as u32,
+            lane_window: 0,
+            bank_col,
+            data_offset,
+            aux1: count,
+            aux2: 0,
+            aux3: 0,
+            reserved: 0,
+        },
+        None,
+    ))
 }
 
 /// Per-member metadata inside a lowered [`CompactPortFamilyImage`].
@@ -203,6 +217,7 @@ pub struct CompactRoundMembers {
 #[derive(Clone, Debug)]
 pub struct CompactPortFamilyImage {
     pub pub_tables: Vec<F128>,
+    pub pub_tables_total_len: usize,
     pub fold_state: Vec<F128>,
     pub meta: Vec<F128>,
     pub lane_bits: usize,
@@ -220,6 +235,8 @@ pub struct CompactPortFamilyImage {
     pub fold_job_count: u32,
     pub split_eq_at: u32,
     pub split_eq_count: u32,
+    pub eq_expand_jobs_at: u32,
+    pub eq_expand_job_count: u32,
     pub has_tile: u32,
     pub fields_at: u32,
     pub num_fields: u32,
@@ -253,12 +270,6 @@ fn build_nibble_lut(r_bit: &[F128]) -> Result<Vec<F128>, HostedRecordError> {
         }
     }
     Ok(lut)
-}
-
-fn build_suffix_pyramid(coords: &[F128], out: &mut Vec<F128>) {
-    for k in 0..=coords.len() {
-        out.extend_from_slice(&eq_table(&coords[k..], None));
-    }
 }
 
 fn table_varies_mask(table: &SymbolicPortTable, nu: usize, m: usize) -> u64 {
@@ -367,33 +378,113 @@ fn check_symbolic_dag_degrees(
     Ok(widths)
 }
 
+fn extract_direct_sender_consts(
+    family: &PortFamily,
+    functional: Functional,
+    table: &SymbolicPortTable,
+    lanes_bits: usize,
+    lane_count: usize,
+) -> Option<Vec<F128>> {
+    match functional {
+        Functional::Word(_) | Functional::Flag(_) => return Some(Vec::new()),
+        _ => {}
+    }
+    if table.column != Some(PortColumn::Read(functional)) {
+        return None;
+    }
+    let local_lanes = 1usize << (table.lane_end - table.lane_start);
+    let local_consts: &[F128] = match &table.factor {
+        SymbolicPortFactor::ConstLane { values } => values.as_slice(),
+        SymbolicPortFactor::DictPtr { pointer, dict, .. } => {
+            if Some(*pointer) != functional.pointer() {
+                return None;
+            }
+            let layout = match pointer {
+                Pointer::Cycle => &family.cycle,
+                Pointer::Base(port) => family.bases.get(*port)?,
+            };
+            if !layout.is_affine() {
+                return None;
+            }
+            dict.get(..local_lanes)?
+        }
+        SymbolicPortFactor::MultiPtr {
+            pointer, chunks, ..
+        } => {
+            if Some(*pointer) != functional.pointer() {
+                return None;
+            }
+            let layout = match pointer {
+                Pointer::Cycle => &family.cycle,
+                Pointer::Base(port) => family.bases.get(*port)?,
+            };
+            if !layout.is_affine() {
+                return None;
+            }
+            chunks.first()?.dict.get(..local_lanes)?
+        }
+        _ => return None,
+    };
+    if let Functional::Head { port, .. } = functional {
+        let port_bits = family.port_lane_bits(port).min(lanes_bits);
+        if table.lane_start != 0 || table.lane_end < port_bits {
+            return None;
+        }
+        let mask = (1usize << port_bits) - 1;
+        if local_consts.len() <= mask {
+            return None;
+        }
+        if (0..=mask).all(|idx| local_consts[idx].is_zero()) {
+            return Some(Vec::new());
+        }
+        let mut out = Vec::with_capacity(lane_count);
+        for l in 0..lane_count {
+            out.push(local_consts[l & mask]);
+        }
+        Some(out)
+    } else {
+        let c = *local_consts.first()?;
+        if c.is_zero() {
+            Some(Vec::new())
+        } else {
+            Some(vec![c; lane_count])
+        }
+    }
+}
+
 fn lower_sender_fields(
     send: &PortSendSpec<'_>,
+    tables: &[SymbolicPortTable],
     lanes_bits: usize,
     base_cols: usize,
     pub_tables: &mut Vec<F128>,
+    cached_fields: Option<&[Vec<Functional>]>,
 ) -> Result<Vec<CompactEndpointField>, HostedRecordError> {
     let family = send.family;
     let lane_count = 1usize
         .checked_shl(lanes_bits as u32)
         .ok_or(HostedRecordError::Shape("lane count overflow"))?;
-    let mut lane_reads = Vec::with_capacity(lane_count);
-    for l in 0..lane_count {
-        let pt = lane_point(lanes_bits, l);
-        let compiled = PortReads::compile(family, send.points, &pt, Some(send.mirror))
+    let mut compiled_lanes: Vec<Option<PortReads>> = (0..lane_count).map(|_| None).collect();
+
+    let owned_fields;
+    let field_groups: &[Vec<Functional>] = if let Some(fields) = cached_fields {
+        fields
+    } else {
+        let zero_lane = vec![ZERO; lanes_bits];
+        let reads = PortReads::compile(family, send.points, &zero_lane, Some(send.mirror))
             .map_err(|_| HostedRecordError::Shape("failed to compile verifier PortReads"))?;
-        lane_reads.push(compiled);
-    }
-    let zero_lane = vec![ZERO; lanes_bits];
-    let fields = family
-        .endpoint(&lane_reads[0], send.points, &zero_lane)
-        .map_err(|_| HostedRecordError::Shape("failed to derive verifier PortFamily::endpoint"))?;
-    let mut out = Vec::with_capacity(fields.len());
-    for field in &fields {
-        let (functional, &table) = field
-            .functionals
+        owned_fields = family.fields(&reads).map_err(|_| {
+            HostedRecordError::Shape("failed to derive verifier PortFamily::fields")
+        })?;
+        compiled_lanes[0] = Some(reads);
+        &owned_fields
+    };
+
+    let mut out = Vec::with_capacity(field_groups.len());
+    for group in field_groups {
+        let (functional, &table) = group
             .iter()
-            .find_map(|(f, _)| Some((*f, send.opened.get(f)?)))
+            .find_map(|f| Some((*f, send.opened.get(f)?)))
             .ok_or(HostedRecordError::Shape(
                 "sent port field without opened table",
             ))?;
@@ -402,18 +493,73 @@ fn lower_sender_fields(
                 "port sender table index out of bounds",
             ));
         }
-        let mut consts = Vec::with_capacity(lane_count);
-        for reads in &lane_reads {
-            let c = match functional {
-                Functional::Word(_) | Functional::Flag(_) => ZERO,
-                _ => reads
-                    .read(family, functional)
-                    .map_err(|_| HostedRecordError::Shape("missing verifier functional read"))?
-                    .map_or(ZERO, |aux| aux.constant()),
-            };
-            consts.push(c);
-        }
-        let const_offset = if consts.iter().all(|c| c.is_zero()) {
+        let consts = if let Some(direct) = tables.get(table).and_then(|t| {
+            extract_direct_sender_consts(family, functional, t, lanes_bits, lane_count)
+        }) {
+            direct
+        } else {
+            match functional {
+                Functional::Word(_) | Functional::Flag(_) => Vec::new(),
+                Functional::Head { port, .. } => {
+                    let port_bits = family.port_lane_bits(port).min(lanes_bits);
+                    let active_lanes = 1usize << port_bits;
+                    let mask = active_lanes - 1;
+                    let mut local = Vec::with_capacity(active_lanes);
+                    for (l, lane_slot) in compiled_lanes.iter_mut().enumerate().take(active_lanes) {
+                        if lane_slot.is_none() {
+                            let pt = lane_point(lanes_bits, l);
+                            let compiled =
+                                PortReads::compile(family, send.points, &pt, Some(send.mirror))
+                                    .map_err(|_| {
+                                        HostedRecordError::Shape(
+                                            "failed to compile verifier PortReads",
+                                        )
+                                    })?;
+                            *lane_slot = Some(compiled);
+                        }
+                        let reads = lane_slot
+                            .as_ref()
+                            .ok_or(HostedRecordError::Shape("missing compiled lane reads"))?;
+                        let c = reads
+                            .read(family, functional)
+                            .map_err(|_| {
+                                HostedRecordError::Shape("missing verifier functional read")
+                            })?
+                            .map_or(ZERO, |aux| aux.constant());
+                        local.push(c);
+                    }
+                    if local.iter().all(|c| c.is_zero()) {
+                        Vec::new()
+                    } else {
+                        (0..lane_count).map(|l| local[l & mask]).collect()
+                    }
+                }
+                _ => {
+                    if compiled_lanes[0].is_none() {
+                        let pt = lane_point(lanes_bits, 0);
+                        let compiled =
+                            PortReads::compile(family, send.points, &pt, Some(send.mirror))
+                                .map_err(|_| {
+                                    HostedRecordError::Shape("failed to compile verifier PortReads")
+                                })?;
+                        compiled_lanes[0] = Some(compiled);
+                    }
+                    let reads = compiled_lanes[0]
+                        .as_ref()
+                        .ok_or(HostedRecordError::Shape("missing compiled lane reads"))?;
+                    let c = reads
+                        .read(family, functional)
+                        .map_err(|_| HostedRecordError::Shape("missing verifier functional read"))?
+                        .map_or(ZERO, |aux| aux.constant());
+                    if c.is_zero() {
+                        Vec::new()
+                    } else {
+                        vec![c; lane_count]
+                    }
+                }
+            }
+        };
+        let const_offset = if consts.is_empty() {
             COMPACT_NONE
         } else {
             let off = offset(pub_tables.len())?;
@@ -437,6 +583,18 @@ impl CompactPortFamilyImage {
         group: &Group,
         expected_family: &PortFamily,
         live: usize,
+    ) -> Result<Self, HostedRecordError> {
+        Self::lower_with_fields(queued, group, expected_family, live, None)
+    }
+
+    /// Lowers queued `PortCarrier` members, reusing precomputed immutable family field groups
+    /// when supplied by `PortProjectionPlan`.
+    pub(crate) fn lower_with_fields(
+        queued: &[Box<dyn HostedProver>],
+        group: &Group,
+        expected_family: &PortFamily,
+        live: usize,
+        sender_fields: Option<&[Option<Vec<Vec<Functional>>>; 2]>,
     ) -> Result<Self, HostedRecordError> {
         let invalid = || HostedRecordError::Shape("compact port family lowering mismatch");
         if queued.is_empty()
@@ -493,13 +651,16 @@ impl CompactPortFamilyImage {
         }
         let send = send_spec.ok_or_else(invalid)?;
         let initial_claims: Vec<F128> = queued.iter().map(|m| m.input_claim()).collect();
-        Self::lower_symbolic(
+        let cached_fields = sender_fields
+            .and_then(|slots| slots[usize::from(send.points.r_3.is_some())].as_deref());
+        Self::lower_symbolic_inner(
             &specs,
             &send,
             &group.degrees,
             &initial_claims,
             group.fields,
             live,
+            cached_fields,
         )
     }
 
@@ -511,6 +672,26 @@ impl CompactPortFamilyImage {
         initial_claims: &[F128],
         expected_fields: usize,
         live: usize,
+    ) -> Result<Self, HostedRecordError> {
+        Self::lower_symbolic_inner(
+            specs,
+            send,
+            degrees,
+            initial_claims,
+            expected_fields,
+            live,
+            None,
+        )
+    }
+
+    fn lower_symbolic_inner(
+        specs: &[SymbolicPortSpec<'_>],
+        send: &PortSendSpec<'_>,
+        degrees: &[Vec<usize>],
+        initial_claims: &[F128],
+        expected_fields: usize,
+        live: usize,
+        cached_fields: Option<&[Vec<Functional>]>,
     ) -> Result<Self, HostedRecordError> {
         let invalid = || HostedRecordError::Shape("invalid symbolic port specification");
         if specs.is_empty()
@@ -583,7 +764,7 @@ impl CompactPortFamilyImage {
             COMPACT_NONE
         };
 
-        // 2. Deduplicate SplitEq record points and build suffix pyramids in `pub_tables`.
+        // 2. Deduplicate SplitEq record points; pyramids are allocated in the pub_tables tail.
         struct SplitEqEntry {
             point: Vec<F128>,
             u_point_offset: u32,
@@ -604,16 +785,11 @@ impl CompactPortFamilyImage {
                     }
                     let u_point_offset = offset(pub_tables.len())?;
                     pub_tables.extend_from_slice(record_point);
-                    let half = m / 2;
-                    let lo_pyr_offset = offset(pub_tables.len())?;
-                    build_suffix_pyramid(&record_point[..half], &mut pub_tables);
-                    let hi_pyr_offset = offset(pub_tables.len())?;
-                    build_suffix_pyramid(&record_point[half..], &mut pub_tables);
                     split_eqs.push(SplitEqEntry {
                         point: record_point.clone(),
                         u_point_offset,
-                        lo_pyr_offset,
-                        hi_pyr_offset,
+                        lo_pyr_offset: 0,
+                        hi_pyr_offset: 0,
                     });
                 }
             }
@@ -641,6 +817,7 @@ impl CompactPortFamilyImage {
         let mut has_tile = false;
         let mut joint = false;
         let mut trace = false;
+        let mut joint_split_id: Option<(usize, usize)> = None;
         let scalar = send.family.lowering.straddle_family();
         let mut col_varies: Vec<u64> = Vec::with_capacity(base_cols);
 
@@ -762,20 +939,18 @@ impl CompactPortFamilyImage {
                     {
                         return Err(invalid());
                     }
-                    let desc = rank_column(
+                    let (desc, split_id) = rank_column(
                         &table.factor,
                         send,
                         live,
                         offset(witness_cols.len())?,
-                        |pt| {
-                            split_eqs
-                                .iter()
-                                .find(|e| e.point == pt)
-                                .map(|e| (e.lo_pyr_offset, e.hi_pyr_offset))
-                        },
+                        |pt| split_eqs.iter().position(|e| e.point == pt),
                         &mut meta,
                         &mut pub_tables,
                     )?;
+                    if let Some(split_id) = split_id {
+                        joint_split_id = Some((col_idx, split_id));
+                    }
                     witness_cols.push(offset(col_idx)?);
                     *seen = true;
                     desc
@@ -1019,7 +1194,85 @@ impl CompactPortFamilyImage {
         }
         cols.extend(aux_mask_cols);
 
-        // 5. Serialize column descriptors, lists, fold jobs, SplitEq descs, endpoint fields.
+        // 5. Lower sender endpoint fields (reusing cached field groups and affine table constants).
+        let endpoint_fields = lower_sender_fields(
+            send,
+            first.tables,
+            nu,
+            base_cols,
+            &mut pub_tables,
+            cached_fields,
+        )?;
+        if endpoint_fields.len() != expected_fields {
+            return Err(HostedRecordError::Shape(
+                "port sender field count disagrees with group",
+            ));
+        }
+
+        // 6. Check per-round degrees and compile register-bounded bytecode per member.
+        let mut members = Vec::with_capacity(specs.len());
+        let mut peak_slots = 0usize;
+        let mut total_products = 0usize;
+        for (sym, deg) in specs.iter().zip(degrees) {
+            let round_widths =
+                check_symbolic_dag_degrees(sym.nodes, sym.terms, &col_varies, sym.offset, deg)?;
+            let schedule =
+                schedule_member_dag(sym.nodes, sym.terms, sym.tables, &mut meta, &mut pub_tables)?;
+            peak_slots = peak_slots.max(schedule.peak_slots);
+            total_products = total_products.saturating_add(schedule.product_count);
+            members.push(CompactPortMemberImage {
+                offset: sym.offset,
+                rounds: deg.len(),
+                degrees: deg.clone(),
+                round_widths,
+                schedule,
+            });
+        }
+
+        // 7. Reserve SplitEq suffix pyramids in the tail of `pub_tables` for GPU expansion;
+        //    positive-width JointTile columns reuse their matching SplitEq pyramid bases.
+        let mut tail_cursor = pub_tables.len();
+        let mut eq_expand_jobs: Vec<[u32; 4]> = Vec::new();
+        let half = m / 2;
+        let hi_bits = m - half;
+        for entry in &mut split_eqs {
+            entry.lo_pyr_offset = offset(tail_cursor)?;
+            tail_cursor = tail_cursor
+                .checked_add((1usize << (half + 1)) - 1)
+                .ok_or_else(invalid)?;
+            eq_expand_jobs.push([entry.u_point_offset, entry.lo_pyr_offset, half as u32, 1]);
+            entry.hi_pyr_offset = offset(tail_cursor)?;
+            tail_cursor = tail_cursor
+                .checked_add((1usize << (hi_bits + 1)) - 1)
+                .ok_or_else(invalid)?;
+            eq_expand_jobs.push([
+                entry.u_point_offset + half as u32,
+                entry.hi_pyr_offset,
+                hi_bits as u32,
+                1,
+            ]);
+        }
+        for col in &mut cols {
+            if col.kind == CompactFactorClass::SplitEq as u32 {
+                let split_id = ((col.lane_window >> 16) & 0xff) as usize;
+                let entry = split_eqs.get(split_id).ok_or_else(invalid)?;
+                col.aux1 = entry.lo_pyr_offset;
+                col.aux2 = entry.hi_pyr_offset;
+            }
+        }
+        if let Some((col_idx, split_id)) = joint_split_id {
+            let entry = split_eqs.get(split_id).ok_or_else(invalid)?;
+            cols[col_idx].data_offset = entry.lo_pyr_offset;
+            cols[col_idx].aux1 = entry.hi_pyr_offset;
+        }
+        let mut pub_tables_total_len = tail_cursor;
+        if pub_tables_total_len == 0 {
+            pub_tables.push(ZERO);
+            pub_tables_total_len = 1;
+        }
+
+        // 8. Serialize column descriptors, lists, fold jobs, SplitEq descs, eq expansion jobs,
+        //    and endpoint fields.
         let cols_at = meta.at()?;
         for col in &cols {
             meta.extend(col.to_words());
@@ -1040,36 +1293,13 @@ impl CompactPortFamilyImage {
             };
             meta.extend(desc.to_words());
         }
-
-        let endpoint_fields = lower_sender_fields(send, nu, base_cols, &mut pub_tables)?;
-        if endpoint_fields.len() != expected_fields {
-            return Err(HostedRecordError::Shape(
-                "port sender field count disagrees with group",
-            ));
+        let eq_expand_jobs_at = meta.at()?;
+        for job in &eq_expand_jobs {
+            meta.extend(*job);
         }
         let fields_at = meta.at()?;
         for field in &endpoint_fields {
             meta.extend(field.to_words());
-        }
-
-        // 6. Check per-round degrees and compile register-bounded bytecode DAG per member.
-        let mut members = Vec::with_capacity(specs.len());
-        let mut peak_slots = 0usize;
-        let mut total_products = 0usize;
-        for (sym, deg) in specs.iter().zip(degrees) {
-            let round_widths =
-                check_symbolic_dag_degrees(sym.nodes, sym.terms, &col_varies, sym.offset, deg)?;
-            let schedule =
-                schedule_member_dag(sym.nodes, sym.terms, sym.tables, &mut meta, &mut pub_tables)?;
-            peak_slots = peak_slots.max(schedule.peak_slots);
-            total_products = total_products.saturating_add(schedule.product_count);
-            members.push(CompactPortMemberImage {
-                offset: sym.offset,
-                rounds: deg.len(),
-                degrees: deg.clone(),
-                round_widths,
-                schedule,
-            });
         }
 
         // 7. Emit per-family-round active `CompactMemberProg` arrays.
@@ -1224,15 +1454,13 @@ impl CompactPortFamilyImage {
             fold_state[claim_poly_offset as usize + mi * PORT_STRIDE] = claim;
         }
 
-        if pub_tables.is_empty() {
-            pub_tables.push(ZERO);
-        }
         check_span(meta.words.len(), 0)?;
-        let _ = offset(pub_tables.len())?;
+        let _ = offset(pub_tables_total_len)?;
         let _ = offset(fold_state.len())?;
 
         Ok(Self {
             pub_tables,
+            pub_tables_total_len,
             fold_state,
             meta: meta.fields(),
             lane_bits: nu,
@@ -1250,6 +1478,8 @@ impl CompactPortFamilyImage {
             fold_job_count: offset(fold_jobs.len())?,
             split_eq_at,
             split_eq_count: offset(split_eqs.len())?,
+            eq_expand_jobs_at,
+            eq_expand_job_count: offset(eq_expand_jobs.len())?,
             has_tile: u32::from(has_tile),
             fields_at,
             num_fields: offset(endpoint_fields.len())?,

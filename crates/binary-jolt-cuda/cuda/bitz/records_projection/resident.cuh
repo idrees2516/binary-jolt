@@ -1,18 +1,12 @@
 #pragma once
 #include "bitz/schedule.cuh"
-#ifdef __CUDACC__
 #include "bitz/tape.cuh"
-#endif
 #include "bitz/query.cuh"
 #include "bitz/partials.cuh"
 #include "projection.cuh"
 #include "intervals.cuh"
 
-#ifdef __CUDACC__
 #define BJC_FRONT __device__ inline
-#else
-#define BJC_FRONT inline
-#endif
 
 namespace bjc_bitz {
 using U = uint64_t;
@@ -49,12 +43,6 @@ struct StatisticsWorkspace {
   U wire_words, reduction_words;
   U* auxiliary;
   U auxiliary_words;
-
-  BJC_FRONT static bool disjoint(const PrimeWord* a, U n, const PrimeWord* b, U m) {
-    if (!a || !b || U(a)%alignof(PrimeWord) || U(b)%alignof(PrimeWord) ||
-        n > (UINT64_MAX-U(a))/sizeof(PrimeWord) || m > (UINT64_MAX-U(b))/sizeof(PrimeWord)) return false;
-    return U(a)+n*sizeof(PrimeWord) <= U(b) || U(b)+m*sizeof(PrimeWord) <= U(a);
-  }
 
   BJC_FRONT bool same(const StatisticsWorkspace& other) const {
     return final_pair == other.final_pair && outer == other.outer && inner == other.inner &&
@@ -180,10 +168,6 @@ struct TensorTerm {
       value = bjc::f128_mul(value,bjc::f128_add(columns[i],{1^((col >> i)&1),0}));
     return value;
   }
-
-  BJC_FRONT bjc::F128 weight(U bit) const {
-    return bjc::f128_mul(rows[bit & ((U(1) << row_log)-1)],column_weight(bit >> row_log));
-  }
 };
 
 struct PartialTable {
@@ -202,14 +186,6 @@ struct Completion {
     return owner == a && generation == epoch && ordinal == index && count == n && output == p;
   }
 };
-
-#ifndef __CUDACC__
-struct SerialGroup {
-  U rank() const { return 0; }
-  U size() const { return 1; }
-  void sync() const {}
-};
-#endif
 
 // The projection canonicalizes the final pair, including its single-block fast path.
 enum class Statistics { Final, BlockSums };
@@ -259,17 +235,9 @@ struct FqTiles {
   const PrimeWord *previous, *tau;
   PrimeWord* pairs;
   U count;
-  PrimeWord *scratch, *wire;
+  PrimeWord* wire;
   Statistics encoding;
   const PrimeReceipt* receipt;
-};
-
-struct StatisticsReceipt {
-  Completion prepared, produced;
-  PrimeWord previous, tau;
-  Phase phase;
-  Statistics encoding;
-  PrimeReceipt prime;
 };
 
 enum class Step { Fresh, Fq, Columns, Forest, Splits, Complete, Failed };
@@ -298,7 +266,6 @@ struct Arithmetic {
   Completion done;
   // Published by the projection columns producer after the metadata and weights passes.
   Completion query_columns;
-  StatisticsReceipt statistics;
   PrimeWord coordinates[48 + 3*AbsorbedClaims::MaxEquations];
   unsigned split_table;
   U split_scratch_fields;
@@ -359,17 +326,6 @@ struct Arithmetic {
     return Status::Ok;
   }
 
-  template<class Cursor, class Search>
-  BJC_FRONT Status begin(Borrowed rows, Cursor& cursor, PrimeMeter& meter, Search& search,
-                         const PrimePlan& plan, CoefficientJobs jobs) {
-    bool empty = false;
-    auto status = prepare_begin(rows,jobs,empty);
-    if (status != Status::Ok || empty) return status;
-    status = select_prime(cursor,meter,search,plan,ledger,selected,single_cause);
-    if (status != Status::Ok) return status;
-    return finish_begin(cursor,jobs);
-  }
-
   BJC_FRONT bool placed_tiles(const FqTiles& tiles) const {
     const auto& workspace = input.workspace;
     return tiles.phase == Phase::Inner
@@ -412,105 +368,6 @@ struct Arithmetic {
     const bool valid = worker_status == Status::Ok;
     group.sync();
     return valid;
-  }
-
-  BJC_FRONT bool prepared(const FqTiles& t) const {
-    const auto& s = statistics;
-    return s.prepared.matches(this,t.generation,t.index,t.count,t.pairs) &&
-        t.phase == s.phase && t.encoding == s.encoding && s.prime.same(prime_receipt) &&
-        (!t.previous || prime_zero(prime_sub_raw(*t.previous,s.previous))) &&
-        (!t.tau || prime_zero(prime_sub_raw(*t.tau,s.tau)));
-  }
-
-  template<class Group>
-  BJC_FRONT Status fold_statistics(const FqTiles& tiles, Group& workers) {
-    const auto valid = check(Step::Fq);
-    if (valid != Status::Ok) return valid;
-    const U lane = workers.rank(), size = workers.size();
-    const auto& w = input.workspace;
-    const U ordinal = tiles.index + (tiles.phase == Phase::Inner ? input.shape.slots : 0);
-    if (!size || size > 256 || (size & (size-1)) || !current_tiles(tiles) ||
-        w.wire_words < 3*(ordinal+1) || !w.disjoint(w.wire,w.wire_words,tiles.pairs,2*tiles.count) ||
-        tiles.wire != w.wire+3*ordinal || tiles.scratch != (tiles.count > 1 ? w.reduction : nullptr) ||
-        (tiles.count > 1 && (w.reduction_words < 2*size ||
-          !w.disjoint(w.reduction,w.reduction_words,tiles.pairs,2*tiles.count) ||
-          !w.disjoint(w.reduction,w.reduction_words,w.wire,w.wire_words)))) return Status::BadPlan;
-    if (!placed_tiles(tiles) ||
-        !statistics.produced.matches(this,tiles.generation,tiles.index,tiles.count,tiles.pairs) ||
-        !prepared(tiles) || !check_coordinates(workers,false)) return Status::Stale;
-    const auto& p = selected.prime;
-    auto* wire = w.wire+3*ordinal;
-    workers.sync();
-    if (!lane) statistics = {};
-    workers.sync();
-    if (tiles.encoding == Statistics::Final) {
-      if (!lane)
-        worker_status = rounds.round(tiles.generation,tiles.phase,tiles.index,tiles.previous,
-                                     tiles.tau,tiles.pairs,wire);
-      workers.sync();
-      return worker_status;
-    }
-#ifdef __CUDACC__
-    if (gridDim.x == 1 && blockDim.x == 256) {
-      __shared__ PrimeWord warp_sums[8][2];
-      PrimeWord s0{}, s1{};
-      for (U i = threadIdx.x; i < tiles.count; i += 256) {
-        s0 = prime_add(s0,tiles.pairs[2*i],p);
-        s1 = prime_add(s1,tiles.pairs[2*i+1],p);
-      }
-#pragma unroll
-      for (int offset = 16; offset > 0; offset >>= 1) {
-        PrimeWord o0, o1;
-        o0.lo = __shfl_down_sync(0xffffffffu,static_cast<unsigned long long>(s0.lo),offset);
-        o0.hi = __shfl_down_sync(0xffffffffu,static_cast<unsigned long long>(s0.hi),offset);
-        o1.lo = __shfl_down_sync(0xffffffffu,static_cast<unsigned long long>(s1.lo),offset);
-        o1.hi = __shfl_down_sync(0xffffffffu,static_cast<unsigned long long>(s1.hi),offset);
-        s0 = prime_add(s0,o0,p);
-        s1 = prime_add(s1,o1,p);
-      }
-      const unsigned wlane = threadIdx.x&31, warp = threadIdx.x>>5;
-      if (!wlane) { warp_sums[warp][0] = s0; warp_sums[warp][1] = s1; }
-      __syncthreads();
-      if (!warp) {
-        PrimeWord v0 = wlane < 8 ? warp_sums[wlane][0] : PrimeWord{};
-        PrimeWord v1 = wlane < 8 ? warp_sums[wlane][1] : PrimeWord{};
-#pragma unroll
-        for (int offset = 16; offset > 0; offset >>= 1) {
-          PrimeWord o0, o1;
-          o0.lo = __shfl_down_sync(0xffffffffu,static_cast<unsigned long long>(v0.lo),offset);
-          o0.hi = __shfl_down_sync(0xffffffffu,static_cast<unsigned long long>(v0.hi),offset);
-          o1.lo = __shfl_down_sync(0xffffffffu,static_cast<unsigned long long>(v1.lo),offset);
-          o1.hi = __shfl_down_sync(0xffffffffu,static_cast<unsigned long long>(v1.hi),offset);
-          v0 = prime_add(v0,o0,p);
-          v1 = prime_add(v1,o1,p);
-        }
-        if (!wlane) {
-          const PrimeWord stats[] = {prime_decode(v0,p),prime_decode(v1,p)};
-          worker_status = rounds.round(tiles.generation,tiles.phase,tiles.index,tiles.previous,
-                                       tiles.tau,stats,wire);
-        }
-      }
-      __syncthreads();
-      return worker_status;
-    }
-#endif
-    auto* row = w.reduction+2*lane;
-    row[0] = row[1] = {};
-    for (U i = lane; i < tiles.count; i += size)
-      for (U j = 0; j < 2; ++j) row[j] = prime_add(row[j],tiles.pairs[2*i+j],p);
-    workers.sync();
-    for (U width = size/2; width; width /= 2) {
-      if (lane < width)
-        for (U j = 0; j < 2; ++j) row[j] = prime_add(row[j],row[j+2*width],p);
-      workers.sync();
-    }
-    if (!lane) {
-      const PrimeWord stats[] = {prime_decode(row[0],p),prime_decode(row[1],p)};
-      worker_status = rounds.round(tiles.generation,tiles.phase,tiles.index,tiles.previous,
-                                   tiles.tau,stats,wire);
-    }
-    workers.sync();
-    return worker_status;
   }
 
   BJC_FRONT Status tensor(const PrimeWord* point, unsigned bits, PrimeWord weight, PrimeWord value) {
@@ -577,6 +434,29 @@ struct Arithmetic {
     return Status::Ok;
   }
 
+  __device__ __noinline__ static void run_partials_subsets(
+      const BitzTensorSubsetArgs& table, U rank, U stride) {
+    const U count = table.rows / table.width;
+    for (U i = rank; i < count; i += stride) bjc::bitz_tensor_subsets(table, i);
+  }
+
+  __device__ __noinline__ static void run_partials_columns(
+      const BitzResidentColumnArgs& columns, const bjc_intervals::Map& map,
+      U work, U rank, U stride) {
+    const uint64_t* staged_runs = nullptr;
+    __shared__ uint64_t runs[128 * bjc::BITZ_RUN_WORDS];
+    if (columns.view.compact == 1 && columns.view.rectangles <= 128) {
+      for (U i = threadIdx.x; i < columns.view.rectangles; i += blockDim.x)
+        bjc::bitz_run(columns.view, i, runs + i * bjc::BITZ_RUN_WORDS);
+      __syncthreads();
+      staged_runs = runs;
+    }
+    for (U i = rank; i < work; i += stride) {
+      const auto& run = map.find<true>(i);
+      bjc::bitz_store_partial(columns, run.first + i - run.base, staged_runs);
+    }
+  }
+
   template<class Group>
   BJC_FRONT Status run_partials(const BitzTensorSubsetArgs& t, const BitzResidentColumnArgs& c,
                                 const bjc_intervals::Map& map, Group& workers) {
@@ -603,23 +483,9 @@ struct Arithmetic {
     if (end != c.columns || work != map.work || reps != map.representatives)
       return Status::BadPlan;
     // Consume the sealed packets. External views cannot redirect the worker.
-    for (U i = workers.rank(); i < table.rows/table.width; i += workers.size())
-      bjc::bitz_tensor_subsets(table,i);
+    run_partials_subsets(table, workers.rank(), workers.size());
     workers.sync();
-    const uint64_t* staged_runs = nullptr;
-#ifdef __CUDACC__
-    __shared__ uint64_t runs[128*bjc::BITZ_RUN_WORDS];
-    if (columns.view.compact == 1 && columns.view.rectangles <= 128) {
-      for (U i = threadIdx.x; i < columns.view.rectangles; i += blockDim.x)
-        bjc::bitz_run(columns.view,i,runs+i*bjc::BITZ_RUN_WORDS);
-      __syncthreads();
-      staged_runs = runs;
-    }
-#endif
-    for (U i = workers.rank(); i < work; i += workers.size()) {
-      const auto& run = map.find<true>(i);
-      bjc::bitz_store_partial(columns,run.first+i-run.base,staged_runs);
-    }
+    run_partials_columns(columns, map, work, workers.rank(), workers.size());
     workers.sync();
     // Only the canonical auxiliary payload needs the skipped columns.
     for (U i = 0; i < map.length; ++i) {
@@ -692,11 +558,7 @@ struct Arithmetic {
     const U row_mask = (U(1) << term.row_log) - 1;
     bjc::F128 row_acc{};
     while (bits) {
-#ifdef __CUDACC__
       const unsigned tz = unsigned(__ffsll(static_cast<long long>(bits)) - 1);
-#else
-      const unsigned tz = unsigned(__builtin_ctzll(bits));
-#endif
       bits &= bits - 1;
       const U j = base + tz;
       const U col = j >> term.row_log;
@@ -808,56 +670,40 @@ struct Arithmetic {
         U(aux[split_table-1].data) != a.p[Packed])) return Status::Stale;
     // A bad placed cycle can latch a fault on the first read.
     workers.sync();
-#ifdef __CUDACC__
-    if (blockDim.x == bjc::REDUCE_THREADS && gridDim.x <= split_scratch_fields) {
-      const auto* ends = a.words(Descriptors) + a.count*(sizeof(SplitTerm)/sizeof(U));
-      const U lane = workers.rank(), stride = workers.size();
-      const U capacity = split_scratch_fields/gridDim.x;
-      for (U first = 0; first < a.jobs;) {
-        const U count = a.jobs-first < capacity ? a.jobs-first : capacity;
-        for (U j = 0; j < count; ++j) {
-          const U job = first+j;
-          const U begin = job ? ends[job-1] : 0;
-          bjc::F128 local[1]{};
-          for (U i = begin; i < ends[job]; ++i)
-            local[0] = bjc::f128_add(local[0],weighted_range(a,i,lane,stride));
-          bjc::block_reduce(local,a.scratch()+j*gridDim.x+blockIdx.x);
-          __syncthreads();
-        }
-        workers.sync();
-        const auto complete = input.check();
-        if (complete != Status::Ok) return complete;
-        for (U j = blockIdx.x; j < count; j += gridDim.x) {
-          bjc::F128 total[1]{};
-          for (U b = threadIdx.x; b < gridDim.x; b += blockDim.x)
-            total[0] = bjc::f128_add(total[0],a.scratch()[j*gridDim.x+b]);
-          bjc::F128 out{};
-          bjc::block_reduce(total,&out);
-          if (!threadIdx.x) {
-            projected[completed+first+j].result = out;
-            a.replies()[first+j] = out;
-          }
-          __syncthreads();
-        }
-        workers.sync();
-        first += count;
+    if (blockDim.x != bjc::REDUCE_THREADS || gridDim.x > split_scratch_fields)
+      return Status::BadPlan;
+    const auto* ends = a.words(Descriptors) + a.count*(sizeof(SplitTerm)/sizeof(U));
+    const U lane = workers.rank(), stride = workers.size();
+    const U capacity = split_scratch_fields/gridDim.x;
+    for (U first = 0; first < a.jobs;) {
+      const U count = a.jobs-first < capacity ? a.jobs-first : capacity;
+      for (U j = 0; j < count; ++j) {
+        const U job = first+j;
+        const U begin = job ? ends[job-1] : 0;
+        bjc::F128 local[1]{};
+        for (U i = begin; i < ends[job]; ++i)
+          local[0] = bjc::f128_add(local[0],weighted_range(a,i,lane,stride));
+        bjc::block_reduce(local,a.scratch()+j*gridDim.x+blockIdx.x);
+        __syncthreads();
       }
-      if (!workers.rank()) done = {this,input.expected.generation,completed,a.jobs,packet};
       workers.sync();
-      return input.check();
+      const auto complete = input.check();
+      if (complete != Status::Ok) return complete;
+      for (U j = blockIdx.x; j < count; j += gridDim.x) {
+        bjc::F128 total[1]{};
+        for (U b = threadIdx.x; b < gridDim.x; b += blockDim.x)
+          total[0] = bjc::f128_add(total[0],a.scratch()[j*gridDim.x+b]);
+        bjc::F128 out{};
+        bjc::block_reduce(total,&out);
+        if (!threadIdx.x) {
+          projected[completed+first+j].result = out;
+          a.replies()[first+j] = out;
+        }
+        __syncthreads();
+      }
+      workers.sync();
+      first += count;
     }
-#endif
-    for (U i = workers.rank(); i < a.count*a.tiles; i += workers.size())
-      a.scratch()[i] = weighted_range(a,i/a.tiles,i%a.tiles,a.tiles);
-    workers.sync();
-    const auto complete = input.check();
-    if (complete != Status::Ok) return complete;
-    for (U i = workers.rank(); i < a.jobs; i += workers.size()) {
-      const auto value = split_reply(a,i,0,1);
-      projected[completed+i].result = value;
-      a.replies()[i] = value;
-    }
-    workers.sync();
     if (!workers.rank()) done = {this,input.expected.generation,completed,a.jobs,packet};
     workers.sync();
     return input.check();

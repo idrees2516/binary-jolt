@@ -717,7 +717,8 @@ impl<V: Clone> SparsePrologue<V> {
                 | PieceClass::Advice(_)
                 | PieceClass::BigintAdvice { .. }
                 | PieceClass::BigintNative { .. }
-                | PieceClass::Auxiliary(_) => return Err(SparseError::Shape),
+                | PieceClass::Auxiliary(_)
+                | PieceClass::Pads => return Err(SparseError::Shape),
             };
             let Some((_, block)) = layout.m_blocks().find(|&(op, _)| {
                 op == opcode && CatalogClass::of_opcode(opcode).descriptor().decoder
@@ -783,7 +784,8 @@ impl<V: Clone> SparsePrologue<V> {
                         | PieceClass::Advice(_)
                         | PieceClass::BigintAdvice { .. }
                         | PieceClass::BigintNative { .. }
-                        | PieceClass::Auxiliary(_) => return Err(SparseError::Shape),
+                        | PieceClass::Auxiliary(_)
+                | PieceClass::Pads => return Err(SparseError::Shape),
                     }
                 }
                 members.push(SparseMember {

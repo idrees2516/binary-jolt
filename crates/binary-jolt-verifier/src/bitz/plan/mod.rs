@@ -31,12 +31,13 @@ pub use arith::Ratio;
 pub use aux::{AuxRoot, ExpectedBytes};
 pub use catalog::{ClassDescriptor, IntegerClass, BIGINT_CLASSES};
 pub use geometry::{
-    AuxLayout, AuxTable, Layer, Level, Levels, TreeShape, LOG_N_LIMIT, PARTIAL_ROW_LOG, R_LOG_LIMIT,
+    AuxLayout, AuxTable, Layer, Level, Levels, TreeShape, LOG_N_LIMIT, NONTERMINAL_R_MIN,
+    PARTIAL_ROW_LOG, R_LOG_LIMIT,
 };
 pub use late::{Placement, SparseDims};
 pub use layout::{Layout, Part, Rectangle};
 pub(crate) use prime::exact_q_grind;
-#[cfg(feature = "fixture-generation")]
+#[cfg(any(test, feature = "test-utils"))]
 pub use prime::Charge;
 pub use prime::{FqGrind, FqSites, PrimeSource};
 #[cfg(feature = "test-utils")]
@@ -44,9 +45,9 @@ pub use schedule::domain_level_chains;
 pub(crate) use schedule::BigintFrontier;
 pub use schedule::Schedule;
 #[cfg(feature = "fixture-generation")]
-pub use schedule::{
-    render_frontier, vector_frontiers, zk_candidates, Splits, ZkCandidate, ZkInputs,
-};
+pub use schedule::{render_frontier, vector_frontiers};
+#[cfg(any(test, feature = "test-utils"))]
+pub use schedule::{zk_schedule, Splits, ZkCandidate, ZkInputs, ZkSchedule};
 #[cfg(all(test, feature = "test-utils"))]
 pub(crate) use version::BIGINT_LAYOUT_SEARCHES;
 pub(crate) use version::SQUEEZE_BYTES;

@@ -4,7 +4,7 @@ import BinaryJoltQed.Piop.Stages.M.Front.Cert
 # The soundness error of the exponent checks in closed form
 
 The exponent checks of the RV64IM integer front
-(`crates/binary-jolt-verifier/src/bitz/front.rs:440-447` and `verify_exponent`, `front.rs:456`)
+(`crates/binary-jolt-verifier/src/bitz/front.rs:464-472` and `verify_exponent`, `front.rs:486`)
 charge each challenge a fixed error over $\mathbb{F}_{2^{128}}$ (`IntegerStage.openingError`):
 
 * the column point $\kappa \in \mathbb{F}_{2^{128}}^C$: $C/2^{128}$;

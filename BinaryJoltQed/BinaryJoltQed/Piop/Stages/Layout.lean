@@ -38,7 +38,7 @@ open BinaryJoltQed.Protocol
 /-- **The layout numbers the trace stages read**: the trace exponent `log_T` (a trace of
 `2^{log_T}` cycles) and the chunk widths of the bytecode index and of the RAM address. Admission
 checks `log_T` (`crates/binary-jolt-verifier/src/proof.rs:328-340`, `check_trace_exponent`; the
-getter is `crates/binary-jolt-verifier/src/statement.rs:942-945`, `CheckedInputs::log_T`), and
+getter is `crates/binary-jolt-verifier/src/statement.rs:959-962`, `CheckedInputs::log_T`), and
 `crates/binary-jolt-arith/src/layout.rs::Layout::new_with_configuration` (lines 428-445) chooses
 the widths from `log_K_bytecode` and `log_K_ram`. -/
 structure StageLayout where

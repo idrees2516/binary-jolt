@@ -1,21 +1,24 @@
 use std::ffi::c_void;
 use std::ptr;
 
-use binary_jolt_transcript::schedule::{EndState, Failure, FieldSource, Op, Run, Values};
+use binary_jolt_transcript::schedule::{Failure, FieldSource, Op};
 use jolt_field::F128;
 
 use super::{windows, Publication, SplitPoint, ValuePair};
 use crate::device::schedule::registers::launch::{
-    launch_all, AddressMessageArgs, ClaimsArgs, CopyArgs, Cuda, CycleMessageArgs, FinishArgs,
-    Kernels, Launch, PackedAddressMessageArgs, PairedDecodeArgs, PairedDeltasArgs, PairedRoundArgs,
-    PairedScanArgs, PointArgs, PrefixArgs, TerminalPacket,
+    bjg_registers_address_message, bjg_registers_packed_address_message,
+    bjg_registers_paired_claims, bjg_registers_paired_copy, bjg_registers_paired_cycle_message,
+    bjg_registers_paired_decode, bjg_registers_paired_deltas, bjg_registers_paired_finish,
+    bjg_registers_paired_round, bjg_registers_paired_scan, bjg_registers_paired_scan_packed,
+    bjg_registers_point, bjg_registers_prefix, launch_seq, AddressMessageArgs, ClaimsArgs,
+    CopyArgs, CycleMessageArgs, FinishArgs, PackedAddressMessageArgs, PairedDecodeArgs,
+    PairedDeltasArgs, PairedRoundArgs, PairedScanArgs, PointArgs, PrefixArgs, TerminalPacket,
 };
 use crate::device::schedule::registers::{
-    admit, chunking, draws, field, grid, validate_directory_live_gf, windows_end, writes_a,
-    Adapter, Member, MemberPlan, MemberStep, PreparedMember, Slots, Table, INC_MAP_FIELDS,
-    MAX_BLOCKS, MAX_CHUNKS, WARPS,
+    admit, chunking, draws, field, grid, validate_directory_live_gf, windows_end, writes_a, Member,
+    MemberPlan, MemberStep, Slots, Table, INC_MAP_FIELDS, MAX_BLOCKS, MAX_CHUNKS, WARPS,
 };
-use crate::device::schedule::{ProducerStep, ScheduleError, TailMode};
+use crate::device::schedule::ScheduleError;
 use crate::device::DeviceTable;
 
 const PAIRED_DEGREE: [u8; 2] = [2, 4];
@@ -215,40 +218,21 @@ fn checked_paired_publication(op: Op, first: usize, len: usize) -> Result<Public
     })
 }
 
-struct PairedTerminal<T> {
-    operands: T,
-    scratch: T,
-    value: ValuePair<T>,
+struct PairedTerminal<'a> {
+    operands: &'a DeviceTable<F128>,
+    scratch: &'a DeviceTable<F128>,
+    value: ValuePair<&'a DeviceTable<F128>>,
     bits: usize,
     log_t: usize,
 }
 
-impl<T: Table> PairedTerminal<T> {
-    fn new(plan: &MemberPlan, tables: PairedReadTables<T>) -> Result<Self, ScheduleError> {
+impl<'a> PairedTerminal<'a> {
+    fn new(
+        plan: &MemberPlan,
+        tables: PairedReadTables<&'a DeviceTable<F128>>,
+    ) -> Result<Self, ScheduleError> {
         if plan.member() != Member::ReadPaired {
             return Err(ScheduleError::at(0, Failure::TableShape));
-        }
-        if !plan.steps().is_empty() {
-            let mut next = 0;
-            for (position, &(index, local)) in plan.steps().iter().enumerate().skip(plan.rounds()) {
-                let invalid = || ScheduleError::at(index, Failure::TableShape);
-                let MemberStep::Terminal { first, len, slot } = local else {
-                    return Err(invalid());
-                };
-                let op = *plan.ops.get(position).ok_or_else(invalid)?;
-                let _ = checked_paired_publication(op, first, len)
-                    .map_err(|kind| ScheduleError::at(index, kind))?;
-                if first != next
-                    || !matches!(op, Op::Absorb { values, .. }
-                        if values.start == slot && values.len as usize == len)
-                {
-                    return Err(invalid());
-                }
-                next += len;
-            }
-            if next != Member::ReadPaired.outputs() {
-                return Err(ScheduleError::at(plan.ops.len(), Failure::TableShape));
-            }
         }
         let log_t = plan.log_t();
         let value = if !paired_banked(log_t) {
@@ -269,8 +253,7 @@ impl<T: Table> PairedTerminal<T> {
 
     fn emit(
         &self,
-        step: &impl Slots<T>,
-        kernels: &impl Kernels,
+        step: &impl Slots<&'a DeviceTable<F128>>,
         first: usize,
         len: usize,
     ) -> Result<(i32, u8), Failure> {
@@ -320,13 +303,14 @@ impl<T: Table> PairedTerminal<T> {
                     len,
                     reserved: 0,
                 };
-                let launches = [
-                    Launch::Point(&point),
-                    Launch::PairedClaims(&claims),
-                    Launch::PairedFinish(&finish),
-                ];
                 // SAFETY: leased scratch covers both POINT uses; finish follows claims on stream.
-                unsafe { launch_all(kernels, stream, &launches) }
+                unsafe {
+                    launch_seq!(
+                        bjg_registers_point(&point, stream),
+                        bjg_registers_paired_claims(&claims, stream),
+                        bjg_registers_paired_finish(&finish, stream),
+                    )
+                }
             }
             Publication::Copy { first, len } => {
                 let copy = CopyArgs {
@@ -336,26 +320,45 @@ impl<T: Table> PairedTerminal<T> {
                     len,
                 };
                 // SAFETY: packet was populated by first==0 on this stream and out bounds len.
-                unsafe { kernels.launch(Launch::PairedCopy(&copy), stream) }
+                unsafe { bjg_registers_paired_copy(&copy, stream) }
             }
         };
         Ok((status, 0))
     }
 }
 
-/// Checked launches of a paired read-check plan over fixed tables.
-pub(crate) struct PairedReadCore<'a, T> {
+/// Paired register read-check batched device producer.
+pub struct PairedRegistersRead<'a> {
     plan: &'a MemberPlan,
-    terminal: PairedTerminal<T>,
-    tables: PairedReadTables<T>,
+    terminal: PairedTerminal<'a>,
+    tables: PairedReadTables<&'a DeviceTable<F128>>,
     windows: Vec<[usize; 4]>,
     live_gf: u32,
+    inputs: Vec<&'a DeviceTable<F128>>,
 }
 
-impl<'a, T: Table> PairedReadCore<'a, T> {
-    pub(crate) fn new(
+impl<'a> PairedRegistersRead<'a> {
+    pub fn batch_inputs(&self) -> &[&'a DeviceTable<F128>] {
+        &self.inputs
+    }
+
+    pub(crate) fn emit_batch(
+        &self,
+        step: &impl Slots<&'a DeviceTable<F128>>,
+        local: MemberStep,
+    ) -> Result<(i32, u8), Failure> {
+        let bits = self.plan.bits();
+        match local {
+            MemberStep::Round { round } if round < bits => self.address(step, round),
+            MemberStep::Round { round } => self.cycle(step, round - bits),
+            MemberStep::Terminal { first, len, .. } => self.terminal.emit(step, first, len),
+        }
+    }
+
+    /// The caller must supply the exact contents uploaded to `tables.directory`.
+    pub(crate) fn from_upload(
         plan: &'a MemberPlan,
-        tables: PairedReadTables<T>,
+        tables: PairedReadTables<&'a DeviceTable<F128>>,
         directory: &[F128],
         live_gf: usize,
     ) -> Result<Self, ScheduleError> {
@@ -369,42 +372,25 @@ impl<'a, T: Table> PairedReadCore<'a, T> {
             return Err(invalid());
         }
         admit(&tables.declarations(plan, live_gf))?;
+        let terminal = PairedTerminal::new(plan, tables)?;
+        let inputs = tables
+            .sources()
+            .into_iter()
+            .chain(tables.workspace(plan.log_t()))
+            .collect();
         Ok(Self {
             plan,
-            terminal: PairedTerminal::new(plan, tables)?,
+            terminal,
             tables,
             windows: windows(plan.log_t()),
             live_gf: live_gf_u32,
+            inputs,
         })
-    }
-
-    pub(crate) fn enqueue(
-        &self,
-        step: &impl Slots<T>,
-        kernels: &impl Kernels,
-    ) -> Result<(i32, u8), Failure> {
-        self.emit(step, kernels, self.plan.step_for(step)?)
-    }
-
-    pub(super) fn emit(
-        &self,
-        step: &impl Slots<T>,
-        kernels: &impl Kernels,
-        local: MemberStep,
-    ) -> Result<(i32, u8), Failure> {
-        let bits = self.plan.bits();
-        match local {
-            MemberStep::Round { round } if round < bits => self.address(step, kernels, round),
-            MemberStep::Round { round } => self.cycle(step, kernels, round - bits),
-            MemberStep::Terminal { first, len, .. } => {
-                self.terminal.emit(step, kernels, first, len)
-            }
-        }
     }
 
     fn decoded_level(
         &self,
-        step: &impl Slots<T>,
+        step: &impl Slots<&'a DeviceTable<F128>>,
         scratch: *const c_void,
     ) -> Result<[*mut c_void; 4], Failure> {
         if paired_banked(self.plan.log_t()) {
@@ -414,7 +400,7 @@ impl<'a, T: Table> PairedReadCore<'a, T> {
         }
     }
 
-    fn leased(&self, step: &impl Slots<T>) -> Result<PairedLeased, Failure> {
+    fn leased(&self, step: &impl Slots<&'a DeviceTable<F128>>) -> Result<PairedLeased, Failure> {
         let t = &self.tables;
         Ok(PairedLeased {
             operands: step.input(t.operands)?,
@@ -431,52 +417,13 @@ impl<'a, T: Table> PairedReadCore<'a, T> {
 
     fn address(
         &self,
-        step: &impl Slots<T>,
-        kernels: &impl Kernels,
+        step: &impl Slots<&'a DeviceTable<F128>>,
         bit: usize,
     ) -> Result<(i32, u8), Failure> {
         let l = self.leased(step)?;
         let (log_t, bits) = (self.plan.log_t(), self.plan.bits() as u32);
         let (chunks, chunk_len) = chunking(log_t);
         let split = SplitPoint::new(log_t);
-        let deltas = PairedDeltasArgs {
-            operands: l.operands,
-            inc: l.inc,
-            directory: l.directory,
-            inc_hi: l.inc_hi,
-            inc_map: l.inc_map,
-            initial: field(l.constants, PAIRED_COEFFICIENTS),
-            checkpoints: l.checkpoints.cast_mut(),
-            chunks: chunks as u64,
-            chunk_len: chunk_len as u64,
-            bits,
-            live_gf: self.live_gf,
-        };
-        let prefix = PrefixArgs {
-            checkpoints: l.checkpoints.cast_mut(),
-            chunks: chunks as u64,
-            bits,
-            reserved: 0,
-        };
-        let scan = PairedScanArgs {
-            operands: l.operands,
-            inc: l.inc,
-            directory: l.directory,
-            inc_hi: l.inc_hi,
-            inc_map: l.inc_map,
-            checkpoints: l.checkpoints,
-            eq: l.eq,
-            coefficients: l.constants,
-            partials: l.scratch.cast_mut(),
-            bound: draws(step, 1, bit)?,
-            chunks: chunks as u64,
-            chunk_len: chunk_len as u64,
-            hi_offset: split.high_offset() as u64,
-            lo_bits: split.lo as u32,
-            bit: bit as u32,
-            bits,
-            live_gf: self.live_gf,
-        };
         let (out, stream) = step.destination();
         let blocks = chunks.div_ceil(WARPS) as u64;
         let status = if bit >= 2 && bit.is_multiple_of(2) {
@@ -491,52 +438,98 @@ impl<'a, T: Table> PairedReadCore<'a, T> {
                 reserved: 0,
             };
             // SAFETY: the preceding packed scan populated `PAIRED_PACKED_STATE` on this stream.
-            unsafe { kernels.launch(Launch::PackedAddressMessage(&message), stream) }
-        } else if bit >= 1 && !bit.is_multiple_of(2) && bit + 1 < self.plan.bits() {
-            let message = PackedAddressMessageArgs {
-                partials: l.scratch,
-                state: field(l.scratch, PAIRED_PACKED_STATE).cast_mut(),
-                previous: ptr::null(),
-                coefficient: step.draw(0)?,
-                out,
-                blocks,
-                mode: 1,
-                reserved: 0,
-            };
-            let launches = [
-                Launch::PairedScanPacked(&scan),
-                Launch::PackedAddressMessage(&message),
-            ];
-            // SAFETY: every address is a leased input, destination, or draw slot checked in `new`.
-            unsafe { launch_all(kernels, stream, &launches) }
+            unsafe { bjg_registers_packed_address_message(&message, stream) }
         } else {
-            let message = AddressMessageArgs {
-                partials: l.scratch,
-                coefficient: step.draw(0)?,
-                out,
-                blocks,
+            let scan = PairedScanArgs {
+                operands: l.operands,
+                inc: l.inc,
+                directory: l.directory,
+                inc_hi: l.inc_hi,
+                inc_map: l.inc_map,
+                checkpoints: l.checkpoints,
+                eq: l.eq,
+                coefficients: l.constants,
+                partials: l.scratch.cast_mut(),
+                bound: draws(step, 1, bit)?,
+                chunks: chunks as u64,
+                chunk_len: chunk_len as u64,
+                hi_offset: split.high_offset() as u64,
+                lo_bits: split.lo as u32,
+                bit: bit as u32,
+                bits,
+                live_gf: self.live_gf,
             };
-            let launches = [
-                Launch::PairedDeltas(&deltas),
-                Launch::Prefix(&prefix),
-                Launch::PairedScan(&scan),
-                Launch::AddressMessage(&message),
-            ];
-            let launches = if bit == 0 {
-                &launches[..]
+            if bit >= 1 && !bit.is_multiple_of(2) && bit + 1 < self.plan.bits() {
+                let message = PackedAddressMessageArgs {
+                    partials: l.scratch,
+                    state: field(l.scratch, PAIRED_PACKED_STATE).cast_mut(),
+                    previous: ptr::null(),
+                    coefficient: step.draw(0)?,
+                    out,
+                    blocks,
+                    mode: 1,
+                    reserved: 0,
+                };
+                // SAFETY: every address is a leased input, destination, or draw slot checked in `from_upload`.
+                unsafe {
+                    launch_seq!(
+                        bjg_registers_paired_scan_packed(&scan, stream),
+                        bjg_registers_packed_address_message(&message, stream),
+                    )
+                }
             } else {
-                &launches[2..]
-            };
-            // SAFETY: every address is a leased input, destination, or draw slot checked in `new`.
-            unsafe { launch_all(kernels, stream, launches) }
+                let message = AddressMessageArgs {
+                    partials: l.scratch,
+                    coefficient: step.draw(0)?,
+                    out,
+                    blocks,
+                };
+                if bit == 0 {
+                    let deltas = PairedDeltasArgs {
+                        operands: l.operands,
+                        inc: l.inc,
+                        directory: l.directory,
+                        inc_hi: l.inc_hi,
+                        inc_map: l.inc_map,
+                        initial: field(l.constants, PAIRED_COEFFICIENTS),
+                        checkpoints: l.checkpoints.cast_mut(),
+                        chunks: chunks as u64,
+                        chunk_len: chunk_len as u64,
+                        bits,
+                        live_gf: self.live_gf,
+                    };
+                    let prefix = PrefixArgs {
+                        checkpoints: l.checkpoints.cast_mut(),
+                        chunks: chunks as u64,
+                        bits,
+                        reserved: 0,
+                    };
+                    // SAFETY: every address is a leased input, destination, or draw slot checked in `from_upload`.
+                    unsafe {
+                        launch_seq!(
+                            bjg_registers_paired_deltas(&deltas, stream),
+                            bjg_registers_prefix(&prefix, stream),
+                            bjg_registers_paired_scan(&scan, stream),
+                            bjg_registers_address_message(&message, stream),
+                        )
+                    }
+                } else {
+                    // SAFETY: every address is a leased input, destination, or draw slot checked in `from_upload`.
+                    unsafe {
+                        launch_seq!(
+                            bjg_registers_paired_scan(&scan, stream),
+                            bjg_registers_address_message(&message, stream),
+                        )
+                    }
+                }
+            }
         };
         Ok((status, PAIRED_DEGREE[0]))
     }
 
     fn cycle(
         &self,
-        step: &impl Slots<T>,
-        kernels: &impl Kernels,
+        step: &impl Slots<&'a DeviceTable<F128>>,
         cycle: usize,
     ) -> Result<(i32, u8), Failure> {
         let l = self.leased(step)?;
@@ -569,10 +562,9 @@ impl<'a, T: Table> PairedReadCore<'a, T> {
             coordinate: cycle as u32,
             reset: u32::from(cycle == 0),
         };
-        let (decode, round);
-        let first = if cycle < PAIRED_DECODED {
+        let status = if cycle < PAIRED_DECODED {
             let written = cycle + 1 == decoded;
-            decode = PairedDecodeArgs {
+            let decode = PairedDecodeArgs {
                 operands: l.operands,
                 inc: l.inc,
                 directory: l.directory,
@@ -598,10 +590,16 @@ impl<'a, T: Table> PairedReadCore<'a, T> {
                 bits: bits as u32,
                 live_gf: self.live_gf,
             };
-            Launch::PairedDecode(&decode)
+            // SAFETY: leased and disjoint as checked in `from_upload`.
+            unsafe {
+                launch_seq!(
+                    bjg_registers_paired_decode(&decode, stream),
+                    bjg_registers_paired_cycle_message(&message, stream),
+                )
+            }
         } else {
             let from_a = writes_a(cycle - 1, decoded);
-            round = PairedRoundArgs {
+            let round = PairedRoundArgs {
                 from: self
                     .tables
                     .bank(step, from_a)?
@@ -616,78 +614,14 @@ impl<'a, T: Table> PairedReadCore<'a, T> {
                 lo_bits: lo_bits as u32,
                 blocks: blocks as u32,
             };
-            Launch::PairedRound(&round)
-        };
-        // SAFETY: leased and disjoint as checked in `new`; fused rounds alternate banks.
-        let status = unsafe {
-            launch_all(
-                kernels,
-                stream,
-                &[first, Launch::PairedCycleMessage(&message)],
-            )
+            // SAFETY: leased and disjoint as checked in `from_upload`; fused rounds alternate banks.
+            unsafe {
+                launch_seq!(
+                    bjg_registers_paired_round(&round, stream),
+                    bjg_registers_paired_cycle_message(&message, stream),
+                )
+            }
         };
         Ok((status, PAIRED_DEGREE[1]))
-    }
-}
-
-/// Paired register read-check device producer, run on a [`PreparedMember`].
-pub struct PairedRegistersRead<'a> {
-    core: PairedReadCore<'a, &'a DeviceTable<F128>>,
-    inputs: Vec<&'a DeviceTable<F128>>,
-}
-
-impl<'a> PairedRegistersRead<'a> {
-    pub fn batch_inputs(&self) -> &[&'a DeviceTable<F128>] {
-        &self.inputs
-    }
-
-    pub fn new(
-        plan: &'a MemberPlan,
-        tables: PairedReadTables<&'a DeviceTable<F128>>,
-        live_gf: usize,
-    ) -> Result<Self, ScheduleError> {
-        let directory = tables
-            .directory
-            .to_host()
-            .map_err(|_| ScheduleError::at(0, Failure::TableShape))?;
-        Self::from_upload(plan, tables, &directory, live_gf)
-    }
-
-    pub(crate) fn emit_batch(
-        &self,
-        step: &impl Slots<&'a DeviceTable<F128>>,
-        local: MemberStep,
-    ) -> Result<(i32, u8), Failure> {
-        self.core.emit(step, &Cuda, local)
-    }
-
-    /// The caller must supply the exact contents uploaded to `tables.directory`.
-    pub(crate) fn from_upload(
-        plan: &'a MemberPlan,
-        tables: PairedReadTables<&'a DeviceTable<F128>>,
-        directory: &[F128],
-        live_gf: usize,
-    ) -> Result<Self, ScheduleError> {
-        let core = PairedReadCore::new(plan, tables, directory, live_gf)?;
-        let inputs = tables
-            .sources()
-            .into_iter()
-            .chain(tables.workspace(plan.log_t()))
-            .collect();
-        Ok(Self { core, inputs })
-    }
-
-    pub fn run(
-        &self,
-        schedule: &PreparedMember<'_>,
-        start: &EndState,
-        values: &Values,
-        mode: TailMode,
-    ) -> Result<Run, ScheduleError> {
-        let producer = Adapter {
-            inputs: &self.inputs,
-            enqueue: |step: ProducerStep<'_>| self.core.enqueue(&step, &Cuda),
-        };
-        schedule.run(self.core.plan, &producer, start, values, mode)
     }
 }

@@ -10,11 +10,11 @@ use crate::bitz::piop::Support;
 use crate::grinding::policy::BITZ_PRIME_MAX_BITS;
 use num_bigint::BigUint;
 
-#[cfg(any(test, feature = "fixture-generation"))]
+#[cfg(any(test, feature = "test-utils"))]
 mod zk;
-#[cfg(any(test, feature = "fixture-generation"))]
+#[cfg(any(test, feature = "test-utils"))]
 pub use zk::Charge;
-#[cfg(any(test, feature = "fixture-generation"))]
+#[cfg(any(test, feature = "test-utils"))]
 pub(super) use zk::ZkSites;
 
 /// A version-published fixed prime `q0 = k*2^64 + 1` with its Proth witness.

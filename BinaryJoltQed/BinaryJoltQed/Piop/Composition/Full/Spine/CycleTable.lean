@@ -38,7 +38,7 @@ capped at the committed one. Rust passes the native sheets as the trace sheets. 
 the table well formed for every shape. Rust rejects a table whose trace sheets exceed its
 committed sheets. So whenever Rust accepts, the cap does nothing (`fullTable_logTraceSheets`).
 
-`crates/binary-jolt-verifier/src/stages/reduce/cycles/verify.rs::draw_family`, `:313-314`,
+`crates/binary-jolt-verifier/src/stages/reduce/cycles/verify.rs::draw_family`, `:322-323`,
 `stages/reduce/cycles/family/hosted.rs::FamilyMember::draw_admitted`,
 `crates/binary-jolt-verifier/src/stages/reduce/cycles/family.rs::TensorRead::lifted` -/
 def fullTable (s : Shape) : Reduce.Cycles.SizedTable s.core.logT (committedBundle s) where

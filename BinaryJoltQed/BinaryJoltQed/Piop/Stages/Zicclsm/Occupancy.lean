@@ -56,7 +56,7 @@ def records : Family → Option ℕ
 `crates/binary-jolt-verifier/src/statement/straddle.rs::FamilyDescriptor::has_straddle_load`,
 `crates/binary-jolt-verifier/src/stages/router/slots/verify.rs:88`,
 `crates/binary-jolt-verifier/src/stages/router/cycles/router_cycle.rs:292`,
-`crates/binary-jolt-verifier/src/stages/reduce/cycles/verify.rs:234-240` -/
+`crates/binary-jolt-verifier/src/stages/reduce/cycles/verify.rs:242-248` -/
 def hasLoad : Bool :=
   occ.load.isSome
 

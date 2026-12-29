@@ -45,8 +45,9 @@ impl PortFamily {
             return Err(PortError::Geometry("a scalar family needs public tiles"));
         };
         let class = tiles.class();
-        let live = PortColumn::Tile { class };
         let mut builder = Builder::new(self, reads);
+        // Under reservations the private activity gates every record.
+        let live = builder.selector(0);
         match relation {
             RecordRelation::LinkWeights | RecordRelation::LinkCount => {
                 let cycle: Vec<_> = self
@@ -55,9 +56,21 @@ impl PortFamily {
                     .collect();
                 if relation == RecordRelation::LinkWeights {
                     let mask = builder.column(PortColumn::Mask { words: 1 });
-                    for key in [PortColumn::JointTile { class }, PortColumn::TraceWeight] {
+                    let gate = tiles.activity().then(|| builder.column(live));
+                    let joint = match gate {
+                        Some(_) => PortColumn::Equality,
+                        None => PortColumn::JointTile { class },
+                    };
+                    for key in [joint, PortColumn::TraceWeight] {
                         let weight = builder.column(key);
-                        builder.indexed(Coefficient::One, &[mask, weight], &cycle);
+                        match gate {
+                            Some(gate) => builder.indexed(Coefficient::One, &[mask, weight, gate], &cycle),
+                            None => builder.indexed(Coefficient::One, &[mask, weight], &cycle),
+                        }
+                    }
+                    if let Some(gate) = gate {
+                        let equality = builder.column(PortColumn::Equality);
+                        self.neutral_words(&mut builder, [mask, equality, gate]);
                     }
                 } else {
                     let selector = builder.column(live);
@@ -67,7 +80,13 @@ impl PortFamily {
             RecordRelation::LinkTable => {
                 // The public sum of class codes and offsets is already evaluated
                 // at u. Multiplying it by E(g) preserves it since Σ_g E(g) = 1.
-                builder.term(Coefficient::StraddleClass, &[PortColumn::Equality]);
+                // Activity is private, so each record's code is gated instead.
+                if tiles.activity() {
+                    let codes = [PortColumn::Equality, PortColumn::Codes, live];
+                    builder.term(Coefficient::One, &codes);
+                } else {
+                    builder.term(Coefficient::StraddleClass, &[PortColumn::Equality]);
+                }
                 let base = PortColumn::Read(Functional::Straddle(StraddleRead::Base));
                 builder.term(
                     Coefficient::StraddleAddress,

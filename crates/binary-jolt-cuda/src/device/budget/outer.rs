@@ -50,13 +50,4 @@ impl Shape {
     pub(crate) fn outer_layout(&self) -> Option<&OuterLayout> {
         self.outer.as_ref()
     }
-
-    /// The bytes of the native outer lane, excluding per-cut hosted tables,
-    /// or `None` when the shape has not declared the batch.
-    /// [`fits`](super::fits) places them as tables, so the plan's `spartan.outer`
-    /// reservation is then zero.
-    #[cfg(any(test, feature = "test-utils"))]
-    pub fn outer_bytes(&self) -> Option<u64> {
-        self.outer.as_ref().map(OuterLayout::bytes)
-    }
 }

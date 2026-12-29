@@ -146,7 +146,10 @@ impl Projection<'_> {
         let mut counts = [0; N];
         for (count, domain) in counts.iter_mut().zip(domains) {
             if let Some(domain) = domain {
-                *count = self.count(domain).ok_or(ChunkingError::Dimension)?;
+                let Some(value) = self.count(domain) else {
+                    return Err(ChunkingError::Dimension);
+                };
+                *count = value;
             }
         }
         Ok(counts)

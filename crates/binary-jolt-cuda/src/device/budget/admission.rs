@@ -37,17 +37,6 @@ const EXPANDED_BYTES_PER_CYCLE: u64 = 8 * 8 + 4;
 /// Places the shape's live regions and admits the exact size that the device
 /// will allocate. The census and batch lanes refine each estimated region.
 pub fn fits(shape: &Shape) -> Result<ArenaPlan, Refusal> {
-    if shape.whir.is_some() {
-        return place(shape, OPEN).or_else(|_| place(shape, COMMIT));
-    }
-    place(shape, COMMIT)
-}
-
-pub(crate) fn fits_regenerating(shape: &Shape) -> Result<ArenaPlan, Refusal> {
-    place(shape, COMMIT)
-}
-
-fn place(shape: &Shape, codeword_last: u32) -> Result<ArenaPlan, Refusal> {
     if matches!(shape.storage, Storage::Oracles) {
         let plan = shape
             .tables
@@ -115,11 +104,7 @@ fn place(shape: &Shape, codeword_last: u32) -> Result<ArenaPlan, Refusal> {
     let memory_bytecode = shape.memory.declared_bytecode() || continuation;
     let ram_image_estimate = estimate(memory_read, 4)?;
 
-    let trace_samples = if codeword_last == OPEN {
-        commit_samples
-    } else {
-        0
-    };
+    let trace_samples = commit_samples;
     let aux_samples = shape
         .auxiliary_extents()
         .map_or(0, |aux| aux.commit_samples);
@@ -167,13 +152,7 @@ fn place(shape: &Shape, codeword_last: u32) -> Result<ArenaPlan, Refusal> {
             true,
         ),
         ("level-0 Merkle tree", tree, COMMIT, OPEN, false),
-        (
-            "WHIR commit codeword",
-            codeword,
-            COMMIT,
-            codeword_last,
-            false,
-        ),
+        ("WHIR commit codeword", codeword, COMMIT, OPEN, false),
         (
             COMMIT_SAMPLES,
             samples_bytes,
@@ -327,7 +306,7 @@ mod tests {
 
     use super::*;
     use crate::continuation_plan::SNAPSHOT_SLOTS;
-    use crate::device::whir::{admits, trace_retains_codeword, CODEWORD};
+    use crate::device::whir::{admits, CODEWORD};
     use crate::device::{ExpandCapacity, StreamArtifacts};
     use binary_jolt_arith::{Addon, Bytecode, Configuration, FamilyKind, Layout};
     use binary_jolt_pcs::backend::CheckedCommitShape;
@@ -461,7 +440,6 @@ mod tests {
             .regions()
             .iter()
             .any(|(r, _)| r.name == "static program" || r.name == "scatter plan"));
-        assert!(trace_retains_codeword(&plan));
         assert!(admits(&plan, &commit));
         assert!(plan.bytes() + oracle_bytes <= DEVICE_BYTES - ARENA_RESERVE_BYTES);
 
@@ -492,7 +470,10 @@ mod tests {
         );
 
         let (empty_plan, empty_commit) = build_stream_cut(&empty_cut);
-        assert!(trace_retains_codeword(&empty_plan));
+        assert!(empty_plan
+            .regions()
+            .iter()
+            .any(|(r, _)| r.name == CODEWORD && r.last == OPEN));
         assert!(admits(&empty_plan, &empty_commit));
         assert!(empty_plan.bytes() + oracle_bytes <= DEVICE_BYTES - ARENA_RESERVE_BYTES);
         let static_offsets = |placed: &ArenaPlan| {

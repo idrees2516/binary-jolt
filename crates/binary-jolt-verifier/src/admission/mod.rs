@@ -11,6 +11,8 @@ use descriptor::ComponentMapError;
 use descriptor::DomainError;
 pub use descriptor::{AdmittedDescriptor, CataloguePolicy, ContinuationPolicy, DescriptorPolicy};
 
+#[cfg(any(test, feature = "test-utils"))]
+use crate::bitz::plan::PlanError;
 use thiserror::Error;
 
 use wire_bound::WireBoundError;
@@ -36,9 +38,17 @@ pub enum AdmissionError {
     ChunkCapExceeded { cap: u32, limit: u32 },
     #[error("descriptor names no defined route")]
     RouteUndefined,
+    #[error("no certification covers the joined entry of a committed zero-knowledge row")]
+    JoinUncertified,
+    /// A zero-knowledge advised row whose advice cap exceeds the one its trace rows price.
+    #[error("advice cap {cap} exceeds the {limit} bytes the zero-knowledge trace rows price")]
+    AdviceUnpriced { cap: u64, limit: u64 },
     #[cfg(any(test, feature = "test-utils"))]
     #[error(transparent)]
     ComponentMap(#[from] ComponentMapError),
+    #[cfg(any(test, feature = "test-utils"))]
+    #[error(transparent)]
+    Plan(#[from] PlanError),
 }
 
 #[cfg(all(test, feature = "test-utils"))]

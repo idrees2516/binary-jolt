@@ -89,6 +89,7 @@ fn link_addr_summand_matches_a_literal_record_sum() {
                     Some(read.evaluate(&aux).unwrap())
                 }
                 PortColumn::Mask { .. }
+                | PortColumn::Codes
                 | PortColumn::Tile { .. }
                 | PortColumn::JointTile { .. }
                 | PortColumn::TraceWeight

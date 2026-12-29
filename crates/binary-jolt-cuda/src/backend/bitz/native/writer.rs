@@ -1,52 +1,56 @@
 //! One device transcript, interrupted only to commit the WHIR rows.
-#[cfg(feature = "cuda")]
 use self::submit::Launch;
+#[cfg(feature = "cuda")]
 use super::messages::ForestWriter;
 use super::*;
 use crate::backend::bitz::shared::Shared;
-use crate::backend::memory::replay_verifier;
 #[cfg(feature = "cuda")]
+use crate::backend::bitz::shared::SharedTickHandle;
+use crate::backend::memory::replay_verifier;
 use crate::backend::{outer::sparse::JointOuter, CudaAuxiliaryCommitted};
 use crate::bitz::aux_reduce::records_projection::PlacedM;
 use crate::bitz::tree::folded::{writer_basis, BatchPlan, ForestLease};
 use crate::bitz::{compact::Geometry, query::QueryGeometry};
 use crate::device::encoding::{from_limbs, limbs};
 use crate::device::telemetry::{self, Producer, Stage};
-use binary_jolt_integer::SMALL_PRIMES;
-use binary_jolt_prover::bitz::exponent::lent;
 #[cfg(feature = "cuda")]
-use binary_jolt_prover::bitz::front::PlacedGeometry;
-use binary_jolt_prover::bitz::front::{AuxiliaryCommitted, IntegerRun};
-use binary_jolt_prover::prover::bigint::SharedKeccakDriver;
-use binary_jolt_transcript::{
-    event::ClearSends,
-    schedule::{EndState, Output},
+use crate::keccak_gkr::{
+    SharedTickPlan, SHARED_MAX_BITZ, SHARED_MAX_ROUNDS, SHARED_RECEIPT_CHALLENGES_OFFSET,
+    SHARED_RECEIPT_SELECTOR_OFFSET,
 };
+use binary_jolt_integer::SMALL_PRIMES;
+#[cfg(feature = "cuda")]
+use binary_jolt_prover::bitz::exponent::lent;
+use binary_jolt_prover::bitz::front::{AuxiliaryCommitted, IntegerRun, PlacedGeometry};
+use binary_jolt_prover::prover::bigint::SharedKeccakDriver;
+#[cfg(feature = "cuda")]
+use binary_jolt_transcript::event::ClearSends;
+use binary_jolt_transcript::schedule::{EndState, Output};
+#[cfg(feature = "cuda")]
+use binary_jolt_transcript::sumcheck::append_scheduled_round;
+#[cfg(feature = "cuda")]
+use binary_jolt_verifier::bitz::exponent::{
+    batch::{BatchLayer, ARITY, ARITY_LOG},
+    gkr::{child_point, combine_children},
+    proof::{ExponentSend, ProofWriter},
+};
+#[cfg(feature = "cuda")]
+use binary_jolt_verifier::chains::Tick;
+#[cfg(feature = "cuda")]
+use binary_jolt_verifier::grinding::GrindBits;
 use binary_jolt_verifier::grinding::VectorProver;
+#[cfg(feature = "cuda")]
+use binary_jolt_verifier::transcript::{absorb, bind_derived_clear_hook, Fields128};
 use binary_jolt_verifier::{
     bitz::{
-        exponent::{
-            batch::{Batch, ARITY, ARITY_LOG},
-            gkr::{child_point, combine_children},
-            proof::ExponentSend,
-        },
+        exponent::batch::Batch,
         plan::{BitzVersion, Schedule, WorkWeights},
         prime::PrimeError,
     },
-    transcript::{absorb, bind_derived_clear_hook, BinaryJoltTranscript, Fields128},
+    transcript::BinaryJoltTranscript,
 };
-use jolt_field::One;
-use jolt_poly::{gruen_mul_linear, UnivariatePoly};
-use jolt_sumcheck::{
-    prover::{prove_batch, SequentialRounds},
-    ClearSumcheckRecorder, ProveRounds, SumcheckError, SumcheckRecorder,
-};
-use jolt_transcript::{FieldTranscript, ProverTranscript};
-#[cfg(not(feature = "cuda"))]
-use std::ffi::c_void;
-#[cfg(not(feature = "cuda"))]
-use std::sync::Arc;
-#[cfg(feature = "cuda")]
+use jolt_field::{One, Zero};
+use jolt_transcript::{FieldTranscript, Transcript};
 pub(in crate::backend) mod submit;
 #[cfg(all(test, feature = "test-utils"))]
 mod tests;
@@ -101,64 +105,14 @@ struct ForestArgs {
     basis: u64,
     bytes: u64,
 }
-#[expect(
-    unsafe_code,
-    reason = "native storage sizes and host numerical fixture"
-)]
+#[expect(unsafe_code, reason = "query compiled CUDA storage sizes")]
 unsafe extern "C" {
-    #[cfg_attr(not(feature = "cuda"), link_name = "binary_jolt_bitz_front_size_host")]
     fn binary_jolt_bitz_front_size() -> u64;
-    #[cfg_attr(not(feature = "cuda"), link_name = "binary_jolt_bitz_forest_size_host")]
     fn binary_jolt_bitz_forest_size(pieces: u32) -> u64;
-    #[cfg(not(feature = "cuda"))]
-    fn binary_jolt_bitz_front_host(
-        node: *mut c_void,
-        front: *mut c_void,
-        fault: *mut u32,
-        prime: &PrimeParameters,
-        plan: &FrontPlan,
-        batch: &BatchPlan,
-        leases: *const ForestLease,
-        args: &ForestArgs,
-    ) -> u32;
-    #[cfg(not(feature = "cuda"))]
-    fn binary_jolt_bitz_replay_forest_host(node: *mut c_void, fault: *mut u32) -> u32;
-    #[cfg(not(feature = "cuda"))]
-    fn binary_jolt_bitz_forest_step_host(
-        node: *mut c_void,
-        fault: *mut u32,
-        op: u32,
-        index: u64,
-    ) -> u32;
-    #[cfg(not(feature = "cuda"))]
-    fn binary_jolt_bitz_forest_bind_round_host(
-        node: *mut c_void,
-        fault: *mut u32,
-        round: u32,
-        rho_lo: u64,
-        rho_hi: u64,
-    ) -> u32;
-    #[cfg(not(feature = "cuda"))]
-    fn binary_jolt_bitz_forest_apply_selector_host(
-        node: *mut c_void,
-        fault: *mut u32,
-        s0_lo: u64,
-        s0_hi: u64,
-        s1_lo: u64,
-        s1_hi: u64,
-    ) -> u32;
-    #[cfg(not(feature = "cuda"))]
-    fn binary_jolt_bitz_complete_host(node: *mut c_void, fault: *mut u32) -> u32;
 }
+#[cfg(feature = "cuda")]
 const OP_ROOTS: u32 = 2;
-#[cfg(not(feature = "cuda"))]
-const OP_ROUND: u32 = 3;
-#[cfg(not(feature = "cuda"))]
-const OP_COMPILE: u32 = 4;
-#[cfg(not(feature = "cuda"))]
-const OP_PROJECT: u32 = 5;
-#[cfg(not(feature = "cuda"))]
-const OP_NORMALIZE: u32 = 6;
+#[cfg(feature = "cuda")]
 const SHARED_TICK_BIT: u64 = 1u64 << 63;
 type Table = DeviceTable<F128>;
 fn address(t: &Table) -> u64 {
@@ -395,13 +349,6 @@ impl ArithmeticWriter<'_, '_> {
         })
     }
 
-    #[cfg_attr(
-        not(feature = "cuda"),
-        expect(
-            unsafe_code,
-            reason = "host replay pins the same checked leases as the device"
-        )
-    )]
     fn run(
         &mut self,
         (records, bits): (RecordTables<'_>, BitzBitViewArgs),
@@ -474,7 +421,6 @@ impl ArithmeticWriter<'_, '_> {
         if tables.iter().any(|t| !ctx.same_context(&t.ctx)) {
             return Err(BitzError::Shape);
         }
-        #[cfg(feature = "cuda")]
         let launch = Launch {
             ctx,
             tables,
@@ -486,25 +432,7 @@ impl ArithmeticWriter<'_, '_> {
             fault,
             completion: &workspace.partials[0],
         };
-        #[cfg(feature = "cuda")]
         let status = launch.front(&prepared.prime)?;
-        #[cfg(not(feature = "cuda"))]
-        let status = {
-            telemetry::called("binary_jolt_launch_bitz_resident");
-            // SAFETY: the backed test arena retains every table in this call through normalization.
-            unsafe {
-                binary_jolt_bitz_front_host(
-                    node.device_mut(),
-                    front.device_mut(),
-                    fault.device_mut().cast(),
-                    &prepared.prime,
-                    &prepared.config,
-                    &banks.schedule,
-                    banks.leases.as_ptr(),
-                    &prepared.args,
-                )
-            }
-        };
         if status != 0 {
             return Err(crate::backend::bitz::resident_fault(status));
         }
@@ -540,24 +468,27 @@ impl ArithmeticWriter<'_, '_> {
             &partials,
         )
         .map_err(device_error)?;
+        #[cfg(feature = "cuda")]
         if let Some(shared) = self.keccak.take() {
-            let mut stepper = ForestStepper {
-                #[cfg(feature = "cuda")]
-                launch: &launch,
-                #[cfg(not(feature = "cuda"))]
-                node: &node,
-                #[cfg(not(feature = "cuda"))]
-                fault,
+            let check_fault = |status: u32| -> Result<(), BitzError> {
+                if status != 0 {
+                    return Err(crate::backend::bitz::resident_fault(status));
+                }
+                Ok(())
             };
             let mut cursor = values.len();
+            let read_delta_with_head =
+                |cursor: &mut usize| -> Result<(Vec<F128>, Vec<F128>), BitzError> {
+                    let (head, all) = read()?;
+                    let delta = all
+                        .get(*cursor..)
+                        .ok_or(BitzError::ScheduleReceipt)?
+                        .to_vec();
+                    *cursor = all.len();
+                    Ok((head, delta))
+                };
             let read_delta = |cursor: &mut usize| -> Result<Vec<F128>, BitzError> {
-                let (_, all) = read()?;
-                let delta = all
-                    .get(*cursor..)
-                    .ok_or(BitzError::ScheduleReceipt)?
-                    .to_vec();
-                *cursor = all.len();
-                Ok(delta)
+                Ok(read_delta_with_head(cursor)?.1)
             };
             let sync_tape = |transcript: &BinaryJoltTranscript,
                              skipped_sites: usize|
@@ -572,7 +503,7 @@ impl ArithmeticWriter<'_, '_> {
                 Ok(())
             };
             let batch = Batch::new(&plan.schedule.levels);
-            stepper.step(OP_ROOTS, 0)?;
+            check_fault(launch.step_op(OP_ROOTS, 0)?)?;
             let roots_delta = read_delta(&mut cursor)?;
             let (bitz_writer, point, claim) =
                 messages::forest_head(self.transcript, plan, &roots_delta, &partials, self.wire)?;
@@ -580,8 +511,11 @@ impl ArithmeticWriter<'_, '_> {
             let mut state = Some((bitz_writer, point, claim, partials, first));
             let mut finished = None;
             let mut bitz_err: Option<BitzError> = None;
-            let envelope_res =
-                shared.prove(self.transcript, vectors, self.wire, |transcript, driver| {
+            let envelope_res = shared.prove(
+                self.transcript,
+                vectors,
+                self.wire,
+                |transcript, driver, shared_handle| {
                     let Some((mut bitz_writer, mut point, mut claim, partials, first)) =
                         state.take()
                     else {
@@ -592,6 +526,7 @@ impl ArithmeticWriter<'_, '_> {
                     };
                     let run_body = || -> Result<_, BitzError> {
                         let mut standalone = ClearSends;
+                        let mut skipped_sites = 0usize;
                         let ticks: Vec<_> = driver.plan().ticks().collect();
                         for tick in ticks {
                             if tick.bitz.is_none() && tick.keccak.is_some() {
@@ -601,14 +536,11 @@ impl ArithmeticWriter<'_, '_> {
                             let layer = tick.bitz.ok_or(BitzError::Shape)?;
                             let parent_vars = layer.parent_vars();
                             if tick.keccak.is_none() {
-                                sync_tape(transcript, 0)?;
-                                for (round, count) in round_groups(batch, parent_vars) {
-                                    stepper.round(
-                                        ((layer.index() as u64) << 32) | round as u64,
-                                        count,
-                                        None,
-                                    )?;
-                                }
+                                sync_tape(transcript, std::mem::take(&mut skipped_sites))?;
+                                check_fault(launch.unshared_layer_rounds(
+                                    layer.index(),
+                                    round_groups(batch, parent_vars),
+                                )?)?;
                                 let layer_delta = read_delta(&mut cursor)?;
                                 (point, claim) = messages::forest_unshared_layer(
                                     transcript,
@@ -626,90 +558,25 @@ impl ArithmeticWriter<'_, '_> {
                             bind_derived_clear_hook(transcript, &claim);
                             let (product_value, coeffs) =
                                 driver.tick_prologue(transcript).map_err(device_error)?;
-                            let prelude = tick.prelude([claim, product_value], coeffs)?;
-                            let mut bitz_rounds = PlacedBitzTickRounds {
-                                stepper: &mut stepper,
-                                global: &banks.batch[3],
-                                layer_idx: layer.index() as u64,
-                                point: &point,
-                                prefix: F128::one(),
-                            };
-                            let mut keccak_rounds = SharedKeccakTickRounds {
+                            (point, claim) = run_device_shared_tick(
+                                &launch,
+                                shared_handle,
+                                transcript,
                                 driver,
-                                rounds: tick.keccak_rounds(),
-                            };
-                            let mut recorder = ClearSumcheckRecorder::new();
-                            let proved = prove_batch(
-                                &prelude,
-                                &mut [&mut bitz_rounds, &mut keccak_rounds],
-                                &mut SequentialRounds,
-                                &mut recorder,
-                                transcript,
-                            )
-                            .map_err(device_error)?;
-                            let sumcheck_proof = recorder
-                                .finish(&[], transcript)
-                                .map_err(device_error)?
-                                .proof;
-                            let mut nonces = sumcheck_proof.pow_nonces.into_iter();
-                            for (index, (poly, round)) in sumcheck_proof
-                                .round_polynomials
-                                .iter()
-                                .zip(tick.shared_rounds::<BinaryJoltTranscript>())
-                                .enumerate()
-                            {
-                                let (_, bits) = round.map_err(device_error)?;
-                                let message = ExponentSend::Round {
-                                    layer: layer.index(),
-                                    round: index,
-                                    joint: true,
-                                };
-                                driver.write_tick_values(message, poly.coeffs_except_linear_term());
-                                driver
-                                    .write_tick_nonce(
-                                        bits,
-                                        (bits != 0).then(|| nonces.next()).flatten(),
-                                    )
-                                    .map_err(device_error)?;
-                            }
-                            let children = banks.batch[4].read_prefix(ARITY)?;
-                            let message = ExponentSend::Children {
-                                layer: layer.index(),
-                            };
-                            let (out, sends) = lent(driver.stream(), &mut standalone);
-                            let sent = ForestWriter::new(&mut bitz_writer, out, sends)
-                                .send(message, &children);
-                            absorb(
-                                transcript,
-                                &Fields128::new(&sent, ARITY).map_err(device_error)?,
-                            );
-                            driver.tick_terminals(transcript).map_err(device_error)?;
-                            let child_bits = layer.child_grind_bits::<BinaryJoltTranscript>()?;
-                            let child_nonce = if child_bits != 0 {
-                                transcript
-                                    .public_grind(child_bits)
-                                    .map_err(|_| BitzError::ScheduleReceipt)?
-                            } else {
-                                None
-                            };
-                            let (out, sends) = lent(driver.stream(), &mut standalone);
-                            ForestWriter::new(&mut bitz_writer, out, sends)
-                                .nonce(child_bits, child_nonce)?;
-                            let selector = transcript
-                                .challenge_vector(ARITY_LOG)
-                                .map_err(|_| BitzError::ScheduleReceipt)?;
-                            stepper.apply_selector(selector[0], selector[1])?;
-                            driver.tick_beta(transcript).map_err(device_error)?;
-                            sync_tape(transcript, parent_vars + 1)?;
-                            let mut bitz_bound = proved.challenges;
-                            bitz_bound.truncate(parent_vars);
-                            claim = combine_children(&children, &selector);
-                            point = child_point(&bitz_bound, batch.column_log(), &selector);
+                                &mut bitz_writer,
+                                batch,
+                                tick,
+                                layer,
+                                &point,
+                                claim,
+                                product_value,
+                                coeffs,
+                            )?;
+                            skipped_sites += parent_vars + 1;
                         }
-                        sync_tape(transcript, 0)?;
-                        stepper.finish_tail(prepared.args.split_fields[3])?;
-                        let tail_delta = read_delta(&mut cursor)?;
-                        let (tail, _) = read()?;
+                        sync_tape(transcript, std::mem::take(&mut skipped_sites))?;
+                        check_fault(launch.finish_shared_forest(prepared.args.split_fields[3])?)?;
+                        let (tail, tail_delta) = read_delta_with_head(&mut cursor)?;
                         let (proof, bound) = messages::forest_tail(
                             transcript,
                             integer,
@@ -739,7 +606,8 @@ impl ArithmeticWriter<'_, '_> {
                             )))
                         }
                     }
-                });
+                },
+            );
             if let Some(err) = bitz_err {
                 return Err(err);
             }
@@ -753,13 +621,7 @@ impl ArithmeticWriter<'_, '_> {
             )
             .map_err(device_error);
         }
-        #[cfg(feature = "cuda")]
         let status = launch.forest(plan)?;
-        #[cfg(not(feature = "cuda"))]
-        // SAFETY: the same forest and all its inputs remain leased, including the committed rows.
-        let status = unsafe {
-            binary_jolt_bitz_replay_forest_host(node.device_mut(), fault.device_mut().cast())
-        };
         if status != 0 {
             return Err(crate::backend::bitz::resident_fault(status));
         }
@@ -784,6 +646,7 @@ impl ArithmeticWriter<'_, '_> {
     }
 }
 
+#[cfg(feature = "cuda")]
 fn round_groups(batch: Batch<'_>, parent_vars: usize) -> impl Iterator<Item = (usize, u32)> {
     let slots = batch.slot_log();
     let axes = parent_vars - slots;
@@ -798,251 +661,223 @@ fn round_groups(batch: Batch<'_>, parent_vars: usize) -> impl Iterator<Item = (u
         .chain((slots != 0).then_some((axes + 1, slots as u32)))
 }
 
-struct ForestStepper<'a> {
-    #[cfg(feature = "cuda")]
-    launch: &'a Launch<'a>,
-    #[cfg(not(feature = "cuda"))]
-    node: &'a Table,
-    #[cfg(not(feature = "cuda"))]
-    fault: &'a Table,
-}
-
-impl ForestStepper<'_> {
-    #[cfg_attr(
-        not(feature = "cuda"),
-        expect(
-            unsafe_code,
-            reason = "host replay pins the same checked leases as the device"
-        )
-    )]
-    fn step(&mut self, op: u32, index: u64) -> Result<(), BitzError> {
-        #[cfg(feature = "cuda")]
-        let status = self.launch.step_op(op, index)?;
-        #[cfg(not(feature = "cuda"))]
-        // SAFETY: `node` and `fault` remain exclusively leased on the backed host arena.
-        let status = unsafe {
-            binary_jolt_bitz_forest_step_host(
-                self.node.device_mut(),
-                self.fault.device_mut().cast(),
-                op,
-                index,
-            )
-        };
-        if status != 0 {
-            return Err(crate::backend::bitz::resident_fault(status));
+#[cfg(feature = "cuda")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "enqueues one shared BitZ+Keccak tick on device and replays its receipt fail-closed"
+)]
+fn run_device_shared_tick(
+    launch: &Launch<'_>,
+    handle: &SharedTickHandle,
+    transcript: &mut BinaryJoltTranscript,
+    driver: &mut dyn SharedKeccakDriver,
+    bitz_writer: &mut ProofWriter,
+    batch: Batch<'_>,
+    tick: Tick,
+    layer: BatchLayer,
+    point: &[F128],
+    claim: F128,
+    product_value: F128,
+    coeffs: [F128; 2],
+) -> Result<(Vec<F128>, F128), BitzError> {
+    let b = layer.parent_vars();
+    let y = handle.y_vars();
+    let k = tick.keccak_rounds();
+    let total_rounds = b.max(k);
+    if point.len() != b
+        || !(1..=SHARED_MAX_BITZ).contains(&b)
+        || k != y + 11
+        || total_rounds > SHARED_MAX_ROUNDS
+    {
+        return Err(BitzError::Shape);
+    }
+    let mut round_spec = Vec::with_capacity(total_rounds);
+    let mut round_bits = [0u32; SHARED_MAX_ROUNDS];
+    let mut round_bounds = [0u64; SHARED_MAX_ROUNDS];
+    for (r, entry) in tick.shared_rounds::<BinaryJoltTranscript>().enumerate() {
+        let (degree, bits) = entry.map_err(device_error)?;
+        let expected_deg = if r < b { ARITY + 1 } else { 3 };
+        if degree != expected_deg || r >= SHARED_MAX_ROUNDS {
+            return Err(BitzError::Shape);
         }
-        Ok(())
+        round_bits[r] = bits;
+        round_bounds[r] = if bits == 0 {
+            0
+        } else {
+            GrindBits::new(bits).ok_or(BitzError::Shape)?.nonce_bound()
+        };
+        round_spec.push((degree, bits));
+    }
+    if round_spec.len() != total_rounds {
+        return Err(BitzError::Shape);
+    }
+    let child_bits = layer.child_grind_bits::<BinaryJoltTranscript>()?;
+    let child_bound = if child_bits == 0 {
+        0
+    } else {
+        GrindBits::new(child_bits)
+            .ok_or(BitzError::Shape)?
+            .nonce_bound()
+    };
+    let duplex = EndState::capture(transcript).map_err(|_| BitzError::ScheduleReceipt)?;
+    let mut bitz_point = [[0u64; 2]; SHARED_MAX_BITZ];
+    for (dst, &src) in bitz_point.iter_mut().zip(point.iter()) {
+        *dst = limbs(src);
+    }
+    let mut plan = SharedTickPlan {
+        duplex_lanes: duplex.lanes,
+        absorb_pos: duplex.absorb_pos as u32,
+        squeeze_pos: duplex.squeeze_pos as u32,
+        bitz_rounds: b as u32,
+        keccak_y_vars: 0,
+        keccak_rounds: 0,
+        child_bits,
+        child_bound,
+        bitz_global: address(&launch.banks.batch[3]),
+        bitz_slots: address(&launch.banks.batch[4]),
+        bitz_fault: address(launch.fault),
+        keccak_point: 0,
+        keccak_weights: 0,
+        keccak_out: 0,
+        keccak_sums: 0,
+        keccak_nibbles: 0,
+        keccak_endpoint_row: 0,
+        claims: [limbs(claim), limbs(product_value)],
+        coeffs: [limbs(coeffs[0]), limbs(coeffs[1])],
+        kappa: [0; 2],
+        mu: [[0; 2]; 16],
+        bitz_point,
+        round_bits,
+        round_bounds,
+    };
+
+    let state_addr = handle.state_addr();
+    let challenges_base = state_addr + SHARED_RECEIPT_CHALLENGES_OFFSET;
+    let selector_dev = state_addr + SHARED_RECEIPT_SELECTOR_OFFSET;
+    let mut k_table = handle.start_device_tick(&mut plan)?;
+    let layer_idx = layer.index() as u64;
+    for r in 0..total_rounds {
+        let rho_prev_dev = if r == 0 {
+            0
+        } else {
+            challenges_base + ((r - 1) as u64) * 16
+        };
+        if r < b {
+            launch.enqueue_shared_round_dev(
+                SHARED_TICK_BIT | (layer_idx << 32) | r as u64,
+                rho_prev_dev,
+            )?;
+        }
+        if (4..=y).contains(&r) {
+            handle.enqueue_round_work(r, &mut k_table, rho_prev_dev)?;
+        }
+        handle.enqueue_step(r)?;
+    }
+    let rho_last_bitz_dev = challenges_base + ((b - 1) as u64) * 16;
+    launch.enqueue_shared_round_dev(
+        SHARED_TICK_BIT | (layer_idx << 32) | b as u64,
+        rho_last_bitz_dev,
+    )?;
+    handle.enqueue_finish()?;
+    launch.enqueue_apply_selector_dev(state_addr, selector_dev)?;
+
+    let receipt = handle.download_receipt()?;
+    if receipt.bitz_fault != 0 {
+        return Err(crate::backend::bitz::resident_fault(receipt.bitz_fault));
+    }
+    if receipt.status != 0 {
+        return Err(BitzError::ScheduleReceipt);
     }
 
-    #[cfg_attr(
-        not(feature = "cuda"),
-        expect(
-            unsafe_code,
-            reason = "host replay pins the same checked leases as the device"
-        )
-    )]
-    fn round(&mut self, index: u64, count: u32, bind: Option<F128>) -> Result<(), BitzError> {
-        if bind.is_some() != (index & SHARED_TICK_BIT != 0 && index as u32 != 0) {
+    let mut running_claim = coeffs[0] * claim + coeffs[1] * product_value;
+    for (r, &(degree, bits)) in round_spec.iter().enumerate() {
+        let compressed = &receipt.round_msgs[r][..degree];
+        let mut c1 = running_claim;
+        for &c in &compressed[1..] {
+            c1 += c;
+        }
+        append_scheduled_round(transcript, compressed);
+        let nonce = (bits != 0).then_some(receipt.round_nonces[r]);
+        transcript
+            .check_public_grind(bits, nonce)
+            .map_err(|_| BitzError::ScheduleReceipt)?;
+        let rho: F128 = transcript
+            .challenge()
+            .map_err(|_| BitzError::ScheduleReceipt)?;
+        if rho != receipt.challenges[r] {
             return Err(BitzError::ScheduleReceipt);
         }
-        #[cfg(feature = "cuda")]
-        {
-            let status = self.launch.round(index, count, bind)?;
-            if status != 0 {
-                return Err(crate::backend::bitz::resident_fault(status));
-            }
+        let mut eval = F128::zero();
+        for &c in compressed[1..].iter().rev() {
+            eval = eval * rho + c;
         }
-        #[cfg(not(feature = "cuda"))]
-        {
-            if let Some(rho) = bind {
-                let [lo, hi] = limbs(rho);
-                let prev = (index as u32).checked_sub(1).ok_or(BitzError::Shape)?;
-                // SAFETY: the node and fault remain exclusively leased on the host arena.
-                let status = unsafe {
-                    binary_jolt_bitz_forest_bind_round_host(
-                        self.node.device_mut(),
-                        self.fault.device_mut().cast(),
-                        prev,
-                        lo,
-                        hi,
-                    )
-                };
-                if status != 0 {
-                    return Err(crate::backend::bitz::resident_fault(status));
-                }
-            }
-            for offset in 0..count {
-                self.step(OP_ROUND, index + u64::from(offset))?;
-            }
-        }
-        Ok(())
+        running_claim = (eval * rho + c1) * rho + compressed[0];
+
+        driver.write_tick_values(
+            ExponentSend::Round {
+                layer: layer.index(),
+                round: r,
+                joint: true,
+            },
+            compressed,
+        );
+        driver.write_tick_nonce(bits, nonce).map_err(device_error)?;
     }
 
-    #[cfg_attr(
-        not(feature = "cuda"),
-        expect(
-            unsafe_code,
-            reason = "host replay pins the same checked leases as the device"
-        )
-    )]
-    fn apply_selector(&mut self, s0: F128, s1: F128) -> Result<(), BitzError> {
-        #[cfg(feature = "cuda")]
-        let status = self.launch.apply_selector(s0, s1)?;
-        #[cfg(not(feature = "cuda"))]
-        let status = {
-            let [s0_lo, s0_hi] = limbs(s0);
-            let [s1_lo, s1_hi] = limbs(s1);
-            // SAFETY: `node` and `fault` remain exclusively leased on the backed host arena.
-            unsafe {
-                binary_jolt_bitz_forest_apply_selector_host(
-                    self.node.device_mut(),
-                    self.fault.device_mut().cast(),
-                    s0_lo,
-                    s0_hi,
-                    s1_lo,
-                    s1_hi,
-                )
-            }
-        };
-        if status != 0 {
-            return Err(crate::backend::bitz::resident_fault(status));
-        }
-        Ok(())
+    let keccak_terminal_val = driver
+        .bind_external_tick(&receipt.challenges[..k], receipt.terminals)
+        .map_err(device_error)?;
+    let mut bitz_eq = F128::one();
+    for (&t, &r) in point.iter().zip(&receipt.challenges[..b]) {
+        bitz_eq *= F128::one() + t + r;
     }
+    let mut bitz_pad = F128::one();
+    for &r in &receipt.challenges[b..total_rounds] {
+        bitz_pad *= F128::one() + r;
+    }
+    let mut bitz_prod = F128::one();
+    for &c in &receipt.children {
+        bitz_prod *= c;
+    }
+    let mut keccak_pad = F128::one();
+    for &r in &receipt.challenges[k..total_rounds] {
+        keccak_pad *= F128::one() + r;
+    }
+    let expected_final =
+        coeffs[0] * bitz_pad * bitz_eq * bitz_prod + coeffs[1] * keccak_pad * keccak_terminal_val;
+    if running_claim != expected_final {
+        return Err(BitzError::ScheduleReceipt);
+    }
+    handle.finish_device_tick_layer()?;
 
-    #[cfg_attr(
-        not(feature = "cuda"),
-        expect(
-            unsafe_code,
-            reason = "host replay pins the same checked leases as the device"
-        )
-    )]
-    fn finish_tail(&mut self, pieces: u64) -> Result<(), BitzError> {
-        #[cfg(feature = "cuda")]
-        let status = self.launch.finish_shared_forest(pieces)?;
-        #[cfg(not(feature = "cuda"))]
-        let status = {
-            self.step(OP_COMPILE, 0)?;
-            for i in 0..pieces {
-                self.step(OP_PROJECT, i)?;
-            }
-            self.step(OP_NORMALIZE, 0)?;
-            // SAFETY: `node` and `fault` remain exclusively leased on the backed host arena.
-            unsafe {
-                binary_jolt_bitz_complete_host(
-                    self.node.device_mut(),
-                    self.fault.device_mut().cast(),
-                )
-            }
-        };
-        if status != 0 {
-            return Err(crate::backend::bitz::resident_fault(status));
-        }
-        Ok(())
+    let mut standalone = ClearSends;
+    let message = ExponentSend::Children {
+        layer: layer.index(),
+    };
+    let (out, sends) = lent(driver.stream(), &mut standalone);
+    let sent = ForestWriter::new(bitz_writer, out, sends).send(message, &receipt.children);
+    absorb(
+        transcript,
+        &Fields128::new(&sent, ARITY).map_err(device_error)?,
+    );
+    driver.tick_terminals(transcript).map_err(device_error)?;
+    let child_nonce = (child_bits != 0).then_some(receipt.child_nonce);
+    let (out, sends) = lent(driver.stream(), &mut standalone);
+    ForestWriter::new(bitz_writer, out, sends).nonce(child_bits, child_nonce)?;
+    transcript
+        .check_public_grind(child_bits, child_nonce)
+        .map_err(|_| BitzError::ScheduleReceipt)?;
+    let selector = transcript
+        .challenge_vector(ARITY_LOG)
+        .map_err(|_| BitzError::ScheduleReceipt)?;
+    if selector.as_slice() != receipt.selector.as_slice() {
+        return Err(BitzError::ScheduleReceipt);
     }
+    driver.tick_beta(transcript).map_err(device_error)?;
+    let next_claim = combine_children(&receipt.children, &selector);
+    let next_point = child_point(&receipt.challenges[..b], batch.column_log(), &selector);
+    Ok((next_point, next_claim))
 }
-
-struct PlacedBitzTickRounds<'a, 'b> {
-    stepper: &'a mut ForestStepper<'b>,
-    global: &'a Table,
-    layer_idx: u64,
-    point: &'a [F128],
-    prefix: F128,
-}
-
-impl ProveRounds<F128> for PlacedBitzTickRounds<'_, '_> {
-    fn num_rounds(&self) -> usize {
-        self.point.len()
-    }
-
-    fn prove_round(
-        &mut self,
-        bind: Option<F128>,
-        round: usize,
-        _claim: F128,
-    ) -> Result<UnivariatePoly<F128>, SumcheckError<F128>> {
-        if let Some(rho) = bind {
-            let prev = round
-                .checked_sub(1)
-                .ok_or(SumcheckError::InvalidEqRoundState { round })?;
-            let tau_prev = *self
-                .point
-                .get(prev)
-                .ok_or(SumcheckError::InvalidEqRoundState { round })?;
-            self.prefix *= F128::one() + tau_prev + rho;
-        }
-        let tau = *self
-            .point
-            .get(round)
-            .ok_or(SumcheckError::InvalidEqRoundState { round })?;
-        self.stepper
-            .round(
-                SHARED_TICK_BIT | (self.layer_idx << 32) | round as u64,
-                1,
-                bind,
-            )
-            .map_err(SumcheckError::backend)?;
-        let global = self
-            .global
-            .read_prefix(6)
-            .map_err(|e| SumcheckError::backend(BitzError::from(e)))?;
-        let coeffs = global
-            .get(1..6)
-            .ok_or(SumcheckError::InvalidEqRoundState { round })?;
-        Ok(gruen_mul_linear(
-            (self.prefix * (F128::one() + tau), self.prefix * tau),
-            coeffs,
-        ))
-    }
-
-    fn finish_rounds(&mut self, bind: F128) -> Result<(), SumcheckError<F128>> {
-        if self.point.is_empty() {
-            return Err(SumcheckError::InvalidEqRoundState { round: 0 });
-        }
-        self.stepper
-            .round(
-                SHARED_TICK_BIT | (self.layer_idx << 32) | self.point.len() as u64,
-                1,
-                Some(bind),
-            )
-            .map_err(SumcheckError::backend)
-    }
-}
-
-struct SharedKeccakTickRounds<'a> {
-    driver: &'a mut dyn SharedKeccakDriver,
-    rounds: usize,
-}
-
-impl ProveRounds<F128> for SharedKeccakTickRounds<'_> {
-    fn num_rounds(&self) -> usize {
-        self.rounds
-    }
-
-    fn prove_round(
-        &mut self,
-        bind: Option<F128>,
-        round: usize,
-        _claim: F128,
-    ) -> Result<UnivariatePoly<F128>, SumcheckError<F128>> {
-        let (coeffs, equality) = self
-            .driver
-            .tick_round(bind, round)
-            .map_err(SumcheckError::backend)?;
-        if let Some(eq) = equality {
-            Ok(gruen_mul_linear(eq, &coeffs[..3]))
-        } else {
-            Ok(UnivariatePoly::new(coeffs.to_vec()))
-        }
-    }
-
-    fn finish_rounds(&mut self, bind: F128) -> Result<(), SumcheckError<F128>> {
-        self.driver
-            .bind_tick_terminal(bind)
-            .map_err(SumcheckError::backend)
-    }
-}
-#[cfg(feature = "cuda")]
 fn commit(
     source: &AuxSource,
     reduction: &FoldedReduction,
@@ -1067,21 +902,5 @@ fn commit(
                 .member(&rows, source, claims, gammas, input)
                 .map_err(|e| BinaryJoltProverError::Device(Box::new(e)))
         }),
-    })
-}
-#[cfg(not(feature = "cuda"))]
-fn commit(
-    source: &AuxSource,
-    _: &FoldedReduction,
-    rows: AuxiliaryRows,
-    t: &mut BinaryJoltTranscript,
-) -> Result<AuxiliaryCommitted, BitzError> {
-    use binary_jolt_prover::bitz::auxiliary;
-    let data: Arc<[[u64; 4]]> = rows.table().to_host()?.into();
-    let (root, state) = auxiliary::commit(source.clone(), data.clone(), t).map_err(device_error)?;
-    Ok(AuxiliaryCommitted::Device {
-        commitment: root,
-        state: Box::new(state),
-        rows: data,
     })
 }

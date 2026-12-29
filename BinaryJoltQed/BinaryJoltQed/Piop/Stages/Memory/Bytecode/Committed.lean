@@ -96,14 +96,14 @@ of the batch read the admitted rows; they are the prover's.
 ## References
 
 * `crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs::batch_from_points`
-  (lines 270-321) builds the batch with `with_halt_check`
-  (`crates/binary-jolt-verifier/src/stages/memory/bytecode/bytecode_read.rs:173-176`).
+  (lines 277-328) builds the batch with `with_halt_check`
+  (`crates/binary-jolt-verifier/src/stages/memory/bytecode/bytecode_read.rs:188-191`).
 * `crates/binary-jolt-verifier/src/stages/memory/bytecode/bytecode_read.rs::expected_in`
-  (lines 308-340): the membership term at the address point.
-* `crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs::finish` (lines 467-501)
-  computes the folds from the sent columns (lines 485-486).
-* `crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs::verify` (lines 1107-1128)
-  draws the column point of the bytecode face (line 1110).
+  (lines 336-368): the membership term at the address point.
+* `crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs::finish` (lines 493-530)
+  computes the folds from the sent columns (lines 521-522).
+* `crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs::verify` (lines 1136-1160)
+  draws the column point of the bytecode face (line 1146).
 -/
 
 noncomputable section
@@ -123,7 +123,7 @@ open scoped ENNReal Interactive.Choreo.ProtocolNotation
 
 /-- **The final row of the committed metadata**, `f = (final_pc − pc_base) / 4`, which
 `check_final_pc` admits (`CommittedMeta.finalChecked`).
-`crates/binary-jolt-verifier/src/statement.rs::check_final_pc` (lines 553-585) -/
+`crates/binary-jolt-verifier/src/statement.rs::check_final_pc` (lines 554-586) -/
 def CommittedMeta.finalRow (cm : CommittedMeta) : Fin (2 ^ Tables.logKBytecode cm.widths) :=
   ⟨(cm.finalPc.toNat - cm.pcBase.toNat) / 4, cm.finalChecked.2.2⟩
 
@@ -236,7 +236,7 @@ variable (admitted)
 
 /-- **The output of the batch**: the input record, `γ`, the address point `a_bc`, the address
 claim `z_bc` and the 256 sent columns.
-`crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs:903-911` counts the columns
+`crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs:932-940` counts the columns
 that the batch sends, and `outputs` (lines 995-1003 of the same file) reads `z_bc` and the
 columns. -/
 structure BytecodeCommittedBatchOut where
@@ -367,8 +367,8 @@ def bytecodeColumnOutput (y : BytecodeCommittedBatchOut admitted) (ρ : Fin 8 �
 It checks nothing. From true batch claims the output claims hold at every `ρ_col`. A false
 column makes the face claim true with probability at most `1 / |F|`; with true columns a false
 `z_bc` is not the address claim with the true folds.
-`crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs::verify` (lines 1107-1128),
-which draws `ρ_col` at line 1110 -/
+`crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs::verify` (lines 1136-1160),
+which draws `ρ_col` at line 1146 -/
 def bytecodeStaticColDrawStage :
     Stage O (BytecodeCommittedBatchOut admitted) (BytecodeCommittedOutput admitted) :=
   drawMapStage (Fin 8 → F128) (bytecodeColumnOutput admitted)

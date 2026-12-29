@@ -296,6 +296,22 @@ where
     Ok(PreparedPow { sponge })
 }
 
+/// A prover state at the public sponge state of `transcript`, with fixed
+/// private coins and no argument bytes, on which a prover replays the
+/// verifier's public checks of what it sent. Nothing written to it enters a
+/// proof.
+#[cfg(feature = "prover-grinding")]
+pub fn public_replica<R>(
+    transcript: &SpongeProverState<LaneKeccak, R>,
+) -> SpongeProverState<LaneKeccak, R>
+where
+    R: DuplexSpongeInit<U = u8>,
+{
+    let mut replica = SpongeProverState::new_with_seed(&[0; 32].into(), &0u64, [0; 32]);
+    replica.duplex_sponge_state = transcript.duplex_sponge_state.clone();
+    replica
+}
+
 /// Read-only lane state and byte cursors for independently instantiated tests.
 #[cfg(feature = "test-utils")]
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -79,8 +79,8 @@ def familyDraws (r : ReplayShape) : List Ledger.Epoch1.Event :=
 
 /-- **The draws of the cycle reduction's joint challenge**: the native coefficients, then the
 family coefficients.
-`crates/binary-jolt-verifier/src/stages/reduce/cycles/verify.rs::draw_family`, `:301` (the native
-draw), `:306-317` (the family call), `:371` (`verify_in`: the native draw with no family),
+`crates/binary-jolt-verifier/src/stages/reduce/cycles/verify.rs::draw_family`, `:310` (the native
+draw), `:315-326` (the family call), `:380` (`verify_in`: the native draw with no family),
 `crates/binary-jolt-verifier/src/stages/reduce/cycles/family/hosted.rs:124-131`
 (the family draws) -/
 def jointDraws (r : ReplayShape) : List Ledger.Epoch1.Event :=
@@ -341,7 +341,7 @@ Every row of `family` is a family coefficient row.
 Rust prices each row as its own phase (`grinding/phase.rs::loss`) and draws one coefficient per
 family claim (`crates/binary-jolt-verifier/src/stages/reduce/cycles/family/hosted.rs:124-131`) right
 after the native coefficients
-(`crates/binary-jolt-verifier/src/stages/reduce/cycles/verify.rs:301`, `:306-317`). -/
+(`crates/binary-jolt-verifier/src/stages/reduce/cycles/verify.rs:310`, `:315-326`). -/
 theorem jointRows (plain : Schedule.PlainShape s) (i : Spec.Epoch1.Instance s.core)
     (inputs : Spec.Full.Epoch1.LedgerInputs) :
     ∃ pre family post : List Ledger.Epoch1.Node,

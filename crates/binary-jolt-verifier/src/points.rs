@@ -104,17 +104,20 @@ pub fn eq_index<F: JoltField>(point: &[F], index: usize) -> Result<F, PointsErro
             variables: point.len(),
         });
     }
-    Ok(point
-        .iter()
-        .enumerate()
-        .map(|(bit, coordinate)| {
-            if (index >> bit) & 1 != 0 {
-                *coordinate
-            } else {
-                F::one() - *coordinate
-            }
-        })
-        .product())
+    Ok(eq_bits(point, index))
+}
+
+/// `eq(point, index)` for a `point` of at most `usize::BITS` coordinates and an
+/// `index` below `2^point.len()`. A longer point overflows the shift.
+pub(crate) fn eq_bits<F: JoltField>(point: &[F], index: usize) -> F {
+    let bit = |(bit, &r): (usize, &F)| {
+        if index >> bit & 1 != 0 {
+            r
+        } else {
+            F::one() - r
+        }
+    };
+    point.iter().enumerate().map(bit).product()
 }
 
 /// Allocates one equality table in low-variable-first index order, expanding it

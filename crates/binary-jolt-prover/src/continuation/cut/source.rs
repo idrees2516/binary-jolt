@@ -62,7 +62,7 @@ impl<S: BitsCommitmentProver> ChunkCutter<'_, S> {
             return DeferredSegment::SyncRequired;
         };
         let outcome = budget.classify_deferred_segment(census, added, joint);
-        if matches!(outcome, DeferredSegment::FastAccepted) {
+        if matches!(outcome, DeferredSegment::FastAccepted { .. }) {
             if let Some(caps) = &mut self.caps {
                 caps.accept_segment(census, added);
             }

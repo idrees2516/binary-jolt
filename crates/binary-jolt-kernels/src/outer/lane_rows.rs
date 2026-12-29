@@ -32,7 +32,6 @@ use jolt_field::{Accumulator, F128Accumulator, F128};
 use jolt_poly::{GruenSplitEqPolynomial, UnivariatePoly};
 use jolt_sumcheck::SumcheckError;
 use rayon::prelude::*;
-use thiserror::Error;
 
 mod cpu;
 
@@ -55,17 +54,6 @@ pub const IRREGULAR: u8 = 4;
 
 /// An irregular cycle's field rows `A`, `B′`, `C″`, 64 each.
 pub type IrregularRows = (usize, [Vec<F128>; 3]);
-
-/// Why [`LaneSplit::split_into`] stopped.
-#[derive(Debug, PartialEq, Eq, Error)]
-pub enum LaneSplitError<E> {
-    /// The end of the requested cycle range does not fit in `usize`.
-    #[error("{len} cycles from {first} overflow the cycle index")]
-    Range { first: usize, len: usize },
-    /// The lane read failed.
-    #[error(transparent)]
-    Lane(E),
-}
 
 /// The lane of every cycle split as the member reads it: the bit lanes and
 /// flags of each regular cycle, and the field rows of each irregular cycle,
@@ -116,84 +104,6 @@ impl LaneSplit {
     ) -> Result<Self, E> {
         let mut words = vec![[0; 3]; cycles];
         let mut flags = vec![0; cycles];
-        let irregular =
-            Self::split_in_range(0, &mut words, &mut flags, lane, overrides, overridden_lane)?;
-        Ok(Self {
-            words,
-            flags,
-            irregular,
-        })
-    }
-
-    /// Like [`Self::collect_with_overrides`], reusing `tail` for every cycle in
-    /// `prefix..cycles` when `tail` is regular and `prefix < cycles`.
-    pub fn collect_with_regular_tail<E: Send>(
-        cycles: usize,
-        prefix: usize,
-        lane: impl Fn(usize) -> Result<LaneValues, E> + Sync,
-        overrides: Option<&CycleSupport>,
-        overridden_lane: impl Fn(usize) -> Result<LaneValues, E> + Sync,
-        tail: LaneValues,
-    ) -> Result<Self, E> {
-        if prefix >= cycles || !regular(&tail) {
-            return Self::collect_with_overrides(cycles, lane, overrides, overridden_lane);
-        }
-        let mut words = vec![[0; 3]; cycles];
-        let mut flags = vec![0; cycles];
-        let irregular = Self::split_in_range(
-            0,
-            &mut words[..prefix],
-            &mut flags[..prefix],
-            lane,
-            overrides,
-            overridden_lane,
-        )?;
-        let tail_word = [tail.a[0], tail.b[0], tail.c[0]];
-        let tail_flag =
-            ((tail.b[4] & 1) as u8 * RIGHT_KEY_BIT) | ((tail.c[4] & 1) as u8 * LESS_THAN);
-        words[prefix..]
-            .par_chunks_mut(1 << 14)
-            .for_each(|chunk| chunk.fill(tail_word));
-        flags[prefix..]
-            .par_chunks_mut(1 << 14)
-            .for_each(|chunk| chunk.fill(tail_flag));
-        Ok(Self {
-            words,
-            flags,
-            irregular,
-        })
-    }
-
-    /// Reads `lane(first + k)` for every `k < words.len()`, in parallel, and
-    /// writes cycle `first + k` into `words[k]` and `flags[k]` as
-    /// [`collect`](Self::collect) splits it; an irregular cycle's words are
-    /// zero. Returns the irregular cycles' rows in increasing cycle order.
-    /// `flags` must be as long as `words`: the cycles past the shorter of the
-    /// two are not read. A cycle range whose end overflows `usize` is refused
-    /// before any read. Lane errors return the lowest failing cycle's error.
-    pub fn split_into<E: Send>(
-        first: usize,
-        words: &mut [[u64; 3]],
-        flags: &mut [u8],
-        lane: impl Fn(usize) -> Result<LaneValues, E> + Sync,
-    ) -> Result<Vec<IrregularRows>, LaneSplitError<E>> {
-        let len = words.len().min(flags.len());
-        if first.checked_add(len).is_none() {
-            return Err(LaneSplitError::Range { first, len });
-        }
-        Self::split_in_range(first, words, flags, &lane, None, &lane).map_err(LaneSplitError::Lane)
-    }
-
-    /// [`split_into`](Self::split_into) for a cycle range that ends within
-    /// `usize`.
-    fn split_in_range<E: Send>(
-        first: usize,
-        words: &mut [[u64; 3]],
-        flags: &mut [u8],
-        lane: impl Fn(usize) -> Result<LaneValues, E> + Sync,
-        overrides: Option<&CycleSupport>,
-        overridden_lane: impl Fn(usize) -> Result<LaneValues, E> + Sync,
-    ) -> Result<Vec<IrregularRows>, E> {
         let chunk = words
             .len()
             .div_ceil(rayon::current_num_threads().max(1) * 4)
@@ -204,8 +114,8 @@ impl LaneSplit {
             .enumerate()
             .map(|(index, (words, flags))| {
                 let mut irregular = Vec::new();
-                let first_cycle = first + index * chunk;
-                let end = first_cycle + words.len().min(flags.len());
+                let first_cycle = index * chunk;
+                let end = first_cycle + words.len();
                 let mut rows = (first_cycle..end).zip(words.iter_mut().zip(flags));
                 let mut write = |(cycle, (word, flag)): (usize, (&mut [u64; 3], &mut u8)),
                                  values: LaneValues| {
@@ -244,11 +154,11 @@ impl LaneSplit {
         for part in parts {
             irregular.extend(part?);
         }
-        Ok(irregular)
-    }
-
-    pub fn cycles(&self) -> usize {
-        self.words.len()
+        Ok(Self {
+            words,
+            flags,
+            irregular,
+        })
     }
 }
 

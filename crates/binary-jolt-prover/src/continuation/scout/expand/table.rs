@@ -22,6 +22,7 @@ use binary_jolt_tracer::segment::{
     ColumnRows, ExpandEvent, ExpandStep, ExpanderIdentity, FragmentExpander,
 };
 
+use super::emit::{EmitMeta, PaddingEmitInfo, TaskExpandEmitter, MAX_WORDS, REGISTERS};
 use super::CommittedRow;
 use crate::{
     continuation::ChunkingError,
@@ -371,6 +372,7 @@ impl<D: DigitWord> ExpandEntry<D> {
 
 pub(super) struct CachedTableData<D: DigitWord> {
     entries: Vec<ExpandEntry<D>>,
+    emit_meta: Vec<EmitMeta>,
     sheet1_bits: Vec<BitsRow>,
     ram_lut: RamIndexLut,
     packer: DigitPacker<D>,
@@ -383,6 +385,7 @@ pub(super) struct CachedTableData<D: DigitWord> {
     ram_address_limit: u128,
     zicclsm: bool,
     two_sheets: bool,
+    can_emit_expand: bool,
 }
 
 pub(super) struct ExpandCacheKey {
@@ -513,14 +516,23 @@ impl<'a, D: ExpandCacheSlot> ExpandTable<'a, D> {
         let bc_chunks = layout.bytecode_ra();
         let ram_lut = RamIndexLut::new(layout)?;
         let rows = bytecode.rows();
+        let can_emit_expand = rows.iter().all(|row| {
+            usize::from(row.rs1) < REGISTERS
+                && usize::from(row.rs2) < REGISTERS
+                && usize::from(row.rd) < REGISTERS
+        });
         let build_entry = |(pc, op_rs1, op_rs2, op_rd): (
             u64,
             Option<u8>,
             Option<u8>,
             Option<u8>,
         )|
-         -> Result<(ExpandEntry<D>, BitsRow), BinaryJoltProverError> {
+         -> Result<
+            (ExpandEntry<D>, BitsRow, EmitMeta),
+            BinaryJoltProverError,
+        > {
             let mut bits1 = [0; 4];
+            let mut meta = EmitMeta::default();
             let entry = (|| -> Result<ExpandEntry<D>, BinaryJoltProverError> {
                 let Some(bc_index) = bytecode.index_of_pc(pc) else {
                     return Ok(ExpandEntry::invalid());
@@ -583,6 +595,13 @@ impl<'a, D: ExpandCacheSlot> ExpandTable<'a, D> {
                     | (reg_code(rs1_src) << RS1_SHIFT)
                     | (reg_code(rs2_src) << RS2_SHIFT)
                     | (reg_code(rd_src) << RD_SHIFT);
+                meta = EmitMeta {
+                    pc: row.pc,
+                    rs1: row.rs1,
+                    rs2: row.rs2,
+                    rd: row.rd,
+                    is_store: variant.is_store(),
+                };
                 Ok(ExpandEntry {
                     bits0_hi: [bits0[1], bits0[2], bits0[3]],
                     base_digit,
@@ -593,10 +612,11 @@ impl<'a, D: ExpandCacheSlot> ExpandTable<'a, D> {
                     flags,
                 })
             })()?;
-            Ok((entry, bits1))
+            Ok((entry, bits1, meta))
         };
         let len = expander.instruction_operands().len();
         let mut entries = try_vec_exact(len)?;
+        let mut emit_meta = try_vec_exact(len)?;
         let mut sheet1_bits = if two_sheets {
             try_vec_exact(len)?
         } else {
@@ -604,15 +624,18 @@ impl<'a, D: ExpandCacheSlot> ExpandTable<'a, D> {
         };
         if len >= (1 << 14) && rayon::current_num_threads() > 1 {
             entries.resize(len, ExpandEntry::invalid());
+            emit_meta.resize(len, EmitMeta::default());
             if two_sheets {
                 sheet1_bits.resize(len, [0; 4]);
                 expander
                     .par_instruction_operands()
                     .zip(entries.par_iter_mut())
+                    .zip(emit_meta.par_iter_mut())
                     .zip(sheet1_bits.par_iter_mut())
-                    .try_for_each(|((item, entry_slot), sheet1_slot)| {
-                        let (entry, bits1) = build_entry(item)?;
+                    .try_for_each(|(((item, entry_slot), meta_slot), sheet1_slot)| {
+                        let (entry, bits1, meta) = build_entry(item)?;
                         *entry_slot = entry;
+                        *meta_slot = meta;
                         *sheet1_slot = bits1;
                         Ok::<_, BinaryJoltProverError>(())
                     })?;
@@ -620,16 +643,19 @@ impl<'a, D: ExpandCacheSlot> ExpandTable<'a, D> {
                 expander
                     .par_instruction_operands()
                     .zip(entries.par_iter_mut())
-                    .try_for_each(|(item, entry_slot)| {
-                        let (entry, _) = build_entry(item)?;
+                    .zip(emit_meta.par_iter_mut())
+                    .try_for_each(|((item, entry_slot), meta_slot)| {
+                        let (entry, _, meta) = build_entry(item)?;
                         *entry_slot = entry;
+                        *meta_slot = meta;
                         Ok::<_, BinaryJoltProverError>(())
                     })?;
             }
         } else {
             for item in expander.instruction_operands() {
-                let (entry, bits1) = build_entry(item)?;
+                let (entry, bits1, meta) = build_entry(item)?;
                 entries.push(entry);
+                emit_meta.push(meta);
                 if two_sheets {
                     sheet1_bits.push(bits1);
                 }
@@ -637,6 +663,7 @@ impl<'a, D: ExpandCacheSlot> ExpandTable<'a, D> {
         }
         Ok(CachedTableData {
             entries,
+            emit_meta,
             sheet1_bits,
             ram_lut,
             packer,
@@ -649,11 +676,16 @@ impl<'a, D: ExpandCacheSlot> ExpandTable<'a, D> {
             ram_address_limit: u128::from(WORD_BYTES) << layout.log_K_ram(),
             zicclsm: config.zicclsm(),
             two_sheets,
+            can_emit_expand,
         })
     }
 }
 
 impl<D: DigitWord> ExpandTable<'_, D> {
+    pub(super) fn can_emit_expand(&self) -> bool {
+        self.data.can_emit_expand
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "hot per-cycle encoder writes directly into destination columns without an intermediate copy"
@@ -668,14 +700,13 @@ impl<D: DigitWord> ExpandTable<'_, D> {
         destination: &mut ColumnRows<'_, D>,
         selectors: &mut [u64; Variant::SELECTOR_ROWS],
         positions: &mut PrecompileCycles,
+        emitter: Option<&mut TaskExpandEmitter>,
     ) -> Result<EncodedSidecar, ChunkingError> {
         let data = &*self.data;
         let idx = step.instruction_index as usize;
-        let entry = data
-            .entries
-            .get(idx)
-            .filter(|e| e.is_valid())
-            .ok_or(ChunkingError::Dimension)?;
+        let Some(entry) = data.entries.get(idx).filter(|e| e.is_valid()) else {
+            return Err(ChunkingError::Dimension);
+        };
         let rs1_value = read_reg_code(entry.rs1_code(), &step);
         let rs2_value = read_reg_code(entry.rs2_code(), &step);
         let rd_pre_value = read_reg_code(entry.rd_code(), &step);
@@ -699,6 +730,7 @@ impl<D: DigitWord> ExpandTable<'_, D> {
         let mut digit = entry.base_digit;
         let mut advice = None;
         let mut straddle_kind = None;
+        let mut ram_index = 0_u64;
 
         match entry.op {
             ExpandOp::Plain => {}
@@ -738,6 +770,7 @@ impl<D: DigitWord> ExpandTable<'_, D> {
                     })
                     .into());
                 }
+                ram_index = expected;
                 let pos = (relative_address & 7) as u8;
                 data.ram_lut.write(expected, &mut bits0, &mut bits1);
                 bits0[1] |= POS_FIXED_LUT[usize::from(pos)];
@@ -850,6 +883,19 @@ impl<D: DigitWord> ExpandTable<'_, D> {
                 None
             }
         };
+        if let Some(emitter) = emitter {
+            emitter.step(
+                cycle,
+                data.emit_meta[idx],
+                rs1_value,
+                rs2_value,
+                rd_pre_value,
+                ram_index,
+                words.ram_read_value,
+                inc,
+                step.next_pc,
+            );
+        }
         if data.two_sheets {
             destination.push_two(words.columns(inc), digit, bits0, bits1)?;
         } else {
@@ -908,10 +954,31 @@ impl<D: DigitWord> ExpandTable<'_, D> {
             .ok_or_else(invalid)?;
         selectors[selector] += 1;
         positions.record(cycle, row);
+        let row_words = words.columns(first.parts.inc);
+        let mut suffix_words = [0_u64; MAX_WORDS];
+        suffix_words[..row_words.len()].copy_from_slice(&row_words);
+        if self.data.zicclsm {
+            suffix_words[6] = (first.parts.ram_index << 3) ^ (u64::from(first.parts.pos) & 7);
+            suffix_words[7] = row.fall_through_pc;
+        }
+        let emit = PaddingEmitInfo {
+            bytecode_index: fact.bytecode_index,
+            meta: EmitMeta {
+                pc: row.pc,
+                rs1: row.rs1,
+                rs2: row.rs2,
+                rd: row.rd,
+                is_store: variant.is_store(),
+            },
+            ram_index: first.parts.ram_index,
+            words: row_words,
+            suffix_words,
+        };
         Ok(CommittedRow {
-            words: words.columns(first.parts.inc),
+            words: row_words,
             digit,
             bits,
+            emit,
         })
     }
 }

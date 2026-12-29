@@ -129,7 +129,7 @@ run (`haltCheckStage_cert`). On this shape the family does not defer, so `open.c
 direct path: `1 / |F|` at each of the `s` sheet challenges and at `ρ_col`. Rust allows at most
 two trace sheets (`s ≤ 1`: `MAX_LOG_SHEETS` at `crates/binary-jolt-arith/src/layout.rs:31`,
 checked at `layout.rs:575`). On plain RV64I Rust builds the layout with
-`Layout::new_with_configuration` (`crates/binary-jolt-verifier/src/statement.rs:587-611`), whose
+`Layout::new_with_configuration` (`crates/binary-jolt-verifier/src/statement.rs:604-628`), whose
 chunk counts fit in one sheet (`chunk_counts`, `layout.rs:94-133`), so there `s = 0` and the `s`
 term is 0. The theorem keeps `s` general.
 
@@ -143,16 +143,16 @@ These caveats bound what this certificate says.
   `2^b` rows, no wrap), which completeness for Rust also needs; admission gives its PC range part
   (`Admitted.pcRange`). The model runs Rust's halt check `check_public_halt` where Rust runs it,
   right before the draw of `γ`. It tests the row at the final PC of the proof header
-  (`crates/binary-jolt-verifier/src/statement.rs:965-967`, `final_pc`), which is fixed before the
+  (`crates/binary-jolt-verifier/src/statement.rs:982-984`, `final_pc`), which is fixed before the
   stages begin, so it reads no message and no challenge of the stages. The model assumes
   `FinalRowHalts`, the condition under which it passes (`haltCheck_iff`;
-  `crates/binary-jolt-verifier/src/public/bytecode/halt.rs:19-24`). So soundness and completeness
+  `crates/binary-jolt-verifier/src/public/bytecode/halt.rs:21-26`). So soundness and completeness
   both carry over for the halt check.
 * **The commitment opening stays outside the model.** `open.columns` runs every draw that Rust
   makes up to the trace claim (the sheet challenges `π` and `ρ_col`,
-  `crates/binary-jolt-verifier/src/verifier/openings.rs:137-150`) and checks the claim against
+  `crates/binary-jolt-verifier/src/verifier/openings.rs:156-169`) and checks the claim against
   an ideal oracle of the packed trace rows (`BitsClaimOracle`). The soundness of the WHIR opening
-  that replaces the oracle (`openings.rs:197-204`) is not in `rv64iStage_errBound`. On plain
+  that replaces the oracle (`openings.rs:263-270`) is not in `rv64iStage_errBound`. On plain
   RV64I no family is present, so Rust expects a row point of `log_rows = log T + log P_T`
   coordinates (`crates/binary-jolt-verifier/src/verifier/commitments.rs:28-32`), the length of
   the fold's row point. The oracle answers the partials of the packed trace rows, while WHIR
@@ -169,11 +169,11 @@ These caveats bound what this certificate says.
 * **Grinding and the wire format sit below the model.** Rust reads and checks a proof-of-work
   nonce before `τ` and with each round message of a sum-check
   (`crates/binary-jolt-verifier/src/sumcheck/stream.rs::Channel::reduce_window`), and
-  `phases.finish()` (`crates/binary-jolt-verifier/src/verifier/openings.rs:126`;
+  `phases.finish()` (`crates/binary-jolt-verifier/src/verifier/openings.rs:144`;
   `crates/binary-jolt-verifier/src/grinding/vector/stream.rs::StreamPhases::finish`, lines 24-26,
   through `crates/binary-jolt-verifier/src/grinding/vector.rs::PhaseCursor::finish`, lines
   142-148) rejects a proof unless every planned grinding phase has run.
-  `channel.stream.finish()` (`openings.rs:263`) rejects trailing proof bytes. These checks harden
+  `channel.stream.finish()` (`openings.rs:327`) rejects trailing proof bytes. These checks harden
   the Fiat-Shamir transform and the proof encoding; the PIOP has no counterpart, and leaving them
   out does not weaken its soundness (`Spartan/Outer.lean` states the omission of the nonces).
 * **The configuration is plain RV64I.** The model is the `Configuration::RV64I` instance
@@ -226,9 +226,9 @@ These caveats bound what this certificate says.
   `verify_stages` (lines 123-146): `spartan.outer` and `router.slots` in
   `crates/binary-jolt-verifier/src/verifier/commitments/stream.rs::read_body` (lines 186, 251),
   then `router.cycles` and the memory stages, then `reduce.cycles` and the openings in
-  `crates/binary-jolt-verifier/src/verifier/openings.rs::finish_stages` (lines 100-161:
-  `reduce.cycles` at lines 100-115; on plain RV64I no family defers, so the sheet fold and the
-  draw of the column point at lines 137-151 follow).
+  `crates/binary-jolt-verifier/src/verifier/openings.rs::finish_stages` (lines 90-181:
+  `reduce.cycles` at lines 103-118; on plain RV64I no family defers, so the sheet fold and the
+  draw of the column point at lines 140-154 follow).
 * `crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs::check_public_halt`
   (lines 325-349): the public halt check, which `draw_host_challenges` (lines 354-363) runs right
   before the draw of `γ`.

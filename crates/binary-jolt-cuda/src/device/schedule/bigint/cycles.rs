@@ -30,7 +30,7 @@ use crate::device::schedule::{ProducerStep, ScheduleError};
 use crate::device::{DeviceTable, ProofContext, Shape, TableId};
 use binary_jolt_prover::stages::hosted::device::{DeviceCompletion, DeviceMemberTerminal};
 
-#[cfg(all(not(feature = "cuda"), not(feature = "test-utils")))]
+#[cfg(not(feature = "cuda"))]
 use crate::device::ffi::ERROR_NO_DEVICE;
 
 pub const DENSE_ROUND: usize = 4;
@@ -283,44 +283,10 @@ mod raw {
     }
 }
 
-#[cfg(all(not(feature = "cuda"), feature = "test-utils"))]
-mod host_raw {
-    use super::*;
-    extern "C" {
-        pub(super) fn bjc_bigint_z_link_host(args: *const BigintZLinkArgs) -> Status;
-        pub(super) fn bjc_bigint_cycles_setup_host(args: *const BigintCyclesSetupArgs) -> Status;
-        pub(super) fn bjc_bigint_cycles_validate_host(
-            args: *const BigintCyclesValidateArgs,
-        ) -> Status;
-        pub(super) fn bjc_bigint_cycles_sparse_round_host(
-            args: *const BigintCyclesSparseArgs,
-        ) -> Status;
-        pub(super) fn bjc_bigint_cycles_finish_host(args: *const BigintCyclesFinishArgs) -> Status;
-        pub(super) fn bjc_bigint_cycles_zero_weights_host(
-            args: *const BigintCyclesZeroArgs,
-        ) -> Status;
-        pub(super) fn bjc_bigint_cycles_scatter_weights_host(
-            args: *const BigintCyclesScatterArgs,
-        ) -> Status;
-        pub(super) fn bjc_bigint_cycles_materialize_round_host(
-            args: *const BigintCyclesMaterializeArgs,
-        ) -> Status;
-        pub(super) fn bjc_bigint_cycles_dense_round_host(
-            args: *const BigintCyclesDenseArgs,
-        ) -> Status;
-        pub(super) fn bjc_bigint_cycles_terminal_sparse_host(
-            args: *const BigintCyclesTerminalArgs,
-        ) -> Status;
-        pub(super) fn bjc_bigint_cycles_terminal_copy_host(
-            args: *const BigintCyclesCopyArgs,
-        ) -> Status;
-    }
-}
-
 macro_rules! define_cycle_launcher {
-    ($fn_name:ident, $args:ty, $cuda_sym:ident, $host_sym:ident, $label:literal) => {
+    ($fn_name:ident, $args:ty, $cuda_sym:ident, $label:literal) => {
         /// # Safety
-        /// Every address in `args` must reference live device (or host-backed test) memory of the
+        /// Every address in `args` must reference live device memory of the
         /// validated lengths for the duration of the launch.
         unsafe fn $fn_name(args: &$args, stream: Handle) -> Status {
             #[cfg(feature = "cuda")]
@@ -329,14 +295,7 @@ macro_rules! define_cycle_launcher {
                 // SAFETY: forwarded from caller's contract.
                 unsafe { raw::$cuda_sym(args, stream) }
             }
-            #[cfg(all(not(feature = "cuda"), feature = "test-utils"))]
-            {
-                let _ = stream;
-                crate::device::telemetry::called($label);
-                // SAFETY: forwarded from caller's contract on host-backed test arena.
-                unsafe { host_raw::$host_sym(args) }
-            }
-            #[cfg(all(not(feature = "cuda"), not(feature = "test-utils")))]
+            #[cfg(not(feature = "cuda"))]
             {
                 let _ = (args, stream);
                 ERROR_NO_DEVICE
@@ -349,77 +308,66 @@ define_cycle_launcher!(
     launch_z_link,
     BigintZLinkArgs,
     bjg_bigint_z_link,
-    bjc_bigint_z_link_host,
     "bjg_bigint_z_link"
 );
 define_cycle_launcher!(
     launch_setup,
     BigintCyclesSetupArgs,
     bjg_bigint_cycles_setup,
-    bjc_bigint_cycles_setup_host,
     "bjg_bigint_cycles_setup"
 );
 define_cycle_launcher!(
     launch_validate,
     BigintCyclesValidateArgs,
     bjg_bigint_cycles_validate,
-    bjc_bigint_cycles_validate_host,
     "bjg_bigint_cycles_validate"
 );
 define_cycle_launcher!(
     launch_sparse_round,
     BigintCyclesSparseArgs,
     bjg_bigint_cycles_sparse_round,
-    bjc_bigint_cycles_sparse_round_host,
     "bjg_bigint_cycles_sparse_round"
 );
 define_cycle_launcher!(
     launch_finish,
     BigintCyclesFinishArgs,
     bjg_bigint_cycles_finish,
-    bjc_bigint_cycles_finish_host,
     "bjg_bigint_cycles_finish"
 );
 define_cycle_launcher!(
     launch_zero_weights,
     BigintCyclesZeroArgs,
     bjg_bigint_cycles_zero_weights,
-    bjc_bigint_cycles_zero_weights_host,
     "bjg_bigint_cycles_zero_weights"
 );
 define_cycle_launcher!(
     launch_scatter_weights,
     BigintCyclesScatterArgs,
     bjg_bigint_cycles_scatter_weights,
-    bjc_bigint_cycles_scatter_weights_host,
     "bjg_bigint_cycles_scatter_weights"
 );
 define_cycle_launcher!(
     launch_materialize_round,
     BigintCyclesMaterializeArgs,
     bjg_bigint_cycles_materialize_round,
-    bjc_bigint_cycles_materialize_round_host,
     "bjg_bigint_cycles_materialize_round"
 );
 define_cycle_launcher!(
     launch_dense_round,
     BigintCyclesDenseArgs,
     bjg_bigint_cycles_dense_round,
-    bjc_bigint_cycles_dense_round_host,
     "bjg_bigint_cycles_dense_round"
 );
 define_cycle_launcher!(
     launch_terminal_sparse,
     BigintCyclesTerminalArgs,
     bjg_bigint_cycles_terminal_sparse,
-    bjc_bigint_cycles_terminal_sparse_host,
     "bjg_bigint_cycles_terminal_sparse"
 );
 define_cycle_launcher!(
     launch_terminal_copy,
     BigintCyclesCopyArgs,
     bjg_bigint_cycles_terminal_copy,
-    bjc_bigint_cycles_terminal_copy_host,
     "bjg_bigint_cycles_terminal_copy"
 );
 
@@ -1438,5 +1386,5 @@ fn pack_u64(lo: u64, hi: u64) -> F128 {
     F128::from_raw(u128::from(lo) | (u128::from(hi) << 64))
 }
 
-#[cfg(all(test, feature = "test-utils"))]
+#[cfg(all(test, feature = "cuda", feature = "test-utils"))]
 mod tests;

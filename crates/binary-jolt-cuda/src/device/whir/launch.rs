@@ -5,7 +5,7 @@ use std::num::NonZeroU64;
 use binary_jolt_verifier::hash_suite::HashSuite;
 
 use super::grind::{GRIND_CONTROL_WORDS, GRIND_INPUT_WORDS};
-use super::{Span, DIGEST_BYTES, LEAF_BYTES, OOD_SAMPLES};
+use super::{DIGEST_BYTES, OOD_SAMPLES};
 
 /// The region, or part of the "WHIR open" region, assigned to a kernel argument.
 #[derive(Clone, Copy, Debug)]
@@ -16,7 +16,6 @@ pub(super) enum Bank {
     Tree,
     Groups,
     OpenIndices,
-    OpenSteps,
     OpenDigests,
     OpenGrind,
     OpenTables,
@@ -31,8 +30,8 @@ pub(super) enum Bank {
 /// dimensions again.
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(
-    not(any(feature = "cuda", test)),
-    expect(dead_code, reason = "read by the CUDA launch and the host model")
+    not(feature = "cuda"),
+    expect(dead_code, reason = "read by the CUDA launch")
 )]
 pub(super) enum ArenaLaunch {
     Transform {
@@ -92,27 +91,6 @@ pub(super) enum ArenaLaunch {
         partials: u64,
         answers: u64,
         len: u64,
-    },
-    Regenerate {
-        message: u64,
-        tables: Span,
-        steps: u64,
-        positions: u64,
-        leaves: u64,
-        domain: u64,
-        log_positions: u32,
-        queries: u32,
-        slabs: u32,
-    },
-    Digests {
-        nodes: u64,
-        nodes_len: u64,
-        indices: u64,
-        indices_len: u64,
-        output: u64,
-        first: u64,
-        count: u64,
-        blocks: u32,
     },
     /// The least nonce in `[control[0], bound)` whose Keccak-f check word has
     /// `mask`'s low bits clear; see `cuda/whir/grind.cu`.
@@ -334,13 +312,11 @@ impl ArenaLaunch {
             Self::MerkleBand { .. } => "binary_jolt_launch_whir_merkle_band",
             Self::Samples { .. } => "binary_jolt_launch_whir_sample_answers",
             Self::Reduce { .. } => "binary_jolt_launch_whir_reduce",
-            Self::Regenerate { .. } => "binary_jolt_launch_whir_regenerate",
-            Self::Digests { .. } => "binary_jolt_launch_whir_digest_gather",
             Self::Grind { .. } => "binary_jolt_launch_whir_grind",
             Self::BridgeTables { .. } => "binary_jolt_launch_whir_bridge_tables",
-            Self::BridgeWeight { .. } => "binary_jolt_launch_whir_bridge_weight",
+            Self::BridgeWeight { .. } => "whir_fused_bridge_weight",
             Self::ExpandSamples { .. } => "binary_jolt_launch_whir_expand_samples",
-            Self::Affine { folded: None, .. } => "binary_jolt_launch_whir_affine_coefficients",
+            Self::Affine { folded: None, .. } => "whir_fused_affine_coefficients",
             Self::Affine { record: None, .. } => "binary_jolt_launch_whir_affine_fold",
             Self::Affine { .. } => "binary_jolt_launch_whir_affine_fold_coefficients",
             Self::Scalar {
@@ -359,14 +335,15 @@ impl ArenaLaunch {
             Self::Transpose { .. } => "binary_jolt_launch_whir_transpose",
             Self::Merge { .. } => "binary_jolt_launch_whir_merge",
             Self::Interleave { .. } => "binary_jolt_launch_whir_interleave",
-            Self::SampleWeight { .. } => "binary_jolt_launch_whir_sample_weight",
+            Self::SampleWeight { .. } => "whir_fused_sample_weight",
         }
     }
 
     /// Every WHIR range the kernel reads or writes, as its assigned region and
     /// `(offset, bytes)`. The first transform pass, whose highest layer is the top
     /// of the `message_log` message, reads the rows; later passes read the codeword.
-    /// Commitment samples run after the tree and use the dead codeword region.
+    /// Commitment samples run after the tree and remap `Bank::Codeword` to their
+    /// scratch or sample slot via `admit_in`.
     /// The schedule admits its record slots separately.
     pub(super) fn spans(&self, message_log: u32) -> Vec<(Bank, u64, u64)> {
         let samples = OOD_SAMPLES as u64 * 16;
@@ -449,39 +426,6 @@ impl ArenaLaunch {
             } => vec![
                 (Bank::Codeword, partials, len * samples),
                 (Bank::Codeword, answers, samples),
-            ],
-            Self::Regenerate {
-                message,
-                tables,
-                steps,
-                positions,
-                leaves,
-                log_positions,
-                queries,
-                ..
-            } => vec![
-                (Bank::Rows, message, LEAF_BYTES << log_positions),
-                (Bank::OpenTables, tables.offset, tables.bytes),
-                (
-                    Bank::OpenSteps,
-                    steps,
-                    u64::from(log_positions.max(2) - 1) * 16,
-                ),
-                (Bank::OpenIndices, positions, u64::from(queries) * 8),
-                (Bank::Groups, leaves, u64::from(queries) * LEAF_BYTES),
-            ],
-            Self::Digests {
-                nodes,
-                nodes_len,
-                indices,
-                indices_len,
-                output,
-                count,
-                ..
-            } => vec![
-                (Bank::Tree, nodes, nodes_len * DIGEST_BYTES),
-                (Bank::OpenIndices, indices, indices_len * 8),
-                (Bank::OpenDigests, output, count * DIGEST_BYTES),
             ],
             Self::Grind {
                 predicate, control, ..
@@ -740,7 +684,6 @@ impl ArenaLaunch {
         matches!(
             self,
             Self::BridgeTables { .. }
-                | Self::Regenerate { .. }
                 | Self::BridgeWeight { .. }
                 | Self::ExpandSamples { .. }
                 | Self::Affine { .. }

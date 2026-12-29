@@ -100,12 +100,14 @@ pub(super) fn widen_rows(
         return Err(AuxError::Term.into());
     }
     let row_log = term.rows.len().trailing_zeros() as usize;
-    let widen = SYMBOL_LOG.saturating_sub(row_log);
-    let (inner, outer) = term.columns.split_at_checked(widen).ok_or(AuxError::Term)?;
-    let rows = equality_table(inner)?
+    let widen = SYMBOL_LOG.saturating_sub(row_log).min(term.columns.len());
+    let (inner, outer) = term.columns.split_at(widen);
+    let mut rows: Vec<_> = equality_table(inner)?
         .into_iter()
         .flat_map(|weight| term.rows.iter().map(move |&row| gamma * weight * row))
         .collect();
+    // The quotient's table is shorter than a symbol and weighs the symbol's rest by zero.
+    rows.resize(rows.len().max(1 << SYMBOL_LOG), F128::zero());
     Ok((rows, outer))
 }
 

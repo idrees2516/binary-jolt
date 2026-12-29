@@ -5,7 +5,7 @@ import BinaryJoltQed.Piop.Composition.Full.Proofs.Schedule.SpanCertificate
 # Certificates of stages run beside an added oracle
 
 After the BitZ front commits the auxiliary payload
-(`crates/binary-jolt-verifier/src/bitz/front.rs:439`), the later stages run on the host's
+(`crates/binary-jolt-verifier/src/bitz/front.rs:463`), the later stages run on the host's
 committed oracles `B` with the payload `E` beside them. A stage that does not read the payload is
 the lift of a stage at `B` (`Step.liftAux`). Its run at `(d, e)` evaluates as the stage's run at
 `d`, so every certificate of the stage at `d` is a certificate of the lift at `(d, e)`, at the

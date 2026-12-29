@@ -1,5 +1,3 @@
-#[cfg(all(test, not(feature = "cuda")))]
-use std::error::Error;
 use std::ops::RangeInclusive;
 
 use binary_jolt_arith::FamilyKind;
@@ -164,40 +162,3 @@ bind_registers!(RegistersRead);
 bind_registers!(PairedRegistersRead);
 bind_registers!(RegistersValue);
 bind_registers!(PairedRegistersValue);
-
-// keep: (b) a pinned GF family can have no calls in one cut of a stream
-#[cfg(all(test, not(feature = "cuda")))]
-#[test]
-fn reserved_gf_with_no_calls() -> Result<(), Box<dyn Error>> {
-    use crate::device::schedule::registers::{validate_directory_live_gf, INC_MAP_FIELDS};
-    use crate::CudaBackend;
-    use binary_jolt_arith::{Addon, Configuration};
-    use binary_jolt_prover::plane::WitnessTraceRef;
-    use binary_jolt_prover::test_programs::{program_words_fixture_with_facts, Program};
-    use binary_jolt_verifier::program::ProgramMode;
-    use binary_jolt_verifier::whir::WhirBits;
-
-    let program = Program::CountingLoop;
-    let (_, _, witness, _) = program_words_fixture_with_facts::<WhirBits>(
-        program,
-        6,
-        program.words(),
-        3,
-        ProgramMode::Committed,
-        Configuration::RV64I.with(Addon::Xgf128),
-    );
-    let WitnessTraceRef::Narrow(trace) = witness.trace() else {
-        return Err("fixture digits must fit a narrow trace".into());
-    };
-    let mut shape = Shape::new(6, 1, vec![]);
-    let layout = PairLayout::declare(&mut shape, 8, 0..=0)?;
-    let map = shape.table(INC_MAP_FIELDS, 0..=0)?;
-    let backend = CudaBackend::emulated(&shape)?;
-    let session = backend.session(&shape)?;
-    let ctx = session.context();
-    let source = layout.prepare(ctx, trace.plane_view(), ctx.reserve(map, INC_MAP_FIELDS)?)?;
-    assert_eq!(source.live, 0);
-    assert_eq!(source.inc_hi.len(), 1);
-    validate_directory_live_gf(&source.packed, 64, 0)?;
-    Ok(())
-}

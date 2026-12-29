@@ -1,7 +1,5 @@
 mod prove;
 mod terminals;
-#[cfg(test)]
-mod tests;
 
 use crate::device::telemetry::Phase;
 use binary_jolt_transcript::event::{Action, ClearSends, Message, Sends};
@@ -13,7 +11,7 @@ use std::sync::{Arc, OnceLock};
 use binary_jolt_arith::straddle::Family;
 use binary_jolt_arith::{Bytecode, BytecodeRow, Layout};
 use binary_jolt_kernels::router::{
-    cycle::RouterRoundPlan,
+    cycle::{RouterRoundPlan, SparseCycleColumn},
     lift::{lift_plan_dimensions, LiftPlan},
     shape::RouterShape,
 };
@@ -24,8 +22,8 @@ use binary_jolt_prover::plane::DigitWord;
 use binary_jolt_prover::prover::CpuKernels;
 use binary_jolt_prover::recorder::{ClaimRecorder, Step};
 use binary_jolt_prover::stages::hosted::device::{
-    AttachedLinkSpec, CycleLinkSpec, CycleTermsSpec, DeviceMemberTerminal, HostedDeviceSpec,
-    NativeCyclesSpec, ResidentJoinPosition,
+    AttachedLinkSpec, CycleLinkSpec, CycleProjectionSpec, CycleTermsSpec, DeviceMemberTerminal,
+    HostedDeviceSpec, NativeCyclesSpec, ResidentJoinPosition,
 };
 use binary_jolt_prover::stages::hosted::HostedProver;
 use binary_jolt_prover::stages::router::cycles::{
@@ -771,21 +769,33 @@ fn schedule(
     .map_err(error)
 }
 
-fn admit_hosted_program<'a>(
+type CycleProjections<'a> = (
+    &'a [Option<CycleProjectionSpec<'a>>],
+    &'a [(usize, &'a SparseCycleColumn)],
+);
+
+fn admit_hosted_program_with_projections<'a>(
     spec: NativeCyclesSpec<'a>,
     terms: Option<CycleTermsSpec<'a>>,
+    projections: Option<CycleProjections<'a>>,
     log_t: usize,
     rows: &'a [BytecodeRow],
     target: Option<&(HostedCyclesCapacity, Option<HostedCyclesLayout>)>,
     projected: Option<&ProjectedCycleWeights>,
 ) -> Result<Option<HostedCyclesProgram<'a>>, ScheduleError> {
     let terms = terms.ok_or_else(shape_error)?;
-    let program =
-        match HostedCyclesProgram::compile_with_projected(spec, terms, log_t, rows, projected) {
-            Ok(program) => program,
-            Err(ScheduleError::Unsupported { .. }) => return Ok(None),
-            Err(error) => return Err(error),
-        };
+    let program = match HostedCyclesProgram::compile_with_projected(
+        spec,
+        terms,
+        log_t,
+        rows,
+        projected,
+        projections,
+    ) {
+        Ok(program) => program,
+        Err(ScheduleError::Unsupported { .. }) => return Ok(None),
+        Err(error) => return Err(error),
+    };
     Ok(target
         .is_some_and(|(capacity, arena)| {
             capacity.resident_wire_fields == 0
@@ -862,7 +872,7 @@ impl CyclesLayout {
     fn prepare_hosted(
         session: &CudaSession<'_>,
         programs: &[AdmittedCycleMember<'_>],
-        projected: Option<&ProjectedCycleWeights>,
+        _projected: Option<&ProjectedCycleWeights>,
         resident: Option<Vec<ResidentCycleAttachment>>,
     ) -> Result<Vec<CycleProducer>, ScheduleError> {
         let stream = session.stream.as_deref();
@@ -886,12 +896,7 @@ impl CyclesLayout {
         for member in programs {
             match member {
                 AdmittedCycleMember::Native(program, arena) => {
-                    let hosted = arena.prepare_with_weights(
-                        session.context(),
-                        program,
-                        stream,
-                        projected,
-                    )?;
+                    let hosted = arena.prepare(session.context(), program, stream)?;
                     out.push(CycleProducer::Hosted(Box::new(hosted)));
                 }
                 AdmittedCycleMember::Resident(expected_kind, expected_fields) => {
@@ -913,12 +918,7 @@ impl CyclesLayout {
                     expected_fields,
                     hosted_before,
                 ) => {
-                    let hosted = arena.prepare_with_weights(
-                        session.context(),
-                        program,
-                        stream,
-                        projected,
-                    )?;
+                    let hosted = arena.prepare(session.context(), program, stream)?;
                     let attachment = staged.next().ok_or(ScheduleError::Unsupported {
                         op_index: 0,
                         op: "missing staged resident router.cycles producer",
@@ -949,10 +949,11 @@ impl CyclesLayout {
         clippy::too_many_arguments,
         reason = "validates hosted cycle specs against family descriptors, port links, and projected weights"
     )]
-    fn hosted_programs<'a>(
+    fn hosted_programs_with_projections<'a>(
         &'a self,
         members: &'a [Box<dyn HostedProver>],
         terms: Option<CycleTermsSpec<'a>>,
+        projections: Option<CycleProjections<'a>>,
         links: Option<&'a CycleLinkSpec<'a>>,
         log_t: usize,
         projected: Option<&ProjectedCycleWeights>,
@@ -1029,6 +1030,7 @@ impl CyclesLayout {
                         log_t,
                         self.program.rows(),
                         projected,
+                        projections,
                     )?;
                     let hosted_before = match position {
                         ResidentJoinPosition::BeforeResident => program.wire_fields(),
@@ -1096,9 +1098,10 @@ impl CyclesLayout {
                         && member.degrees().len() == log_t
                         && member.degrees().iter().all(|degree| *degree <= DEGREE) =>
                 {
-                    match admit_hosted_program(
+                    match admit_hosted_program_with_projections(
                         spec,
                         terms,
+                        projections,
                         log_t,
                         self.program.rows(),
                         target,

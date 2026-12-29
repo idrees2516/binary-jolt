@@ -162,15 +162,7 @@ pub fn embed_extend(words: &[u64; BLOCK_WORDS], out: &mut [u32; MIXED_PADDED]) {
     #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
     neon::embed_extend(words, out);
     #[cfg(not(all(target_arch = "aarch64", target_feature = "aes")))]
-    {
-        let packs = embed(words);
-        #[cfg(target_arch = "x86_64")]
-        if is_x86_feature_detected!("avx2") {
-            // SAFETY: both groups fit one AVX2 vector per four positions.
-            return unsafe { x86::extend(&packs, out) };
-        }
-        extend(&packs, out);
-    }
+    extend(&embed(words), out);
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -262,6 +254,9 @@ cfg_select! {
     all(target_arch = "x86_64", target_feature = "avx2", target_feature = "gfni") => {
         pub(crate) use crate::skip_gfni::{SkipBlock, SkipWeights};
     }
+    target_arch = "x86_64" => {
+        pub(crate) use crate::skip_clmul::{SkipBlock, SkipWeights};
+    }
     _ => { pub(crate) use skip_words::{SkipBlock, SkipWeights}; }
 }
 
@@ -273,7 +268,7 @@ cfg_select! {
         target_feature = "gfni"
     ))
 ))]
-mod skip_words {
+pub(crate) mod skip_words {
     use super::{embed_extend, FIELD_WORDS, MIXED_PADDED};
     use crate::basis::carry;
     #[cfg(any(test, not(all(target_arch = "aarch64", target_feature = "aes"))))]
@@ -321,19 +316,13 @@ mod skip_words {
             use super::neon::skip_row;
 
             #[cfg(not(all(target_arch = "aarch64", target_feature = "aes")))]
-            let skip_row =
-                |a: &mut SkipAcc, e: &[[u32; MIXED_PADDED]; 5], w: [&[u64; FIELD_WORDS]; 5]| {
-                    #[cfg(target_arch = "x86_64")]
-                    use super::x86;
-                    #[cfg(target_arch = "x86_64")]
-                    dispatch!(skip_row(a, e, w));
-                    skip_row_portable(a, e, w);
-                };
+            use skip_row_portable as skip_row;
+
             self.run_with(block, embed_extend, skip_row);
         }
 
         #[cfg(test)]
-        pub(super) fn run_portable(&mut self, block: &[u64]) {
+        pub(crate) fn run_portable(&mut self, block: &[u64]) {
             use super::{embed_portable, extend};
             self.run_with(
                 block,
@@ -437,8 +426,8 @@ static NIBBLES: [[u8; 16]; 12] = {
 };
 
 #[cfg(target_arch = "x86_64")]
-mod x86 {
-    use super::{BLOCK_WORDS, FIELD_WORDS, GROUP, MIXED_PADDED, NIBBLES, PACKS, RMFE};
+pub(crate) mod x86 {
+    use super::{BLOCK_WORDS, FIELD_WORDS, GROUP, NIBBLES, PACKS, RMFE};
     use std::arch::is_x86_feature_detected as has;
 
     pub(super) fn wide() -> bool {
@@ -465,64 +454,13 @@ mod x86 {
         out
     };
 
-    #[cfg(any(test, not(all(target_feature = "avx2", target_feature = "gfni"))))]
-    #[target_feature(enable = "avx2")]
-    pub(super) fn extend(packs: &[u32; PACKS], out: &mut [u32; MIXED_PADDED]) {
-        use super::{mixed_slot, LOW_AT, SUMS_AT, VECTOR_OUTPUTS};
-        use core::arch::x86_64::{
-            _mm256_set_m128i, _mm256_shuffle_epi32, _mm256_storeu2_m128i, _mm256_xor_si256 as xor,
-            _mm_loadu_si128,
-        };
-        // Each 128-bit lane extends one half. The first two low mixed points sum to the lane total.
-        // SAFETY: the four loads per half cover GROUP packs; both 128-bit stores end before
-        // each half's SUMS_AT slot (`i + VECTOR_OUTPUTS < MIXED_PADDED` and `i + 4 <= VECTOR_OUTPUTS`).
-        unsafe {
-            let [q0, q1, q2, q3] = std::array::from_fn(|i| {
-                let p = packs.as_ptr().add(i * 4);
-                _mm256_set_m128i(
-                    _mm_loadu_si128(p.add(GROUP).cast()),
-                    _mm_loadu_si128(p.cast()),
-                )
-            });
-            let (q01, q23) = (xor(q0, q1), xor(q2, q3));
-            let points = [
-                q0,
-                q1,
-                q2,
-                q3,
-                q01,
-                q23,
-                xor(q0, q2),
-                xor(q1, q3),
-                xor(q01, q23),
-            ];
-            let dst = out.as_mut_ptr();
-            let store = |i: usize, v| {
-                _mm256_storeu2_m128i(dst.add(i + VECTOR_OUTPUTS).cast(), dst.add(i).cast(), v);
-            };
-            for (i, &v) in points.iter().enumerate() {
-                if i >= 4 {
-                    store(4 * (i - 4), v);
-                }
-                let low = xor(
-                    _mm256_shuffle_epi32::<0x48>(v),
-                    _mm256_shuffle_epi32::<0xed>(v),
-                );
-                store(LOW_AT + 4 * i, low);
-                let t: [u32; 8] = core::mem::transmute(low);
-                *dst.add(mixed_slot(0, SUMS_AT + i)) = t[0] ^ t[1];
-                *dst.add(mixed_slot(1, SUMS_AT + i)) = t[4] ^ t[5];
-            }
-        }
-    }
-
     macro_rules! kernels {
         ($features:literal, $byte_features:literal, $gfni:literal) => {
             use super::{BLOCK_WORDS, FIELD_WORDS, GROUP, MATRICES, NIBBLES, PACKS, RMFE};
             const LANES: usize = size_of::<V>() / 8;
 
             #[target_feature(enable=$byte_features)]
-            pub(in super::super) fn embed(words: &[u64; BLOCK_WORDS]) -> [u32; PACKS] {
+            pub(crate) fn embed(words: &[u64; BLOCK_WORDS]) -> [u32; PACKS] {
                 let mut out = [0u32; PACKS];
                 // SAFETY: each load widens half a register of u16s. Each table holds 16 bytes.
                 unsafe {
@@ -613,53 +551,20 @@ mod x86 {
                     })
                 }
             }
-
-            #[cfg(any(test, not(all(target_feature = "avx2", target_feature = "gfni"))))]
-            #[target_feature(enable=$features)]
-            pub(in super::super) fn skip_row(
-                acc: &mut super::super::skip_words::SkipAcc,
-                row: &[[u32; super::MIXED_PADDED]; 5],
-                weights: [&[u64; FIELD_WORDS]; 5],
-            ) {
-                // SAFETY: each iteration reads LANES slots and updates two half-vectors of u128s.
-                unsafe {
-                    let weights = weights.map(|w| w.map(|v| splat(v.cast_signed())));
-                    for i in (0..super::MIXED_PADDED).step_by(LANES) {
-                        let v = row
-                            .each_ref()
-                            .map(|e| widen(half_load(e.as_ptr().add(i).cast())));
-                        let mut sums = [[splat(0); 2]; FIELD_WORDS];
-                        for (x, w) in weights.iter().enumerate() {
-                            let (b, c) = (v[(x + 1) % 5], v[(x + 2) % 5]);
-                            let (even, odd) = (mul::<0>(b, c), mul::<17>(b, c));
-                            for ([lo, hi], &weight) in sums.iter_mut().zip(w) {
-                                *lo = xor(*lo, mul::<0>(even, weight));
-                                *hi = xor(*hi, mul::<0>(odd, weight));
-                            }
-                        }
-                        for (dst, [even, odd]) in acc.0.iter_mut().zip(sums) {
-                            for (j, part) in ordered(even, odd).into_iter().enumerate() {
-                                let p = dst.as_mut_ptr().add(i + j * LANES / 2).cast();
-                                store(p, xor(load(p), part));
-                            }
-                        }
-                    }
-                }
-            }
         };
     }
 
-    pub(super) mod narrow {
+    pub(crate) mod narrow {
         use core::arch::x86_64::{
             __m256i as V, _mm256_and_si256 as and, _mm256_broadcastsi128_si256 as broadcast,
             _mm256_castsi256_si128 as lo, _mm256_cvtepu16_epi32 as widen16,
             _mm256_cvtepu32_epi64 as widen, _mm256_extracti128_si256 as extract,
             _mm256_gf2p8affine_epi64_epi8 as map, _mm256_loadu_si256 as load,
-            _mm256_permute2x128_si256 as permute, _mm256_set1_epi32 as splat32,
-            _mm256_set1_epi64x as splat, _mm256_set_m128i, _mm256_shuffle_epi8 as shuffle,
-            _mm256_slli_epi32 as shl, _mm256_srli_epi32 as shr, _mm256_storeu_si256 as store,
-            _mm256_unpacklo_epi64 as interleave, _mm256_xor_si256 as xor,
-            _mm_clmulepi64_si128 as clmul, _mm_loadu_si128, _mm_loadu_si128 as half_load,
+            _mm256_set1_epi32 as splat32, _mm256_set1_epi64x as splat, _mm256_set_m128i,
+            _mm256_shuffle_epi8 as shuffle, _mm256_slli_epi32 as shl, _mm256_srli_epi32 as shr,
+            _mm256_storeu_si256 as store, _mm256_unpacklo_epi64 as interleave,
+            _mm256_xor_si256 as xor, _mm_clmulepi64_si128 as clmul, _mm_loadu_si128,
+            _mm_loadu_si128 as half_load,
         };
         #[target_feature(enable = "avx2,pclmulqdq")]
         fn mul<const M: i32>(a: V, b: V) -> V {
@@ -668,40 +573,26 @@ mod x86 {
                 clmul::<M>(lo(a), lo(b)),
             )
         }
-        #[cfg(any(test, not(all(target_feature = "avx2", target_feature = "gfni"))))]
-        #[target_feature(enable = "avx2")]
-        fn ordered(e: V, o: V) -> [V; 2] {
-            [permute::<0x20>(e, o), permute::<0x31>(e, o)]
-        }
         kernels!("avx2,pclmulqdq", "avx2", "avx2,gfni");
     }
 
-    pub(super) mod wide {
+    pub(crate) mod wide {
         use core::arch::x86_64::{
             __m512i as V, _mm256_loadu_si256 as half_load, _mm512_and_si512 as and,
             _mm512_broadcast_i32x4 as broadcast, _mm512_clmulepi64_epi128 as mul,
             _mm512_cvtepu16_epi32 as widen16, _mm512_cvtepu32_epi64 as widen,
             _mm512_gf2p8affine_epi64_epi8 as map, _mm512_loadu_si512 as load,
-            _mm512_permutex2var_epi64 as permute, _mm512_set1_epi32 as splat32,
-            _mm512_set1_epi64 as splat, _mm512_setr_epi64 as order, _mm512_shuffle_epi8 as shuffle,
-            _mm512_slli_epi32 as shl, _mm512_srli_epi32 as shr, _mm512_storeu_si512 as store,
-            _mm512_unpacklo_epi64 as interleave, _mm512_xor_si512 as xor, _mm_loadu_si128,
+            _mm512_set1_epi32 as splat32, _mm512_set1_epi64 as splat,
+            _mm512_shuffle_epi8 as shuffle, _mm512_slli_epi32 as shl, _mm512_srli_epi32 as shr,
+            _mm512_storeu_si512 as store, _mm512_unpacklo_epi64 as interleave,
+            _mm512_xor_si512 as xor, _mm_loadu_si128,
         };
-        #[cfg(any(test, not(all(target_feature = "avx2", target_feature = "gfni"))))]
-        #[target_feature(enable = "avx512f")]
-        fn ordered(e: V, o: V) -> [V; 2] {
-            [
-                permute(e, order(0, 1, 8, 9, 2, 3, 10, 11), o),
-                permute(e, order(4, 5, 12, 13, 6, 7, 14, 15), o),
-            ]
-        }
         kernels!("avx512f,avx512bw,vpclmulqdq", "avx512bw", "avx512bw,gfni");
     }
 
     // keep: (c) Exercise both widths even when dispatch prefers the wider kernel.
     #[test]
     fn both_widths_match_scalar() {
-        use super::skip_words::{skip_row_portable, SkipAcc};
         use crate::primitives::test_rng::Rng;
         let mut rng = Rng::new(392);
         for _ in 0..8 {
@@ -712,16 +603,9 @@ mod x86 {
             });
             let weights = std::array::from_fn(|_| std::array::from_fn(|_| rng.next_u64()));
             let group = e.first_chunk().unwrap();
-            let row =
-                std::array::from_fn(|_| std::array::from_fn(|_| rng.next_u64() as u32 & 0xff_ffff));
-            let w: [[u64; FIELD_WORDS]; 5] =
-                std::array::from_fn(|_| std::array::from_fn(|_| rng.next_u64()));
-            let mut expected = SkipAcc::ZERO;
-            skip_row_portable(&mut expected, &row, w.each_ref());
             macro_rules! check {
                 ($module:ident) => {
                     if $module() {
-                        let mut acc = SkipAcc::ZERO;
                         // SAFETY: the predicate checks this width's features before every call.
                         unsafe {
                             assert_eq!($module::embed(&words), e);
@@ -736,9 +620,7 @@ mod x86 {
                                 $module::fold_group(group, &weights),
                                 super::fold_group_portable(group, &weights)
                             );
-                            $module::skip_row(&mut acc, &row, w.each_ref());
                         }
-                        assert_eq!(acc.0, expected.0);
                     }
                 };
             }

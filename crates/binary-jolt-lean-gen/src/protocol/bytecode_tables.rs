@@ -597,6 +597,7 @@ pub(crate) fn folds(table: &Table, rng: &mut ChaCha8Rng) -> Result<Folds, Box<dy
         family: Vec::new(),
         capture: None,
         straddle: None,
+        stall: None,
     };
     let relation = BytecodeReadAddress::new(
         table.pc_base,

@@ -43,10 +43,22 @@ impl Entry {
         transcript: &mut T,
         mask: Option<MaskSite>,
     ) -> Result<Self, WhirError> {
+        Ok(Self::draw_after(state, transcript, mask, false)?.0)
+    }
+
+    /// [`Self::draw`] with a `λ` for a predecessor list, drawn after the
+    /// entry site when `predecessors`.
+    pub(super) fn draw_after<T: FieldTranscript<F128>>(
+        state: &WhirVerifierState,
+        transcript: &mut T,
+        mask: Option<MaskSite>,
+        predecessors: bool,
+    ) -> Result<(Self, Option<OpeningElement>), WhirError> {
         if let Some(site) = &mask {
             absorb_claim(transcript, site.claim);
             check_site(transcript, site.bits, site.nonce, WhirPhase::Batch, 0, 0)?;
         }
+        let lambda = predecessors.then(|| draw_element(transcript)).transpose()?;
         let gamma = if state.samples.is_empty() {
             OpeningElement::zero()
         } else {
@@ -57,7 +69,7 @@ impl Entry {
             Some(site) => Some((draw_nonzero(transcript)?, site.claim)),
             None => None,
         };
-        Ok(Self { gamma, mask })
+        Ok((Self { gamma, mask }, lambda))
     }
 }
 
@@ -600,7 +612,7 @@ impl Walk {
         )
     }
 
-    fn positions<T: FieldTranscript<F128>>(
+    pub(super) fn positions<T: FieldTranscript<F128>>(
         transcript: &mut T,
         level: &Level,
         i: usize,

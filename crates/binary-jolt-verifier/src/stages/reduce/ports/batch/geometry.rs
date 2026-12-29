@@ -4,7 +4,10 @@
 use super::super::builder::MemberPlan;
 use super::super::direction::FamilyLowering;
 use super::super::endpoint::EndpointPlan;
-use super::super::family::{PortError, PortFamily, PortSegments, Selector, TileTable};
+use super::super::family::{
+    Functional, PortError, PortFamily, PortSegments, Selector, TileTable,
+};
+use super::super::straddle::StraddleRead;
 use super::super::reads::ReadPlan;
 use super::draws::{family_parameter_groups, parameter_groups};
 use super::late::{schedule_links, LinkShape};
@@ -21,7 +24,7 @@ use crate::stages::memory::read::ports::{RamPortFields, RamPortPlan};
 use crate::stages::memory::read::verify::RamProtection;
 use crate::stages::reduce::cycles::family::RecordPieces;
 use crate::stages::router::cycles::ports::PortLinks;
-use binary_jolt_arith::family::capacity::{spans, RecordEntries};
+use binary_jolt_arith::family::capacity::{spans, Declared, RecordEntries};
 use binary_jolt_arith::family::segments::Rect;
 use binary_jolt_arith::{Layout, MemoryFamily, SHEET_COLUMNS};
 use binary_jolt_isa::PortCall;
@@ -196,7 +199,7 @@ impl PortContribution {
         Ok(Self {
             widths,
             members: plan.members.len() + plan.link_members.len(),
-            fields: endpoint.len(),
+            fields: family.sent_fields(&endpoint),
             parameters: family_parameters(family, fields),
             loss: phase::loss(&groups.groups),
         })
@@ -219,7 +222,7 @@ const MAX_CACHED_PORT_PLANS: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PortFamilyPlanKey {
-    tile_class: Option<u8>,
+    tile_class: Option<(u8, bool)>,
     fields: RamPortFields,
     link_cycle: bool,
     lowering: FamilyLowering,
@@ -238,11 +241,7 @@ impl PortFamilyPlanKey {
         link_cycle: bool,
         link: Option<&LinkShape>,
     ) -> bool {
-        let tile_class = match &family.selector {
-            Selector::Flags => None,
-            Selector::Tiles(tiles) => Some(tiles.class()),
-        };
-        self.tile_class == tile_class
+        self.tile_class == family.selector.key()
             && self.fields == fields
             && self.link_cycle == link_cycle
             && self.lowering == family.lowering
@@ -281,12 +280,8 @@ impl PortFamilyPlanKey {
         link_cycle: bool,
         link: Option<LinkShape>,
     ) -> Self {
-        let tile_class = match &family.selector {
-            Selector::Flags => None,
-            Selector::Tiles(tiles) => Some(tiles.class()),
-        };
         Self {
-            tile_class,
+            tile_class: family.selector.key(),
             fields,
             link_cycle,
             lowering: family.lowering.clone(),
@@ -441,6 +436,11 @@ impl FamilyPlan {
             }
             index += 1;
         });
+        // The activity follows the endpoint fields.
+        let activity = Functional::Straddle(StraddleRead::Activity);
+        if let Some(slot) = layout.read_slot(&activity).and_then(|slot| indices.get_mut(slot)) {
+            *slot = NonZeroUsize::new(index + 1);
+        }
         for member in self.members.iter_mut().chain(&mut self.link_members) {
             for index in &mut member.openings {
                 *index = index.and_then(|slot| indices.get(slot.get() - 1).copied().flatten());
@@ -602,9 +602,10 @@ impl PortFamilies {
         Ok(())
     }
 
-    pub(crate) fn bind_straddle_tiles(
+    pub(crate) fn bind_straddle_tiles<E: Declared>(
         &mut self,
-        records: &RecordEntries,
+        records: &RecordEntries<E>,
+        activity: bool,
     ) -> Result<bool, PortError> {
         if !self.families.iter().any(PortGeometry::is_straddle) {
             return Ok(false);
@@ -616,10 +617,11 @@ impl PortFamilies {
             let Selector::Tiles(table) = &mut geometry.family.selector else {
                 return Err(PortError::Geometry("a straddle port without class tiles"));
             };
-            let updated = TileTable::straddle(records, family)?;
+            let updated = TileTable::straddle(records, family, activity)?;
             if updated.records() != geometry.family.records
                 || updated.capacity()? != table.capacity()?
                 || updated.class() != table.class()
+                || updated.activity() != table.activity()
             {
                 return Ok(false);
             }
@@ -784,7 +786,7 @@ fn port_schedule(
             (Arc::new(plan), Arc::new(endpoint))
         };
         schedule.mixing += plan.members.len() + plan.link_members.len();
-        schedule.fields.push(endpoint.len());
+        schedule.fields.push(family.sent_fields(&endpoint));
         schedule.parameters += family_parameters(family, fields);
         for member in plan.members.iter().chain(&plan.link_members) {
             schedule.members.push(member.degrees_for(family.records));

@@ -12,6 +12,8 @@ pub(crate) const FIELD_BYTES: usize = 16;
 pub(crate) const SKIP: usize = 4;
 pub(crate) const BITS: usize = 1600;
 pub(crate) const POINTS: usize = 81;
+const SHARED_TICK_FIELDS: usize = 8960;
+const _: () = assert!(SHARED_TICK_FIELDS <= 16 * 64 * LANES);
 
 /// Prefix lengths in each half of a logical block domain. One extra block
 /// represents every omitted group in a segment.
@@ -24,11 +26,8 @@ pub(crate) struct Groups {
     pub stored: u32,
 }
 
-#[cfg_attr(
-    not(any(feature = "cuda", feature = "test-utils")),
-    expect(dead_code, reason = "planning needs only the final extent")
-)]
 /// Preallocated device buffers, by role.
+#[cfg(feature = "cuda")]
 pub(crate) struct Buffers {
     pub extent: u64,
     pub embed: u64,
@@ -44,6 +43,7 @@ pub(crate) struct Buffers {
     pub opening_point: u64,
     pub opening_eq: u64,
     pub opening: u64,
+    pub shared_tick: u64,
 }
 
 impl Groups {
@@ -88,13 +88,13 @@ impl Groups {
         [first, count - first]
     }
 
-    pub(crate) fn layout(
+    fn layout_offsets(
         self,
         base: u64,
         n_log: usize,
         segments: usize,
         y_vars: usize,
-    ) -> Result<(Buffers, usize), usize> {
+    ) -> Result<([u64; 15], usize), usize> {
         let a = 2 * self.stored as usize * segments;
         let b = if self.blocks == 1 {
             segments
@@ -110,26 +110,72 @@ impl Groups {
                 .ok_or(fields)?;
             Ok::<_, usize>(address)
         };
+        if segments == 0 {
+            return Err(0);
+        }
         let stored = self.stored as usize;
-        let buffers = Buffers {
-            extent: region(
-                segments * stored * BITS * BLOCK_WORDS * size_of::<u64>() / FIELD_BYTES,
-            )?,
-            rows: [region(a * BITS)?, region(b * BITS)?],
-            embed: region(512 * size_of::<u32>() / FIELD_BYTES)?,
-            point: region(y_vars)?,
-            weights: region(BITS)?,
-            constants: region(BITS)?,
-            powers: region(6 * 256)?,
-            nibbles: region(64 * 16)?,
-            eq: region((1 << (y_vars - SKIP + 1)) - 1)?,
-            out: region(POINTS)?,
-            sums: region(3)?,
-            opening_point: region(n_log)?,
-            opening_eq: region(stored * BLOCK_WORDS)?,
-            opening: region(16 * 64 * LANES * segments)?,
-        };
+        let offsets = [
+            region(segments * stored * BITS * BLOCK_WORDS * size_of::<u64>() / FIELD_BYTES)?,
+            region(a * BITS)?,
+            region(b * BITS)?,
+            region(512 * size_of::<u32>() / FIELD_BYTES)?,
+            region(y_vars)?,
+            region(BITS)?,
+            region(BITS)?,
+            region(6 * 256)?,
+            region(64 * 16)?,
+            region((1 << (y_vars - SKIP + 1)) - 1)?,
+            region(POINTS)?,
+            region(3)?,
+            region(n_log)?,
+            region(stored * BLOCK_WORDS)?,
+            region(16 * 64 * LANES * segments)?,
+        ];
         let _end = base.checked_add(bytes as u64).ok_or(bytes)?;
+        Ok((offsets, bytes))
+    }
+
+    pub(crate) fn layout_bytes(
+        self,
+        n_log: usize,
+        segments: usize,
+        y_vars: usize,
+    ) -> Result<usize, usize> {
+        self.layout_offsets(0, n_log, segments, y_vars)
+            .map(|(_, bytes)| bytes)
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) fn layout(
+        self,
+        base: u64,
+        n_log: usize,
+        segments: usize,
+        y_vars: usize,
+    ) -> Result<(Buffers, usize), usize> {
+        let (
+            [extent, row_a, row_b, embed, point, weights, constants, powers, nibbles, eq, out, sums, opening_point, opening_eq, opening],
+            bytes,
+        ) = self.layout_offsets(base, n_log, segments, y_vars)?;
+        let buffers = Buffers {
+            extent,
+            embed,
+            point,
+            weights,
+            constants,
+            powers,
+            nibbles,
+            eq,
+            out,
+            sums,
+            rows: [row_a, row_b],
+            opening_point,
+            opening_eq,
+            opening,
+            // Shared ticks execute strictly between output/middle and final input openings,
+            // when `opening` (`25,600 * segments` fields >= `SHARED_TICK_FIELDS`) is unused.
+            shared_tick: opening,
+        };
         Ok((buffers, bytes))
     }
 }
@@ -155,8 +201,8 @@ pub(super) fn capacity(
         _ => return Err(Refusal::Overflow),
     };
     let groups = Groups::for_counts(n, counts).ok_or(Refusal::Overflow)?;
-    let (_, bytes) = groups
-        .layout(0, shape.n_log(), shape.segments(), shape.y_vars())
+    let bytes = groups
+        .layout_bytes(shape.n_log(), shape.segments(), shape.y_vars())
         .map_err(|_| Refusal::Overflow)?;
     Ok(Some(bytes))
 }

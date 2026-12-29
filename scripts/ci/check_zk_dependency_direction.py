@@ -27,7 +27,7 @@ ALLOWED = {
     "binary-jolt-zk-tests": {
         "binary-jolt-zk-common", "binary-jolt-zk-verifier", "binary-jolt-zk-prover", "binary-jolt-prover",
         "binary-jolt-verifier", "binary-jolt-pcs", "binary-jolt-trace", "binary-jolt-isa", "tracer",
-        "jolt-field", "binary-jolt-arith", "common",
+        "jolt-field", "jolt-verifier", "binary-jolt-arith", "common",
     },
 }
 VERIFIER = "binary-jolt-zk-verifier"

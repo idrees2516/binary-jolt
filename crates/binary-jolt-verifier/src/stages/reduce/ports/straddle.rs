@@ -27,6 +27,7 @@ use crate::stages::link::pointer::scalar::PointerScalar;
 use crate::stages::link::pointer::shifted::PointerFactorPlan;
 use crate::stages::link::pointer::{AuxRead, MirrorCertificate, MirrorCoefficients, PointerFactor};
 use binary_jolt_arith::family::capacity::RecordType;
+use binary_jolt_arith::family::dyadic_tiles::DyadicTile;
 use binary_jolt_arith::straddle::{kind_code, Family};
 use binary_jolt_arith::AccessKind;
 use jolt_field::{Zero, F128};
@@ -92,6 +93,8 @@ pub enum StraddleRead {
     Padding,
     /// The aligned index `lift_b(8A)`, one read over every base digit.
     Base,
+    /// The private activity, read from the records host's trace columns.
+    Activity,
 }
 
 impl StraddleRead {
@@ -100,7 +103,7 @@ impl StraddleRead {
         match self {
             Self::Cycle { point, chunk } => Some((point, chunk, false)),
             Self::Mirror { chunk } => Some((StraddlePoint::Link, chunk, true)),
-            Self::Padding | Self::Base => None,
+            Self::Padding | Self::Base | Self::Activity => None,
         }
     }
 }
@@ -111,7 +114,9 @@ pub(super) struct StraddleReads {
     /// The cycle certificate at `r_3`, when the mirror coefficients are drawn.
     certificate: Option<MirrorCertificate>,
     pub(super) draws: LinkDraws,
-    pub(super) class_sum: F128,
+    /// Each public tile with its code `K_T`, the class code and offset that
+    /// the link draws weigh.
+    pub(super) codes: Vec<(DyadicTile<RecordType>, F128)>,
     pub(super) trace: Option<(Omega, Vec<F128>)>,
     /// `lift_b(8A)`: the sum of the base's per-digit byte-address reads.
     base: AuxRead,
@@ -176,7 +181,7 @@ impl StraddleReads {
             return Err(PortError::Geometry("a scalar family needs class tiles"));
         };
         let [code, address] = draws.alpha;
-        let mut class_sum = F128::zero();
+        let mut codes = Vec::new();
         for tile in table.scalar_tiles(kind)? {
             let (RecordType::StraddleLoad(index) | RecordType::StraddleStore(index)) =
                 tile.class_id
@@ -187,14 +192,9 @@ impl StraddleReads {
                 .pairs()
                 .get(usize::from(index))
                 .ok_or(PortError::Geometry("invalid scalar class"))?;
-            let high = draws
-                .u
-                .get(tile.log_size as usize..)
-                .ok_or(PortError::Geometry("a tile outside its cube"))?;
-            let mass = eq_index(high, (tile.global_start >> tile.log_size) as usize)?;
-            class_sum += mass
-                * (code * kind_projection(pair.kind)
-                    + address * lift.evaluate(u64::from(pair.offset)));
+            let value =
+                code * kind_projection(pair.kind) + address * lift.evaluate(u64::from(pair.offset));
+            codes.push((*tile, value));
         }
         let trace = straddle
             .trace_weight(kind)
@@ -203,10 +203,21 @@ impl StraddleReads {
             link,
             certificate,
             draws,
-            class_sum,
+            codes,
             trace,
             base,
         }))
+    }
+
+    /// `Σ_T K_T·Σ_{g ∈ T} eq(point, g)`, the extension of the tiles' codes.
+    pub(super) fn codes_at(&self, point: &[F128]) -> Result<F128, PortError> {
+        code_mass(&self.codes, point)
+    }
+
+    /// The clear class sum, the codes at `u`; a gated family reads its codes
+    /// per record instead.
+    pub(super) fn class_sum(&self) -> Result<F128, PortError> {
+        self.codes_at(&self.draws.u)
     }
 
     pub(super) fn certificate(&self) -> Result<&MirrorCertificate, PortError> {
@@ -231,8 +242,19 @@ impl StraddleReads {
             StraddleRead::Mirror { chunk } => self.certificate.as_ref()?.mirrored_read(chunk),
             StraddleRead::Padding => reads.last(),
             StraddleRead::Base => Some(&self.base),
+            StraddleRead::Activity => None,
         }
     }
+}
+
+pub(super) fn code_mass(codes: &[(DyadicTile<RecordType>, F128)], point: &[F128]) -> Result<F128, PortError> {
+    (codes.iter())
+        .map(|(tile, code)| {
+            let high = (point.get(tile.log_size as usize..))
+                .ok_or(PortError::Geometry("a tile outside its cube"))?;
+            Ok(*code * eq_index(high, (tile.global_start >> tile.log_size) as usize)?)
+        })
+        .sum()
 }
 
 impl PortFamily {

@@ -1,20 +1,16 @@
 #include <cuda/atomic>
 #include "grind.cuh"
-#include "preload.cuh"
 
 constexpr unsigned THREADS = 256;
 constexpr unsigned WARP_THREADS = 32;
 constexpr unsigned FULL_WARP = 0xffffffffu;
-constexpr unsigned TRACE_WORDS = 2 * 25;
 
 // Control is [cursor, minimum, checks]. A warp claims contiguous nonces, and
 // each lane visits its share in ascending order. A stale minimum can only
 // cause extra checks because every update lowers it to a verified hit.
-template <bool CountHashes, bool Trace>
+template <bool CountHashes>
 struct WhirGrindSearch {
   const WhirGrindArgs& args;
-  uint64_t* trace;
-  uint64_t start;
   unsigned long long hashes = 0;
 
   __device__ __forceinline__ auto cursor() const {
@@ -45,24 +41,13 @@ struct WhirGrindSearch {
             lane, WARP_THREADS};
   }
 
-  template <unsigned Offset>
-  __device__ __forceinline__ void trace_state(uint64_t nonce, const uint64_t (&state)[25]) {
-    if constexpr (Trace) {
-      uint64_t* words = trace + (nonce - start) * TRACE_WORDS + Offset;
-#pragma unroll
-      for (unsigned i = 0; i < 25; ++i) words[i] = state[i];
-    }
-    if constexpr (CountHashes && Offset == 25) ++hashes;
-  }
-
   __device__ __forceinline__ void hit(uint64_t nonce) {
     minimum().fetch_min(nonce, cuda::memory_order_relaxed);
   }
 };
 
-template <bool CountHashes, bool Trace = false>
-__device__ __forceinline__ void grind(WhirGrindArgs args, uint64_t* trace = nullptr,
-                                      uint64_t start = 0) {
+template <bool CountHashes>
+__device__ __forceinline__ void grind(WhirGrindArgs args) {
   __shared__ uint64_t seed[25];
   __shared__ bool exhausted;
   if (threadIdx.x < 25) {
@@ -79,7 +64,7 @@ __device__ __forceinline__ void grind(WhirGrindArgs args, uint64_t* trace = null
   __syncthreads();
   if (exhausted) return;
 
-  WhirGrindSearch<CountHashes, Trace> search{args, trace, start};
+  WhirGrindSearch<CountHashes> search{args};
   const unsigned lane = threadIdx.x % WARP_THREADS;
   bool stop = false;
   while (!stop) {
@@ -109,15 +94,8 @@ __device__ __forceinline__ void grind(WhirGrindArgs args, uint64_t* trace = null
         }
 #pragma unroll
         for (unsigned i = bjc::DUPLEX_RATE_LANES; i < 25; ++i) state[i] = seed[i];
-        search.template trace_state<0>(nonce, state);
-        uint64_t digest;
-        if constexpr (Trace) {
-          bjc::keccak_f1600(state);
-          digest = state[0];
-        } else {
-          digest = bjc::grind_digest(state);
-        }
-        search.template trace_state<25>(nonce, state);
+        const uint64_t digest = bjc::grind_digest(state);
+        if constexpr (CountHashes) ++search.hashes;
         found = (digest & args.mask) == 0;
       }
       const uint32_t hits = __ballot_sync(FULL_WARP, found);
@@ -165,35 +143,4 @@ extern "C" int binary_jolt_launch_whir_grind(cudaStream_t stream, const WhirGrin
   else
     binary_jolt_whir_grind<false><<<args->blocks, THREADS, 0, stream>>>(*args);
   return int(cudaGetLastError());
-}
-
-// Both entrypoints accept the same prepared duplex request and share the
-// kernel, admission checks and least-nonce semantics.
-extern "C" cudaError_t binary_jolt_whir_grind(cudaStream_t stream,
-                                            const WhirGrindArgs* args) {
-  return cudaError_t(binary_jolt_launch_whir_grind(stream, args));
-}
-
-#ifdef BINARY_JOLT_WHIR_GRIND_TRACE
-__global__ void __launch_bounds__(THREADS) binary_jolt_whir_grind_trace(
-    WhirGrindArgs args, uint64_t* trace, uint64_t start) {
-  grind<true, true>(args, trace, start);
-}
-
-// The checked test caller seeds the control cursor to start. Atomic claims give
-// each attempted nonce a unique slot in [start, bound).
-extern "C" int binary_jolt_launch_whir_grind_trace(
-    cudaStream_t stream, const WhirGrindArgs* args,
-    uint64_t* trace, uint64_t start, uint64_t words) {
-  if (!grind_shape(args) || args->count_hashes != 1 || trace == nullptr ||
-      trace == args->predicate || trace == args->control || start >= args->bound ||
-      words != (args->bound - start) * TRACE_WORDS)
-    return int(cudaErrorInvalidValue);
-  binary_jolt_whir_grind_trace<<<args->blocks, THREADS, 0, stream>>>(*args, trace, start);
-  return int(cudaGetLastError());
-}
-#endif
-
-extern "C" int binary_jolt_preload_whir_grind() {
-  return binary_jolt_preload(binary_jolt_whir_grind<true>, binary_jolt_whir_grind<false>);
 }

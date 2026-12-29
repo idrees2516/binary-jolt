@@ -241,46 +241,6 @@ impl RamAllocationPlan {
     }
 }
 
-/// Least-significant-digit passes over the address bits above a scan phase.
-/// Phases with no upper bits (`phase_end == address_bits`) take zero radix passes.
-#[derive(Clone, Copy)]
-pub(crate) struct RadixSort {
-    shift: u32,
-    bits: u32,
-}
-impl RadixSort {
-    pub(crate) const fn new(address_bits: u32, phase_end: u32) -> Self {
-        Self {
-            shift: phase_end,
-            bits: address_bits - phase_end,
-        }
-    }
-    pub(crate) const fn passes(self) -> u32 {
-        self.bits.div_ceil(PHASE_BITS as u32)
-    }
-    pub(crate) fn steps(self) -> impl ExactSizeIterator<Item = (u32, u32)> {
-        (0..self.passes()).map(move |pass| (self.shift(pass), self.width(pass)))
-    }
-    pub(super) fn shift(self, pass: u32) -> u32 {
-        let passes = self.passes();
-        if passes == 0 {
-            return self.shift;
-        }
-        let base = self.bits / passes;
-        let rem = self.bits % passes;
-        self.shift + pass * base + pass.min(rem)
-    }
-    pub(super) fn width(self, pass: u32) -> u32 {
-        let passes = self.passes();
-        if passes == 0 {
-            return 0;
-        }
-        let base = self.bits / passes;
-        let rem = self.bits % passes;
-        base + u32::from(pass < rem)
-    }
-}
-
 /// Fixed ABI shared with `cuda/ram/ram.cu`. Pointer slots are row records, rank banks,
 /// the scan tickets and per-chunk row counts (the sort counts live in the
 /// checkpoint arena), block triples, group boundaries, checkpoints, sparse initial pairs, Inc,
@@ -358,6 +318,3 @@ pub(crate) struct RamPortCycleArgs {
     pub eq_prefix: [u64; 2],
     pub point: [u64; 2],
 }
-
-#[cfg(test)]
-mod tests;

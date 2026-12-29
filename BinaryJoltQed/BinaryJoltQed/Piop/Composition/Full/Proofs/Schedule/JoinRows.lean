@@ -11,25 +11,25 @@ This file names the ledger rows of each stage and places them in the full ledger
 
 * **The slot batch** (the step before the join). Rust runs it as `router.slots`, the last step
   of `read_body`, before `router.cycles` starts.
-  `crates/binary-jolt-verifier/src/verifier.rs:97` (`verify_body`, the call of `read_execution`, which ends in `read_body`),
+  `crates/binary-jolt-verifier/src/verifier.rs:98` (`verify_body`, the call of `read_execution`, which ends in `read_body`),
   `crates/binary-jolt-verifier/src/verifier/commitments/stream.rs::read_body` (the stage mark and
   the call of `slots::verify_stream`). Its rows are the tail of the ledger's slot section
   (`FullShape.slotEvents`): the lane and mix draws, the slot Sum-check and its exit
   (`FullShape.routerSlotsRows`). The head of that section holds the gather registrations, which
   Rust runs earlier in `read_body` (`FullShape.slotRegistrationRows`).
 * **The cycle join.** Rust runs it as `router.cycles`, right after `read_body`.
-  `crates/binary-jolt-verifier/src/verifier.rs:137` (the stage mark),
-  `crates/binary-jolt-verifier/src/verifier.rs:138` (the call of `read_cycles`),
+  `crates/binary-jolt-verifier/src/verifier.rs:140` (the stage mark),
+  `crates/binary-jolt-verifier/src/verifier.rs:141` (the call of `read_cycles`),
   `crates/binary-jolt-verifier/src/verifier/lanes.rs::RouterSession::read_cycles` (the call of
   `cycle_batch`). Its rows are the head of the ledger's cycle section
   (`FullShape.routerCyclesRows`): the link phase, the batching, the cycle Sum-check and its exit.
 * **The memory stream** (the step after the join). Rust runs it as one call,
   `memory::stream::verify`, under the stage mark `memory.read`: the read batch, the image of a
   committed program, the advice reduction, then `memory.value`.
-  `crates/binary-jolt-verifier/src/verifier.rs:141` (the stage mark),
-  `crates/binary-jolt-verifier/src/verifier.rs:142` (the call of `memory::stream::verify`),
+  `crates/binary-jolt-verifier/src/verifier.rs:144` (the stage mark),
+  `crates/binary-jolt-verifier/src/verifier.rs:145` (the call of `memory::stream::verify`),
   `crates/binary-jolt-verifier/src/verifier/memory/stream.rs::verify`, `:45` (`memory.read`), `:57`
-  (`memory.image`), `:65` (the advice reduction) and `:87` (the call of
+  (`memory.image`), `:64` (the advice reduction) and `:86` (the call of
   `memory_value::verify::verify_stream`). Its rows are the ledger's read, image, advice and value
   sections (`FullShape.memoryStreamRows`).
 

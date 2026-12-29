@@ -56,10 +56,6 @@ use super::{
     TestFault, CHUNK_CAP,
 };
 #[cfg(feature = "test-utils")]
-use super::{
-    ScoutRetention, ScoutRetentionOutcome, ScoutedBlock, DEFAULT_SCOUT_RETENTION_MAX_BYTES,
-};
-#[cfg(feature = "test-utils")]
 use crate::PipelineResult;
 use crate::{guest::GuestImage, prove_program, tree::PlanError, PrebuiltGuest};
 #[cfg(feature = "test-utils")]
@@ -200,166 +196,6 @@ fn rv64im_block_scout_and_prover_agree_on_heterogeneous_cuts() -> PipelineResult
         &execution.device.memory_layout,
         &mut cuts,
     )
-}
-
-// keep: (d) retained cuts preserve advice-dependent RAM across a seam and both wires
-#[cfg(feature = "test-utils")]
-#[test]
-fn retained_cuts_match_live_stream_and_check_halt() -> PipelineResult<()> {
-    let configuration = RV64IM_ZICCLSM_XKECCAK;
-    let row = rows::continuation_advice_benchmark(configuration)?;
-    let admission = Admission::admit(DescriptorPolicy::experimental(), &row.encode())?;
-    let mut guest = BlockGuest::new();
-    let advice = 9_u64.to_le_bytes();
-    let layout = MemoryLayout::try_new(&guest.memory)?;
-    guest.address(10, layout.untrusted_advice_start);
-    guest.address(11, DATA);
-    guest.words.push(asm::ld(6, 10, 0));
-    guest.pad_to((1 << LOG_T) - 1);
-    guest.words.push(asm::sd(11, 6, 0));
-    guest.observe_word(11, 0, 9);
-    guest.words.extend([asm::addi(6, 7, 1), asm::sd(11, 6, 0)]);
-    guest.observe_word(11, 0, 10);
-    let request = ProgramRequest {
-        ram: RamPlan::PerChunk(&[12, 13]),
-        ..guest.request(configuration, LOG_T, &advice)
-    };
-    let other = rows::continuation_advice_benchmark(MIXED)?;
-    let changed = Admission::admit(DescriptorPolicy::experimental(), &other.encode())?;
-    for (policy, expected_retained) in [
-        (ScoutRetention::Disabled, false),
-        (ScoutRetention::default(), true),
-    ] {
-        let mut wrong = request.clone();
-        wrong.expected_output.clear();
-        let Err(error) = wrong.scout_for_proof(&admission, policy, |_, _, _| Ok(())) else {
-            return Err("accepted unexpected output".into());
-        };
-        assert_eq!(error.to_string(), "trace public I/O differs from statement");
-
-        let (_, block) = request
-            .clone()
-            .scout_for_proof(&admission, policy, |_, _, _| Ok(()))?;
-        assert_eq!(block.prepared.plans.is_some(), expected_retained);
-        assert_eq!(block.retention().is_retained(), expected_retained);
-        let error = block
-            .prove_with_backend_markers(
-                &changed,
-                &CpuBackend,
-                "mismatch",
-                "block",
-                "cpu_stream",
-                |_, _| panic!("published under changed admission"),
-                |_| panic!("emitted a marker under changed admission"),
-            )
-            .unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "admitted block program does not match request"
-        );
-    }
-
-    let mut baseline = Vec::new();
-    request
-        .clone()
-        .prove_with_backend_wire(&admission, &CpuBackend, |_, wire| {
-            baseline.push((wire.proof.to_vec(), wire.certificate.map(ToOwned::to_owned)));
-            Ok(())
-        })?;
-    assert_eq!(baseline.len(), 2);
-    let (_, block) =
-        request.scout_for_proof(&admission, ScoutRetention::default(), |_, _, _| Ok(()))?;
-    let mut expected = baseline.iter();
-    block.prove_with_backend_markers(
-        &admission,
-        &CpuBackend,
-        "retained",
-        "block",
-        "cpu_stream",
-        |_, wire| {
-            let (proof, certificate) = expected.next().ok_or("unexpected chunk")?;
-            assert_eq!(wire.proof, proof.as_slice());
-            assert_eq!(wire.certificate, certificate.as_deref());
-            Ok(())
-        },
-        |_| Ok(()),
-    )?;
-    assert!(expected.next().is_none());
-    Ok(())
-}
-
-// keep: (d) early and late retention fallback preserve both wires on heterogeneous cuts
-#[cfg(feature = "test-utils")]
-#[test]
-fn default_scout_retention_and_ceiling_fallback() -> PipelineResult<()> {
-    let row = rows::continuation_advice_benchmark(RV64IM_ZICCLSM_XKECCAK)?;
-    let admission = Admission::admit(DescriptorPolicy::experimental(), &row.encode())?;
-    let request = || {
-        let mut guest = BlockGuest::new();
-        guest.pad_to(0x1 << LOG_T);
-        guest.words.extend([asm::addi(4, 0, 3), 0x0242_0333]); // mul x6, x4, x4
-        guest.observe_register(6, 9);
-        ProgramRequest {
-            ram: RamPlan::PerChunk(&[12, 13]),
-            ..guest.request(RV64IM_ZICCLSM_XKECCAK, LOG_T, b"block")
-        }
-    };
-    type Wires = Vec<(Vec<u8>, Option<Vec<u8>>)>;
-    let prove_block_wire = |block: ScoutedBlock<'_>| -> PipelineResult<Wires> {
-        let mut wire_out = Vec::new();
-        block.prove_with_backend_markers(
-            &admission,
-            &CpuBackend,
-            "scout-default",
-            "heterogeneous_cuts",
-            "cpu_stream",
-            |_, wire| {
-                wire_out.push((wire.proof.to_vec(), wire.certificate.map(ToOwned::to_owned)));
-                Ok(())
-            },
-            |_| Ok(()),
-        )?;
-        Ok(wire_out)
-    };
-
-    let (_, disabled_block) =
-        request().scout_for_proof(&admission, ScoutRetention::Disabled, |_, _, _| Ok(()))?;
-    assert_eq!(disabled_block.retention(), ScoutRetentionOutcome::Disabled);
-    assert!(disabled_block.prepared.plans.is_none());
-    let two_pass = prove_block_wire(disabled_block)?;
-    assert_eq!(two_pass.len(), 2);
-
-    let (_, default_block) =
-        request().scout_for_proof(&admission, ScoutRetention::default(), |_, _, _| Ok(()))?;
-    let ScoutRetentionOutcome::Retained { bytes, limit_bytes } = default_block.retention() else {
-        panic!("expected default policy to retain heterogeneous cuts");
-    };
-    assert!(bytes > 0 && bytes <= limit_bytes);
-    assert_eq!(limit_bytes, DEFAULT_SCOUT_RETENTION_MAX_BYTES);
-    assert_eq!(default_block.prepared.plans.as_ref().map(Vec::len), Some(2));
-    assert_eq!(prove_block_wire(default_block)?, two_pass);
-
-    for (ceiling, expected_cut) in [(bytes - 1, 1), (0, 0)] {
-        let (_, fallback_block) = request().scout_for_proof(
-            &admission,
-            ScoutRetention::Bounded { max_bytes: ceiling },
-            |_, _, _| Ok(()),
-        )?;
-        let ScoutRetentionOutcome::FallbackToLive {
-            cut,
-            bytes: needed,
-            limit_bytes,
-        } = fallback_block.retention()
-        else {
-            panic!("expected ceiling {ceiling} to fall back to live mode");
-        };
-        assert_eq!(limit_bytes, ceiling);
-        assert!(needed.is_some_and(|n| n > ceiling));
-        assert_eq!(cut, expected_cut);
-        assert!(fallback_block.prepared.plans.is_none());
-        assert_eq!(prove_block_wire(fallback_block)?, two_pass);
-    }
-    Ok(())
 }
 
 // keep: (e) reusing a pre-admitted program rejects policy cap and request mismatches before callbacks
@@ -870,13 +706,14 @@ fn prove_public_block(
     let mut chunks = Vec::new();
     let mut certificates = Vec::new();
     source
-        .assemble(
+        .assemble_stream(
             builder,
             |source, domains, image| source.start(domains, image),
-            (None, &Fixed),
-            #[cfg(all(feature = "cuda-plan", feature = "test-utils"))]
+            &Fixed,
+            #[cfg(feature = "cuda-plan")]
             None,
             StreamPurpose::Flat(None),
+            None,
             None,
             &mut |(witness, _, _, ())| {
                 let mut output = sealer.prove_cpu_stream(witness)?;

@@ -335,6 +335,7 @@ fn parallel_bytecode_tables_preserve_literal_pc_bits_and_padding() {
         next: F128::from_raw(11),
         kappa: F128::from_raw(13),
         exit: None,
+        stall: None,
         family: Vec::new(),
         capture: None,
     };

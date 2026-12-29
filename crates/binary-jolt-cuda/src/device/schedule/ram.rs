@@ -30,8 +30,6 @@ pub(crate) mod address;
 pub(crate) mod allocation;
 pub(crate) mod batch;
 pub mod cycle;
-#[cfg(feature = "test-utils")]
-pub mod host;
 pub mod input;
 pub mod joint;
 pub mod output;
@@ -789,5 +787,5 @@ macro_rules! producer {
 }
 use producer;
 
-#[cfg(all(test, feature = "test-utils"))]
+#[cfg(all(test, feature = "cuda", feature = "test-utils"))]
 mod tests;

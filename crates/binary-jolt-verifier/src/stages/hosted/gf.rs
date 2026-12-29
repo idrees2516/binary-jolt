@@ -7,7 +7,7 @@ use crate::{
     domain::{StageDomain, Sum},
     error::{BinaryJoltVerifierError, ProofDecodeError},
 };
-use binary_jolt_arith::family::capacity::RecordEntries;
+use binary_jolt_arith::family::capacity::{Declared, RecordEntries};
 use binary_jolt_arith::FamilyKind;
 use jolt_field::F128;
 use jolt_verifier::VerifierError;
@@ -20,7 +20,9 @@ pub struct ProductEndpoint<V = F128> {
     pub values: [V; 4],
 }
 
-pub fn rounds(records: &RecordEntries) -> impl Iterator<Item = (FamilyKind, usize)> + '_ {
+pub fn rounds<E: Declared>(
+    records: &RecordEntries<E>,
+) -> impl Iterator<Item = (FamilyKind, usize)> + '_ {
     [FamilyKind::GfMultiply, FamilyKind::CarrylessMultiply]
         .into_iter()
         .filter_map(|family| {

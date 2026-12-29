@@ -194,8 +194,8 @@ jobs:
         if: matrix.kernel
         working-directory: ${{ runner.temp }}/locked-jolt
         run: cargo nextest run -p jolt-poly -p jolt-sumcheck --features jolt-poly/binary,jolt-sumcheck/binary,jolt-sumcheck/prover --cargo-quiet
-      - name: Clippy and test the packed-row byte plan
+      - name: Clippy and test the packed-row byte plan and the product tree
         if: matrix.kernel
         run: |
           cargo clippy -p binary-jolt-kernels --lib --tests -- -D warnings
-          cargo nextest run -p binary-jolt-kernels --lib --cargo-quiet -E 'test(/^packed::byte_plan::/)'
+          cargo nextest run -p binary-jolt-kernels --lib --cargo-quiet -E 'test(/^packed::byte_plan::/) | test(/^product_tree::/)'

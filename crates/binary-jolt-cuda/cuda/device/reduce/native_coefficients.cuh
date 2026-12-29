@@ -1,176 +1,167 @@
 #pragma once
 
-template <int R>
-struct TopCoeffs {
-  F128 t[R];
-  __device__ __forceinline__ F128 get(int idx) const {
-    if constexpr (R == 1) return t[0];
-    if constexpr (R == 2) return idx == 0 ? t[0] : t[1];
-    return idx == 0 ? t[0] : (idx == 1 ? t[1] : t[2]);
+template <int Cap>
+__device__ __forceinline__ void times_linear(F128 (&p)[Cap + 1], int deg, F128 c0, F128 delta,
+                                             F128Mul mul) {
+  if (deg == 0) {
+    p[0] = c0;
+    p[1] = delta;
+    return;
   }
-  __device__ __forceinline__ void set(int idx, F128 v) {
-    if constexpr (R == 1) t[0] = v;
-    else if constexpr (R == 2) { if (idx == 0) t[0] = v; else t[1] = v; }
-    else { if (idx == 0) t[0] = v; else if (idx == 1) t[1] = v; else t[2] = v; }
+  if constexpr (Cap >= 2) {
+    if (deg == 1) {
+      const F128 p0 = mul(c0, p[0]);
+      const F128 p2 = mul(delta, p[1]);
+      p[1] = f128_add(mul(f128_add(p[0], p[1]), f128_add(c0, delta)), f128_add(p0, p2));
+      p[0] = p0;
+      p[2] = p2;
+      return;
+    }
   }
+  if constexpr (Cap == 3) {
+    p[3] = mul(delta, p[2]);
+    F128Accumulator s2;
+    s2.add(delta, p[1], mul.zero);
+    s2.add(c0, p[2], mul.zero);
+    p[2] = s2.reduce();
+    F128Accumulator s1;
+    s1.add(delta, p[0], mul.zero);
+    s1.add(c0, p[1], mul.zero);
+    p[1] = s1.reduce();
+    p[0] = mul(c0, p[0]);
+  } else if constexpr (Cap > 3) {
+#pragma unroll
+    for (int k = Cap; k >= 1; --k) {
+      if (k == deg + 1) {
+        p[k] = mul(delta, p[k - 1]);
+      } else if (k <= deg) {
+        F128Accumulator sum;
+        sum.add(delta, p[k - 1], mul.zero);
+        sum.add(c0, p[k], mul.zero);
+        p[k] = sum.reduce();
+      }
+    }
+    p[0] = mul(c0, p[0]);
+  }
+}
+
+template <int J, int N>
+__device__ __forceinline__ void accumulate_coeff(
+    F128 coeff, F128 (&acc)[kLow], F128 (&high)[(N > kLow ? N - kLow : 1)][kBlockThreads]) {
+  if constexpr (J < kLow) {
+    acc[J] = f128_add(acc[J], coeff);
+  } else {
+    high[J - kLow][threadIdx.x] = f128_add(high[J - kLow][threadIdx.x], coeff);
+  }
+}
+
+template <int J, int N, int HalfA>
+__device__ __forceinline__ void stream_single(
+    const F128 (&a)[HalfA + 1], int deg_a, bool has_scale, F128 scale, F128Mul mul,
+    F128 (&acc)[kLow], F128 (&high)[(N > kLow ? N - kLow : 1)][kBlockThreads]) {
+  if (J <= deg_a) {
+    accumulate_coeff<J, N>(has_scale ? mul(a[J], scale) : a[J], acc, high);
+  }
+  if constexpr (J + 1 <= HalfA)
+    stream_single<J + 1, N, HalfA>(a, deg_a, has_scale, scale, mul, acc, high);
+}
+
+template <int J, int N, int HalfA, int HalfB>
+__device__ __forceinline__ void stream_product(
+    const F128 (&a)[HalfA + 1], const F128 (&b)[HalfB + 1], int deg_b, int total, F128Mul mul,
+    F128 (&acc)[kLow], F128 (&high)[(N > kLow ? N - kLow : 1)][kBlockThreads]) {
+  if (J <= total) {
+    F128Accumulator sum;
+    constexpr int i_lo = J > HalfB ? J - HalfB : 0;
+    constexpr int i_hi = J < HalfA ? J : HalfA;
+#pragma unroll
+    for (int i = i_lo; i <= i_hi; ++i) {
+      if (J - i <= deg_b) sum.add(a[i], b[J - i], mul.zero);
+    }
+    accumulate_coeff<J, N>(sum.reduce(), acc, high);
+  }
+  if constexpr (J + 1 < N)
+    stream_product<J + 1, N, HalfA, HalfB>(a, b, deg_b, total, mul, acc, high);
+}
+
+// Holds a side's linear factors as two half-degree register polynomials A and B
+// (for N = 10: degree-4 A and degree-5 B) and streams each coefficient
+// j = sum_i A[i] B[j - i] directly into the round accumulators.
+template <int N>
+struct Address {
+  static constexpr int kHalfA = (N - 1) / 2;
+  static constexpr int kHalfB = (N - 1) - kHalfA;
+  F128 a[kHalfA + 1];
+  F128 b[kHalfB + 1];
+  F128 scale;
+  int deg_a;
+  int deg_b;
+
+  __device__ __forceinline__ void start(F128 w0, F128 w1) {
+    deg_a = 0;
+    deg_b = 0;
+    const F128 delta = f128_add(w0, w1);
+    if (nonzero(delta)) {
+      a[0] = w0;
+      a[1] = delta;
+      deg_a = 1;
+      scale = {1, 0};
+    } else {
+      scale = w0;
+    }
+  }
+
+  __device__ __forceinline__ void push(F128 c0, F128 c1, F128Mul mul) {
+    if (!nonzero(scale)) return;
+    const F128 delta = f128_add(c0, c1);
+    if (nonzero(delta)) {
+      if (deg_a < kHalfA) {
+        times_linear<kHalfA>(a, deg_a, c0, delta, mul);
+        ++deg_a;
+      } else {
+        times_linear<kHalfB>(b, deg_b, c0, delta, mul);
+        ++deg_b;
+      }
+    } else if (!nonzero(c0)) {
+      scale = zero();
+    } else if (nonzero(one_plus(c0))) {
+      scale = nonzero(one_plus(scale)) ? mul(scale, c0) : c0;
+    }
+  }
+
+  __device__ __forceinline__ void finish(F128 (&acc)[kLow],
+                                         F128 (&high)[(N > kLow ? N - kLow : 1)][kBlockThreads],
+                                         F128Mul mul) {
+    if (!nonzero(scale)) return;
+    if (deg_a == 0) {
+      acc[0] = f128_add(acc[0], scale);
+      return;
+    }
+    if (deg_b == 0) {
+      stream_single<0, N, kHalfA>(a, deg_a, nonzero(one_plus(scale)), scale, mul, acc, high);
+      return;
+    }
+    // B only receives factors once A has reached kHalfA.
+    if (nonzero(one_plus(scale))) {
+      if (deg_b < kHalfA) {
+#pragma unroll
+        for (int k = 0; k <= kHalfB; ++k)
+          if (k <= deg_b) b[k] = mul(b[k], scale);
+      } else {
+#pragma unroll
+        for (int k = 0; k <= kHalfA; ++k) a[k] = mul(a[k], scale);
+      }
+    }
+    stream_product<0, N, kHalfA, kHalfB>(a, b, deg_b, kHalfA + deg_b, mul, acc, high);
+  }
+};
+
+template <int N, bool Balanced>
+struct SideState {
+  Address<N> address;
 };
 
 template <>
-struct TopCoeffs<0> {
-  __device__ __forceinline__ F128 get(int) const { return zero(); }
-  __device__ __forceinline__ void set(int, F128) {}
-};
-
-// Stores the chunk-product polynomial of degree <= N - 2 split between
-// per-thread SMEM slots [0..S) and scalar registers [S..N-1).
-template <int N, int S, bool HalfTop = false>
-struct SplitPoly {
-  static constexpr int kCap = N - 1;
-  static constexpr int kTop = kCap - S;
-  static_assert(N >= kLow && S >= 1 && kTop >= 0 && kTop <= 3);
-  static_assert(!HalfTop || kTop == 2);
-
-  int deg;
-  TopCoeffs<HalfTop ? 1 : kTop> top;
-  uint64_t half_hi;
-
-  __device__ __forceinline__ void reset(F128 (&smem)[S][kBlockThreads]) {
-    deg = 0;
-    smem[0][threadIdx.x] = {1, 0};
-  }
-
-  __device__ __forceinline__ F128 get(int k, const F128 (&smem)[S][kBlockThreads],
-                                      const uint64_t* half_lo) const {
-    if constexpr (HalfTop) {
-      if (k == S) return F128{half_lo[threadIdx.x], half_hi};
-      if (k > S) return top.get(0);
-    } else if constexpr (kTop > 0) {
-      if (k >= S) return top.get(k - S);
-    }
-    return smem[k][threadIdx.x];
-  }
-
-  __device__ __forceinline__ void set(int k, F128 v, F128 (&smem)[S][kBlockThreads],
-                                      uint64_t* half_lo) {
-    if constexpr (HalfTop) {
-      if (k == S) { half_lo[threadIdx.x] = v.lo; half_hi = v.hi; return; }
-      if (k > S) { top.set(0, v); return; }
-    } else if constexpr (kTop > 0) {
-      if (k >= S) { top.set(k - S, v); return; }
-    }
-    smem[k][threadIdx.x] = v;
-  }
-
-  __device__ __forceinline__ void push_linear_form(F128 c0, F128 delta, F128Mul mul,
-                                                   F128 (&smem)[S][kBlockThreads],
-                                                   uint64_t* half_lo) {
-    if (deg < 0) return;
-    if (!nonzero(delta)) {
-      if (!nonzero(c0)) {
-        deg = -1;
-      } else if (nonzero(one_plus(c0))) {
-#pragma unroll 1
-        for (int k = 0; k <= deg; ++k) set(k, mul(get(k, smem, half_lo), c0), smem, half_lo);
-      }
-      return;
-    }
-    if (deg == 0) {
-      const F128 s = smem[0][threadIdx.x];
-      const bool unit = !nonzero(one_plus(s));
-      set(0, unit ? c0 : mul(s, c0), smem, half_lo);
-      set(1, unit ? delta : mul(s, delta), smem, half_lo);
-      deg = 1;
-      return;
-    }
-    F128 cur = get(deg, smem, half_lo);
-    set(deg + 1, mul(delta, cur), smem, half_lo);
-#pragma unroll 1
-    for (int k = deg; k >= 1; --k) {
-      const F128 prev = get(k - 1, smem, half_lo);
-      set(k, f128_add(mul(delta, prev), mul(c0, cur)), smem, half_lo);
-      cur = prev;
-    }
-    set(0, mul(c0, cur), smem, half_lo);
-    ++deg;
-  }
-
-  __device__ __forceinline__ void push_quadratic(F128 q0, F128 q1, F128 q2, F128Mul mul,
-                                                 F128 (&smem)[S][kBlockThreads],
-                                                 uint64_t* half_lo) {
-    static_assert(S >= 3, "push_quadratic writes initial degree-2 terms into smem[0..2]");
-    if (deg < 0) return;
-    const unsigned tid = threadIdx.x;
-    if (deg == 0) {
-      const F128 s = smem[0][tid];
-      if (nonzero(one_plus(s))) {
-        q0 = mul(s, q0);
-        q1 = mul(s, q1);
-        q2 = mul(s, q2);
-      }
-      smem[0][tid] = q0;
-      smem[1][tid] = q1;
-      smem[2][tid] = q2;
-      deg = 2;
-      return;
-    }
-#pragma unroll 1
-    for (int k = deg + 2; k >= 0; --k) {
-      F128 acc = (k <= deg) ? mul(q0, get(k, smem, half_lo)) : zero();
-      if (k >= 1 && k - 1 <= deg) acc = f128_add(acc, mul(q1, get(k - 1, smem, half_lo)));
-      if (k >= 2) acc = f128_add(acc, mul(q2, get(k - 2, smem, half_lo)));
-      set(k, acc, smem, half_lo);
-    }
-    deg += 2;
-  }
-
-  // All 32 lanes of a warp must call finish together for warp-cooperative sums.
-  __device__ __forceinline__ void finish(bool active, F128 w0, F128 w1, F128Mul mul,
-                                         const F128 (&smem)[S][kBlockThreads],
-                                         const uint64_t* half_lo,
-                                         F128 (&block_acc)[N][kWarps]) const {
-    F128 wa = zero(), wb = zero();
-    int my_deg = -1;
-    if (active && deg >= 0) {
-      wa = w0;
-      wb = f128_add(w0, w1);
-      if (nonzero(wa) || nonzero(wb)) my_deg = deg + (nonzero(wb) ? 1 : 0);
-    }
-    const int max_deg = __reduce_max_sync(0xffffffffu, my_deg);
-    if (max_deg < 0) return;
-    const unsigned lane = threadIdx.x & 31u;
-    const unsigned warp = threadIdx.x >> 5;
-    const F128 wab = f128_add(wa, wb);
-    F128 carry = zero();
-#pragma unroll 1
-    for (int k = 0; k <= max_deg; k += 2) {
-      F128 even = zero(), odd = zero();
-      if (k <= my_deg) {
-        if (k <= deg) {
-          const F128 p0 = get(k, smem, half_lo);
-          const F128 low = mul(p0, wa);
-          even = f128_add(carry, low);
-          if (k + 1 <= deg) {
-            const F128 p1 = get(k + 1, smem, half_lo);
-            const F128 top = mul(p1, wb);
-            odd = f128_add(mul(f128_add(p0, p1), wab), f128_add(low, top));
-            carry = top;
-          } else {
-            odd = mul(p0, wb);
-            carry = zero();
-          }
-        } else {
-          even = carry;
-          carry = zero();
-        }
-      }
-#pragma unroll
-      for (int off = 16; off > 0; off >>= 1) even = f128_add(even, shuffle_xor(even, off));
-      if (lane == 0) block_acc[k][warp] = f128_add(block_acc[k][warp], even);
-      if (k + 1 <= max_deg) {
-#pragma unroll
-        for (int off = 16; off > 0; off >>= 1) odd = f128_add(odd, shuffle_xor(odd, off));
-        if (lane == 0) block_acc[k + 1][warp] = f128_add(block_acc[k + 1][warp], odd);
-      }
-    }
-  }
+struct SideState<kLow, false> {
+  F128 p[kLow];
 };

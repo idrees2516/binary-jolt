@@ -7,7 +7,7 @@ import BinaryJoltQed.Piop.Composition.Full.Interface.Span.PathBound
 The cycle reduction draws its member coefficients as one challenge that takes the native row
 and one row per family group with a claim, $1 + f$ ledger rows in all, and Rust sends no prover
 message between those draws
-(`crates/binary-jolt-verifier/src/stages/reduce/cycles/verify.rs:301`, `:306-317`,
+(`crates/binary-jolt-verifier/src/stages/reduce/cycles/verify.rs:310`, `:315-326`,
 `crates/binary-jolt-verifier/src/stages/reduce/cycles/family/hosted.rs:124-131`). `JointlyPricedBy`
 states this pricing for one stage. Here it becomes span-exact pricing at the joint span map,
 which gives the first challenge all the rows of `lead` and every later challenge one row
@@ -128,8 +128,8 @@ variable {admitted : Verifier.Admitted} {O : OracleBundle} (view : TableView adm
 coefficients take $1 + f$ rows: the native row and one row per family group with a claim. Each
 challenge of the host batch takes one row. So the next stage's draws start right after
 `full.reductionEvents`. `logT` says that the ledger shape has the admitted trace length.
-`crates/binary-jolt-verifier/src/stages/reduce/cycles/verify.rs::draw_family`, `:301` (the native
-draw), `:306-317` (the family call), `:371` (`verify_in`: the native draw with no family),
+`crates/binary-jolt-verifier/src/stages/reduce/cycles/verify.rs::draw_family`, `:310` (the native
+draw), `:315-326` (the family call), `:380` (`verify_in`: the native draw with no family),
 `crates/binary-jolt-verifier/src/stages/reduce/cycles/family/hosted.rs:124-131`
 (the family draws) -/
 theorem reductionEvents_spanExactlyPricedBy (logT : admitted.logT = full.base.logT) :

@@ -135,7 +135,11 @@ impl DescriptorPolicy {
             None if *self == Self::experimental() => fields.scheduled_zk_route()?,
             route => route,
         };
-        let route = route.ok_or(AdmissionError::RouteUndefined)?;
+        let route = route.ok_or(if fields.joins_static() {
+            AdmissionError::JoinUncertified
+        } else {
+            AdmissionError::RouteUndefined
+        })?;
         if self.catalogue == CataloguePolicy::RequireCoverage
             && !SOUNDNESS_CERTIFICATE.covers(&fields, route)
         {

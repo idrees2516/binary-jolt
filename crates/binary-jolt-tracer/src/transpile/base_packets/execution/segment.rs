@@ -1,22 +1,23 @@
 use std::{
     ffi::{c_int, c_void},
     fs::DirBuilder,
+    num::NonZeroU64,
     os::unix::fs::DirBuilderExt,
     path::{self, Path, PathBuf},
-    ptr::null,
+    ptr::{null, null_mut},
     sync::Arc,
 };
 
 use binary_jolt_arith::Bytecode;
 use binary_jolt_isa::{DecodeMode, PortCall, PortWords, SourceExecutionError, SourceTraceError};
-use common::protected_words::ProtectedWords;
+use common::{constants::RAM_START_ADDRESS, protected_words::ProtectedWords};
 use jolt_program::execution::TraceInputs;
 
 use super::NativeBaseLog;
 use crate::{
     segment::{
         CallCounts, Census, DirtyPages, PortRecord, RecordDomains, Scout, SegmentData,
-        SegmentError, SegmentUndo, TerminalEffect, SEGMENT_ROWS,
+        SegmentError, SegmentUndo, TerminalEffect,
     },
     source_trace::{ram::RamWords, SourceCpu, SourceExecution},
     transpile::{
@@ -38,6 +39,12 @@ use crate::{
 
 const MAX_PORT_WORDS: usize = 25;
 
+pub(crate) enum NativeOutcome {
+    Finished,
+    Budget,
+    Error(SourceTraceError),
+}
+
 #[derive(Clone, Copy)]
 pub enum NativeSegmentOptimization {
     O1,
@@ -56,7 +63,7 @@ pub struct NativeSegmentOptions<'a> {
 impl Default for NativeSegmentOptions<'_> {
     fn default() -> Self {
         Self {
-            optimization: NativeSegmentOptimization::O1,
+            optimization: NativeSegmentOptimization::O2,
             native_tuning: cfg!(target_arch = "aarch64"),
             hot_pcs: &[],
         }
@@ -377,22 +384,47 @@ impl NativeSegmentProgram {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
+struct SegmentIoRegion {
+    bytes: *const u8,
+    start: u64,
+    len: u64,
+    end: u64,
+}
+
+#[repr(C)]
 struct SegmentLog {
+    ram_words: u64,
+    ram_span: u64,
+    obs_min_idx: u64,
+    obs_span_idx: u64,
+    store_lo: u64,
+    store_words: u64,
+    store_span: u64,
+    tape_start: *const u64,
+    store_bias: u64,
+    store_word_bias: u64,
+    ram_word_bias: u64,
+    counts: *mut u64,
     tape: *mut u64,
     undo: *mut SegmentUndo,
+    census: *mut Census,
+    calls: *mut CallCounts,
     ports: *mut PortRecord,
     post: *mut u64,
     dirty_pages: *mut u64,
     dirty_bits: *mut u64,
-    counts: *mut u64,
-    census: *mut Census,
-    calls: *mut CallCounts,
     post_origin: u64,
-    tape_start: *const u64,
     post_start: *const u64,
     port: SegmentPortFn,
     scratch: *mut [PortWords; 3],
+    data_store_lo: u64,
+    data_store_hi: u64,
+    io_regions: [SegmentIoRegion; 3],
 }
+
+const _: () = assert!(std::mem::size_of::<SegmentIoRegion>() == 32);
+const _: () = assert!(std::mem::size_of::<SegmentLog>() == 304);
 
 type SegmentPortFn = unsafe extern "C" fn(
     *mut c_void,
@@ -419,13 +451,69 @@ struct SegmentPort {
     post: [u64; MAX_PORT_WORDS],
 }
 
-impl NativeSegmentProgram {
+/// Per-execution cached native segment state so each segment call reuses the
+/// precomputed `NativeBaseLog` and RAM bounds without re-initializing them.
+pub(crate) struct NativeSegmentSession {
+    kernel: NativeSegmentProgram,
+    base: NativeBaseLog,
+    ram_words: u64,
+    ram_span: u64,
+    store_lo: u64,
+    store_words: u64,
+    store_span: u64,
+    store_bias: u64,
+    store_word_bias: u64,
+    ram_word_bias: u64,
+    data_store_lo: u64,
+    data_store_hi: u64,
+}
+
+// SAFETY: transient raw pointers in `base` (`ram`, `segment`, `advice.bytes`)
+// are populated only during a synchronous `run` call and nulled before return.
+unsafe impl Send for NativeSegmentSession {}
+
+impl NativeSegmentSession {
+    pub(crate) fn new(
+        kernel: NativeSegmentProgram,
+        execution: &mut SourceExecution,
+    ) -> Result<Self, TranspileError> {
+        let base = NativeBaseLog::new(&mut execution.cpu, &execution.program.table)?;
+        let ram_end = base.common.ram_end();
+        let ram_span = ram_end.saturating_sub(RAM_START_ADDRESS);
+        let store_lo = base
+            .common
+            .store_floor()
+            .max(RAM_START_ADDRESS)
+            .saturating_add(7)
+            & !7;
+        let store_span = ram_end.saturating_sub(store_lo);
+        let (data_store_lo, data_store_hi) = execution
+            .cpu
+            .ram
+            .data_store_window(execution.program.table.code_end(), ram_end);
+        let lowest = kernel.lowest;
+        Ok(Self {
+            kernel,
+            base,
+            ram_words: ram_span >> 3,
+            ram_span,
+            store_lo,
+            store_words: store_span >> 3,
+            store_span,
+            store_bias: store_lo.saturating_sub(RAM_START_ADDRESS) >> 3,
+            store_word_bias: store_lo.saturating_sub(lowest) >> 3,
+            ram_word_bias: RAM_START_ADDRESS.saturating_sub(lowest) >> 3,
+            data_store_lo,
+            data_store_hi,
+        })
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "the generated writer borrows disjoint scout buffers for one synchronous call"
     )]
     pub(crate) fn run(
-        &self,
+        &mut self,
         execution: &mut SourceExecution,
         data: &mut SegmentData,
         undo: &mut Vec<SegmentUndo>,
@@ -434,44 +522,102 @@ impl NativeSegmentProgram {
         scratch: &mut [PortWords; 3],
         calls: &mut CallCounts,
         terminal: &mut Option<(TerminalEffect, bool)>,
-    ) -> Result<Result<bool, SourceTraceError>, SegmentError> {
+        budget: usize,
+    ) -> Result<NativeOutcome, SegmentError> {
         // The low half of a GF pair may extend the budget by one row.
-        const MAX_ROWS: usize = SEGMENT_ROWS + 1;
-        let words = MAX_ROWS * self.words_per_row;
+        let max_rows = budget + 1;
+        let words = max_rows * self.kernel.words_per_row;
+        let write_words = max_rows * MAX_PORT_WORDS;
         reserve(&mut data.tape, words)?;
-        reserve(&mut data.ports, MAX_ROWS)?;
-        reserve(&mut data.post_words, words)?;
-        reserve(undo, words)?;
-        let pages = words.min(dirty.bits.len() * 64 - dirty.pages.len());
+        reserve(&mut data.ports, max_rows)?;
+        reserve(&mut data.post_words, write_words)?;
+        reserve(undo, write_words)?;
+        let pages = write_words.min(dirty.bits.len() * 64 - dirty.pages.len());
         reserve(&mut dirty.pages, pages)?;
-        let mut base = NativeBaseLog::new(&mut execution.cpu, &execution.program.table)?;
-        base.source_row = execution.dimensions.trace_length;
-        let first_row = base.source_row;
+        let min_address = execution
+            .dimensions
+            .ram_bounds
+            .min()
+            .map_or(u64::MAX, NonZeroU64::get);
+        self.base.common.reset_bounds(min_address);
+        let first_row = execution.dimensions.trace_length;
+        self.base.source_row = first_row;
+        let lowest = self.kernel.lowest;
+        let io_region = |start: u64, end: u64, bytes: &[u8]| -> SegmentIoRegion {
+            let end = end.min(RAM_START_ADDRESS);
+            if start >= lowest && start.is_multiple_of(8) && end > start && end.is_multiple_of(8) {
+                let len = (bytes.len() as u64).min(end - start);
+                SegmentIoRegion {
+                    bytes: if len == 0 { null() } else { bytes.as_ptr() },
+                    start,
+                    len,
+                    end,
+                }
+            } else {
+                SegmentIoRegion {
+                    bytes: null(),
+                    start: 0,
+                    len: 0,
+                    end: 0,
+                }
+            }
+        };
+        let device = &execution.cpu.ram.jolt_device;
+        let layout = &device.memory_layout;
+        let io_regions = [
+            io_region(
+                layout.untrusted_advice_start,
+                layout.untrusted_advice_end,
+                &device.untrusted_advice,
+            ),
+            io_region(layout.input_start, layout.input_end, &device.inputs),
+            io_region(
+                layout.trusted_advice_start,
+                layout.trusted_advice_end,
+                &device.trusted_advice,
+            ),
+        ];
         let post = spare(&mut data.post_words);
         let mut log = SegmentLog {
+            ram_words: self.ram_words,
+            ram_span: self.ram_span,
+            obs_min_idx: u64::MAX,
+            obs_span_idx: 0,
+            store_lo: self.store_lo,
+            store_words: self.store_words,
+            store_span: self.store_span,
+            tape_start: data.tape.as_ptr(),
+            store_bias: self.store_bias,
+            store_word_bias: self.store_word_bias,
+            ram_word_bias: self.ram_word_bias,
+            counts: data.record_counts[census.record_start as usize..].as_mut_ptr(),
             tape: spare(&mut data.tape),
             undo: spare(undo),
+            census,
+            calls,
             ports: spare(&mut data.ports),
             post,
             dirty_pages: spare(&mut dirty.pages),
             dirty_bits: dirty.bits.as_mut_ptr(),
-            counts: data.record_counts[census.record_start as usize..].as_mut_ptr(),
-            census,
-            calls,
             post_origin: data.post_words.len() as u64,
-            tape_start: data.tape.as_ptr(),
             post_start: post,
             port: segment_port,
             scratch,
+            data_store_lo: self.data_store_lo,
+            data_store_hi: self.data_store_hi,
+            io_regions,
         };
-        base.segment = std::ptr::from_mut(&mut log).cast();
-        let stop = self.native.run_native(
+        self.base.segment = std::ptr::from_mut(&mut log).cast();
+        let stop = self.kernel.native.run_native(
             &execution.program,
             &mut execution.cpu,
             &mut execution.dimensions,
-            NativeOutput::Segment(&mut base, terminal),
-            SEGMENT_ROWS,
+            NativeOutput::Segment(&mut self.base, terminal),
+            budget,
         );
+        self.base.common.ram = null_mut();
+        self.base.segment = null_mut();
+        self.base.advice.bytes = null();
         // SAFETY: each row appends at most the decoded port width or two
         // scalar words. Each dirty page needs a write and is appended once.
         unsafe {
@@ -481,13 +627,17 @@ impl NativeSegmentProgram {
             extend(&mut data.post_words, log.post);
             extend(&mut dirty.pages, log.dirty_pages);
         }
-        census.rows = (execution.dimensions.trace_length - first_row) as u64;
-        base.common
+        let ran = execution.dimensions.trace_length - first_row;
+        census.rows += ran as u64;
+        self.base
+            .common
             .finish_ram(&mut execution.cpu, &mut execution.dimensions);
         match stop {
-            Ok(NativeStop::Finished) => Ok(Ok(false)),
-            Ok(NativeStop::Budget) => Ok(Ok(true)),
-            Err(TranspileError::Trace(SourceExecutionError::Source(error))) => Ok(Err(error)),
+            Ok(NativeStop::Finished) => Ok(NativeOutcome::Finished),
+            Ok(NativeStop::Budget) => Ok(NativeOutcome::Budget),
+            Err(TranspileError::Trace(SourceExecutionError::Source(error))) => {
+                Ok(NativeOutcome::Error(error))
+            }
             Err(error) => Err(error.into()),
             Ok(NativeStop::Call) => {
                 Err(TranspileError::TraceLog("unexpected native scout exit").into())
@@ -496,7 +646,17 @@ impl NativeSegmentProgram {
     }
 }
 
+#[inline]
 fn reserve<T>(slab: &mut Vec<T>, additional: usize) -> Result<(), TranspileError> {
+    if slab.capacity() - slab.len() >= additional {
+        return Ok(());
+    }
+    reserve_cold(slab, additional)
+}
+
+#[cold]
+#[inline(never)]
+fn reserve_cold<T>(slab: &mut Vec<T>, additional: usize) -> Result<(), TranspileError> {
     slab.try_reserve(additional)
         .map_err(|error| TranspileError::Allocation(error.to_string()))
 }

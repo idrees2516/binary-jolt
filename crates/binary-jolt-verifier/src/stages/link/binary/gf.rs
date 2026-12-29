@@ -10,7 +10,7 @@ use crate::error::BinaryJoltVerifierError;
 use crate::points;
 use crate::stages::link::record::{ProductTerm, RecordCheckError};
 use crate::stages::reduce::cycles::family::{TensorClaim, TensorRead, Window};
-use binary_jolt_arith::family::capacity::{ranges, RecordEntries, RecordType};
+use binary_jolt_arith::family::capacity::{ranges, Declared, RecordEntries, RecordType};
 use binary_jolt_arith::family::segments::Rect;
 use binary_jolt_arith::FamilyKind;
 use jolt_field::{One, Zero, F128};
@@ -46,13 +46,13 @@ pub fn pack_h(class: RecordType, h: u64) -> Result<F128, VerifierError> {
 
 /// Xgf128 opens the full high increment. Each live Zbc tile contributes one
 /// restriction of the endpoint equality polynomial and its own packing weights.
-pub fn packed_claim<D: StageDomain>(
+pub fn packed_claim<D: StageDomain, E: Declared>(
     domain: &mut D,
     shape: &BinaryRecordShape,
     rects: &[Rect],
     point: &[F128],
     high: D::Value,
-    records: &RecordEntries,
+    records: &RecordEntries<E>,
 ) -> Result<TensorClaim<D::Value>, BinaryJoltVerifierError> {
     if shape.is_gf() {
         return Ok(shape

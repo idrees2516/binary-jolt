@@ -2,11 +2,15 @@
 //! of its CPU core, round by round, at its outputs and at the sponge state,
 //! from a dirty scratch and again when run twice.
 
+use std::ffi::c_int;
+
 use super::super::super::input::{RamInitial, RamRanges, RamTrace};
 use super::*;
 use crate::device::schedule::{Producer, SchedulePlan, TailMode};
 use crate::device::{Device, DeviceTable, GpuError, ProofContext, Shape, TableId};
 use binary_jolt_transcript::schedule::EndState;
+
+const LAUNCH_FAILURE: c_int = 719;
 
 /// A case's tables on a fresh device and its schedule lowered there. The
 /// tables at `checked` are left for the checked uploads at their ids.

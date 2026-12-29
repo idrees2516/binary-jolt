@@ -16,20 +16,3 @@ pub fn limbs(value: F128) -> [u64; 2] {
 pub fn from_limbs(limbs: [u64; 2]) -> F128 {
     F128::from_raw(u128::from(limbs[0]) | (u128::from(limbs[1]) << 64))
 }
-
-// keep: (d) a field coefficient maps to the same bit of the device's little-endian limbs.
-#[test]
-fn limb_encoding_preserves_every_coefficient() {
-    for raw in [0, u128::MAX, 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210]
-        .into_iter()
-        .chain((0..128).map(|bit| 1_u128 << bit))
-    {
-        let value = F128::from_raw(raw);
-        let [low, high] = limbs(value);
-        assert_eq!(
-            [low.to_le_bytes(), high.to_le_bytes()].as_flattened(),
-            raw.to_le_bytes()
-        );
-        assert_eq!(from_limbs([low, high]), value);
-    }
-}

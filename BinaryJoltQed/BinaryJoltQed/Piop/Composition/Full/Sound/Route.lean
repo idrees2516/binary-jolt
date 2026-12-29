@@ -13,7 +13,7 @@ theorem. Three restrictions of that theorem separate it from the full statement
 The epoch-1 script `PublicVerifier.run cursor π ρ` takes the M record pointers `π` and the
 crossing route `ρ` as parameters, besides the lane cursor `cursor` at which the prime sampler
 starts. Rust's verifier takes neither `π` nor `ρ`: `verify_body` reads the checked inputs and the
-proof stream only (`crates/binary-jolt-verifier/src/verifier.rs:87-93`). Only the prover computes
+proof stream only (`crates/binary-jolt-verifier/src/verifier.rs:88-94`). Only the prover computes
 them, from the records it commits
 (`crates/binary-jolt-prover/src/bitz/bridge/committed.rs::unified_pointers`;
 `crates/binary-jolt-prover/src/bitz/bridge/straddle.rs::Run::cycles`). The epoch-1 verifier

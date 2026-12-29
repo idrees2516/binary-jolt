@@ -1,14 +1,10 @@
 use std::{
-    fs::{self, File},
-    io::Write,
     num::NonZeroUsize,
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
-    path::{Component, Path, PathBuf},
     thread::{self, available_parallelism, Builder},
     time::{Duration, Instant},
 };
 
-use binary_jolt_arith::{bytecode::Mode, integer::MOpcode, Bytecode, BytecodeRow, MemoryCall};
+use binary_jolt_arith::{bytecode::Mode, integer::MOpcode, BytecodeRow, MemoryCall};
 use binary_jolt_isa::{DecodeMode, PortAccess, PortCall};
 use blake3::{Hash, Hasher, OUT_LEN};
 use common::{jolt_device::MemoryConfig, protected_words::ProtectedWords};
@@ -18,12 +14,10 @@ use crate::BinaryJoltProgram;
 
 use super::{
     super::{
-        create_temp_dir,
         generate::BASE_REGION_SHIFT,
         release::{compiler_identity, open_binary, package, release_key},
         CompileTimings, Optimization, TranspileError, TranspiledProgram,
     },
-    segment_cache::{current_euid, is_safe_cached_library, GENERATOR_FINGERPRINT},
     NativeBasePlan, NativeBaseProgram,
 };
 
@@ -40,48 +34,6 @@ pub struct NativeBasePreload {
 }
 
 impl<'a> NativeBaseProgram<'a> {
-    pub(in crate::transpile) fn compile_node(
-        program: &BinaryJoltProgram,
-        mode: DecodeMode,
-        bytecode: &'a Bytecode,
-        protected_words: Option<ProtectedWords>,
-        artifact: Option<&NodeArtifact>,
-    ) -> Result<Self, TranspileError> {
-        let Some(artifact) = artifact else {
-            return Self::compile(program, mode, bytecode, protected_words);
-        };
-        let plan = NativeBasePlan::Registered(bytecode);
-        if let Some(bytes) = artifact.read() {
-            if let Ok(native) = TranspiledProgram::prepare_base_packet_kernel(
-                program,
-                mode,
-                plan,
-                protected_words.clone(),
-                Some(&bytes),
-                false,
-                &[],
-            ) {
-                return Ok(Self::new(native, plan));
-            }
-        }
-        let mut native = TranspiledProgram::prepare_base_packet_kernel(
-            program,
-            mode,
-            plan,
-            protected_words,
-            None,
-            true,
-            &[],
-        )?;
-        let _ = artifact.store(&native);
-        native.library.directory = None;
-        Ok(Self::new(native, plan))
-    }
-
-    pub(in crate::transpile) fn timings(&self) -> CompileTimings {
-        self.native.timings()
-    }
-
     /// Identifies the unprofiled artifact that this compiler would build.
     pub fn binary_key(
         program: &BinaryJoltProgram,
@@ -168,96 +120,6 @@ impl<'a> NativeBaseProgram<'a> {
         };
         Ok((Self::new(native, plan), timings))
     }
-}
-
-pub(in crate::transpile) struct NodeArtifact {
-    key: Hash,
-    path: PathBuf,
-}
-
-impl NodeArtifact {
-    pub(in crate::transpile) fn in_dir(
-        root: &Path,
-        base: BaseKey,
-        protected: Hash,
-    ) -> Option<Self> {
-        if !trusted_node_dir(root) {
-            return None;
-        }
-        let compiler = base_compiler_identity(&[]).ok()?;
-        let key = base.for_domain(
-            b"jolt-sharded-node-disk-v1\0",
-            Hasher::new()
-                .update(compiler.as_bytes())
-                .update(protected.as_bytes())
-                .update(GENERATOR_FINGERPRINT.as_bytes())
-                .update(include_bytes!("../../transpile.rs"))
-                .update(include_bytes!("native.rs"))
-                .update(include_bytes!("execution.rs"))
-                .finalize()
-                .as_bytes(),
-            Optimization::O0,
-        );
-        Some(Self {
-            key,
-            path: root.join(format!("node-{}.bin", key.to_hex())),
-        })
-    }
-
-    // Trust comes from the directory. The checksum detects corruption and
-    // misplaced files. Only the checked bytes go into the private loader copy.
-    fn read(&self) -> Option<Vec<u8>> {
-        if !is_safe_cached_library(&self.path) {
-            return None;
-        }
-        let mut bytes = fs::read(&self.path).ok()?;
-        let len = bytes.len().checked_sub(OUT_LEN)?;
-        let (binary, checksum) = bytes.split_at(len);
-        let expected = blake3::keyed_hash(self.key.as_bytes(), binary);
-        if binary.is_empty() || expected.as_bytes() != checksum {
-            return None;
-        }
-        bytes.truncate(len);
-        Some(bytes)
-    }
-
-    fn store(&self, native: &TranspiledProgram) -> Result<(), TranspileError> {
-        let root = self.path.parent().ok_or(TranspileError::Identity)?;
-        let dir = create_temp_dir(root, ".jolt-node")?;
-        let path = dir.0.join("artifact");
-        let binary = native.execution_binary()?;
-        let mut file = File::options()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)?;
-        file.write_all(&binary)?;
-        file.write_all(blake3::keyed_hash(self.key.as_bytes(), &binary).as_bytes())?;
-        fs::rename(path, &self.path)?;
-        Ok(())
-    }
-}
-
-fn trusted_node_dir(root: &Path) -> bool {
-    if !root.is_absolute() || root.components().any(|part| part == Component::ParentDir) {
-        return false;
-    }
-    let uid = current_euid();
-    let mut path = PathBuf::new();
-    root.components().all(|part| {
-        path.push(part);
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            return false;
-        };
-        if !meta.is_dir() {
-            return false;
-        }
-        if path == root {
-            return meta.uid() == uid && meta.mode().trailing_zeros() >= 6;
-        }
-        (meta.uid() == uid || meta.uid() == 0)
-            && (meta.mode() & 0o022 == 0 || meta.mode() & 0o1000 != 0)
-    })
 }
 
 // Hasher::update mutates the hasher and returns it for chaining.

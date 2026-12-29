@@ -11,6 +11,7 @@ use crate::bitz::front::{shape, IntegerRun, OuterMembers};
 use crate::stages::hosted::{gf as gf_product, HostedProver};
 #[cfg(not(target_os = "zkvm"))]
 use crate::stages::link::keccak::framework::KeccakChain;
+use crate::stages::link::ports::straddle::live_reads;
 use crate::state::MemberGroup;
 #[cfg(not(target_os = "zkvm"))]
 use crate::state::{PortReplayState, SetPortReplay};
@@ -27,10 +28,13 @@ use binary_jolt_verifier::stages::reduce::cycles::family::FamilyClaims;
 use binary_jolt_verifier::stages::reduce::ports::LateInputs;
 use jolt_prover::ProverError;
 use jolt_transcript::ClearDomain;
+mod cut;
 pub(crate) mod gf;
 mod lookup;
 pub(super) mod openings;
 mod prefix;
+pub(super) mod records;
+pub(super) mod stall;
 
 pub(crate) mod family_inputs;
 mod header;
@@ -85,6 +89,7 @@ fn prove_from_outer<
         execution,
         mut integer_run,
         mut bigint,
+        classes,
     }: OuterSetup<'_>,
     witness: BinaryWitnessView<'_>,
     advice: impl ProverAdvice,
@@ -345,9 +350,11 @@ fn prove_from_outer<
                 straddles,
                 straddle_order: family.as_ref().map_or_else(Default::default, |input| {
                     input.witness.straddle_reads.each_ref().map(|reads| {
-                        let mut ranks = vec![0; reads.len()];
+                        let mut ranks = vec![0; live_reads(reads)];
                         for (rank, read) in reads.iter().enumerate() {
-                            ranks[read.ordinal] = rank;
+                            if let Some(ordinal) = read.ordinal {
+                                ranks[ordinal] = rank;
+                            }
                         }
                         ranks
                     })
@@ -533,6 +540,12 @@ fn prove_from_outer<
     #[cfg(not(target_os = "zkvm"))]
     let mut prepared_ports = None;
     let mut endpoint = None;
+    let stall_column = (checked.is_zero_knowledge())
+        .then(|| stall::column(checked, witness.layout(), witness.host_bits()?))
+        .transpose()?;
+    let stall_read = (stall_column.as_deref())
+        .map(|column| stall::read(column, router_cycles_output.r_3()))
+        .transpose()?;
     let mut staged = || {
         tracing::info_span!("rv64i.take_bytecode")
             .in_scope(|| kernels.apply_state(TakeBytecode))
@@ -540,12 +553,15 @@ fn prove_from_outer<
         step!("memory.bytecode");
         observe("memory.bytecode");
         let result = tracing::info_span!("rv64i.memory.bytecode").in_scope(|| {
-            endpoint = exchange_endpoint(checked, &mut transcript, &mut ClearDomain, |event| {
-                let lanes = endpoint_bits(checked)?;
-                let sent = sends.send(event, &lanes).into_owned();
-                wire.fields("endpoint", &sent);
-                Ok((lanes, sent))
-            })?;
+            let r_3 = router_cycles_output.r_3();
+            endpoint =
+                exchange_endpoint(checked, r_3, &mut transcript, &mut ClearDomain, |event| {
+                    let mut lanes = endpoint_bits(checked)?;
+                    lanes.extend(stall_read);
+                    let sent = sends.send(event, &lanes).into_owned();
+                    wire.fields("endpoint", &sent);
+                    Ok((lanes, sent))
+                })?;
             let stage = proving.memory_bytecode_stream(
                 checked,
                 kernels,
@@ -557,6 +573,7 @@ fn prove_from_outer<
                     memory_read: &memory_read_output,
                     memory_value: &memory_value_output,
                     bigint_lanes,
+                    stall: stall_read,
                 },
                 |_transcript, kernels, _wire, _sends| {
                     #[cfg(not(target_os = "zkvm"))]
@@ -954,6 +971,20 @@ fn prove_from_outer<
     drop(sheet_fold);
     let rows = &preprocessing.statics.rows;
     lookup::prove(checked, endpoint, rows, (&mut transcript, &mut wire), sends)?;
+    if let Some(column) = &stall_column {
+        let trace = (witness.layout(), witness.host_bits()?);
+        stall::prove(checked, column, trace, (&mut transcript, &mut wire), sends)?;
+    }
+    if let Some(log_T) = cut::host(checked) {
+        let columns = cut::columns(checked, log_T, witness.layout(), witness.host_bits()?)?;
+        cut::prove(log_T, columns, (&mut transcript, &mut wire), sends)?;
+    }
+    records::prove(
+        &classes,
+        checked.log_T(),
+        (&mut transcript, &mut wire),
+        sends,
+    )?;
     prefix::prove(prefix, (&mut transcript, &mut wire), sends)?;
     sends.conclude(&mut transcript, &mut wire)?;
     step!("request");

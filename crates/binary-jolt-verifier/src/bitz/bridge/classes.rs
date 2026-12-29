@@ -8,7 +8,7 @@ use super::weights::{prefix_mass, weighted_tile_mass, Omega, OmegaTensor};
 use crate::error::BinaryJoltVerifierError;
 use crate::grinding::{PhaseSite, VectorChallenges};
 use crate::points::eq_index;
-use binary_jolt_arith::family::capacity::{ranges, RecordEntries, RecordType};
+use binary_jolt_arith::family::capacity::{ranges, Declared, RecordEntries, RecordType};
 use binary_jolt_arith::family::dyadic_tiles::DyadicTile;
 use binary_jolt_arith::integer::placement::RecordPlacement;
 use binary_jolt_arith::{FamilyKind, Mode};
@@ -42,8 +42,8 @@ fn membership_at(
 }
 
 /// Public call and instruction-code claims over one binary family.
-pub fn binary_membership(
-    records: &RecordEntries,
+pub fn binary_membership<E: Declared>(
+    records: &RecordEntries<E>,
     family: FamilyKind,
     tau: &[F128],
 ) -> Result<[VirtualBitClaim; 2], VerifierError> {

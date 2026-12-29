@@ -2,7 +2,6 @@
 #include <cuda_runtime.h>
 #include "f128.cuh"
 #include "reduce.cuh"
-#include "preload.cuh"
 
 using bjc::F128;
 using bjc::f128_add;
@@ -189,9 +188,4 @@ extern "C" int binary_jolt_launch_image(cudaStream_t stream, const ImageArgs* pt
     default: return int(cudaErrorInvalidValue);
   }
   return int(cudaGetLastError());
-}
-
-extern "C" int binary_jolt_preload_image() {
-  return binary_jolt_preload(image_prepare, image_pair_round, image_pair_finish,
-                             columns_kernel, image_reduce);
 }

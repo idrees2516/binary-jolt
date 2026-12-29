@@ -428,7 +428,8 @@ fn the_final_pc_comes_from_the_header_or_the_endpoint() {
     let mut zk = checked();
     zk.admitted_registration = Some(RegistrationDescriptor::from_fields_unchecked(fields));
     zk.final_pc = RAM_START_ADDRESS + 4;
-    let lanes = endpoint_bits(&zk).unwrap();
+    let stall = F128::from_raw(9);
+    let lanes = [endpoint_bits(&zk).unwrap(), vec![stall]].concat();
     zk.final_pc = RAM_START_ADDRESS + 8;
     let point = |n: usize, start: u128| -> Vec<_> {
         (0..n as u128).map(|i| F128::from_raw(start + i)).collect()
@@ -453,18 +454,30 @@ fn the_final_pc_comes_from_the_header_or_the_endpoint() {
         member: 0,
         occurrence: 0,
         encoding: Encoding::Vector,
-        width: 64 + zk.log_K_bytecode(),
+        width: 64 + zk.log_K_bytecode() + 1,
     };
     let mut transcript = recorded_fixture(b"halt endpoint");
     let before = transcript.events().len();
     let refuse = |_: &EventId<'_>| Err(ProofDecodeError::ProofShape.into());
-    let none = exchange_endpoint(&checked(), &mut transcript, &mut ClearDomain, refuse);
+    let none = exchange_endpoint(
+        &checked(),
+        &points.r_3,
+        &mut transcript,
+        &mut ClearDomain,
+        refuse,
+    );
     assert!(matches!(none, Ok(None)) && transcript.events().len() == before);
     let sent: Vec<_> = lanes.iter().map(|&lane| lane + F128::from_raw(2)).collect();
-    let endpoint = exchange_endpoint(&zk, &mut transcript, &mut ClearDomain, |sending| {
-        assert_eq!(*sending, event);
-        Ok((lanes.clone(), sent.clone()))
-    });
+    let endpoint = exchange_endpoint(
+        &zk,
+        &points.r_3,
+        &mut transcript,
+        &mut ClearDomain,
+        |sending| {
+            assert_eq!(*sending, event);
+            Ok((lanes.clone(), sent.clone()))
+        },
+    );
     let endpoint = endpoint.unwrap().unwrap();
     let pack =
         |lanes: &[F128]| (lanes.iter().rev()).fold(0, |word, &lane| word << 1 | lane.to_raw());
@@ -499,7 +512,8 @@ fn the_final_pc_comes_from_the_header_or_the_endpoint() {
     let challenge = |id| (draws.resolve_challenge(&ChallengeId::BytecodeReadAddress(id))).unwrap();
     let last = (points.r_3.iter()).fold(F128::one(), |product, &q| product * q);
     let expected = challenge(BytecodeChallenge::Entry) * lift(zk.entry_pc())
-        + challenge(BytecodeChallenge::Next) * lift(RAM_START_ADDRESS + 4) * last;
+        + challenge(BytecodeChallenge::Next) * lift(RAM_START_ADDRESS + 4) * last
+        + draws.stall.unwrap() * stall;
     let zero = BytecodeReadAddressInputClaims::default();
     let input = |relation: &BytecodeReadAddress<F128>, endpoint| {
         relation.input_in(&ClearDomain, &zero, None, endpoint, draws)
@@ -514,7 +528,7 @@ fn the_final_pc_comes_from_the_header_or_the_endpoint() {
         let mut forged = lanes.clone();
         forged[lane] = F128::from_raw(2);
         let mut transcript = recorded_fixture(b"forged endpoint");
-        let forged = exchange_endpoint(&zk, &mut transcript, &mut ClearDomain, |_| {
+        let forged = exchange_endpoint(&zk, &points.r_3, &mut transcript, &mut ClearDomain, |_| {
             Ok((forged.clone(), forged))
         });
         assert!(matches!(

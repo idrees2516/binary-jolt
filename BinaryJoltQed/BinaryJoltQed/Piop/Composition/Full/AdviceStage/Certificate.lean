@@ -152,7 +152,7 @@ the value batch is the advice batch's input point. The advice part of its genesi
 
 Rust passes the point and $e$ directly. The memory stream's advice step satisfies it
 (`MemoryStream.adviceStep_valueReadsAdvice`).
-`crates/binary-jolt-verifier/src/verifier/memory/stream.rs::verify`, `:65`, `:95` -/
+`crates/binary-jolt-verifier/src/verifier/memory/stream.rs::verify`, `:64`, `:94` -/
 def ValueReadsAdvice (output : OutputStatement checked.toConfig R)
     (valuePoint : (Fin checked.toConfig.logKRam → F128) × (Fin 6 → F128))
     (genesisAdvice : Option F128) : Prop :=

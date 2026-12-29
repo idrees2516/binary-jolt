@@ -2,23 +2,14 @@
 
 #include "bitz/records_projection/intervals.cuh"
 #include "bitz/records_projection/resident.cuh"
-#ifndef BJC_TREE_HOST
 #include <cooperative_groups.h>
-#endif
 
 namespace bjc_tree {
 
-#ifdef BJC_TREE_HOST
-#define BJC_BATCH inline
-inline unsigned batch_lane() { return 0; }
-inline unsigned batch_width() { return 1; }
-inline void batch_sync() {}
-#else
 #define BJC_BATCH __device__ inline
 BJC_BATCH unsigned batch_lane() { return threadIdx.x; }
 BJC_BATCH unsigned batch_width() { return blockDim.x; }
 BJC_BATCH void batch_sync() { __syncthreads(); }
-#endif
 
 struct BatchForestRound {
   F128 weight;
@@ -109,12 +100,8 @@ BJC_BATCH void batch_forest_round(const FoldedBatchRound& a, F128 challenge, F12
     batch_bind_forest(states[f],meta[f],replies+4*f,challenge);
   batch_sync();
 
-  // One warp per coefficient, then one per node. The host visits each serially.
-#ifdef BJC_TREE_HOST
-  constexpr unsigned width = 1;
-#else
+  // One warp per coefficient, then one per node.
   constexpr unsigned width = 32;
-#endif
   const unsigned lane = batch_lane()%width, warp = batch_lane()/width;
   const unsigned warps = batch_width()/width;
   for (unsigned row = warp; row < 5; row += warps) {
@@ -132,10 +119,7 @@ BJC_BATCH void batch_forest_round(const FoldedBatchRound& a, F128 challenge, F12
       const auto value = batch_node_value(states[f],meta[f].phase,node);
       acc.add(meta[f].weight,f128_add(value,BatchOne));
     }
-    auto sum = acc.reduce();
-#ifndef BJC_TREE_HOST
-    sum = bjc::warp_reduce_xor(sum);
-#endif
+    auto sum = bjc::warp_reduce_xor(acc.reduce());
     if (!lane) reduced[k] = sum;
   }
   batch_sync();
@@ -202,11 +186,7 @@ BJC_BATCH unsigned batch_reduce(const FoldedBatchRound& a, F128 (&reduced)[4]) {
   if (a.phase == BatchRoundFinish) return slots;
   F128 sums[4]{};
   batch_slot_round(a, slots, sums);
-#ifdef BJC_TREE_HOST
-  for (unsigned k = 0; k < 4; ++k) reduced[k] = sums[k];
-#else
   bjc::block_reduce(sums, reduced);
-#endif
   return 0;
 }
 
@@ -466,12 +446,6 @@ BJC_BATCH BatchStatus batch_begin_live_layer(BatchCursor& b, BatchStep step) {
   return BatchStatus::Ok;
 }
 
-#ifdef BJC_TREE_HOST
-BJC_BATCH BatchStatus batch_begin_layer(BatchCursor& b, BatchStep step) {
-  return batch_live(b) ? batch_begin_live_layer(b,step) : BatchStatus::Stale;
-}
-#endif
-
 BJC_BATCH unsigned batch_parent_bits(const BatchCursor& b, unsigned forest) {
   return b.layer ? b.shapes[forest].children[b.layer-1].bits : 0;
 }
@@ -554,12 +528,10 @@ BJC_BATCH BatchStatus batch_check_metadata(const BatchCursor& b, const FoldedBat
     if (m.capture_children) capture |= 1u << i;
     if (m.phase == BatchForestNative || m.capture_children) mask |= 1u << i;
   }
-#ifndef BJC_TREE_HOST
   // batch_matches admits at most 16 forests, one per lane of warp zero.
   valid = __all_sync(0xffffffffu,valid);
   capture = __ballot_sync(0xffffffffu,capture != 0);
   mask = __ballot_sync(0xffffffffu,mask != 0);
-#endif
   if (!valid) return BatchStatus::Geometry;
   return mask == written ? BatchStatus::Ok : BatchStatus::Receipt;
 }
@@ -575,11 +547,7 @@ BJC_BATCH bool batch_running(const BatchCursor& b) {
 BJC_BATCH BatchStatus batch_reduce_step(BatchCursor& b, BatchStep step,
                                         const FoldedBatchRound& a, unsigned written,
                                         F128* slot_tile) {
-#ifdef BJC_TREE_HOST
-  BatchStatus status{};
-#else
   __shared__ BatchStatus status;
-#endif
   unsigned capture = 0;
   if (batch_lane() < 32) {
     const auto checked = batch_check_metadata(b,a,written,capture);
@@ -609,22 +577,8 @@ BJC_BATCH BatchStatus batch_reduce_step(BatchCursor& b, BatchStep step,
   return status;
 }
 
-#ifdef BJC_TREE_HOST
-BJC_BATCH BatchStatus batch_reduce_checked(BatchCursor& b, BatchStep step,
-                                           const FoldedBatchRound& a, BatchReplies replies,
-                                           F128* slot_tile = nullptr) {
-  const auto status = batch_check_step(b,step,a,replies);
-  return status == BatchStatus::Ok ? batch_reduce_step(b,step,a,replies.written,slot_tile) : status;
-}
-#endif
-
 BJC_BATCH bool batch_publish_step(const BatchCursor& b, BatchStep step) {
-#ifdef BJC_TREE_HOST
-  // Host callers can interleave other operations between reduction and publication.
-  return batch_current(b,step);
-#else
   return batch_same_step(b,step) && batch_running(b);
-#endif
 }
 
 // The sealed draw span is read-only from batch_check_step through publication.
@@ -632,9 +586,6 @@ BJC_BATCH BatchStatus batch_check_reduced(const BatchCursor& b, BatchStep step, 
   if (!batch_publish_step(b,step) || !batch_same_step(b,b.reduced)) return BatchStatus::Stale;
   if (b.stage != BatchStage::Reduced || (b.round.phase == BatchRoundFinish) != finish ||
       (finish && b.captured != (1u << b.forests) - 1)) return BatchStatus::Order;
-#ifdef BJC_TREE_HOST
-  if (!batch_draws(b,b.next)) return BatchStatus::Stale;
-#endif
   return BatchStatus::Ok;
 }
 
@@ -731,12 +682,8 @@ BJC_BATCH BatchStatus batch_finish_leaves(BatchCursor& b, BatchStep step) {
 #include "bitz/records_projection/worker.cuh"
 #include "bitz/records_projection/forest/writer.cuh"
 
-#if defined(BJC_TREE_HOST) || defined(BJC_BITZ_TREE_TEST)
-#include "bitz/records_projection/forest/slot_test.cuh"
-#endif
 #undef BJC_BATCH
 } // namespace bjc_tree
-#ifndef BJC_TREE_HOST
 
 static int launch_cooperative_bitz(cudaStream_t stream, const void* kernel, void** args,
                                    unsigned op, unsigned max_blocks) {
@@ -751,19 +698,9 @@ static int launch_cooperative_bitz(cudaStream_t stream, const void* kernel, void
   if (status != cudaSuccess) return int(status);
   if (per_sm <= 0 || sms <= 0) return int(cudaErrorInvalidConfiguration);
   const unsigned limit = unsigned(per_sm)*unsigned(sms);
-  const bool parallel = op == unsigned(ResidentOp::PrepareStatistics) || op == unsigned(ResidentOp::ProduceStatistics) ||
-      op == unsigned(ResidentOp::Roots) ||
-      op == unsigned(ResidentOp::Columns) || op == unsigned(ResidentOp::Project) ||
-      op == unsigned(ResidentOp::QueryColumns);
+  const bool parallel = op == unsigned(ResidentOp::Roots) || op == unsigned(ResidentOp::Project);
   const unsigned blocks = !parallel ? 1 : max_blocks < limit ? max_blocks : limit;
   return int(cudaLaunchCooperativeKernel(kernel,blocks,bjc::REDUCE_THREADS,args,0,stream));
-}
-
-__global__ void forest_apply_selector_kernel(bjc_tree::ForestWriter* w, unsigned* fault,
-                                             bjc_tree::F128 s0, bjc_tree::F128 s1) {
-  if (*fault) return;
-  const auto status = w->apply_shared_selector(s0, s1);
-  if (status) bjc_records::latch(fault, status);
 }
 
 extern "C" int binary_jolt_bitz_forest_round(cudaStream_t stream, void* workspace,
@@ -775,18 +712,6 @@ extern "C" int binary_jolt_bitz_forest_round(cudaStream_t stream, void* workspac
       uint64_t(fault)%alignof(unsigned)) return int(cudaErrorInvalidValue);
   return launch_forest_round(stream,static_cast<ForestWriter*>(workspace),fault,*plan,
                              index,max_blocks,F128{rho_lo,rho_hi},count);
-}
-
-extern "C" int binary_jolt_bitz_forest_apply_selector(cudaStream_t stream, void* workspace,
-                                                      unsigned* fault, uint64_t s0_lo,
-                                                      uint64_t s0_hi, uint64_t s1_lo,
-                                                      uint64_t s1_hi) {
-  using namespace bjc_tree;
-  if (!workspace || !fault || uint64_t(workspace) % alignof(ForestWriter) ||
-      uint64_t(fault) % alignof(unsigned)) return int(cudaErrorInvalidValue);
-  forest_apply_selector_kernel<<<1, 1, 0, stream>>>(
-      static_cast<ForestWriter*>(workspace), fault, F128{s0_lo, s0_hi}, F128{s1_lo, s1_hi});
-  return int(cudaGetLastError());
 }
 
 extern "C" int binary_jolt_bitz_forest_step(cudaStream_t stream, void* workspace, unsigned* fault,
@@ -818,34 +743,3 @@ extern "C" int binary_jolt_bitz_forest_step(cudaStream_t stream, void* workspace
   void* args[] = {&w,&fault,&index};
   return launch_cooperative_bitz(stream,kernel,args,op,max_blocks);
 }
-
-extern "C" int binary_jolt_launch_bitz_resident(cudaStream_t stream, void* packet,
-                                                unsigned* fault, unsigned op, unsigned max_blocks) {
-  using namespace bjc_tree;
-  if (!packet || !fault || uint64_t(packet) % alignof(ResidentNode) ||
-      uint64_t(fault) % alignof(unsigned)) return int(cudaErrorInvalidValue);
-  const void* kernel = nullptr;
-  switch (ResidentOp(op)) {
-    case ResidentOp::Statistics:
-      kernel = reinterpret_cast<const void*>(resident_worker_op<ResidentOp::Statistics>);
-      break;
-    case ResidentOp::Columns:
-      kernel = reinterpret_cast<const void*>(resident_worker_op<ResidentOp::Columns>);
-      break;
-    case ResidentOp::PrepareStatistics:
-      kernel = reinterpret_cast<const void*>(resident_worker_op<ResidentOp::PrepareStatistics>);
-      break;
-    case ResidentOp::ProduceStatistics:
-      kernel = reinterpret_cast<const void*>(resident_worker_op<ResidentOp::ProduceStatistics>);
-      break;
-    case ResidentOp::QueryColumns:
-      kernel = reinterpret_cast<const void*>(resident_worker_op<ResidentOp::QueryColumns>);
-      break;
-    default:
-      return int(cudaErrorInvalidValue);
-  }
-  auto* node = static_cast<ResidentNode*>(packet);
-  void* args[] = {&node,&fault};
-  return launch_cooperative_bitz(stream,kernel,args,op,max_blocks);
-}
-#endif

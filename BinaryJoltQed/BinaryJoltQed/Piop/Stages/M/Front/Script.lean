@@ -51,7 +51,7 @@ variable (ctx : Rv64imContext)
 point of the pending query; the claims pass on unchanged. For soundness the output claim is the
 pending query on the original data, whatever the payload (`IntegerStage.sentLanguage`); for
 completeness it is also that the payload is the honest one (`IntegerStage.honestLanguage`).
-`crates/binary-jolt-verifier/src/bitz/front.rs:439` -/
+`crates/binary-jolt-verifier/src/bitz/front.rs:463` -/
 def auxSendOStage :
     OStage ctx.Bundle ctx.front.extended (ctx.front.Stage × BitQuery ctx.front.plan.system)
       (ctx.front.Stage × BitQuery ctx.front.plan.system) where

@@ -4,12 +4,8 @@
 #pragma once
 #include <cstdint>
 
-#ifdef __CUDACC__
 #include <cuda_runtime.h>
 #define BJC_PRIME_INLINE __host__ __device__ __forceinline__
-#else
-#define BJC_PRIME_INLINE inline
-#endif
 
 namespace bjc {
 
@@ -277,14 +273,6 @@ BJC_PRIME_INLINE void prime_mul_limbs(PrimeWord a, PrimeWord b, const PrimeConst
   prime_cios_step(t0, t1, t2, t3, t4, a2, b0, b1, b2, b3, q0, q1, q2, q3, q_inv);
   prime_cios_step(t0, t1, t2, t3, t4, a3, b0, b1, b2, b3, q0, q1, q2, q3, q_inv);
 }
-// Requires a*b < q*R. Returns low with top * 2^128 + low in [0, 2q).
-BJC_PRIME_INLINE PrimeWord prime_mul_unreduced(PrimeWord a, PrimeWord b,
-                                               const PrimeConstants& p, uint64_t& top) {
-  uint32_t t0, t1, t2, t3, t4;
-  prime_mul_limbs(a, b, p, t0, t1, t2, t3, t4);
-  top = uint64_t(t4);
-  return {uint64_t(t0) | (uint64_t(t1) << 32), uint64_t(t2) | (uint64_t(t3) << 32)};
-}
 BJC_PRIME_INLINE PrimeWord prime_mul(PrimeWord a, PrimeWord b, const PrimeConstants& p) {
   uint32_t t0, t1, t2, t3, t4;
   prime_mul_limbs(a, b, p, t0, t1, t2, t3, t4);
@@ -337,14 +325,6 @@ BJC_PRIME_INLINE PrimeWord prime_challenge(PrimeWide wide, const PrimeConstants&
 // and independent column adds replace a per-term 256-bit carry chain.
 struct PrimeColumns {
   PrimeWord c[4] = {};
-  BJC_PRIME_INLINE void add_product(PrimeWord a, PrimeWord b) {
-    PrimeWord p00 = prime_mul64(a.lo, b.lo), p01 = prime_mul64(a.lo, b.hi);
-    PrimeWord p10 = prime_mul64(a.hi, b.lo), p11 = prime_mul64(a.hi, b.hi);
-    c[0] = prime_add_raw(c[0], {p00.lo, 0});
-    c[1] = prime_add_raw(c[1], prime_add_raw(prime_add_raw({p00.hi, 0}, {p01.lo, 0}), {p10.lo, 0}));
-    c[2] = prime_add_raw(c[2], prime_add_raw(prime_add_raw({p01.hi, 0}, {p10.hi, 0}), {p11.lo, 0}));
-    c[3] = prime_add_raw(c[3], {p11.hi, 0});
-  }
   BJC_PRIME_INLINE void add_product_u64(PrimeWord a, uint64_t b) {
     PrimeWord p0 = prime_mul64(a.lo, b), p1 = prime_mul64(a.hi, b);
     c[0] = prime_add_raw(c[0], {p0.lo, 0});
@@ -355,13 +335,6 @@ struct PrimeColumns {
     c[0] = prime_add_raw(c[0], {a.lo, 0});
     c[1] = prime_add_raw(c[1], {a.hi, 0});
   }
-  BJC_PRIME_INLINE void add_masked(PrimeWord a, bool bit) {
-    uint64_t mask = -uint64_t(bit);
-    add({a.lo & mask, a.hi & mask});
-  }
-  BJC_PRIME_INLINE void merge(const PrimeColumns& other) {
-    for (unsigned j = 0; j < 4; ++j) c[j] = prime_add_raw(c[j], other.c[j]);
-  }
   BJC_PRIME_INLINE PrimeWide normalize() const {
     PrimeWord low = prime_add_raw(c[1], {c[0].hi, 0});
     PrimeWord mid = prime_add_raw(c[2], {low.hi, 0});
@@ -369,90 +342,6 @@ struct PrimeColumns {
     return {{c[0].lo, low.lo}, {mid.lo, high.lo}, high.hi};
   }
 };
-
-// Two's-complement sum of a Montgomery form times signed 64-bit scalars.
-// At most 2^63 terms keep the exact magnitude below 2^255.
-struct PrimeSignedSum {
-  PrimeWord low = {}, high = {};
-  BJC_PRIME_INLINE void add_signed(PrimeWord a, uint64_t magnitude, bool negative) {
-    PrimeWord p0 = prime_mul64(a.lo, magnitude), p1 = prime_mul64(a.hi, magnitude);
-    uint64_t carry;
-    PrimeWord lo = prime_add_raw(p0, {0, p1.lo}, carry);
-    PrimeWord hi = {p1.hi + carry, 0};
-    uint64_t mask = -uint64_t(negative);
-    lo = {lo.lo ^ mask, lo.hi ^ mask};
-    hi = {hi.lo ^ mask, hi.hi ^ mask};
-    lo = prime_add_raw(lo, {uint64_t(negative), 0}, carry);
-    hi = prime_add_raw(hi, {carry, 0});
-    low = prime_add_raw(low, lo, carry);
-    high = prime_add_raw(prime_add_raw(high, hi), {carry, 0});
-  }
-  BJC_PRIME_INLINE void merge(const PrimeSignedSum& other) {
-    uint64_t carry;
-    low = prime_add_raw(low, other.low, carry);
-    high = prime_add_raw(prime_add_raw(high, other.high), {carry, 0});
-  }
-  BJC_PRIME_INLINE PrimeWide magnitude(bool& negative) const {
-    negative = high.hi >> 63;
-    if (!negative) return {low, high, 0};
-    uint64_t carry;
-    PrimeWord lo = prime_add_raw({~low.lo, ~low.hi}, {1, 0}, carry);
-    PrimeWord hi = prime_add_raw({~high.lo, ~high.hi}, {carry, 0});
-    return {lo, hi, 0};
-  }
-  BJC_PRIME_INLINE PrimeWord reduce(const PrimeConstants& p) const {
-    bool negative;
-    PrimeWord value = prime_mul(magnitude(negative).redc(p), p.r2, p);
-    return negative ? prime_neg(value, p) : value;
-  }
-};
-
-struct PrimeAccumulator {
-  PrimeColumns products, scaled;
-  PrimeSignedSum signed_sum;
-  BJC_PRIME_INLINE void add(PrimeWord a) { scaled.add(a); }
-  BJC_PRIME_INLINE void fmadd(PrimeWord a, PrimeWord b) { products.add_product(a, b); }
-  BJC_PRIME_INLINE void fmadd_u128(PrimeWord a, PrimeWord b) { scaled.add_product(a, b); }
-  BJC_PRIME_INLINE void fmadd_signed(PrimeWord a, uint64_t magnitude, bool negative) {
-    signed_sum.add_signed(a, magnitude, negative);
-  }
-  BJC_PRIME_INLINE void merge(const PrimeAccumulator& other) {
-    products.merge(other.products); scaled.merge(other.scaled); signed_sum.merge(other.signed_sum);
-  }
-  BJC_PRIME_INLINE PrimeWord reduce(const PrimeConstants& p) const {
-    PrimeWord a = products.normalize().redc(p);
-    PrimeWord b = prime_mul(scaled.normalize().redc(p), p.r2, p);
-    return prime_add(prime_add(a, b, p), signed_sum.reduce(p), p);
-  }
-};
-
-// Conformance launch ABI. Production kernels call the operations above directly.
-enum class PrimeOperation : uint32_t {
-  SumProducts = 9, SumScaled, SumSigned
-};
-struct PrimeLaunch {
-  PrimeConstants constants;
-  uint64_t a, b, out, len;
-  PrimeOperation operation;
-  uint32_t doublings;
-};
-static_assert(sizeof(PrimeLaunch) == 96, "prime launch matches Rust");
-
-BJC_PRIME_INLINE PrimeWord prime_accumulate(const PrimeLaunch& request,
-                                           const PrimeWord* a, const PrimeWord* b) {
-  PrimeAccumulator accumulator;
-  for (uint64_t i = 0; i < request.len; ++i) {
-    if (request.operation == PrimeOperation::SumProducts) accumulator.fmadd(a[i], b[i]);
-    if (request.operation == PrimeOperation::SumScaled) accumulator.fmadd_u128(a[i], b[i]);
-    if (request.operation == PrimeOperation::SumSigned)
-      accumulator.fmadd_signed(a[i], b[i].lo, b[i].hi != 0);
-  }
-  for (uint32_t i = 0; i < request.doublings; ++i) {
-    PrimeAccumulator copy = accumulator;
-    accumulator.merge(copy);
-  }
-  return accumulator.reduce(request.constants);
-}
 
 }  // namespace bjc
 #undef BJC_PRIME_INLINE

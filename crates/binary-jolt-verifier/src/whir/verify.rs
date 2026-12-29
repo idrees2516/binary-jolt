@@ -2,7 +2,7 @@
 
 pub use self::body::{close::PrivateClaim, Evidence};
 use self::body::{Entry, OpeningBody, Walk};
-pub use self::private::PrivateTrace;
+pub use self::private::{JointClaim, PrivateTrace};
 use super::claim_batch::ClaimBatch;
 use super::field::{OpeningElement, OpeningField};
 use super::{
@@ -367,14 +367,7 @@ impl BitsCommitmentScheme for WhirBits {
         transcript: &mut T,
     ) -> Result<WhirStaticState, WhirError> {
         let schedule = Schedule::static_table(geometry)?;
-        let state = Self::commit_with_context(
-            suite,
-            geometry.table(),
-            OracleContext::Geometry(schedule),
-            key,
-            transcript,
-        )?;
-        Ok(WhirStaticState { geometry, state })
+        Self::verify_static_commit_on(suite, (geometry, schedule), key, transcript)
     }
 
     fn check_borrowed_opening(
@@ -445,6 +438,18 @@ impl BitsCommitmentScheme for WhirBits {
 }
 
 impl WhirBits {
+    /// Binds the static key `key` of `geometry`, committed on `schedule`.
+    pub fn verify_static_commit_on<T: FieldTranscript<F128>>(
+        suite: HashSuite,
+        (geometry, schedule): (StaticGeometry, Schedule),
+        key: &WhirCommitment,
+        transcript: &mut T,
+    ) -> Result<WhirStaticState, WhirError> {
+        let context = OracleContext::Geometry(schedule);
+        let state = Self::commit_with_context(suite, geometry.table(), context, key, transcript)?;
+        Ok(WhirStaticState { geometry, state })
+    }
+
     /// Framed commitment and opening bytes of a trace committed under
     /// `parameters` and opened publicly, or with the committed program of
     /// `statics` when there is one.

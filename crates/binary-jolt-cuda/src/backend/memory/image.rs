@@ -249,19 +249,8 @@ impl ImageLayout {
         })
     }
 
-    /// The bytes of the batch's tables, which are all live together at MEMORY_VALUE.
-    #[cfg(any(test, feature = "test-utils"))]
-    pub(crate) fn bytes(&self) -> u64 {
-        self.tables.bytes()
-    }
-
     pub(crate) fn geometry(&self) -> ImageGeometry {
         self.tables.geometry()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn device(&self) -> &Schedule {
-        &self.device
     }
 
     /// The batch of `checked` when this layout holds it: its image size and

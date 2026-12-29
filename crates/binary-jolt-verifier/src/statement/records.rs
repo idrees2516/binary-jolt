@@ -80,17 +80,16 @@ impl Declarations {
 /// An entry type of the declarations that a header binds.
 pub(crate) trait HeaderEntry: Declared {
     fn declarations(records: Arc<RecordEntries<Self>>) -> Declarations;
-    /// The view that admission reads, or the refusal, before any port is built, of the
-    /// declarations whose ports read live counts.
-    fn entries(records: &RecordEntries<Self>) -> Result<Entries<'_>, BinaryJoltVerifierError>;
+    /// The view that admission reads.
+    fn entries(records: &RecordEntries<Self>) -> Entries<'_>;
 }
 
 impl HeaderEntry for RecordEntry {
     fn declarations(records: Arc<RecordEntries>) -> Declarations {
         Declarations::Clear(records)
     }
-    fn entries(records: &RecordEntries) -> Result<Entries<'_>, BinaryJoltVerifierError> {
-        Ok(Entries::Clear(records))
+    fn entries(records: &RecordEntries) -> Entries<'_> {
+        Entries::Clear(records)
     }
 }
 
@@ -107,14 +106,9 @@ impl HeaderEntry for Reservation {
             Err(_) => Declarations::Reserved(records),
         }
     }
-    /// Straddle tiles come from live counts.
-    fn entries(records: &Reservations) -> Result<Entries<'_>, BinaryJoltVerifierError> {
-        if records.iter().any(|r| r.ty().straddle_index().is_some()) {
-            return Err(BinaryJoltVerifierError::HiddenValue {
-                check: "straddle live counts",
-            });
-        }
-        Ok(Entries::Reserved(records))
+    /// Straddle tiles come from capacities.
+    fn entries(records: &Reservations) -> Entries<'_> {
+        Entries::Reserved(records)
     }
 }
 
@@ -462,6 +456,25 @@ impl<S: BitsCommitmentScheme> CheckedInputs<'_, S> {
         }
         self.bind_records(Declarations::Clear(Arc::new(entries)))?;
         Ok(self)
+    }
+
+    /// The declared capacities, under either declaration form.
+    pub fn declared_capacities(&self) -> Result<Cow<'_, Reservations>, ProofDecodeError> {
+        #[cfg(any(test, feature = "shape-replay"))]
+        if let Some(reserved) = self.families.reservations() {
+            return Ok(Cow::Borrowed(reserved));
+        }
+        Ok(Cow::Owned(self.records()?.reservations()))
+    }
+
+    /// The declarations under either form: clear entries with their live
+    /// counts, or reservations.
+    pub(crate) fn entries(&self) -> Result<Entries<'_>, ProofDecodeError> {
+        #[cfg(any(test, feature = "shape-replay"))]
+        if let Some(reserved) = self.families.reservations() {
+            return Ok(Entries::Reserved(reserved));
+        }
+        self.records().map(Entries::Clear)
     }
 
     /// The clear declarations. Reservations without live counts have none.

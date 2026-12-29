@@ -15,7 +15,7 @@ polynomial variable in `F`, is the element by which lane rows combine their bloc
 `(ρ₁, r₁)` with `ρ₁ ∈ F⁶` and `r₁ ∈ Fᵗ`, `A(ρ₁, r₁) = az`, `B′(ρ₁, r₁) = bz` and
 `C″(ρ₁, r₁) = cz`, which `router.slots` consumes; `router.cycles` also reads `r₁`.
 `reduce.cycles` reads none of them: its points are `r₃`, `r₄` and `r₅` of the later stages
-(`crates/binary-jolt-verifier/src/stages/reduce/cycles/verify.rs:171-182`). The values
+(`crates/binary-jolt-verifier/src/stages/reduce/cycles/verify.rs:175-186`). The values
 `az`, `bz`, `cz` are the paper's `v_A`, `v_B`, `v_C`. A table written at a field point stands for
 its multilinear extension there (`twoPartValue`), row part first. For a point `v`, `v_{a..b}` is
 its coordinates `a` to `b`, and `v_{a..}` its coordinates from `a` on. The relation that the
@@ -77,7 +77,7 @@ and checks it before it draws `τ`
 (`crates/binary-jolt-verifier/src/stages/spartan/lane/verify.rs::draw_outer`, line 75;
 `crates/binary-jolt-verifier/src/grinding/vector/stream.rs::phase`, lines 64-75). It also reads a
 grinding nonce with each round message and checks it before the round challenge
-(`crates/binary-jolt-verifier/src/sumcheck/stream.rs::Channel::reduce_window`, lines 162-184). This
+(`crates/binary-jolt-verifier/src/sumcheck/stream.rs::Channel::reduce_window`, lines 165-187). This
 model omits these grinding nonces. No prover message falls between `τ` and `β`: the nonce of `τ`
 comes before `τ`, and the round nonces come after `β`
 (`crates/binary-jolt-verifier/src/stages/engine.rs::verify`, lines 726 and 735). The batch's claim
@@ -196,7 +196,7 @@ variable (admitted) in
 /-- **The output claims of `spartan.outer`**: the point `(ρ₁, r₁)` and the sent values, which
 claim the lane factors there. `router.slots` reads the values at `(ρ₁, r₁)`, and `router.cycles`
 reads `r₁`; `reduce.cycles` does not (it reads `r₃`, `r₄` and `r₅`,
-`crates/binary-jolt-verifier/src/stages/reduce/cycles/verify.rs:171-182`).
+`crates/binary-jolt-verifier/src/stages/reduce/cycles/verify.rs:175-186`).
 `crates/binary-jolt-verifier/src/stages/spartan/lane/verify.rs::Output` (lines 18-26) and its
 `rho_1` and `r_1` (lines 34-55);
 `crates/binary-jolt-verifier/src/stages/router/slots/verify.rs::slot_batch` (lines 123-143) -/

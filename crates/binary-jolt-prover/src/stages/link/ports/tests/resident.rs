@@ -69,7 +69,7 @@ fn tiles(kind: Family, live: usize, bits: usize) -> TileTable {
         },
     ))
     .unwrap();
-    TileTable::straddle(&entries, kind).unwrap()
+    TileTable::straddle(&entries, kind, false).unwrap()
 }
 
 fn crossing(kind: Family, live: usize) -> Fixture {

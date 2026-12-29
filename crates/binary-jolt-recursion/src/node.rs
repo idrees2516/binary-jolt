@@ -86,6 +86,10 @@ pub struct HostNode {
     memory: MemoryConfig,
     image: Vec<(u64, u64)>,
     input_binding: InputBinding,
+    bytecode_bits: u8,
+    entry_pc: u64,
+    #[cfg(feature = "cuda-plan")]
+    program_digest: [u8; 32],
     key: Vec<u8>,
 }
 
@@ -129,10 +133,11 @@ pub trait NodeProver {
 
     fn verify(image: &Self::Image, proof: Self::Proof) -> NodeResult<NodeProof>;
 
-    /// Optional bounded preparation for the next leaf. On failure the scheduler
-    /// retries in order with the ordinary preparation budget.
+    /// Optional bounded preparation for one ready node ahead of the active dispatch.
+    /// `active` is `Some` when a prepared node is about to dispatch, and `None` when
+    /// the backend is idle while preparing a non-splittable node.
     fn prepare_ahead(
-        _request: &Self::Request,
+        _active: Option<&Self::Request>,
     ) -> Option<LeafPreparation<Self::Image, Self::Request>> {
         None
     }
@@ -218,17 +223,7 @@ impl NodeProver for CpuNodeProver {
         key: Option<&[u8]>,
     ) -> PipelineResult<NodeImage<HostNode>> {
         let loaded = HostNode::load(image, kind, row, key)?;
-        #[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
-        {
-            let native = Arc::clone(&loaded.prepared.native);
-            let compile = loaded.prepared.native_compiler();
-            // On spawn failure, first use will compile the same image inline.
-            let _ = ThreadBuilder::new()
-                .name("jolt-node-prewarm".to_owned())
-                .spawn(move || {
-                    let _ = native.get_or_init(compile);
-                });
-        }
+        loaded.prepared.prewarm();
         Ok(loaded)
     }
 
@@ -261,9 +256,14 @@ impl NodeProver for CpuNodeProver {
         node.verify(proof)
     }
 
-    fn prepare_ahead(request: &PreparedNode) -> Option<LeafPreparation<HostNode, PreparedNode>> {
-        // Never join a producer from a Rayon worker. Both leaves must fit a half domain.
-        if request.expanded_rows > TRACE_CAP / 2 || rayon::current_thread_index().is_some() {
+    fn prepare_ahead(
+        active: Option<&PreparedNode>,
+    ) -> Option<LeafPreparation<HostNode, PreparedNode>> {
+        // Never join a producer from a Rayon worker. Cap concurrent CPU witness
+        // memory at half-domain traces so T26 CPU proving stays inside HOST_BYTES.
+        if active.is_none_or(|request| request.expanded_rows > TRACE_CAP / 2)
+            || rayon::current_thread_index().is_some()
+        {
             return None;
         }
         Some(|node, public, advice| {
@@ -312,6 +312,11 @@ impl HostNode {
         let key = preprocessing.key().ok_or("committed node has no key")?;
         let digest = *key.digest();
         let key = key.to_bytes();
+        let metadata = preprocessing.verifier().program().metadata();
+        let bytecode_bits = u8::try_from(metadata.geometry.log_K_bytecode())?;
+        let entry_pc = metadata.entry_pc;
+        #[cfg(feature = "cuda-plan")]
+        let program_digest = *preprocessing.program().binding_digest();
         let prepared = Self {
             key: key.clone(),
             program: Arc::new(BinaryJoltProgram::from_rv64_image_with_profile(
@@ -333,12 +338,30 @@ impl HostNode {
             layout: guest.layout,
             memory,
             input_binding: guest.input_binding,
+            bytecode_bits,
+            entry_pc,
+            #[cfg(feature = "cuda-plan")]
+            program_digest,
         };
         Ok(NodeImage {
             prepared,
             key,
             digest,
         })
+    }
+
+    pub(crate) fn prewarm(&self) {
+        #[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
+        {
+            let native = Arc::clone(&self.native);
+            let compile = self.native_compiler();
+            // On spawn failure, first use compiles the same image inline.
+            let _ = ThreadBuilder::new()
+                .name("jolt-node-prewarm".to_owned())
+                .spawn(move || {
+                    let _ = native.get_or_init(compile);
+                });
+        }
     }
 
     #[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
@@ -451,10 +474,8 @@ impl HostNode {
     ) -> NodeResult<PreparedNodeTrace<KeccakTrace>> {
         let bytecode = self.preprocessing.bytecode();
         let (execution, m_counts, final_pc) = native
-            .execute_keccak_replay(
-                bytecode,
+            .execute_keccak_replay_bound(
                 TraceInputs::new(public.clone(), advice.to_vec(), Vec::new(), self.memory),
-                Some(self.protected.clone()),
                 max_rows,
                 capture_witness,
             )
@@ -514,7 +535,7 @@ impl HostNode {
     ) -> NodeResult<PreparedNodeTrace<KeccakTrace>> {
         const ROW_BOUND: &str = "recursion node exceeds the CPU trace bound";
         let mut trace = KeccakTrace::default();
-        let mut final_pc = self.preprocessing.verifier().program().metadata().entry_pc;
+        let mut final_pc = self.entry_pc;
         #[cfg(feature = "scoped-eth")]
         let mut counts = RecordCounts::default();
         #[cfg(feature = "scoped-eth")]
@@ -653,7 +674,7 @@ impl HostNode {
             dimensions: Dimensions {
                 trace_bits: log_T,
                 ram_bits: log_K_ram,
-                bytecode_bits: u8::try_from(metadata.geometry.log_K_bytecode())?,
+                bytecode_bits: self.bytecode_bits,
             },
             mode: ProgramMode::Committed,
             role: Role::Single,
@@ -780,7 +801,7 @@ impl HostNode {
             self.preprocessing.bytecode(),
             &self.image,
             &self.layout,
-            checked.entry_pc(),
+            self.entry_pc,
             trace,
         )?;
         node_rows::pad_execution(&mut execution, self.preprocessing.bytecode(), log_T)?;

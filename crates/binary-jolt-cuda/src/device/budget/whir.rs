@@ -191,28 +191,6 @@ impl Shape {
         Ok(())
     }
 
-    /// Declares one auxiliary slot sized for the source's canonical WHIR schedule.
-    /// Its regions stay disjoint from every stage so either oracle can open first.
-    #[cfg(test)]
-    pub(crate) fn auxiliary_whir(&mut self, source: &AuxSource) -> Result<AuxiliaryWhir, Refusal> {
-        if self.continuation_auxiliary.is_some() || !self.continuation_cuts.is_empty() {
-            return Err(Refusal::AuxiliaryWhirDeclared);
-        }
-        self.declare_auxiliary_whir(source)
-    }
-
-    /// Declares one slot that each of the stream's auxiliary sources can use in turn.
-    #[cfg(test)]
-    pub(crate) fn auxiliary_whir_sources(&mut self, sources: &[AuxSource]) -> Result<(), Refusal> {
-        if let Some((first, rest)) = sources.split_first() {
-            if self.continuation_auxiliary.is_some() || !self.continuation_cuts.is_empty() {
-                return Err(Refusal::AuxiliaryWhirDeclared);
-            }
-            let _ = self.declare_auxiliary_slots(first, rest)?;
-        }
-        Ok(())
-    }
-
     pub(crate) fn declare_auxiliary_whir(
         &mut self,
         source: &AuxSource,
@@ -225,25 +203,11 @@ impl Shape {
             }
             return Ok(AuxiliaryWhir::new(source, commit, rows));
         }
-        self.declare_auxiliary_slots(source, &[])
-    }
-
-    fn declare_auxiliary_slots(
-        &mut self,
-        source: &AuxSource,
-        others: &[AuxSource],
-    ) -> Result<AuxiliaryWhir, Refusal> {
         if self.auxiliary_whir.is_some() {
             return Err(Refusal::AuxiliaryWhirDeclared);
         }
         let commit = whir::auxiliary_shape(source)?;
-        let mut extents = WhirExtents::record(&commit, &mut self.whir_openings)?;
-        let mut commits = Vec::with_capacity(others.len());
-        for source in others {
-            let commit = whir::auxiliary_shape(source)?;
-            extents = extents.max(WhirExtents::record(&commit, &mut self.whir_openings)?);
-            commits.push((source, commit));
-        }
+        let extents = WhirExtents::record(&commit, &mut self.whir_openings)?;
         self.declare_whir_schedule()?;
         let rows = 1_usize
             .checked_shl(extents.log_rows.try_into().map_err(|_| Refusal::Overflow)?)
@@ -252,14 +216,7 @@ impl Shape {
             .table(rows, EXPAND..=u32::MAX)
             .map_err(|_| Refusal::Overflow)?;
         let auxiliary = AuxiliaryWhir::new(source, commit, rows);
-        let slots = std::iter::once(auxiliary.clone())
-            .chain(
-                commits
-                    .into_iter()
-                    .map(|(source, commit)| AuxiliaryWhir::new(source, commit, rows)),
-            )
-            .collect();
-        self.auxiliary_whir = Some((extents, slots));
+        self.auxiliary_whir = Some((extents, vec![auxiliary.clone()]));
         Ok(auxiliary)
     }
 

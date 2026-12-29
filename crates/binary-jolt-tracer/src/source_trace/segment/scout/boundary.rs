@@ -393,12 +393,12 @@ impl FragmentExpander {
         let mut aligned_snapshot = Some(*initial_aligned);
         while let Some(row) = replay.step(&self.program, &self.replay, None)? {
             let (output_len, panicked) = replay.output_state();
-            let port_cursor = port_start
-                .checked_add(replay.port_cursor())
-                .ok_or(SegmentError::Geometry)?;
-            let post_cursor = post_start
-                .checked_add(replay.post_consumed())
-                .ok_or(SegmentError::Geometry)?;
+            let Some(port_cursor) = port_start.checked_add(replay.port_cursor()) else {
+                return Err(SegmentError::Geometry);
+            };
+            let Some(post_cursor) = post_start.checked_add(replay.post_consumed()) else {
+                return Err(SegmentError::Geometry);
+            };
             let current_meta = CutMeta {
                 pc: replay.pc(),
                 row: replay.row(),
@@ -468,12 +468,14 @@ impl FragmentExpander {
         while let Some(row) = replay.step(&self.program, &self.replay, None)? {
             cursor.checkpoint = replay.checkpoint();
             (cursor.output_len, cursor.panicked) = replay.output_state();
-            cursor.port_cursor = port_start
-                .checked_add(replay.port_cursor())
-                .ok_or(SegmentError::Geometry)?;
-            cursor.post_cursor = post_start
-                .checked_add(replay.post_consumed())
-                .ok_or(SegmentError::Geometry)?;
+            let Some(port_cursor) = port_start.checked_add(replay.port_cursor()) else {
+                return Err(SegmentError::Geometry);
+            };
+            let Some(post_cursor) = post_start.checked_add(replay.post_consumed()) else {
+                return Err(SegmentError::Geometry);
+            };
+            cursor.port_cursor = port_cursor;
+            cursor.post_cursor = post_cursor;
             if let Err(error) = on_row(row, cursor) {
                 return Ok(Err(error));
             }

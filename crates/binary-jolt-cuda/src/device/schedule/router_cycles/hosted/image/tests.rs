@@ -452,3 +452,235 @@ fn private_link_bank_bytes_includes_sparse_parent_keys() {
     assert!(private_link_bank_bytes(10, FamilyKind::Keccak, 1, 4).is_err());
     assert!(private_link_bank_bytes(10, FamilyKind::GfMultiply, 1025, 4).is_err());
 }
+
+// keep: (a) T26 worst-case M + scalar straddle mixes fit the arena plan without a fixed 256 MiB cap,
+// and joined compilation obeys HostedCyclesLayout::accepts against the planned input_fields.
+#[test]
+fn t26_hosted_projection_plan_fit_and_joined_admission() {
+    use std::mem::size_of;
+    use std::slice;
+
+    use super::super::HostedCyclesLayout;
+    use crate::continuation_plan::SNAPSHOT_SLOTS;
+    use crate::device::budget::{fits, StreamArtifacts, ARENA_RESERVE_BYTES, DEVICE_BYTES, OPEN};
+    use crate::device::whir::CODEWORD;
+    use crate::device::{ExpandCapacity, Refusal, Shape};
+    use binary_jolt_arith::{Addon, Bytecode, Configuration, FamilyKind, Layout};
+    use binary_jolt_pcs::backend::CheckedCommitShape;
+    use binary_jolt_prover::stages::hosted::device::{
+        CycleOutputSpec, CycleProjectionSpec, NativeCyclesSpec,
+    };
+    use binary_jolt_verifier::admission::{descriptor::rows, Admission, DescriptorPolicy};
+    use binary_jolt_verifier::advice::AdviceRegion;
+    use binary_jolt_verifier::bitz::bigint::BigintHeader;
+    use binary_jolt_verifier::bitz::bridge::claims::SourceId;
+    use binary_jolt_verifier::commitment::BitsGeometry;
+    use binary_jolt_verifier::continuation::Role;
+    use binary_jolt_verifier::key::{FamilyEntry, ProgramKey};
+    use binary_jolt_verifier::preprocessing::VerifierPreprocessing;
+    use binary_jolt_verifier::statement::FamilyDescriptor;
+    use binary_jolt_verifier::whir::params::{ParameterSet, TraceOpening};
+    use binary_jolt_verifier::whir::WhirBits;
+    use binary_jolt_verifier::HashSuite;
+    use common::jolt_device::{MemoryConfig, MemoryLayout};
+
+    let config = Configuration::ALL_ON.with(Addon::Xbigint);
+    let row = rows::scoped_eth_block_for(config, HashSuite::Sha3_256).unwrap();
+    let admission = Admission::admit(DescriptorPolicy::release(), &row.encode()).unwrap();
+    let bytes = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../binary-jolt-verifier/src/statement/bigint/shapes/block-key.bin"
+    ));
+    let key = ProgramKey::<WhirBits>::from_bytes_descriptor(&(), row.digest(), bytes, &admission)
+        .unwrap();
+    let preprocessing = VerifierPreprocessing::committed(key, (), &admission);
+    let meta = preprocessing.program().metadata();
+    let layout = Layout::new_with_configuration(
+        meta.geometry.log_K_bytecode(),
+        25,
+        meta.lowest_address,
+        meta.profile.configuration(),
+    )
+    .unwrap();
+    let bytecode = Bytecode::with_rows_for_test(Vec::new(), &layout);
+    let memory = MemoryLayout::new(&MemoryConfig {
+        max_input_size: 0,
+        max_trusted_advice_size: 0,
+        max_untrusted_advice_size: 32 << 20,
+        max_output_size: 80,
+        stack_size: 32 << 20,
+        heap_size: 1536 << 20,
+        program_size: Some(0),
+    });
+    let mut advice_shape = Shape::new(0, 1, Vec::new());
+    advice_shape
+        .continuation_advice(AdviceRegion::new(&memory, 32 << 20).unwrap())
+        .unwrap();
+    let oracle_bytes = fits(&advice_shape).unwrap().bytes()
+        + fits(&Shape::release_snapshot_slot(25).unwrap())
+            .unwrap()
+            .bytes()
+            * SNAPSHOT_SLOTS as u64;
+
+    let plan_case = |sl_exp: u8, ss_exp: u8, k_exp: u8, mul: u64, working: bool| {
+        let exponents: Vec<u8> = FamilyEntry::exponent_slots(&meta.families)
+            .map(|(entry, slot)| match FamilyKind::from_code(entry.kind) {
+                Some(FamilyKind::StraddleLoad) => sl_exp,
+                Some(FamilyKind::StraddleStore) => ss_exp,
+                Some(FamilyKind::Keccak) if slot == 1 => k_exp,
+                _ => 0,
+            })
+            .collect();
+        let mut integer_counts = [0u64; 13];
+        integer_counts[0] = mul;
+        let families = FamilyDescriptor::new(&layout, 26, &meta.families, &exponents)
+            .unwrap()
+            .with_bigint_counts(
+                &preprocessing,
+                &BigintHeader {
+                    counts: [0; 10],
+                    integer_counts,
+                },
+                Some(Role::Middle),
+            )
+            .unwrap();
+        let log_rows = families.placement().log_rows();
+        let commit = CheckedCommitShape::trace(
+            BitsGeometry { log_rows },
+            ParameterSet::default(),
+            TraceOpening::Committed {
+                statics: meta.geometry,
+            },
+        )
+        .unwrap()
+        .with_hash_suite(HashSuite::Sha3_256);
+        let mut artifacts = StreamArtifacts::default();
+        let mut shape = Shape::new(26, 1_u32 << (log_rows - 26), Vec::new());
+        shape
+            .commit_shapes_with_artifacts(slice::from_ref(&commit), Some(&mut artifacts))
+            .unwrap();
+        if working {
+            shape.external_oracles(oracle_bytes);
+        }
+        let cut_families = [&families];
+        let capacity =
+            ExpandCapacity::for_stream_descriptors(26, config.zicclsm(), 0, &cut_families);
+        shape.outer(1 << (26 - 12)).unwrap();
+        shape
+            .declare_strict_release_stream(
+                &cut_families,
+                &bytecode,
+                *preprocessing.program().binding_digest(),
+                Some(preprocessing.key().unwrap().descriptor_digest()),
+                HashSuite::Sha3_256,
+                config,
+                &mut artifacts,
+            )
+            .unwrap();
+        shape.expand(capacity).unwrap();
+        shape.memory_image(meta.geometry.log_image_words()).unwrap();
+        fits(&shape)
+    };
+
+    // Review R2's 2^24 straddle load joined to M (641 MiB gather input) fits with retained codeword.
+    let m1_sl24 = plan_case(25, 0, 0, 1, true).unwrap();
+    assert!(m1_sl24
+        .regions()
+        .iter()
+        .any(|(r, _)| r.name == CODEWORD && r.last == OPEN));
+    assert!(m1_sl24.bytes() + oracle_bytes <= DEVICE_BYTES - ARENA_RESERVE_BYTES);
+    // 2^25 straddle loads joined to M (1,281 MiB) exceeds the working ceiling when codeword
+    // stays resident, and fits on an integrated cut; 2^23 M + 2^24 loads + 2^14 Keccak fits.
+    assert!(matches!(
+        plan_case(26, 0, 0, 1, true),
+        Err(Refusal::Exceeds { .. })
+    ));
+    let m1_sl25 = plan_case(26, 0, 0, 1, false).unwrap();
+    assert!(m1_sl25
+        .regions()
+        .iter()
+        .any(|(r, _)| r.name == CODEWORD && r.last == OPEN));
+    assert!(m1_sl25.bytes() < DEVICE_BYTES);
+    let m23_sl24 = plan_case(25, 0, 15, 1 << 23, true).unwrap();
+    assert!(m23_sl24
+        .regions()
+        .iter()
+        .any(|(r, _)| r.name == CODEWORD && r.last == OPEN));
+    assert!(m23_sl24.bytes() + oracle_bytes <= DEVICE_BYTES - ARENA_RESERVE_BYTES);
+    // 2^24 loads + 2^24 stores exceeds the resident ceiling on both working and integrated cuts.
+    assert!(matches!(
+        plan_case(25, 25, 0, 1, true),
+        Err(Refusal::Exceeds { .. })
+    ));
+    assert!(matches!(
+        plan_case(25, 25, 0, 1, false),
+        Err(Refusal::Exceeds { .. })
+    ));
+
+    // Joined compile_compact admits an image exceeding 256 MiB (16,777,216 fields)
+    // and HostedCyclesLayout::accepts enforces only the planned input_fields reservation.
+    let (log_t, cycles, r_bit) = (4, 16, [F128::zero(); 6]);
+    let sparse = SparseCycleColumn::new(log_t, vec![(3, value(77))]).unwrap();
+    let chunk_records = (1usize << 20) * LANES;
+    let buf = vec![0usize; chunk_records + 17];
+    let regs: Vec<Option<CycleProjectionSpec<'_>>> = (0..17)
+        .map(|i| {
+            Some(CycleProjectionSpec {
+                gathers: &[],
+                alphas: &[],
+                record_cycles: &buf[i..i + chunk_records],
+            })
+        })
+        .collect();
+    let empty_out = |scalars: &'static [usize]| CycleOutputSpec {
+        pushed_reads: &[],
+        weight_openings: &[],
+        scalar_slots: scalars,
+        coverage: &[],
+        cached_coverage_cycles: None,
+    };
+    let member = NativeCyclesSpec {
+        group_key: 7,
+        first: empty_out(&[0]),
+        joined: (1..17).map(|_| (0, empty_out(&[]))).collect(),
+    };
+    let unprojected = [(0usize, &sparse)];
+    let program = HostedCyclesProgram::compile_compact(
+        Builder::new(cycles, Vec::new(), 0),
+        member,
+        &r_bit,
+        vec![(
+            SourceId::Rs1Value,
+            CycleColumnSpec::Native {
+                cycles,
+                kind: NativeKind::Word(0),
+            },
+        )],
+        &[],
+        (&regs, &unprojected),
+        &[],
+    )
+    .unwrap();
+    assert!(program.image.len() > (256 << 20) / size_of::<F128>());
+    let mut shape = Shape::new(log_t as u32, 1, Vec::new());
+    let exact = HostedCyclesCapacity {
+        columns: 1,
+        input_fields: program.image.len(),
+        wire_fields: program.wire_fields(),
+        resident_wire_fields: 0,
+    };
+    let short = HostedCyclesCapacity {
+        input_fields: program.image.len() - 1,
+        ..exact
+    };
+    assert!(
+        HostedCyclesLayout::declare(&mut shape, log_t, 0..=0, exact, 0)
+            .unwrap()
+            .accepts(&program)
+    );
+    assert!(
+        !HostedCyclesLayout::declare(&mut shape, log_t, 0..=0, short, 0)
+            .unwrap()
+            .accepts(&program)
+    );
+}

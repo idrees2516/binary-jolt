@@ -63,7 +63,7 @@ planner selects: a published Proth prime or a sampled one
 that every prime it can give leaves room for the row sums of every exponent level (`fits`);
 the verifier checks the same bound, `q < 2^(128 - r_max)`, in
 `crates/binary-jolt-verifier/src/bitz/exponent/mod.rs::check_instance`, which it calls after it
-reads the terminal partials (`crates/binary-jolt-verifier/src/bitz/front.rs:440-447`). -/
+reads the terminal partials (`crates/binary-jolt-verifier/src/bitz/front.rs:464-472`). -/
 structure Rv64imContext where
   /-- The configured layout, schedule and oracle access of the front. -/
   front : IntegerStage

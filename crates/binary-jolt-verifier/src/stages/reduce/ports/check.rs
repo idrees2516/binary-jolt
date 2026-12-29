@@ -3,6 +3,7 @@
 
 use super::family::{Functional, PortError, Selector};
 use super::members::{PortColumn, PortMember};
+use super::straddle::code_mass;
 use crate::bitz::bridge::ports::PortView;
 use crate::bitz::bridge::weights::{prefix_mass, Omega};
 use crate::points;
@@ -37,13 +38,21 @@ pub fn port_terminal(
             .next()
             .ok_or(PortError::Geometry("missing output claim"))
     };
+    let slots = member.check.geometry().slots();
+    let record = (point.get(slots..)).ok_or(PortError::Geometry(
+        "the endpoint must span the member's rounds",
+    ))?;
+    let codes = (member.codes.as_deref())
+        .map(|codes| code_mass(codes, record))
+        .transpose()?;
     let ends = MemberEnds {
-        slots: member.check.geometry().slots(),
+        slots,
         selector: &member.selector,
         trace: member
             .trace
             .as_ref()
             .map(|(omega, bits)| (omega, bits.as_slice())),
+        codes,
         member: &member.point,
         point,
     };
@@ -57,6 +66,8 @@ pub(super) struct MemberEnds<'p> {
     pub(super) slots: usize,
     pub(super) selector: &'p Selector,
     pub(super) trace: Option<(&'p Omega, &'p [F128])>,
+    /// The straddle codes at the endpoint record, under reservations.
+    pub(super) codes: Option<F128>,
     pub(super) member: &'p [F128],
     pub(super) point: &'p [F128],
 }
@@ -110,6 +121,8 @@ impl MemberEnds<'_> {
                         .map_err(|_| PortError::Geometry("a trace weight outside its cube"))?,
                     None => F128::default(),
                 },
+                PortColumn::Codes => (self.codes)
+                    .ok_or(PortError::Geometry("straddle codes need the family's draws"))?,
                 PortColumn::Pushed { port, view } => pushed.evaluate(port, view, self.point)?,
                 PortColumn::Read(functional) => read(functional)?,
             };

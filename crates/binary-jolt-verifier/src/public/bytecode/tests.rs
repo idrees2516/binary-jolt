@@ -202,6 +202,7 @@ fn configured_weights_from_columns_match_the_decoded_rows() {
         .unwrap();
         let c = BytecodeReadAddressChallenges {
             straddle: None,
+            stall: None,
             imm: draws.next(),
             fall_through_pc: draws.next(),
             pc_plus_imm: draws.next(),
@@ -305,6 +306,7 @@ fn probes(
     let zero = F128::zero();
     let none = BytecodeReadAddressChallenges {
         straddle: None,
+        stall: None,
         imm: zero,
         fall_through_pc: zero,
         pc_plus_imm: zero,

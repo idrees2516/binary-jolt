@@ -1,5 +1,4 @@
 #include "merkle.cuh"
-#include "preload.cuh"
 
 using namespace bjc::whir;
 
@@ -97,24 +96,4 @@ extern "C" int binary_jolt_launch_whir_merkle_band(cudaStream_t stream,
     launch_band<bjc::KECCAK_PAD>(stream, *args);
   }
   return int(cudaGetLastError());
-}
-
-extern "C" int binary_jolt_preload_whir_merkle() {
-  return binary_jolt_preload(
-      binary_jolt_whir_merkle_bottom<2, bjc::SHA3_PAD, KeepWhirRoot>,
-      binary_jolt_whir_merkle_bottom<4, bjc::SHA3_PAD, KeepWhirRoot>,
-      binary_jolt_whir_merkle_bottom<8, bjc::SHA3_PAD, KeepWhirRoot>,
-      binary_jolt_whir_merkle_bottom<16, bjc::SHA3_PAD, KeepWhirRoot>,
-      binary_jolt_whir_merkle_bottom<32, bjc::SHA3_PAD, KeepWhirRoot>,
-      binary_jolt_whir_merkle_bottom<64, bjc::SHA3_PAD, KeepWhirRoot>,
-      binary_jolt_whir_merkle_band<bjc::SHA3_PAD, KeepWhirRoot>,
-      binary_jolt_whir_merkle_tail<bjc::SHA3_PAD>,
-      binary_jolt_whir_merkle_bottom<2, bjc::KECCAK_PAD, KeepWhirRoot>,
-      binary_jolt_whir_merkle_bottom<4, bjc::KECCAK_PAD, KeepWhirRoot>,
-      binary_jolt_whir_merkle_bottom<8, bjc::KECCAK_PAD, KeepWhirRoot>,
-      binary_jolt_whir_merkle_bottom<16, bjc::KECCAK_PAD, KeepWhirRoot>,
-      binary_jolt_whir_merkle_bottom<32, bjc::KECCAK_PAD, KeepWhirRoot>,
-      binary_jolt_whir_merkle_bottom<64, bjc::KECCAK_PAD, KeepWhirRoot>,
-      binary_jolt_whir_merkle_band<bjc::KECCAK_PAD, KeepWhirRoot>,
-      binary_jolt_whir_merkle_tail<bjc::KECCAK_PAD>);
 }

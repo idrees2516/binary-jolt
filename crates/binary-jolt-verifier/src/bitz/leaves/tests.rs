@@ -14,7 +14,9 @@ use jolt_transcript::ScriptedTranscript;
 use super::*;
 use crate::bitz::bridge::claims::SourceId;
 use crate::bitz::exponent::claims::{parity_claim, ClaimKind, PartialParity};
-use crate::bitz::plan::{BitzVersion, Levels};
+use crate::bitz::exponent::Terminal;
+use crate::bitz::piop::IntegerPads;
+use crate::bitz::plan::{BitzVersion, Levels, PlanError};
 use crate::points::equality_table;
 use crate::snapshot::SnapshotIdentity;
 use crate::transcript::BinaryJoltTranscript;
@@ -174,6 +176,7 @@ fn word(class: PieceClass, record: &Record) -> u64 {
             ViewKind::GapWithZero.value(opcode.width(), record) & (opcode.width().mask() >> 1)
         }
         PieceClass::Auxiliary(_)
+        | PieceClass::Pads
         | PieceClass::BigintAdvice { .. }
         | PieceClass::BigintNative { .. } => {
             panic!("expected an M source")
@@ -591,6 +594,7 @@ fn mixed_row12_narrow_lifts_preserve_weighted_sources() {
                 | PieceClass::Quotient(opcode)
                 | PieceClass::Gap(opcode) => opcode,
                 PieceClass::Auxiliary(_)
+                | PieceClass::Pads
                 | PieceClass::BigintAdvice { .. }
                 | PieceClass::BigintNative { .. } => {
                     panic!("expected an M source")
@@ -654,8 +658,8 @@ fn parity_routes_by_table_in_one_and_multiple_levels() {
         0,
         &parities,
         &kappa,
-        PartialParity::Disclosed {
-            partials: &partials,
+        PartialParity::Terminal {
+            terminal: Terminal::Disclosed(&partials),
             column_weights: &columns,
         },
     );
@@ -827,3 +831,70 @@ fn combined_splits_match_defining_sums_and_reject_cross_table_cancellation() {
 }
 
 mod normalization;
+
+// keep: (b) the spec's one-MUL chain sends `X0` straight to the terminal: its eleven equations
+// combine and split as `P0`, `P1..P3`, the MUL sources and `K`, in the planned order. Two MUL
+// records refuse a pad split above the row cap, and an unsplit witness whose merged column
+// exceeds it.
+#[test]
+fn one_mul_pad_chain_splits_in_protocol_order() {
+    let layout = layout(MOpcode::MUL, 1);
+    let (m, e, n) = (
+        layout.log_slots(),
+        layout.equation_slots(),
+        layout.log_bits(),
+    );
+    let shape = IntegerPads::new(m, e, n, 9).unwrap();
+    let levels = Levels::blocks(8, (&[], &[9, 9, 8]), &shape, &BitzVersion::DEFAULT).unwrap();
+    let two = self::layout(MOpcode::MUL, 2);
+    let (m, e, n) = (two.log_slots(), two.equation_slots(), two.log_bits());
+    let two = IntegerPads::new(m, e, n, 9).unwrap();
+    for rows in [(&[8][..], &[10, 10][..]), (&[][..], &[9, 9, 9][..])] {
+        let refused = Levels::blocks(9, rows, &two, &BitzVersion::DEFAULT);
+        assert_eq!(refused, Err(PlanError::NoSchedule));
+    }
+    let layout_aux = levels.aux_layout();
+    let offsets = layout_aux.tables().iter().map(|table| table.offset());
+    assert!(offsets.eq([0, 2048, 2560, 2816]));
+    let log = |table: usize| match levels.aux_layout().table(table) {
+        Some(aux) => usize::from(aux.log_bits()),
+        None if table == 0 => 8,
+        None => usize::from(levels.input_logs()[1].unwrap()),
+    };
+    let term = |table| TensorTerm {
+        table,
+        rows: (0..1 << log(table).min(8)).map(element).collect(),
+        columns: vec![element(5); log(table).saturating_sub(8)],
+    };
+    let claims: Vec<_> = (planned_claim_tables(&levels).into_iter())
+        .map(|planned| BitClaim {
+            kind: planned.kind,
+            level: planned.level,
+            terms: planned.tables.into_iter().map(term).collect(),
+            value: F128::default(),
+        })
+        .collect();
+    let coefficients = (1..=claims.len() as u128).map(element).collect();
+    let mut transcript = ScriptedTranscript::with_script(session(), coefficients);
+    let compiled = combine(&layout, &levels, &claims, &mut transcript).unwrap();
+    let classes: Vec<_> = compiled.claims()[0]
+        .pieces()
+        .iter()
+        .map(|p| p.class)
+        .collect();
+    let mul = |source| PieceClass::Native {
+        opcode: MOpcode::MUL,
+        source,
+    };
+    let [rs1, rs2, rd] = [SourceId::Rs1Value, SourceId::Rs2Value, SourceId::RdOut].map(mul);
+    let aux = PieceClass::Auxiliary;
+    let expected = [PieceClass::Pads, aux(1), aux(2), aux(3), rs1, rs2, rd];
+    let expected = [&expected[..], &[PieceClass::Advice(MOpcode::MUL), aux(5)]].concat();
+    assert_eq!((claims.len(), &classes), (11, &expected));
+    assert_eq!(
+        classes,
+        LeafSchedule::new(&layout, &levels)
+            .unwrap()
+            .combined_classes
+    );
+}

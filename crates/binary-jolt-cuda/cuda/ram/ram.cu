@@ -1,6 +1,5 @@
-// RAM address control tables kernel and preload entry point.
+// RAM address control tables kernel.
 #include "f128.cuh"
-#include "preload.cuh"
 #include "../device/launch.cuh"
 #include <cstdint>
 #include <cuda_runtime.h>
@@ -33,7 +32,3 @@ extern "C" int bjg_ram_address_controls(const RamAddressControlArgs* args, void*
 }
 
 }  // namespace bjg
-
-extern "C" int binary_jolt_preload_ram() {
-  return binary_jolt_preload(bjg::ram_address_controls_kernel);
-}

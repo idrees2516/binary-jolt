@@ -72,6 +72,7 @@ impl WitnessAdmission {
                 let admission = Self {
                     statement: statement.clone(),
                     advice_digest: None,
+                    hidden: None,
                     witness: witness.id.clone(),
                     basis,
                     log_K_ram,
@@ -156,6 +157,7 @@ impl WitnessAdmission {
             let admission = Self {
                 statement: statement.clone(),
                 advice_digest: None,
+                hidden: None,
                 witness: witness.id.clone(),
                 basis,
                 log_K_ram,
@@ -214,6 +216,7 @@ impl WitnessAdmission {
         let admission = Self {
             statement: statement.clone(),
             advice_digest: None,
+            hidden: None,
             witness: witness.id.clone(),
             basis,
             log_K_ram,

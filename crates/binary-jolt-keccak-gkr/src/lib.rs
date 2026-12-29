@@ -92,6 +92,17 @@ mod shape;
 #[cfg(all(
     feature = "prover",
     target_arch = "x86_64",
+    not(all(target_feature = "avx2", target_feature = "gfni"))
+))]
+#[expect(
+    unsafe_code,
+    clippy::inline_always,
+    reason = "AVX2/AVX-512 carry-less multiply and fixed-width loads in the Skip kernel"
+)]
+mod skip_clmul;
+#[cfg(all(
+    feature = "prover",
+    target_arch = "x86_64",
     target_feature = "avx2",
     target_feature = "gfni"
 ))]

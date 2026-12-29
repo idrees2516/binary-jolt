@@ -8,8 +8,8 @@ import BinaryJoltQed.Piop.Composition.Full.MemoryStream.Carried
 Rust runs `memory.read`, then `memory.image`, the advice reduction and the continuation requests,
 then `memory.value`, right after `router.cycles`.
 `crates/binary-jolt-verifier/src/verifier/memory/stream.rs::verify`, `:45`
-(`memory_read::verify`), `:57` (`memory_image::verify`), `:65` (`advice::reduction`), `:71`
-(`continuation::requests_with`) and `:87` (`memory_value::verify`).
+(`memory_read::verify`), `:57` (`memory_image::verify`), `:64` (`advice::reduction`), `:70`
+(`continuation::requests_with`) and `:86` (`memory_value::verify`).
 This file writes the step after the join as the pair read batch followed by the memory stream
 (`Composition.Full.MemoryStream.memoryStream`), and proves
 `BinaryHost.CycleJoin.PortExit.ReadChecksMemory` for it.
@@ -138,7 +138,7 @@ Why each field is there.
 * `after_eq` says what the step after the join is.
 
 `crates/binary-jolt-verifier/src/verifier/memory/stream.rs::verify`, `:45`
-(`memory_read::verify`) and `:87` (`memory_value::verify`),
+(`memory_read::verify`) and `:86` (`memory_value::verify`),
 `crates/binary-jolt-verifier/src/stages/memory/read/ports.rs::RamReadPorts::read_memory` -/
 structure BinaryHost.CycleJoin.StreamAfter (bitsOf : s.value.Oracle.Data → ReadBits config)
     (reads : PairReads config s.value.Oracle) (link : host.CycleJoin stage)
@@ -214,7 +214,7 @@ nothing to bound. Otherwise the read batch's certificate (`PortInventory.memoryH
 turns a false memory claim into false read claims. The memory stream carries them
 (`memoryStream_checked_carrying`). Both keep the data, so `Handed` reads the starting data.
 `crates/binary-jolt-verifier/src/verifier/memory/stream.rs::verify`, `:45`
-(`memory_read::verify`) and `:87` (`memory_value::verify`) -/
+(`memory_read::verify`) and `:86` (`memory_value::verify`) -/
 theorem readChecksMemory (sa : StreamAfter bitsOf reads link ports)
     (advice imageWords : ℕ → BitVec 64) :
     ports.ReadChecksMemory

@@ -256,7 +256,7 @@ RAM gathers of the family, `ClosingDraw.ofCrossing` builds `draw` with `errors v
 its three values (`CrossingGather.errors`). Then from a false start, the encoding holding while
 the residual before the family or some claim is not zero, the registered sum holds at the state
 with chance at most one loss.
-`crates/binary-jolt-verifier/src/bitz/bridge/straddle.rs:187-190` (`gather_lambdas::<3>`) -/
+`crates/binary-jolt-verifier/src/bitz/bridge/straddle.rs:188-191` (`gather_lambdas::<3>`) -/
 theorem RegisteredSplit.crossing_coefficients (split : d.RegisteredSplit i data encoded gathersOf)
     {n : ℕ} (stateOf : σ → (Fin n → F128) → σ)
     (errors : σ → Fin n → F128)

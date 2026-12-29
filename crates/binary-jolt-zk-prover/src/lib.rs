@@ -11,9 +11,11 @@ mod pads;
 pub mod residual;
 mod seed;
 
-pub use body::{prove, BodyError, ZkDriver};
+#[cfg(feature = "test-utils")]
+pub use body::prove_changed;
+pub use body::{prove, prove_advised, BodyError, ZkDriver};
 pub use hiding::{Hiding, HidingError, RecordError};
-pub use pads::{integer_pads, pads, PadError, Padding};
+pub use pads::{integer_pads, pads, Masks, PadError, Padding};
 pub use seed::{
     Boundary, CommitmentOrdinal, Event, EventOrdinal, Seed, Session, StateSalt, StreamError,
     Streams, TreeLevel, BRIDGE_CELLS,

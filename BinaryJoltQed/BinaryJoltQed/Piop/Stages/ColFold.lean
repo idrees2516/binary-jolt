@@ -6,7 +6,7 @@ import BinaryJoltQed.Piop.Stages.SheetFold
 After the sheet fold (`SheetFold.lean`) the verifier holds the row point `u = r₆ ‖ rev π` and
 256 column values `c_0, …, c_255` that it claims are the packed trace rows at `u`. It then draws
 the column point `ρ_col` of eight coordinates
-(`crates/binary-jolt-verifier/src/verifier/openings.rs:145-150`, `LOG_SHEET_COLUMNS = 8`) and
+(`crates/binary-jolt-verifier/src/verifier/openings.rs:163-169`, `LOG_SHEET_COLUMNS = 8`) and
 derives the trace claim that the WHIR opening checks: the 128 partials
 `s_i = c_i + ρ_7 (c_i + c_{128+i})`, which bind the highest column bit to the last coordinate
 `ρ_7` (`crates/binary-jolt-verifier/src/whir/bridge.rs:12-53`, `slice_claims`, called from
@@ -62,7 +62,7 @@ which is not used to verify the opening.
 The stage is general in the number `s` of trace sheet bits. Rust's layout check caps `s` at one
 (`MAX_LOG_SHEETS`, `crates/binary-jolt-arith/src/layout.rs:31`; the check at
 `crates/binary-jolt-arith/src/layout.rs:571-579`). On plain RV64I the verifier builds its layout
-with `Layout::new_with_configuration` (`crates/binary-jolt-verifier/src/statement.rs:587-611`),
+with `Layout::new_with_configuration` (`crates/binary-jolt-verifier/src/statement.rs:604-628`),
 whose chunk counts must fit in one sheet (`chunk_counts`,
 `crates/binary-jolt-arith/src/layout.rs:94-133`), so there `s = 0` and the fold draws nothing.
 `Admitted.admissible` (`Protocol.Layout.Admissible`) states the same one-sheet condition on the
@@ -131,7 +131,7 @@ def bitsClaimOf (x : SheetFoldState L 0) (ρ : Fin 8 → F128) : BitsClaim view 
 The prover sends nothing and the verifier checks nothing. The draw charges `1 / |F|`: if some
 column is false, the partials at a uniform `ρ_7` are all true with probability at most `1 / |F|`.
 Input claims: `SheetFoldPost`. Output claims: `BitsClaim.Holds`.
-`crates/binary-jolt-verifier/src/verifier/openings.rs:145-150` -/
+`crates/binary-jolt-verifier/src/verifier/openings.rs:163-169` -/
 def colFoldStage : Stage O (SheetFoldState L 0) (BitsClaim view) :=
   drawMapStage (Fin 8 → F128) (bitsClaimOf view) (SheetFoldPost view) BitsClaim.Holds
     (Fintype.card F128 : ℝ≥0∞)⁻¹
@@ -148,7 +148,7 @@ theorem eval_colFold (x : SheetFoldState L 0) (d : O.Data) (ρ : Fin 8 → F128)
 point on its output. Its error bound is `(s + 1) / |F|` (`bitsFoldStage_errBound`). Input
 claims: `SheetFoldHolds view s`, which at `x.start` are those of `reduce.cycles`
 (`bitsFoldStage_pre`). Output claims: `BitsClaim.Holds`.
-`crates/binary-jolt-verifier/src/verifier/openings.rs:137-150` -/
+`crates/binary-jolt-verifier/src/verifier/openings.rs:156-169` -/
 def bitsFoldStage : Stage O (SheetFoldState L view.logTraceSheets) (BitsClaim view) :=
   (sheetFoldStage view).seq (colFoldStage view) id
 

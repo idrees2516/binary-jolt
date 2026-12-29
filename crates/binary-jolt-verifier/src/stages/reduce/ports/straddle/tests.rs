@@ -276,7 +276,7 @@ fn straddle_link_excludes_undeclared_and_zero_live_classes() {
             PointerLayout::affine(6, 3).unwrap(),
             PointerLayout::affine(8, 4).unwrap(),
             &Layout::new(1, 8, 0).unwrap(),
-            TileTable::straddle(&entries, kind).unwrap(),
+            TileTable::straddle(&entries, kind, false).unwrap(),
         )
         .unwrap();
         let mut points = random_points(&family, 13);
@@ -293,10 +293,80 @@ fn straddle_link_excludes_undeclared_and_zero_live_classes() {
                 r_3: points.r_4.clone(),
             });
             let reads = PortReads::compile(&family, &points, &[F128::zero()], None).unwrap();
-            let selected = reads.straddle().unwrap().class_sum;
+            let selected = reads.straddle().unwrap().class_sum().unwrap();
             assert_eq!(selected, if rank == 0 { code(live) } else { F128::zero() });
             assert_ne!(selected, code(0));
             assert_ne!(selected, code(1));
         }
     }
+}
+
+// keep: (b) a gated link table's standalone terminal evaluates the tile codes
+// that the batch supplies at its endpoint, rather than refusing the Codes column.
+#[test]
+fn gated_link_table_terminal_reads_the_batch_codes() {
+    use super::super::check::MemberEnds;
+    use super::{LinkDraws, StraddlePoints};
+    use crate::bitz::bridge::ports::PortView;
+    use crate::grinding::{PhaseTable, VectorProver};
+    use crate::stages::link::record::RecordRelation;
+    use crate::stages::memory::read::ports::RamPortFields;
+    use crate::stages::reduce::ports::tests::random_points;
+    use crate::stages::reduce::ports::{
+        draw_parameters, family_members, parameter_groups, port_terminal, PortMember, PortReads,
+    };
+    use crate::transcript::recorded_fixture;
+    use binary_jolt_arith::family::capacity::{RecordEntries, RecordEntry, RecordType};
+    use jolt_transcript::ScriptedTranscript;
+    use std::cell::OnceCell;
+
+    let kind = Family::StraddleLoad;
+    let entry = |i: usize| RecordEntry::new(RecordType::straddle(kind.pairs()[i]).unwrap(), 2, Some(1));
+    let entries = RecordEntries::new((0..2).map(|i| entry(i).unwrap())).unwrap();
+    let tiles = TileTable::straddle(&entries, kind, true).unwrap();
+    let ram = Layout::new(1, 8, 0).unwrap();
+    let (cycle, base) = (PointerLayout::affine(6, 3), PointerLayout::affine(8, 4));
+    let family = straddle_family(kind, 2, cycle.unwrap(), base.unwrap(), &ram, tiles).unwrap();
+    let mut random = random_fields(29);
+    let mut points = random_points(&family, 29);
+    let link = LinkDraws {
+        u: random.by_ref().take(family.records).collect(),
+        alpha: [random.next().unwrap(), random.next().unwrap()],
+    };
+    points.straddle = Some(StraddlePoints {
+        links: Family::ALL.map(|k| (k == kind).then(|| link.clone())),
+        trace: [None, None],
+        r_3: points.r_4.clone(),
+    });
+    let fields = RamPortFields {
+        virtual_readers: 1,
+        read_writers: 0,
+        value_writers: 0,
+    };
+    let groups = PhaseTable::for_phases([parameter_groups([&family], fields)]).unwrap();
+    let mut vectors = VectorProver::for_statement(groups.planned_phases());
+    let mut transcript = ScriptedTranscript::new(recorded_fixture(b"gated"));
+    let draws = draw_parameters([&family], fields, &mut transcript, &mut vectors).unwrap();
+    let lane: Vec<_> = random.by_ref().take(family.lane_bits()).collect();
+    let reads = PortReads::compile(&family, &points, &lane, Some(&draws[0].mirror)).unwrap();
+    let members = family_members(&family, &reads, &draws[0], F128::zero(), fields).unwrap();
+    let relation = |m: &&PortMember| m.check().relation() == RecordRelation::LinkTable;
+    let table = members.iter().find(relation).unwrap();
+    let slots = table.check().geometry().slots();
+    let point: Vec<_> = random.by_ref().take(slots + family.records).collect();
+    let outputs: Vec<_> = random.by_ref().take(table.opened().count()).collect();
+    let pushed = |_: usize, _: PortView, _: &[F128]| Ok(F128::zero());
+    let ends = MemberEnds {
+        slots,
+        selector: &table.selector,
+        trace: None,
+        codes: Some(reads.straddle().unwrap().codes_at(&point[slots..]).unwrap()),
+        member: table.point(),
+        point: &point,
+    };
+    let mut opened = outputs.iter().copied();
+    let read = |_| Ok(opened.next().unwrap());
+    let values = ends.column_values(table.columns(), read, &pushed, (&OnceCell::new(), None));
+    let batch = table.check().evaluate(&values.unwrap()).unwrap();
+    assert_eq!(port_terminal(table, &outputs, &pushed, &point).unwrap(), batch);
 }

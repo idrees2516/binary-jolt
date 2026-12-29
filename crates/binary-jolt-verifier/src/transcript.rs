@@ -146,22 +146,36 @@ pub(crate) fn statement_instance<S: BitsCommitmentScheme>(
 }
 
 /// Initializes staged static commitment with registration binding before scheme messages.
-pub(crate) fn static_descriptor_session<T: SessionTranscript>(
+/// A zero-knowledge key (`zk` is its admitted trace set and key convention) takes the
+/// `static-key` purpose of the ZK session registry and binds the convention.
+pub(crate) fn static_descriptor_session(
     registration: DescriptorDigest,
     suite: HashSuite,
     configuration: Configuration,
+    zk: Option<(u8, u8)>,
     metadata: [u64; 8],
     digest: [u8; 32],
-) -> Result<T, PayloadError> {
-    let identity = Identity::new(configuration, ProgramMode::Committed, 1).with_hash_suite(suite);
+) -> Result<Session, PayloadError> {
+    let identity = Identity::new(
+        configuration,
+        ProgramMode::Committed,
+        zk.map_or(1, |(set, _)| set),
+    )
+    .with_hash_suite(suite);
     let mut instance = PayloadBuffer::new();
     instance.push(&Word::new(u64::from(ENVELOPE_VERSION), u64::from(u8::MAX))?);
     instance.push(&Digest256(registration.0));
+    if let Some((_, convention)) = zk {
+        instance.push(&Word::new(u64::from(convention), u64::from(u8::MAX))?);
+    }
     for word in metadata {
         instance.push(&Word::new(word, u64::MAX)?);
     }
     instance.push(&Digest256(digest));
-    Ok(T::from_session(&Session::new(identity, true, instance)))
+    Ok(match zk {
+        Some(_) => Session::zk_static_key(identity, instance),
+        None => Session::new(identity, true, instance),
+    })
 }
 
 /// Opens the static-column phase after the scheduled column values. The face is

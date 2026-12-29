@@ -1,11 +1,7 @@
 #pragma once
 #include <cstdint>
 
-#ifdef __CUDACC__
 #define BJC_PLACED_INLINE __host__ __device__ __forceinline__
-#else
-#define BJC_PLACED_INLINE inline
-#endif
 
 namespace bjc_records {
 using U = uint64_t;

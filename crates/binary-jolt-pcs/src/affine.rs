@@ -219,7 +219,7 @@ impl<F: OpeningField> RoundState<F> {
         self.start_affine_blocks(level_rows(c)?, count, release, block_len)
     }
 
-    fn start_affine_blocks(
+    pub(crate) fn start_affine_blocks(
         &self,
         rows: usize,
         count: usize,

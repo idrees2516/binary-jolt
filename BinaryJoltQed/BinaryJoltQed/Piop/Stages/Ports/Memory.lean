@@ -55,7 +55,7 @@ protection draw of `memory.read` tests:
 The port tables here are fixed given the transcript before `memory.read`, and do not depend on
 the later draws of `memory.read`. They may depend on earlier draws: Rust's read-address
 contribution already reads earlier prefix coefficients and the bit point
-(`crates/binary-jolt-verifier/src/bitz/bridge/straddle.rs:301-313`,
+(`crates/binary-jolt-verifier/src/bitz/bridge/straddle.rs:302-314`,
 `crates/binary-jolt-verifier/src/bitz/bridge/ports.rs:293-300`). Rust opens each writer's table
 `WA_P` separately (`port_wa`, `crates/binary-jolt-verifier/src/claims/ram/read_checking.rs:31-37`)
 and the RAM expressions use their sum `Σ_P WA_P`

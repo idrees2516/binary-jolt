@@ -128,11 +128,7 @@ struct ForestWriter {
           front.compiled != &claim) return unsigned(Status::Order);
       node.projection = {};
       auto& p = node.projection;
-#ifdef BJC_TREE_HOST
-      p.jobs = 1;
-#else
       p.jobs = front.split_jobs();
-#endif
       p.tiles = 64;
       p.p[bjc_projection::Reply] = args.split[3]+index*sizeof(F128);
       p.p[bjc_projection::Scratch] = args.split[2];
@@ -178,10 +174,6 @@ struct ForestWriter {
     auto* matrices = reinterpret_cast<F128*>(a.forest_matrices);
     const auto* basis = fields(args.basis);
     const auto current = step();
-#ifdef BJC_TREE_HOST
-    const auto status = batch_check_step(b,current,a,node.replies);
-    const auto inverse = phase == BatchRoundFinish ? F128{} : forest_inverse(point[b.next]);
-#else
     if (blockDim.x != bjc::REDUCE_THREADS || blockDim.y != 1 || blockDim.z != 1)
       return BatchStatus::Geometry;
     __shared__ BatchStatus status;
@@ -189,7 +181,6 @@ struct ForestWriter {
     // Keep the validation walk and the inverse in separate warps from metadata.
     if (batch_lane() == 32) status = batch_check_step(b,current,a,node.replies);
     if (batch_lane() == 64 && phase != BatchRoundFinish) inverse = forest_inverse(point[b.next]);
-#endif
     for (unsigned i = batch_lane(); i < b.forests; i += batch_width())
       metadata[i] = batch_metadata(b,i);
     if (phase == BatchRoundSlot) {
@@ -223,10 +214,6 @@ struct ForestWriter {
           receipt(3,BatchSite::Slots,point+b.columns,b.slot_log)};
       return unsigned(batch_resident_head(b,*node.front,node.output,head));
     }
-#ifdef BJC_TREE_HOST
-    if (node.op == ResidentOp::Project) return node.finish_project();
-    if (node.op == ResidentOp::Round) return publish_round(tape);
-#endif
     return 0;
   }
 
@@ -295,7 +282,6 @@ inline bool new_forest(ForestSetup& setup, void* workspace, const BatchPlan* pla
   return true;
 }
 
-#ifndef BJC_TREE_HOST
 extern "C" uint64_t binary_jolt_bitz_forest_size(unsigned pieces) { return forest_bytes(pieces); }
 
 __global__ void initialize_forest(ForestWriter* writer, const __grid_constant__ ForestSetup setup) {
@@ -379,4 +365,3 @@ forest_worker_op(ForestWriter* w, unsigned* fault, uint64_t index) {
 }
 
 #include "round.cuh"
-#endif

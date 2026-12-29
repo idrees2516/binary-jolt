@@ -5,8 +5,6 @@ use std::mem::{align_of, size_of, MaybeUninit};
 use std::ops::{Deref, DerefMut};
 use std::ptr;
 use std::slice;
-#[cfg(all(test, not(feature = "cuda")))]
-use std::sync::mpsc::Sender;
 use std::sync::{Mutex, MutexGuard, TryLockError};
 use std::thread::{self, ThreadId};
 
@@ -21,8 +19,6 @@ use crate::device::table::{byte_len, DeviceCopy, DeviceTable};
 pub(super) struct UploadLock {
     next: Mutex<usize>,
     owner: Mutex<Option<ThreadId>>,
-    #[cfg(all(test, not(feature = "cuda")))]
-    pub(super) contention: Mutex<Option<Sender<()>>>,
 }
 
 pub(super) struct UploadGuard<'a> {
@@ -44,10 +40,6 @@ impl UploadLock {
                 // Never hold the owner mutex while waiting for the slot.
                 if !wait || *lock(&self.owner) == Some(current) {
                     return Err(OpError::UploadBusy.into());
-                }
-                #[cfg(all(test, not(feature = "cuda")))]
-                if let Some(signal) = lock(&self.contention).take() {
-                    let _ = signal.send(());
                 }
                 lock(&self.next)
             }

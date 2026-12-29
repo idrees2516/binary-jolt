@@ -18,7 +18,7 @@ statements to epoch-1 instances or `none`.
 
 The epoch-1 verifier draws the member coefficients of the cycle reduction as one challenge, and
 Rust draws them with no prover message between the native coefficients and the family
-coefficients (`crates/binary-jolt-verifier/src/stages/reduce/cycles/verify.rs:301`, `:306-317`,
+coefficients (`crates/binary-jolt-verifier/src/stages/reduce/cycles/verify.rs:310`, `:315-326`,
 `crates/binary-jolt-verifier/src/stages/reduce/cycles/family/hosted.rs:124-131`). The epoch-1 errors
 price the `k`-th priced draw of a path at row `k` of the compressed ledger, and that ledger lists
 the native row at the position of the joint challenge: the number of rows before the cycle
@@ -58,8 +58,8 @@ open BinaryJoltQed.Piop.Composition.Epoch1
 position of a node is `base` plus the number of priced draws above it (`challengeIndex`). Prover
 messages and single-valued challenges take no row. At `base = 0` and `J` the position of the
 joint draw, this is the joint span of the cycle reduction on the whole wire.
-`crates/binary-jolt-verifier/src/stages/reduce/cycles/verify.rs::draw_family`, `:301` (the native
-draw), `:306-317` (the family call), `:371` (`verify_in`: the native draw with no family),
+`crates/binary-jolt-verifier/src/stages/reduce/cycles/verify.rs::draw_family`, `:310` (the native
+draw), `:315-326` (the family call), `:380` (`verify_in`: the native draw with no family),
 `crates/binary-jolt-verifier/src/stages/reduce/cycles/family/hosted.rs:124-131`
 (the family draws) -/
 def jointSpanFrom (base J k : ℕ) (p : OracleProtocolSpec) : SpanMap p := fun n =>

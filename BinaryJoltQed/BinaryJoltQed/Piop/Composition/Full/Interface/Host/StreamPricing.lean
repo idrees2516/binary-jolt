@@ -9,8 +9,8 @@ import BinaryJoltQed.Piop.Memory.Read.Proofs.Epoch1.Plan
 # Exact pricing of the memory stream
 
 After the cycle stage, Rust runs the memory stream as one step at `memory.read`
-(`crates/binary-jolt-verifier/src/verifier.rs:141-142`). It runs four batches in this order
-(`crates/binary-jolt-verifier/src/verifier/memory/stream.rs::verify`, `:45`, `:57`, `:65`, `:87`):
+(`crates/binary-jolt-verifier/src/verifier.rs:144-145`). It runs four batches in this order
+(`crates/binary-jolt-verifier/src/verifier/memory/stream.rs::verify`, `:45`, `:57`, `:64`, `:86`):
 
 1. the read batch, with the register pair reads (`Memory.Read.pairReadProtocolSpec`);
 2. the image reduction of a committed program (`MemoryStream.imageSpec`);

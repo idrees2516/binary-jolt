@@ -273,9 +273,6 @@ pub(crate) struct OuterLayout {
     /// flags, the patches and the row equality table.
     inputs: [TableId<F128>; 7],
     hosted: HostedLayout,
-    /// The fields of every table above, banks first.
-    #[cfg(any(test, feature = "test-utils"))]
-    fields: usize,
 }
 
 impl OuterLayout {
@@ -328,15 +325,7 @@ impl OuterLayout {
             inputs: [
                 inputs[0]?, inputs[1]?, inputs[2]?, inputs[3]?, inputs[4]?, inputs[5]?, inputs[6]?,
             ],
-            #[cfg(any(test, feature = "test-utils"))]
-            fields: _fields,
         })
-    }
-
-    /// The bytes of the folded tables, which are all live together at OUTER.
-    #[cfg(any(test, feature = "test-utils"))]
-    pub(crate) fn bytes(&self) -> u64 {
-        (self.fields as u64).saturating_mul(size_of::<F128>() as u64)
     }
 
     pub(super) fn holds(

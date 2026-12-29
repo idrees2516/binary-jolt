@@ -37,7 +37,7 @@ SPARSE_HD void comparison_factors(const Args& a, const F128* tau, U item) {
     const auto origin = item == 0 ? one() : zero();
     const F128 indicators[] = {eq_at(xi, 6, item), origin, origin};
     F128 factors[3];
-    bjc_recipe::comparison_factors(bjc_recipe::BinaryOps{}, xi + 6, indicators, factors);
+    bjc_recipe::comparison_factors(GuardedBinaryOps{}, xi + 6, indicators, factors);
     for (unsigned j = 0; j < 3; ++j) generated[log + 64*j + item] = factors[j];
 }
 

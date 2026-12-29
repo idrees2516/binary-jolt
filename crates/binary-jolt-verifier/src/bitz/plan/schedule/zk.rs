@@ -1,19 +1,20 @@
 //! Zero-knowledge BitZ candidates (`specs/zk-bitz.md`, "Planner and admission"): steps 1 to 3
 //! with the scaled work of "Scaled work". Step 4 does not exist yet, so neither do the key's
-//! score, bytes `B`, symbols `Z` and S3 rank, and [`zk_candidates`] orders by its other fields.
+//! score, bytes `B`, symbols `Z` and S3 rank, and [`zk_schedule`] orders by its other fields.
 
 use std::collections::BTreeMap;
 
 use binary_jolt_arith::integer::MOpcode;
 
 use super::super::catalog::IntegerClass;
-use super::super::geometry::{ceil_log2, merged_rows, Level, PadBlock, PARTIAL_ROW_LOG};
+use super::super::geometry::{ceil_log2, merged_rows, Level, Levels, PadBlock, PARTIAL_ROW_LOG};
 use super::super::layout::Present;
 use super::super::prime::{Charge, PrimeSource, ZkSites};
 use super::super::{check_trace_length, present_records, schedule_request, IntegerShape};
 use super::{expected_charge, fq_sends, weigh, BitzVersion, Counts, FqSites, PlanError};
-use super::{Pricing, ScheduleRequest};
+use super::{Pricing, Schedule, ScheduleRequest};
 use crate::bitz::piop::{IntegerPads, RESIDUAL_ROUNDS};
+use crate::bitz::plan::AuxRoot;
 
 /// The counts of the zero-knowledge price that no Rust code derives yet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,18 +56,81 @@ pub struct ZkCandidate {
     pub work: u64,
 }
 
-/// The priced zero-knowledge candidates of a reservation in key order, or none without
-/// reserved records. The caller checks the record law first, as admission does.
-pub fn zk_candidates(
+impl ZkInputs {
+    /// The spec's selector-vector stubs (`a = 17`, `J = 100`, four `X0` pieces, no sparse
+    /// endpoints) under [`BitzVersion::zk_work_cap`], until S3, S4 and S7 derive them.
+    pub const fn provisional(version: &BitzVersion) -> Self {
+        Self {
+            work_cap: version.zk_work_cap(),
+            permutations: 100,
+            aux_floor: 17,
+            witness_pieces: 4,
+            sparse_endpoints: 0,
+        }
+    }
+}
+
+/// The selected zero-knowledge schedule: the least candidate in key order whose pad-block
+/// chain has an auxiliary root, the integer pads at its `r_max`, that chain and its root, and
+/// the work cap it was priced under.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ZkSchedule {
+    pub candidate: ZkCandidate,
+    pub pads: IntegerPads,
+    pub levels: Levels,
+    pub aux: AuxRoot,
+    pub work_cap: u64,
+}
+
+impl ZkSchedule {
+    /// `clear`, the clear schedule of the same reservation, under this selection: its prime
+    /// source and work, and its pad-block chain with that chain's auxiliary root. The sites,
+    /// grind, byte and exponentiation estimates stay the clear schedule's.
+    pub fn schedule(&self, clear: &Schedule) -> Schedule {
+        Schedule {
+            prime: self.candidate.source,
+            sampler_work: self.candidate.sampler_work,
+            work: self.candidate.work,
+            aux: Some(self.aux),
+            levels: self.levels.clone(),
+            ..clear.clone()
+        }
+    }
+}
+
+/// Selects the zero-knowledge schedule of a reservation, or `None` without reserved records.
+/// The caller checks the record law first, as admission does. [`PlanError::NoSchedule`] when
+/// no candidate fits or no fitting candidate's chain has a feasible auxiliary root; every
+/// pad-block chain commits a quotient, so each needs one.
+pub fn zk_schedule(
     shape: &IntegerShape,
     version: &BitzVersion,
     inputs: &ZkInputs,
-) -> Result<Vec<ZkCandidate>, PlanError> {
+) -> Result<Option<ZkSchedule>, PlanError> {
     let present = reserved(shape, version)?;
     if present.is_empty() {
-        return Ok(Vec::new());
+        return Ok(None);
     }
-    ZkRequest::new(&present, version)?.candidates(version, inputs, true)
+    let request = ZkRequest::new(&present, version)?;
+    for candidate in request.candidates(version, inputs, true)? {
+        let pads = request.pads(candidate.r_max)?;
+        let rows = (
+            candidate.witness.rows.as_slice(),
+            candidate.pad.rows.as_slice(),
+        );
+        let levels = Levels::blocks(request.request.log_N, rows, &pads, version)?;
+        let Some(aux) = AuxRoot::planned(&levels, version)? else {
+            continue;
+        };
+        return Ok(Some(ZkSchedule {
+            candidate,
+            pads,
+            levels,
+            aux,
+            work_cap: inputs.work_cap,
+        }));
+    }
+    Err(PlanError::NoSchedule)
 }
 
 /// Every reserved M and Xbigint record of `shape`, after the trace and model checks of the
@@ -515,7 +579,7 @@ mod tests {
         });
         // The small vectors also go through the offline entry: M only, InvMod only and mixed.
         if log_N <= 14 {
-            assert_ne!(zk_candidates(&shape, &base, &OPEN).unwrap().len(), 0);
+            assert!(zk_schedule(&shape, &base, &OPEN).unwrap().is_some());
         }
         match plan {
             Ok(plan) => (log_N, Some(plan.unwrap().schedule.work)),
@@ -735,47 +799,60 @@ mod tests {
     }
 
     // keep: (e) The offline entry refuses an invalid model and an oversized trace with the
-    // clear planner's typed errors instead of dividing by zero or overflowing a shift.
+    // clear planner's typed errors instead of dividing by zero or overflowing a shift, and a
+    // reservation whose fitting candidates have no feasible auxiliary root with `NoSchedule`.
     #[test]
     fn offline_entry_checks_the_trace_and_the_model() {
         let mut version = BitzVersion::XBIGINT;
         version.weights.h.den = 0;
         let shape = IntegerShape::secp256k1_mulmod(1, 1);
-        let refusal = zk_candidates(&shape, &version, &OPEN);
+        let refusal = zk_schedule(&shape, &version, &OPEN);
         assert!(matches!(refusal, Err(PlanError::InvalidVersion(_))));
         let long = IntegerShape::secp256k1_mulmod(1, 64);
-        let refusal = zk_candidates(&long, &BitzVersion::XBIGINT, &OPEN);
+        let refusal = zk_schedule(&long, &BitzVersion::XBIGINT, &OPEN);
         assert!(matches!(
             refusal,
             Err(PlanError::TraceExponentTooLarge { log_T: 64 })
         ));
+        let wide = IntegerShape::secp256k1_mulmod(1 << 23, 23);
+        let mut version = BitzVersion::XBIGINT;
+        version.r_log_cap = 9;
+        let request = ZkRequest::new(&reserved(&wide, &version).unwrap(), &version).unwrap();
+        let candidates = request.candidates(&version, &OPEN, true).unwrap();
+        assert_ne!(candidates, []);
+        let refusal = zk_schedule(&wide, &version, &OPEN);
+        assert!(matches!(refusal, Err(PlanError::NoSchedule)));
+        version.r_log_cap = 10;
+        assert!(zk_schedule(&wide, &version, &OPEN).unwrap().is_some());
     }
 
-    // keep: (c) The price table reproduces the spec's two selector vectors, and the smallest
+    // keep: (c) The price table reproduces the spec's two selector vectors and which of them
+    // fits at the cap and one unit below under each injected sampler estimate, and the smallest
     // reservation, one MULW record, selects an unsplit witness and three pad splits.
     #[test]
     fn selector_vectors_and_the_smallest_reservation() {
-        // The selector vectors' stubs: `a = 17`, `J = 100`, four `X0` pieces and a front end of
-        // 100 prime products, for one MUL record without witness splits.
-        let stubs = ZkInputs {
-            work_cap: 160_000,
-            permutations: 100,
-            aux_floor: 17,
-            witness_pieces: 4,
-            sparse_endpoints: 0,
-        };
+        // The selector vectors take a front end of 100 prime products, for one MUL record
+        // without witness splits.
+        let version = BitzVersion::XBIGINT;
+        let stubs = ZkInputs::provisional(&version);
         let mut mul = request(8, 0, 64);
         mul.request.fq_multiplications = 100;
-        let version = BitzVersion::XBIGINT;
         let pricing = Pricing::new(&version.weights).unwrap();
         let pad = PadBlock::new(&mul.pads(9).unwrap()).unwrap();
         let pads = Chain::block(pad.start, pad.least_split, 9, &pricing, None).unwrap();
         let fixed = mul.fixed_work(&stubs, &pricing).unwrap();
-        for (rows, scaled) in [([9, 9, 8], 732_199), ([8, 9, 9], 639_860)] {
+        let vectors = [[9, 9, 8], [8, 9, 9]].map(|rows| {
             let y = pads.iter().find(|y| y.splits.rows == rows).unwrap();
             let (work, _) = tuple_work(&Chain::stop(8), y, 9, &version, &stubs, &pricing).unwrap();
-            assert_eq!(work + fixed, scaled);
-        }
+            work + fixed
+        });
+        assert_eq!(vectors, [732_199, 639_860]);
+        let weight = |count| weigh(pricing.scale, count).unwrap();
+        let fits = |sampler, cap| vectors.map(|work| work + weight(sampler) <= weight(cap));
+        let cap = version.zk_work_cap();
+        let sweep = [130_712, 134_405].map(|sampler| [cap, cap - 1].map(|c| fits(sampler, c)));
+        let fit = [[[true; 2], [false, true]], [[false, true], [false; 2]]];
+        assert_eq!(sweep, fit);
 
         let mut shape = IntegerShape {
             counts: [0; IntegerClass::COUNT],
@@ -794,11 +871,11 @@ mod tests {
             ..
         } = zk.request;
         assert_eq!((log_N, log_records, guards, zk.equations), (7, 0, false, 1));
-        let inputs = ZkInputs {
-            work_cap: 262_144,
-            ..stubs
-        };
-        let selected = zk_candidates(&shape, &version, &inputs).unwrap().remove(0);
+        let inputs = ZkInputs::provisional(&version);
+        let selected = zk_schedule(&shape, &version, &inputs)
+            .unwrap()
+            .unwrap()
+            .candidate;
         let splits = |rows: &[u8], stop| Splits {
             rows: rows.to_vec(),
             stop,

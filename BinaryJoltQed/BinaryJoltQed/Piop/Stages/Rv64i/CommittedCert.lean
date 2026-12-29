@@ -79,7 +79,7 @@ of the front chain and `FinalRowHalts`, the claim that the final row of the admi
 halt that the statement's panic bit claims. In the committed mode the verifier tests that claim
 through the membership term `κ` of committed `memory.bytecode`, which reads the halt table of the
 static rows at the final row; the verifier adds this halt check to the address batch
-(`crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs:303-309`). On the honest key
+(`crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs:310-316`). On the honest key
 the claim of `κ` is `FinalRowHalts` (`bytecodeCommittedInputHolds_iff`). The seam
 `routerCyclesDeferred_post_iff_committedTailPre` shows that the output claims of `router.cycles`
 with `FinalRowHalts` are exactly the claims before the committed tail.
@@ -113,12 +113,12 @@ These caveats bound what this certificate says.
   (the trace view and the bit table read the same committed data) is a hypothesis, and
   `open.columns` and the static openings check their claims against ideal oracles (`TraceOracle`,
   `StaticFaceOracle`). Rust opens the trace claim and the two face claims in one WHIR call
-  (`crates/binary-jolt-verifier/src/verifier/openings.rs:199-206`), whose soundness error
+  (`crates/binary-jolt-verifier/src/verifier/openings.rs:263-270`), whose soundness error
   is not in `rv64iCommittedStage_errBound`.
 * **The segment is single.** `memory.image` runs only for a committed program whose role has no
   input (`crates/binary-jolt-verifier/src/verifier/memory/stream.rs:55`), and the committed halt
   check only when the role has no output
-  (`crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs:303-309`). The stage models
+  (`crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs:310-316`). The stage models
   one segment with no continuation: a chunk that receives a memory snapshot skips `memory.image`,
   and a chunk that passes its state on skips the halt check.
 * **Some caveats of `Rv64i/Cert.lean` carry over.** Grinding and the wire format sit below the
@@ -131,9 +131,9 @@ These caveats bound what this certificate says.
   too, when it validates the key (`crates/binary-jolt-verifier/src/key.rs:247-258`, in
   `ProgramMetadata::validate_words`) and again, with `check_final_pc`, when it builds the
   bytecode address relation
-  (`crates/binary-jolt-verifier/src/stages/memory/bytecode/bytecode_read.rs:58-62`,
+  (`crates/binary-jolt-verifier/src/stages/memory/bytecode/bytecode_read.rs:59-63`,
   `BytecodeReadAddress::new`, which `batch_from_points` calls for both program kinds,
-  `crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs:285-296`).
+  `crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs:292-303`).
   No committed script models it, as in the public mode: it reads no prover message and no
   challenge, and admission gives its alignment and no-wrap conditions (`Admitted.pcRange`,
   `PcRangeFits`), which `CommittedMeta` does not keep.
@@ -174,7 +174,7 @@ composes the two certificates.
 
 * `crates/binary-jolt-verifier/src/verifier.rs::verify_body` (lines 87-100): the stages, then the
   openings.
-* `crates/binary-jolt-verifier/src/verifier/memory/stream.rs::verify` (lines 28-268): the memory
+* `crates/binary-jolt-verifier/src/verifier/memory/stream.rs::verify` (lines 28-267): the memory
   stages of the committed tail, `memory.image` at lines 55-60.
 -/
 

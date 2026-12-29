@@ -58,7 +58,7 @@ def classCells (s : Shape) (mirrors : _root_.BinaryJoltQed.Full.Epoch1.Mirrors)
 partition has no cells reads the dead record.
 
 How to read it: corner `c` is a partition of the Keccak shape `keccak`.
-`crates/binary-jolt-prover/src/family.rs::FamilyWitness::prepare_keccak_jobs` -/
+`crates/binary-jolt-prover/src/family.rs::FamilyWitness::write_committed_rows` -/
 def sheetKeccakRecords {s : Shape} (keccak : KeccakShape) (sheets : TraceSheets s)
     (c : Fin keccak.partitions.length) (rank : ℕ) : KeccakPortRecord :=
   match keccakCells s (cornerPartition keccak c == .sponge) with

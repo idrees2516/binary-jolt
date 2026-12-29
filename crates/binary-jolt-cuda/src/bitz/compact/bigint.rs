@@ -4,7 +4,7 @@ use binary_jolt_verifier::bitz::piop::{
 };
 use binary_jolt_verifier::bitz::plan::IntegerClass;
 
-use super::{Coefficients, CompactError, PayloadLayout, Prepared, CLASS_WORDS, TERM_WORDS};
+use super::{CompactError, PayloadLayout, Prepared, Recipes, CLASS_WORDS, TERM_WORDS};
 
 pub(crate) struct BigintPayloadLayout {
     spans: [Option<BigintSpan>; BIGINT_CLASSES],
@@ -66,7 +66,7 @@ impl BigintPayloadLayout {
         self.spans.get(ordinal)?.as_ref()
     }
 
-    #[cfg(all(test, feature = "test-utils"))]
+    #[cfg(all(test, feature = "cuda", feature = "test-utils"))]
     pub(crate) fn append_class(
         &self,
         ordinal: usize,
@@ -103,10 +103,10 @@ fn bigint_counts(layout: &IntegerLayout) -> Result<BigintCounts, CompactError> {
     Ok(counts)
 }
 
-impl<P> Prepared<P> {
+impl Prepared {
     pub(super) fn append_bigint(
         &mut self,
-        coefficients: &mut Coefficients<'_, '_>,
+        recipes: &mut Recipes,
         index: usize,
         wide: Option<&BigintPayloadLayout>,
         rounds: usize,
@@ -137,37 +137,12 @@ impl<P> Prepared<P> {
             for side in Side::ALL {
                 let form = equation_form(equation, side).ok_or(CompactError::Shape)?;
                 let start = self.terms.len() / TERM_WORDS;
-                match coefficients {
-                    #[cfg(all(test, feature = "test-utils"))]
-                    Coefficients::Host(fq) => {
-                        let lowered = form.lower_wide(&InField(fq));
-                        for (coefficient, slice) in lowered.slices {
-                            let bits = InField::bigint_slice_span(class, slice)
-                                .ok_or(CompactError::Shape)?;
-                            let word = Self::montgomery(fq, fq.mul(coefficient, fq.radix()));
-                            self.terms.extend([
-                                u64::from(bits.start),
-                                u64::from(bits.end - bits.start),
-                                word.lo,
-                                word.hi,
-                            ]);
-                        }
-                        let constant = if start == self.terms.len() / TERM_WORDS {
-                            lowered.constant
-                        } else {
-                            fq.mul(lowered.constant, fq.radix())
-                        };
-                        self.end_form(Self::montgomery(fq, constant), start);
-                    }
-                    Coefficients::Device(recipes, _) => {
-                        let constant = self.recipe_form(recipes, form, true, |slice| {
-                            let bits = InField::bigint_slice_span(class, slice)
-                                .ok_or(CompactError::Shape)?;
-                            Ok([u64::from(bits.start), u64::from(bits.end - bits.start)])
-                        })?;
-                        self.end_form(constant, start);
-                    }
-                }
+                let constant = self.recipe_form(recipes, form, true, |slice| {
+                    let bits =
+                        InField::bigint_slice_span(class, slice).ok_or(CompactError::Shape)?;
+                    Ok([u64::from(bits.start), u64::from(bits.end - bits.start)])
+                })?;
+                self.end_form(constant, start);
             }
             self.finish_equation(live, rounds)?;
             self.initial_words = live

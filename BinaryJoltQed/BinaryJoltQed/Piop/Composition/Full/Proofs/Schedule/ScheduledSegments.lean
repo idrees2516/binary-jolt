@@ -133,7 +133,7 @@ hands the openings `StreamAfter.Handed` at the advice RAM `advice` and the image
 That claim includes the well-formedness of the committed tables (`MemoryTablesRight`), so the
 final claims hold only on data where they are well formed.
 `crates/binary-jolt-verifier/src/verifier/memory/stream.rs::verify`, `:45` (`memory_read::verify`),
-`:87` (`memory_value::verify`) and `:196` (the port families) -/
+`:86` (`memory_value::verify`) and `:195` (the port families) -/
 theorem checked_placedZbcSegment_of_ports (s : StreamConfig) (base : BinaryView s.value.Oracle)
     (pointer : CommittedPointer s.value.Oracle base.logT)
     (hLive : base.live ≤ 2 ^ _root_.BinaryJoltQed.Full.clog2 pointer.family.capacity)

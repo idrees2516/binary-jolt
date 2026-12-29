@@ -2,11 +2,7 @@
 #include "f128.cuh"
 #include "round/recipe_fields.cuh"
 #include "bitz/partials.cuh"
-#ifdef BJC_TREE_HOST
-#define BJC_TREE_INLINE inline
-#else
 #define BJC_TREE_INLINE __device__ __forceinline__
-#endif
 
 namespace bjc_tree {
 using bjc::F128;

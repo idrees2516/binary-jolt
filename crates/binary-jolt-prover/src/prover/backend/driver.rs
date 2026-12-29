@@ -64,7 +64,7 @@ pub(crate) trait DriverBackend<S: BitsCommitmentDriver, E: StageSink = ClearSend
 
 /// Any driver on the CPU with every sent element passed through `E`. The
 /// driver writes the trace opening.
-impl<S: BitsCommitmentDriver, E: StageSink> DriverBackend<S, E> for SinkBackend<E> {
+impl<S: BitsCommitmentDriver, E: StageSink> DriverBackend<S, E> for SinkBackend<'_, E> {
     type Backend = Self;
     type Oracle = S::TraceState;
 

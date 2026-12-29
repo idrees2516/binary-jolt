@@ -31,11 +31,7 @@ use std::{
 
 use binary_jolt_arith::{Addon, Configuration, LOG_T_MAX};
 #[cfg(feature = "cuda")]
-use binary_jolt_cuda::{
-    continuation_plan::{AdvisedCut, StrictReleaseStreamPlan},
-    prefer_eager_module_loading, virtual_operand_capability, CudaBackend, DeviceHandles,
-    RELEASE_CONFIGURATION,
-};
+use binary_jolt_cuda::prefer_eager_module_loading;
 use binary_jolt_prover::{
     profiling::{Profile, SpanProfiler},
     prover::{ClearSends, CpuBackend, ProvingBackend},
@@ -45,12 +41,10 @@ use binary_jolt_recursion::{
     guest::CensusGuestBuilder,
     pin_host_allocator, prove_program_with_backends, BlockChunkTiming, BlockChunkWire,
     ChunkBackend, ChunkSource, CpuNodeProver, CutRefusal, NodeProver, PipelineResult,
-    PrebuiltGuest, ProgramRequest, ProofEvent, ScoutRetentionOutcome, ETHEREUM_BLOCK_MEMORY,
+    PrebuiltGuest, ProgramRequest, ProofEvent, ETHEREUM_BLOCK_MEMORY,
 };
 #[cfg(feature = "cuda")]
 use binary_jolt_recursion::{GpuNodeProver, ScoutedBlock};
-#[cfg(any(feature = "cuda", test))]
-use binary_jolt_recursion::{ScoutRetention, DEFAULT_SCOUT_RETENTION_MAX_BYTES};
 use binary_jolt_verifier::{
     admission::{
         descriptor::rows::{self, RV64IM_ALL_XBIGINT, RV64IM_ZICCLSM_XKECCAK},
@@ -59,8 +53,6 @@ use binary_jolt_verifier::{
     format::FORMAT_EPOCH,
     HashSuite,
 };
-#[cfg(feature = "cuda")]
-use binary_jolt_verifier::{advice::AdviceRegion, statement::TraceExponent};
 use clap::Parser;
 use cuts::{Inputs, Manifest};
 use events::Events;
@@ -93,14 +85,7 @@ fn main() -> PipelineResult<()> {
     if args.cuda {
         #[cfg(feature = "cuda")]
         {
-            return run_recursive(
-                ChunkBackend::Cuda {
-                    ordinal: 0,
-                    retain_scout: args.retain_scout,
-                },
-                args,
-                GpuNodeProver::default(),
-            );
+            return run_recursive(ChunkBackend::cuda(0), args, GpuNodeProver::default());
         }
         #[cfg(not(feature = "cuda"))]
         return Err("prove_block --cuda requires building with --features cuda".into());
@@ -253,12 +238,11 @@ fn run_recursive(
         chunk_backend.route()
     };
     let node_route = prover.route();
-    let retained_scout = args.retain_scout && args.export.is_none();
     let mut run = json!({
         "kind": "run",
         "cuda_chunks": args.cuda && args.export.is_none(),
         "cuda_nodes": args.cuda,
-        "retained_scout": retained_scout,
+        "retained_scout": false,
         "chunk_route": chunk_route,
         "node_route": node_route,
         "experimental": args.row == Row::Benchmark,
@@ -368,7 +352,7 @@ fn run_recursive(
     fs::write(output.join("root.frame"), &root.root.frame)?;
     let mut summary = json!({
         "kind": "block", "root_verified": true, "nodes": nodes,
-        "retained_scout": retained_scout,
+        "retained_scout": false,
         "chunk_route": chunk_route, "node_route": node_route,
         "threads": rayon::current_num_threads(),
         "experimental": args.row == Row::Benchmark,
@@ -378,6 +362,8 @@ fn run_recursive(
         "node_digest": hex::encode(scope.node.digest().0),
         "chunks": root.interval.receipt().end,
         "interval": [root.interval.receipt().start, root.interval.receipt().end],
+        "node.distinct_plan_keys": events.distinct_plan_keys(),
+        "estimated_vs_actual_rows": events.estimated_vs_actual_rows(),
         "elapsed_seconds": elapsed.as_secs_f64(),
     });
     if let Some(path) = &args.perfetto {
@@ -398,19 +384,9 @@ fn run_recursive(
 struct FlatArgs {
     #[arg(long)]
     release: bool,
-    /// Stream strict release cuts as they arrive (mask 63, log T 26).
+    /// Stream strict release cuts as they arrive.
     #[arg(long)]
     cuda: bool,
-    /// Size the whole block and retain bounded replay data and RAM through CUDA setup.
-    #[arg(long, requires = "cuda", overrides_with = "no_retain_scout")]
-    retain_scout: bool,
-    /// Size the whole block, discard the plans and execute again for proving.
-    #[arg(long, requires = "cuda", overrides_with = "retain_scout")]
-    no_retain_scout: bool,
-    /// Select whole-block retention with this byte limit (default 8 GiB).
-    /// Exceeding the limit falls back to two passes.
-    #[arg(long, requires = "cuda", conflicts_with = "no_retain_scout")]
-    retain_scout_max_bytes: Option<u64>,
     #[arg(long)]
     verify_parity: bool,
     #[arg(long, default_value = "sha3_256", value_parser = parse_suite)]
@@ -452,47 +428,10 @@ impl FlatArgs {
     }
 }
 
-#[cfg(any(feature = "cuda", test))]
-#[derive(Debug, PartialEq, Eq)]
-enum CudaScout {
-    Stream,
-    Whole(ScoutRetention),
-}
-
-#[cfg(any(feature = "cuda", test))]
-impl FlatArgs {
-    fn cuda_scout(&self, configuration: Configuration) -> CudaScout {
-        if self.cuda
-            && self.release
-            && configuration == RV64IM_ALL_XBIGINT
-            && self.log_t == 26
-            && !self.retain_scout
-            && !self.no_retain_scout
-            && self.retain_scout_max_bytes.is_none()
-        {
-            CudaScout::Stream
-        } else {
-            CudaScout::Whole(self.scout_retention())
-        }
-    }
-
-    fn scout_retention(&self) -> ScoutRetention {
-        if !self.cuda || (self.no_retain_scout && !self.retain_scout) {
-            ScoutRetention::Disabled
-        } else {
-            let max_bytes = self
-                .retain_scout_max_bytes
-                .unwrap_or(DEFAULT_SCOUT_RETENTION_MAX_BYTES);
-            ScoutRetention::Bounded { max_bytes }
-        }
-    }
-}
-
 struct FlatRun<'a> {
     started: Instant,
     startup: SpanProfiler,
     guard: DefaultGuard,
-    retention: ScoutRetentionOutcome,
     output: Option<&'a Path>,
     perfetto: Option<&'a Path>,
     baseline: Option<VecDeque<BaselineChunk>>,
@@ -709,7 +648,6 @@ fn try_run_flat(argv: &[OsString], started: Instant) -> PipelineResult<bool> {
         started,
         startup,
         guard,
-        retention: ScoutRetentionOutcome::Disabled,
         output: args.output.as_deref(),
         perfetto: args.perfetto.as_deref(),
         baseline,
@@ -717,8 +655,7 @@ fn try_run_flat(argv: &[OsString], started: Instant) -> PipelineResult<bool> {
     };
     #[cfg(feature = "cuda")]
     if args.cuda {
-        let scout = args.cuda_scout(configuration);
-        run_flat_cuda(request, &admission, args.release, scout, run)?;
+        run_flat_cuda(request, &admission, run)?;
         return Ok(true);
     }
     #[cfg(not(feature = "cuda"))]
@@ -726,13 +663,14 @@ fn try_run_flat(argv: &[OsString], started: Instant) -> PipelineResult<bool> {
         return Err("prove_block --flat --cuda requires building with --features cuda".into());
     }
 
-    run_flat_with_backend(
+    let completed = prove_flat_with_backend(
         FlatSource::Live(Box::new(request)),
         &admission,
         &CpuBackend,
         "cpu_stream",
         run,
     )?;
+    finish_flat_run(completed)?;
     Ok(true)
 }
 
@@ -740,90 +678,43 @@ fn try_run_flat(argv: &[OsString], started: Instant) -> PipelineResult<bool> {
 fn run_flat_cuda(
     scout_request: ProgramRequest<'_>,
     admission: &Admission,
-    release: bool,
-    scout: CudaScout,
-    mut run: FlatRun<'_>,
+    run: FlatRun<'_>,
 ) -> PipelineResult<()> {
-    let CudaScout::Whole(retention) = scout else {
-        return scout_request.with_release_stream(admission, 25, |block, proving| {
-            run_flat_with_backend(
-                FlatSource::Scouted(Box::new(block)),
-                admission,
-                proving,
-                "strict_release_cuda_stream",
-                run,
-            )
-        });
-    };
-    let mut cuts = Vec::new();
-    let mut advice_region = None;
-    let log_t = scout_request.log_T;
-    let warmup = thread::spawn(move || DeviceHandles::for_log_t(0, log_t));
-    let configuration = scout_request.configuration;
-    let advice_bytes = u64::try_from(scout_request.advice.len())?;
-    let trace = TraceExponent::try_from(u64::from(log_t))?;
-    let scout = scout_request.scout_for_proof(admission, retention, |prep, statement, cut| {
-        if advice_region.is_none() {
-            advice_region = Some(AdviceRegion::new(
-                &statement.device.memory_layout,
-                advice_bytes,
-            )?);
-        }
-        let families = cut.family_descriptor(prep, statement, trace)?;
-        if release || configuration == RELEASE_CONFIGURATION {
-            virtual_operand_capability(&families)?;
-        }
-        cuts.push(AdvisedCut::new(&families, cut.snapshot_out_log_words()?)?);
-        Ok(())
-    });
-    let handles = warmup
-        .join()
-        .map_err(|_| "CUDA device warmup thread panicked")?;
-    let (execution, block) = scout?;
-    let handles = handles?;
-    run.retention = block.retention();
-    if execution.device.panic {
-        return Err("an advised terminal chunk must end at a SUCCESS halt".into());
-    }
-    let advice = advice_region.ok_or("admitted scout produced no cuts")?;
-    let plan = info_span!("continuation.block.pre.plan")
-        .in_scope(|| StrictReleaseStreamPlan::new(log_t, block.preprocessing(), advice, &cuts))?;
-    let device = info_span!("continuation.block.pre.device")
-        .in_scope(|| CudaBackend::from_handles(handles, plan.shape()))?;
-    let result = (|| -> PipelineResult<()> {
-        let proving =
-            info_span!("continuation.block.pre.session").in_scope(|| plan.session(&device))?;
-        if !info_span!("continuation.block.pre.image")
-            .in_scope(|| proving.stage_image(block.preprocessing()))
-        {
-            return Err("the CUDA session could not stage the committed program image".into());
-        }
-        run_flat_with_backend(
+    let completed = scout_request.with_release_stream(admission, 25, |block, proving| {
+        prove_flat_with_backend(
             FlatSource::Scouted(Box::new(block)),
             admission,
-            &proving,
-            "strict_release_cuda",
+            proving,
+            "strict_release_cuda_stream",
             run,
         )
-    })();
-    let finish = device.finish_idle();
-    result?;
-    finish?;
-    Ok(())
+    })?;
+    finish_flat_run(completed)
 }
 
-fn run_flat_with_backend(
+struct FlatCompleted<'a> {
+    main_start: Instant,
+    startup: SpanProfiler,
+    started: Instant,
+    profiler: SpanProfiler,
+    perfetto: Option<&'a Path>,
+    baseline: Option<VecDeque<BaselineChunk>>,
+    route: &'static str,
+    chunks: usize,
+    certificates: usize,
+}
+
+fn prove_flat_with_backend<'a>(
     source: FlatSource<'_>,
     admission: &Admission,
     proving: &impl ProvingBackend<Sink = ClearSends>,
-    route: &str,
-    run: FlatRun<'_>,
-) -> PipelineResult<()> {
+    route: &'static str,
+    run: FlatRun<'a>,
+) -> PipelineResult<FlatCompleted<'a>> {
     let FlatRun {
         started: main_start,
         startup,
         guard,
-        retention,
         output,
         perfetto,
         mut baseline,
@@ -878,6 +769,31 @@ fn run_flat_with_backend(
             &mut emit_marker,
         )?,
     }
+    Ok(FlatCompleted {
+        main_start,
+        startup,
+        started,
+        profiler,
+        perfetto,
+        baseline,
+        route,
+        chunks,
+        certificates,
+    })
+}
+
+fn finish_flat_run(completed: FlatCompleted<'_>) -> PipelineResult<()> {
+    let FlatCompleted {
+        main_start,
+        startup,
+        started,
+        profiler,
+        perfetto,
+        baseline,
+        route,
+        chunks,
+        certificates,
+    } = completed;
     let elapsed = started.elapsed();
     let profile = profiler.finish(elapsed);
     if let Some(remaining) = baseline {
@@ -888,8 +804,8 @@ fn run_flat_with_backend(
     let pre = startup.finish(started.duration_since(main_start));
     let mut summary = json!({
         "kind": "block_flat",
-        "retained_scout": retention.is_retained(),
-        "scout_retention": retention_json(retention),
+        "retained_scout": false,
+        "scout_retention": { "status": "disabled" },
         "pre_prove_ms": pre.prove_ms,
         "pre_prove_spans": pre.spans,
         "pre_prove_unaccounted_ms": pre.unaccounted_ms,
@@ -908,29 +824,6 @@ fn run_flat_with_backend(
     profile.add_to(&mut summary)?;
     println!("{summary}");
     Ok(())
-}
-
-fn retention_json(outcome: ScoutRetentionOutcome) -> Value {
-    match outcome {
-        ScoutRetentionOutcome::Retained { bytes, limit_bytes } => json!({
-            "status": "retained",
-            "bytes": bytes,
-            "limit_bytes": limit_bytes,
-        }),
-        ScoutRetentionOutcome::Disabled => json!({
-            "status": "disabled",
-        }),
-        ScoutRetentionOutcome::FallbackToLive {
-            cut,
-            bytes,
-            limit_bytes,
-        } => json!({
-            "status": "fallback_to_live",
-            "cut": cut,
-            "bytes": bytes,
-            "limit_bytes": limit_bytes,
-        }),
-    }
 }
 
 fn write_chunk_artifacts(
@@ -1046,30 +939,6 @@ mod tests {
         Ok(())
     }
 
-    // keep: (a) both explicit whole-block scouts remain selectable on the streaming default
-    #[test]
-    fn flat_release_cuda_scout_routes() -> PipelineResult<()> {
-        let route = |flags: &[&str]| -> PipelineResult<CudaScout> {
-            let cli = ["--flat", "--release", "--cuda", "elf", "input", "expected"];
-            let args = FlatArgs::try_parse_from(cli.into_iter().chain(flags.iter().copied()))?;
-            Ok(args.cuda_scout(args.configuration()?))
-        };
-        let retained = CudaScout::Whole(ScoutRetention::default());
-        let two_pass = CudaScout::Whole(ScoutRetention::Disabled);
-        assert_eq!(route(&[])?, CudaScout::Stream);
-        assert_eq!(route(&["--retain-scout"])?, retained);
-        assert_eq!(route(&["--no-retain-scout"])?, two_pass);
-        assert_eq!(route(&["--no-retain-scout", "--retain-scout"])?, retained);
-        assert_eq!(route(&["--retain-scout", "--no-retain-scout"])?, two_pass);
-        assert_eq!(
-            route(&["--retain-scout-max-bytes", "4096"])?,
-            CudaScout::Whole(ScoutRetention::Bounded { max_bytes: 4096 })
-        );
-        assert_eq!(route(&["--log-t", "25"])?, retained);
-        assert_eq!(route(&["--configuration-mask", "19"])?, retained);
-        Ok(())
-    }
-
     // keep: (a) prove_block --flat runs the shared continuation stream, join, parity, and runner marker emission
     #[test]
     fn prove_block_flat_mode_cli_framing_and_join_markers() -> PipelineResult<()> {
@@ -1168,59 +1037,6 @@ mod tests {
             expected.as_os_str().to_owned(),
             out_dir.as_os_str().to_owned(),
         ];
-        assert!(!FlatArgs::try_parse_from(&cli)?.retain_scout);
-        let mut retained = cli.clone();
-        retained.push("--retain-scout".into());
-        assert!(FlatArgs::try_parse_from(&retained).is_err());
-        retained.push("--cuda".into());
-        assert!(FlatArgs::try_parse_from(&retained)?.retain_scout);
-        assert_eq!(
-            FlatArgs::try_parse_from(&retained)?.scout_retention(),
-            ScoutRetention::default()
-        );
-        assert_eq!(
-            FlatArgs::try_parse_from(&cli)?.scout_retention(),
-            ScoutRetention::Disabled
-        );
-        let mut without_cuda = cli.clone();
-        without_cuda.push("--no-retain-scout".into());
-        assert!(FlatArgs::try_parse_from(&without_cuda).is_err());
-        let mut cuda = cli.clone();
-        cuda.push("--cuda".into());
-        assert_eq!(
-            FlatArgs::try_parse_from(&cuda)?.scout_retention(),
-            ScoutRetention::default()
-        );
-        let mut disabled = cuda.clone();
-        disabled.push("--no-retain-scout".into());
-        assert_eq!(
-            FlatArgs::try_parse_from(&disabled)?.scout_retention(),
-            ScoutRetention::Disabled
-        );
-        let mut reenabled = disabled.clone();
-        reenabled.push("--retain-scout".into());
-        assert!(FlatArgs::try_parse_from(&reenabled)?.retain_scout);
-        assert_eq!(
-            FlatArgs::try_parse_from(&reenabled)?.scout_retention(),
-            ScoutRetention::default()
-        );
-        let mut redisabled = reenabled.clone();
-        redisabled.push("--no-retain-scout".into());
-        assert_eq!(
-            FlatArgs::try_parse_from(&redisabled)?.scout_retention(),
-            ScoutRetention::Disabled
-        );
-        let mut bounded = cuda.clone();
-        bounded.extend([
-            OsString::from("--retain-scout-max-bytes"),
-            OsString::from("4096"),
-        ]);
-        assert_eq!(
-            FlatArgs::try_parse_from(&bounded)?.scout_retention(),
-            ScoutRetention::Bounded { max_bytes: 4096 }
-        );
-        bounded.push("--no-retain-scout".into());
-        assert!(FlatArgs::try_parse_from(&bounded).is_err());
         if !try_run_flat(&cli, Instant::now())? {
             return Err("expected --flat command".into());
         }

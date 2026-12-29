@@ -1,14 +1,12 @@
 //! Geometry and endpoints for the shared arity-four exponent forest.
 
 use super::{
-    claims::{
-        disclosed_parity, leaf_claim, level_parity, BitClaim, ClaimKind, LeafPoint, TensorTerm,
-    },
-    row_source_iter, BitzError, OpenedLeaves,
+    claims::{leaf_claim, level_parity, route_term, BitClaim, ClaimKind, LeafPoint, TensorTerm},
+    row_source_iter, BitzError, OpenedLeaves, Terminal,
 };
 use crate::{
     bitz::{
-        generator::{partial_bases, RowBases},
+        generator::{partial_bases, quotient_rows, RowBases},
         plan::{Levels, TreeShape, PARTIAL_ROW_LOG},
     },
     chains::Chains,
@@ -100,7 +98,7 @@ impl<'a> Batch<'a> {
     pub fn new(levels: &'a Levels) -> Self {
         let (mut max_r, mut columns) = (0, 0);
         for level in levels.as_slice() {
-            max_r = max_r.max(level.r());
+            max_r = max_r.max(level.left().row_log());
             columns = columns.max(level.column_log());
         }
         Self {
@@ -307,7 +305,7 @@ impl<'a> Batch<'a> {
         self,
         point: &[F128],
         leaves: &[F128],
-        terminal: &[u128],
+        terminal: Terminal<'_>,
         rows: &[RowBases],
     ) -> Result<Vec<BitClaim>, BitzError> {
         if leaves.len() != self.forest_count() || rows.len() != self.levels.len() {
@@ -323,13 +321,14 @@ impl<'a> Batch<'a> {
                 &point_left,
                 level.is_terminal().then_some(terminal),
             )?;
-            claims.push(leaf_claim(
+            let left = leaf_claim(
                 ClaimKind::LeftLeaf,
                 index,
                 &rows.bases,
                 point_left,
                 leaves.next().ok_or(BitzError::PointShape)?,
-            )?);
+            )?;
+            claims.push(self.routed(index, left)?);
             if let Some(right) = level.right() {
                 claims.push(leaf_claim(
                     ClaimKind::RightLeaf,
@@ -339,9 +338,20 @@ impl<'a> Batch<'a> {
                     leaves.next().ok_or(BitzError::PointShape)?,
                 )?);
             }
-            claims.push(parity);
+            claims.push(self.routed(index, parity)?);
         }
         Ok(claims)
+    }
+
+    fn routed(self, level: usize, claim: BitClaim) -> Result<BitClaim, BitzError> {
+        if self.levels.pad_first().is_none() {
+            return Ok(claim);
+        }
+        let mut terms = Vec::with_capacity(claim.terms.len() + 1);
+        for term in claim.terms {
+            route_term(self.levels, level, term, &mut terms).ok_or(BitzError::PointShape)?;
+        }
+        Ok(BitClaim { terms, ..claim })
     }
 
     pub(in crate::bitz) fn combine_opened<'q, D: StageDomain>(
@@ -349,7 +359,7 @@ impl<'a> Batch<'a> {
         domain: &D,
         prime: &ProofPrime<'q>,
         opened: &OpenedLeaves<'q, D::Value>,
-        partials: &[u128],
+        terminal: Terminal<'_>,
         coefficients: Vec<F128>,
     ) -> Result<(Vec<TensorTerm>, D::Value), BitzError> {
         let (columns, rows, _) = self.split_leaf_axes(&opened.point)?;
@@ -368,7 +378,7 @@ impl<'a> Batch<'a> {
             .as_slice()
             .iter()
             .zip(&opened.tensors)
-            .zip(row_source_iter(prime, self.levels.len()))
+            .zip(row_source_iter(prime, self.levels))
             .enumerate()
         {
             let left = coefficients.next().ok_or(BitzError::PointShape)?;
@@ -383,7 +393,7 @@ impl<'a> Batch<'a> {
                 .get(..usize::from(level.column_log()))
                 .ok_or(BitzError::PointShape)?;
             let row_point = rows
-                .get(..usize::from(level.r()))
+                .get(..usize::from(level.left().row_log()))
                 .ok_or(BitzError::PointShape)?;
             let mut weights = Vec::new();
             fill_family_equality_table(row_point, Some(left), &mut weights)?;
@@ -402,14 +412,25 @@ impl<'a> Batch<'a> {
                     }
                 },
             );
+            if level.has_quotient() {
+                for (base, odd) in quotient_rows(prime.modulus().value(), level.r()) {
+                    let entry = entries.next().ok_or(BitzError::PointShape)?;
+                    let parity = if odd { parity } else { F128::from_raw(0) };
+                    *entry = horner_step(*entry, base + ONE, parity);
+                }
+                entries
+                    .by_ref()
+                    .for_each(|entry| *entry = F128::from_raw(0));
+            }
             if !complete || entries.next().is_some() {
                 return Err(BitzError::PointShape);
             }
-            terms.push(TensorTerm {
+            let term = TensorTerm {
                 table: ClaimKind::LeftLeaf.table(index),
                 rows: weights,
                 columns: column_point.to_vec(),
-            });
+            };
+            route_term(self.levels, index, term, &mut terms).ok_or(BitzError::PointShape)?;
             add_leaf(&mut value, left)?;
 
             if let Some((shape, right)) = right {
@@ -429,7 +450,7 @@ impl<'a> Batch<'a> {
                 });
                 add_leaf(&mut value, right)?;
             } else {
-                let disclosed = disclosed_parity(partials, &equality_table(column_point)?);
+                let disclosed = terminal.parity(&equality_table(column_point)?);
                 value = domain.add_scaled(&value, &domain.constant(disclosed), parity);
             }
         }

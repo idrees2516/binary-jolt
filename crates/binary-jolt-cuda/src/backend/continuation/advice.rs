@@ -17,7 +17,7 @@ use crate::backend::{CudaSession, WireOutput};
 use crate::device::advice::AdviceDeviceError;
 use crate::device::whir::snapshot::FoldedContinuationOracle;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "cuda"))]
 mod tests;
 
 fn device(error: impl StdError + Send + Sync + 'static) -> BinaryJoltProverError {

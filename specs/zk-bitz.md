@@ -396,7 +396,9 @@ independent uniform integer `p_i` in `[0, 2^(b+136))` (width per the outside hid
 P4 and P6). Number residues by event, then by lane within each event.
 Draw each pad from the `integer-pad` stream of
 [S7, Seed streams and grinding](zk-formats.md#seed-streams-and-grinding)
-at its event's ordinal with its lane as the slot. The two endpoint pads
+at its event's ordinal with its lane as the slot. Integer event `k`,
+counted from zero in send order, takes the expanded event ordinal `o+1+k`,
+where `o` is the intermediate block's ordinal. The two endpoint pads
 belong to the endpoint event `(a,d)` below, slot 0 for `P_a` and 1 for `P_b`.
 The verifier's cursor checks each event's identity and width in send order
 and requires every event. It receives the endpoint as one width-two event,
@@ -516,18 +518,14 @@ A single draw here does not justify a unit loss. Include the new sites in
 prime selection, the grinding schedule and the transcript certificate.
 
 The bit query carries the batch. Its value is the affine form
-`u_* - sum_i lambda_i P_i` in the pads, so the exponent target check records
-the batched equation as its one row, and no row D1 through D4 is recorded on
-its own. The batch nonce follows the endpoint event in the body, and `theta`
+`u_* - sum_i lambda_i P_i` in the pads. Its constant is the exponent
+circuit's target `u_*`, and minus its pad coefficients are the pad weights
+`lambda_i`, so no row D1 through D4 is recorded on its own. The batch nonce follows the endpoint event in the body, and `theta`
 is the next draw, with no tag between them. Prime selection and the ZK
 planner take the batch loss from the runtime's constant. No ZK transcript
 certificate exists yet, and a clear proof draws no `theta`, so the batch site
 joins that certificate when ZK admission adds it.
 
-Until the reduction to one column lands, the verifier checks the exponent
-target in the prime-field domain after the auxiliary commitment and the
-partial read and before it absorbs the partials, and the binary exponent
-circuit runs in the stage domain from the public coefficient tensors.
 Both halves of a shared tick run in the stage domain: the Keccak product,
 terminals and term are domain values, and the routed Keccak claims stay domain
 values. Hidden BitZ and Keccak claims enter the batched claim linearly because
@@ -570,6 +568,29 @@ No block subtotal goes on the wire.
   fits can contribute its original terms directly. Never append extra pad
   terms to a terminal whose bound was computed for the witness alone.
 
+The chain lists the witness nonterminals, then the pad nonterminals, then
+the merged terminal. Tables keep their numbering, and the pad bits are the
+table after the last partial table. The first level of each block and the
+merged terminal take direct row weights, and every other level takes the
+doubling recurrence. The merged terminal's coefficients are the witness
+remainder's, then the pad remainder's, then zeros. The merged terminal
+discloses nothing: it commits the quotient below. Until the sampled
+zero extension of the auxiliary input lands, a chain with a pad block takes
+the next power of two of its partial bits and quotient digits as its
+auxiliary capacity. The prover derives `u_*` and the `lambda_i` as the
+verifier does: it replays the verifier's prime-field phase on the body of its
+own masked PIOP component, from a copy of the transcript taken before that
+component. Release admission selects no schedule with a pad block; only the
+experimental route does. The
+claims on the pad bits are dense weights on `J_bits`, with zero weight on
+every bit of the region that the pad block does not read. Before it draws
+the auxiliary coefficients, the verifier registers each pad-bit claim as a
+deferred read of the private trace, which the trace's one joint opening
+proves with the other reads. The prover writes each pad's bits into
+`J_bits`. Until the hiding auxiliary commitment lands, the verifier keeps the
+auxiliary partials hidden and refuses a proof whose replay ends with an
+auxiliary claim.
+
 #### Committed quotient and binary opening
 
 Write `lift` for the canonical integer representative. For terminal bits
@@ -580,7 +601,8 @@ T = sum_{i<R} lift(a_i) y_i,    0 <= T <= R(q - 1)
 k = (T - lift(u_*)) / q,       0 <= k < R.
 ```
 
-The prover checks exact divisibility and range. In the auxiliary input put
+The prover checks exact divisibility and range, and it refuses
+either failure with its own error before it sends anything. In the auxiliary input put
 witness partials first, then pad partials, each in level then column order,
 least significant bit first. Append exactly `r` Boolean digits `k_j` of
 `k`. Even a quotient-only auxiliary input must have a hiding commitment
@@ -606,7 +628,9 @@ by `K`. Thus `f+h=D`. These are logical source identities. The ordinal of
 a partial table in the auxiliary input follows the witness-then-pad order
 above. If the preceding tables cover `p` columns, bit `j` of local column
 `c` has relative auxiliary offset `128(p+c)+j`. Quotient bit `j` has offset
-`128P+j` for `P` total partial columns. Zero-extend the auxiliary input
+`128P+j` for `P` total partial columns. `K` is the bit table after the pad bits. The claims
+read it as `2^ceil(log2 r)` rows from offset `128P`, and the rows past `r`
+carry zero weight. Zero-extend the auxiliary input
 under [S3, Sizing and schedule selection](zk-whir.md#sizing-and-schedule-selection)
 to the first supported sampled row that fits. The outside hiding-error
 analysis observed that small auxiliary inputs, with a bit capacity exponent of
@@ -626,7 +650,9 @@ outside hiding-error analysis, unverified, P6).
 then increasing level within a block. Each has a left forest for its input
 products and a right forest for its committed partials. The merged terminal
 has one left forest with the `r` quotient leaves after its `R` rows. The
-quotient changes the tree size without changing the bound on `T`.
+quotient changes the tree size without changing the bound on `T`. Its
+tree has `2R` leaves, and the `R - r` after the quotient's are identity
+leaves.
 For `F=2D+1` forests use `v=ceil(log2 F)` slot variables. Use the maximum
 column exponent `c` (zero for the terminal) and the least even row exponent
 `d` covering every forest, including the `R+r` terminal leaves. Repeat
@@ -646,7 +672,9 @@ for each event. Count no binary pad for a draw, public absorb or alias.
    that point, one per nonterminal equality. Reuse each decoded root
    for both slots. Treat the duplicate slot and the terminal root derived
    from `u_*` as skips with no absorption. Draw `v` slot
-   coordinates at loss `v` and interpolate the slots in forest order.
+   coordinates at loss `v` and interpolate the slots in forest order. A
+   chain with a pad block absorbs nothing in place of the clear terminal's
+   disclosed partials.
 2. Run the Goldwasser–Kalai–Rothblum (GKR) reduction top down. At layer
    `j` starting at zero, run `c+v+2j` rounds. Each solo round sends four
    cofactor coefficients and draws one coordinate at loss four. Count
@@ -738,7 +766,9 @@ and multiply by the folded partials from
 This extends `crates/binary-jolt-verifier/src/bitz/auxiliary/reduce.rs::AuxDraw::new`
 to unaligned spans and the short quotient. Do not apply the clear
 power-of-two alignment test to these spans. Use zero weights outside
-them. Send all resulting equations with their public weights and pad
+them. The verifier evaluates a span whose offset is not a multiple of its
+padded size by carrying `o+i` through the coordinates, low first, and
+keeps the clear closed form for every aligned span. Send all resulting equations with their public weights and pad
 terms to [S2, Opening contract](zk-pads-and-residual.md#opening-contract).
 After the binary residual, run the single finalizer in the order specified by
 [S3, Opening event order](zk-whir.md#opening-event-order).
@@ -941,9 +971,10 @@ and continuation caches by the entire request, role, model and catalogue.
 Reject mismatches and keep the clear frontier separate, as required by
 `crates/binary-jolt-verifier/src/bitz/plan/version.rs::BitzVersion::check_execution_model`.
 
-**Readings in the offline caller.** The offline caller
-`crates/binary-jolt-verifier/src/bitz/plan/schedule/zk.rs::zk_candidates` prices steps 1 to 3
-with the table above and reads it as follows.
+**Readings in the offline selector.** The selector
+`crates/binary-jolt-verifier/src/bitz/plan/schedule/zk.rs::zk_schedule` prices steps 1 to 3
+with the table above, takes the least candidate, and builds its pads and pad-block chain. It
+reads the table as follows.
 
 - `S` counts the pieces of `X0`, then `X1..Xf`, `P0..Ph` and `K`: the `X0` pieces plus `D+2`.
   The `X0` piece count comes from S4 and is an input until S4 exists.
@@ -964,8 +995,31 @@ with the table above and reads it as follows.
   candidates as final. For example, at 512 MULW records with floor 17 and `Y = [8,8,8,8,8,8]`, the
   witness lists `[8,8,8,8,8,8,9]` and `[8,9,8,8,8,8,8]` share the class and the work, but `P` is
   632 or 508, which leaves 391 or 515 whole padding cells and needs 9 or 10 draws.
-- The shortened key and the record-law precondition describe this offline entry only. The
-  entry does not check the record law, and a future caller must enforce it, as admission does.
+- The shortened key describes this selector only. The selector does not check the record law.
+  Its caller
+  `crates/binary-jolt-verifier/src/admission/descriptor/route.rs::RegistrationDescriptor::bitz_zk_schedule`
+  enforces the row's record law first, as admission does.
+
+**Readings in the kind-8 front.** On the experimental route the ZK entry selects the schedule
+of its integer reservations with `bitz_zk_schedule`.
+
+- Selection skips a candidate whose pad-block chain needs an auxiliary root that no rate fits,
+  and refuses the reservation when no candidate remains.
+- The selected candidate replaces the clear schedule's prime source, sampler work, work and pad
+  levels. The sites, expected grind, bytes and exponentiations remain the clear schedule's
+  estimates.
+- The auxiliary root is P6's root for the selected chain, not the provisional pricing. Step 3
+  prices every candidate at the provisional capacity exponent `a = max(17, ceil(log2(128P+r)))`,
+  but the committed root has the chain's own capacity. For one MUL on Xbigint the priced
+  exponent is 17 and the root's is 13.
+- Prime replay meters work against the selector's work cap (160,000 with Xbigint), not the
+  clear cap.
+- The entry reprices the clear byte bound from the rebuilt arithmetic, and on an M+Xbigint row
+  it rebuilds the M preparation and its hosting from the swapped arithmetic too.
+- The hidden stage domains run the prime-field phase over the selected pads and record no
+  prime-field row of their own, so the front's pad weights reach the batched target.
+
+Release admission selects no ZK schedule and refuses integer reservations.
 
 **Independent selector vectors (c).** Use the worked MUL geometry under the
 Xbigint model with only M reserved. Restrict this component test to two

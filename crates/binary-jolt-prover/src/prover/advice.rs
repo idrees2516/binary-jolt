@@ -92,6 +92,89 @@ impl ProverAdvice for StagedHeader {
     }
 }
 
+/// The advice of a zero-knowledge genesis: its rows over the layout's whole capacity, whose
+/// region every proof shares, and its actual length, which only the prefix column `z` holds.
+#[derive(Clone)]
+pub struct HiddenAdvice {
+    region: AdviceRegion,
+    rows: Arc<[[u64; ROW_WORDS]]>,
+    length: u64,
+}
+
+impl HiddenAdvice {
+    /// The advice `bytes` within `layout`'s capacity.
+    pub fn new(layout: &MemoryLayout, bytes: &[u8]) -> Result<Self, AdviceError> {
+        let region = AdviceRegion::new(layout, layout.max_untrusted_advice_size)?;
+        if bytes.is_empty() || bytes.len() as u64 > region.capacity_bytes() {
+            return Err(AdviceError::Region);
+        }
+        let length = bytes.len() as u64;
+        let mut rows = vec![[0_u64; ROW_WORDS]; 1 << region.geometry().log_rows];
+        let bytes = bytes.iter().copied().chain(iter::repeat(0));
+        let mut bytes = bytes.take(rows.len() * ROW_WORDS * 8);
+        for word in rows.as_flattened_mut() {
+            *word = u64::from_le_bytes(std::array::from_fn(|_| bytes.next().unwrap_or(0)));
+        }
+        Ok(Self {
+            region,
+            rows: Arc::from(rows),
+            length,
+        })
+    }
+
+    /// Whether `layout` gives this advice its region.
+    pub(crate) fn fits(&self, layout: &MemoryLayout) -> bool {
+        let region = AdviceRegion::new(layout, layout.max_untrusted_advice_size);
+        region.is_ok_and(|region| region == self.region)
+    }
+
+    pub fn rows(&self) -> &[[u64; ROW_WORDS]] {
+        &self.rows
+    }
+
+    /// The region's capacity in bytes.
+    pub fn capacity(&self) -> u64 {
+        self.region.capacity_bytes()
+    }
+
+    /// The advice's length in bytes.
+    pub fn length(&self) -> u64 {
+        self.length
+    }
+
+    /// The nonzero words with their addresses.
+    pub(crate) fn words(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        let start = self.region.start_word();
+        let words = self.rows.as_flattened().iter().copied().enumerate();
+        words
+            .filter(|&(_, word)| word != 0)
+            .map(move |(offset, word)| (start + offset as u64, word))
+    }
+}
+
+impl ProverAdvice for Option<HiddenAdvice> {
+    fn header(&self) -> ProofHeader<'_> {
+        ProofHeader::Execution(None)
+    }
+
+    /// The kind-8 instance binds a zero-knowledge genesis's identity.
+    fn bind_identity<S: BitsCommitmentScheme, T: PreparedTranscript>(
+        &self,
+        checked: &CheckedInputs<'_, S>,
+        set: u8,
+        transcript: &mut T,
+    ) -> Result<(), BinaryJoltVerifierError> {
+        match self {
+            Some(_) => Ok(()),
+            None => ().bind_identity(checked, set, transcript),
+        }
+    }
+
+    fn into_committed(self) -> AdviceSource {
+        self.map_or(AdviceSource::Absent, AdviceSource::Hidden)
+    }
+}
+
 /// Shared genesis replay data. Imported chunks retain only their checked public context.
 #[derive(Clone)]
 pub(crate) struct AdviceReplay {
@@ -475,6 +558,7 @@ pub(super) enum AdviceSource {
     Absent,
     Genesis(Box<GenesisAdvice>),
     Imported,
+    Hidden(HiddenAdvice),
 }
 
 impl AdviceSource {
@@ -485,15 +569,24 @@ impl AdviceSource {
         &self,
         checked: &CheckedInputs<'_, S>,
     ) -> Result<Option<Vec<[F128; 2]>>, AdviceError> {
-        let Self::Genesis(source) = self else {
+        let (region, rows, length) = match self {
+            Self::Genesis(source) => {
+                let region = source.context().identity().region();
+                let replay = source.replay().ok_or(AdviceError::Identity);
+                (
+                    region,
+                    replay.map(|replay| &replay.rows),
+                    region.byte_length(),
+                )
+            }
+            Self::Hidden(advice) => (advice.region, Ok(&advice.rows), advice.length),
+            Self::Absent | Self::Imported => return Ok(None),
+        };
+        let Some(region) = host(checked, Some(region)) else {
             return Ok(None);
         };
-        let Some(region) = host(checked, Some(source.context().identity().region())) else {
-            return Ok(None);
-        };
-        let replay = source.replay().ok_or(AdviceError::Identity)?;
-        let bytes = (replay.rows.as_flattened().iter()).flat_map(|w| w.to_le_bytes());
-        let length = region.byte_length() as usize;
+        let bytes = (rows?.as_flattened().iter()).flat_map(|w| w.to_le_bytes());
+        let length = length as usize;
         let pack =
             |(i, byte): (usize, u8)| [u128::from(i < length), byte.into()].map(F128::from_raw);
         let bytes = bytes
@@ -511,8 +604,16 @@ impl AdviceSource {
         wire: &mut Output,
         sends: &mut B::Sink,
     ) -> Result<StreamAdvice, BinaryJoltProverError> {
-        let Self::Genesis(source) = self else {
-            return Ok(StreamAdvice(None));
+        let source = match self {
+            Self::Genesis(source) => source,
+            Self::Hidden(advice) => {
+                let _span = tracing::info_span!("rv64i.advice.reduction").entered();
+                let (region, rows) = (advice.region, &advice.rows);
+                let reduced =
+                    advice::prove_stream(&region, rows, address, bit, (transcript, wire, sends));
+                return Ok(StreamAdvice::Hidden(reduced.map_err(AdviceError::from)?.0));
+            }
+            Self::Absent | Self::Imported => return Ok(StreamAdvice::Absent),
         };
         let _span = tracing::info_span!("rv64i.advice.reduction").entered();
         let committed = source.source;
@@ -530,7 +631,7 @@ impl AdviceSource {
             wire,
             sends,
         )?;
-        Ok(StreamAdvice(Some(PendingAdvice {
+        Ok(StreamAdvice::Clear(Box::new(PendingAdvice {
             state: committed.state,
             generation,
             evaluation,
@@ -539,18 +640,28 @@ impl AdviceSource {
     }
 }
 
-struct PendingAdvice {
+pub(super) struct PendingAdvice {
     state: AdviceCommitmentState,
     generation: Option<u64>,
     evaluation: F128,
     claim: ColumnsClaim,
 }
 
-pub(super) struct StreamAdvice(Option<PendingAdvice>);
+/// A genesis's reduced advice: none, a clear claim that the advice opening proves, or the
+/// evaluation of a zero-knowledge genesis, whose joint opening proves its claim.
+pub(super) enum StreamAdvice {
+    Absent,
+    Clear(Box<PendingAdvice>),
+    Hidden(F128),
+}
 
 impl StreamAdvice {
     pub(super) fn genesis_evaluation(&self) -> Option<F128> {
-        self.0.as_ref().map(|pending| pending.evaluation)
+        match self {
+            Self::Absent => None,
+            Self::Clear(pending) => Some(pending.evaluation),
+            Self::Hidden(evaluation) => Some(*evaluation),
+        }
     }
 
     pub(super) fn open_stream<T: PreparedTranscript, B: ProvingBackend>(
@@ -560,7 +671,8 @@ impl StreamAdvice {
         wire: &mut Output,
         sends: &mut B::Sink,
     ) -> Result<(), BinaryJoltProverError> {
-        if let Some(pending) = self.0 {
+        if let Self::Clear(pending) = self {
+            let pending = *pending;
             let _span = tracing::info_span!("rv64i.advice.opening").entered();
             backend.open_advice_stream_for_generation(
                 pending.state,

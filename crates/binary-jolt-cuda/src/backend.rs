@@ -83,9 +83,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::thread::ThreadId;
 
-use self::bitz::{
-    AdmittedArithmetic, BitzError, ResidentBigintPayloads, StrictBigintState, StrictDispatch,
-};
+use self::bitz::{AdmittedArithmetic, BitzError, StrictBigintState, StrictDispatch};
 use self::continuation::SnapshotRegistry;
 use self::memory::{MemoryState, ReadPorts};
 use self::pcs::{scheme, CudaAuxiliaryCommitted, StagedRows};
@@ -111,8 +109,6 @@ use crate::device::whir::{
 #[cfg(feature = "cuda")]
 use crate::device::whir::{ReduceGate, StagedIngress};
 use crate::device::DeviceTable;
-#[cfg(all(test, not(feature = "cuda")))]
-use crate::device::Refusal;
 use crate::device::{
     fits, ArenaPlan, Device, DeviceHandles, DeviceTelemetry, EarlyPrebuildSlot, ExpandedTrace,
     GpuError, HostScratch, OpError, ProgramStatics, ProofContext, Shape, StreamInputs,
@@ -154,19 +150,13 @@ impl CudaBackend {
         Device::new(ordinal, shape).map(|device| Self { device })
     }
 
-    /// Allocates the arena planned for `shape` while taking ownership of
-    /// single-use pre-initialized streams, events, and pinned upload slabs.
-    pub fn from_handles(handles: DeviceHandles, shape: &Shape) -> Result<Self, GpuError> {
-        Device::from_handles(handles, shape).map(|device| Self { device })
-    }
-
     pub(crate) fn from_handles_with_plan(
         handles: DeviceHandles,
         shape: &Shape,
         plan: ArenaPlan,
         min_capacity: u64,
     ) -> Result<Self, GpuError> {
-        Device::from_handles_with_plan(handles, shape, Some(plan), min_capacity)
+        Device::from_handles_with_plan(handles, shape, plan, min_capacity)
             .map(|device| Self { device })
     }
 
@@ -180,8 +170,9 @@ impl CudaBackend {
         &mut self,
         shape: &Shape,
         plan: ArenaPlan,
+        max_capacity: u64,
     ) -> Result<(), GpuError> {
-        self.device.replan_in_place(shape, plan)
+        self.device.replan_in_place(shape, plan, max_capacity)
     }
 
     /// The arena size selected during device admission.
@@ -189,9 +180,8 @@ impl CudaBackend {
         self.device.plan().bytes()
     }
 
-    #[cfg(feature = "cuda")]
-    pub(crate) fn open_high_water(&self) -> u64 {
-        self.device.plan().open_high_water()
+    pub(crate) fn arena_capacity(&self) -> u64 {
+        self.device.arena_capacity()
     }
 
     pub fn finish_idle(self) -> Result<(), GpuError> {
@@ -244,7 +234,6 @@ impl CudaBackend {
                 memory: MemoryState::default(),
                 bitz_runs: AtomicUsize::default(),
                 strict_bigint: Arc::default(),
-                strict_bigint_source: Mutex::default(),
                 placed_sparse: Mutex::default(),
                 placed_carry: Mutex::default(),
                 resident_slots_prefix: Mutex::default(),
@@ -280,35 +269,20 @@ impl CudaBackend {
     }
 }
 
-#[cfg(all(test, not(feature = "cuda")))]
+#[cfg(feature = "cuda")]
 impl CudaBackend {
-    /// A backend over [`Device::emulated`].
-    pub(crate) fn emulated(shape: &Shape) -> Result<Self, Refusal> {
-        Device::emulated(shape).map(|device| Self { device })
+    pub(crate) fn open_high_water(&self) -> u64 {
+        self.device.plan().open_high_water()
     }
 
-    /// A host-backed emulated backend whose arena memory is dereferenceable by host C++ kernels.
-    pub(crate) fn backed(shape: &Shape) -> Result<Self, Refusal> {
-        Device::backed(shape).map(|device| Self { device })
+    pub(crate) fn arena_generation(&self) -> u64 {
+        self.device.arena_generation()
     }
 }
 
-#[cfg(all(test, not(feature = "cuda")))]
-impl CudaSession<'_> {
-    /// Publishes the shape's expansion tables as an expanded trace, without an
-    /// expansion, and returns their arena span.
-    pub(crate) fn publish_leased_trace(&self) -> Option<(u64, u64)> {
-        let layout = self.shape.expand_layout()?;
-        let mut slot = self.expanded.lock().unwrap_or_else(PoisonError::into_inner);
-        drop(slot.take());
-        *slot = layout.lease(&self.context).ok();
-        slot.as_ref().map(ExpandedTrace::span)
-    }
-}
-
-/// Matches the allocated arena against either placement of the same shape,
-/// skipping a second `fits` pass when a streaming cut's cached placement
-/// matches both the shape's table identity and the installed plan.
+/// Matches the allocated arena against the shape's placement, skipping a
+/// second `fits` pass when a streaming cut's cached placement matches both the
+/// shape's table identity and the installed plan.
 fn admit(
     allocated: &ArenaPlan,
     shape: &Shape,
@@ -319,9 +293,7 @@ fn admit(
             return Ok(());
         }
     }
-    if fits(shape)? != *allocated
-        && !crate::device::fits_regenerating(shape).is_ok_and(|plan| plan == *allocated)
-    {
+    if fits(shape)? != *allocated {
         return Err(OpError::ForeignPlan.into());
     }
     Ok(())
@@ -392,7 +364,6 @@ pub struct SessionResources<'a> {
     memory: MemoryState,
     bitz_runs: AtomicUsize,
     strict_bigint: Arc<Mutex<Option<StrictBigintState>>>,
-    strict_bigint_source: Mutex<Option<ResidentBigintPayloads>>,
     placed_sparse: Mutex<Option<PlacedLease>>,
     placed_carry: Mutex<Option<PlacedCarry>>,
     resident_slots_prefix: Mutex<Option<(ProofScope, ResidentPrefixTables)>>,
@@ -979,7 +950,7 @@ impl CudaSession<'_> {
     /// it kept the CPU's words, or after they were released.
     ///
     /// Every write that may reuse the memory releases them: an opening,
-    /// including [`FoldedWhirOracle::open`] called directly, a new WHIR claim
+    /// including a direct [`FoldedWhirOracle`] opening, a new WHIR claim
     /// and the outer override. Each waits for `read` to return first. The
     /// expanded trace holds the staged rows claim for the duration of `read`.
     /// Starting any of these operations, or calling this method, from `read`
@@ -1166,18 +1137,6 @@ impl CudaSession<'_> {
         self.shape
             .memory_layouts_for(families)
             .compact_port_reservation(proof)
-    }
-
-    #[cfg(all(test, feature = "test-utils"))]
-    pub(in crate::backend) fn compact_port_ingress(
-        &self,
-        families: &FamilyDescriptor,
-        expected: CompactPortIdentity,
-        invocation: u64,
-    ) -> Result<CompactPortIngress, ScheduleError> {
-        self.shape
-            .memory_layouts_for(families)
-            .compact_port_ingress(expected, invocation)
     }
 
     pub(in crate::backend) fn take_compact_port_ingress(
@@ -1525,10 +1484,6 @@ impl PlacedOuterAdmission {
     }
 }
 
-#[cfg(all(test, not(feature = "cuda")))]
-#[path = "backend/tests/stub.rs"]
-mod tests;
-
 #[cfg(test)]
 mod proof_tests {
     use super::{observe_batch, telemetry, PlacedOuterAdmission, Stage};
@@ -1590,10 +1545,6 @@ mod proof_tests {
         assert!(!ok.admits([Some(HostedDeviceSpec::ResidentAuxiliary), None]));
     }
 }
-
-#[cfg(test)]
-#[path = "backend/tests/resident.rs"]
-mod resident_tests;
 
 #[cfg(test)]
 #[path = "backend/tests/admission.rs"]

@@ -17,11 +17,11 @@ Xkeccak has two exchanges, and the slots place its parts around them.
   `read_body`, in its call of `outer_stream`).
 * `router.slots`: the two RAM gathers of the draw, pre-state first, which no provider of
   `router.cycles` reads
-  (`crates/binary-jolt-verifier/src/verifier/commitments/stream.rs:181,224-226`,
+  (`crates/binary-jolt-verifier/src/verifier/commitments/stream.rs:181,234-236`,
   `register_ram`). So Xkeccak has no provider, and source agreement holds with no premise.
 * Before `memory.bytecode` (stage `keccakRecords`): each occupied partition's record link draw
   and the address the prover sends after it
-  (`crates/binary-jolt-verifier/src/verifier/memory/stream.rs::verify`, `:130`, `draw_records`).
+  (`crates/binary-jolt-verifier/src/verifier/memory/stream.rs::verify`, `:129`, `draw_records`).
 * `memory.bytecode` and `reduce.cycles`: the partitions' early members and their tensor claims.
   The tensor claims of `reduce.cycles` are the record endpoint claims, then the routed claims of
   the native chain (`KeccakChain::finish`,
@@ -85,7 +85,7 @@ open VirtualOperands (RecordTable)
 /-- **The Keccak RAM gathers of `router.slots`**, pre-state first, each read by no provider.
 Without RAM endpoints there is no gather.
 
-`crates/binary-jolt-verifier/src/verifier/commitments/stream.rs:181,224-226` (`register_ram`) -/
+`crates/binary-jolt-verifier/src/verifier/commitments/stream.rs:181,234-236` (`register_ram`) -/
 def ramRegistrations {O : OracleBundle} {logT : ℕ} (sources : RamSources O) :
     Option KeccakRamDraw → GatherRegistrations O logT
   | none => .nil

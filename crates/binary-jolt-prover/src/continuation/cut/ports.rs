@@ -52,14 +52,12 @@ impl PortQueue {
         let Some(call) = self.calls.get(self.accepted) else {
             return Ok(available);
         };
-        let first = self
-            .start
-            .checked_add(rows)
-            .ok_or(ChunkingError::Dimension)?;
-        let prefix = call
-            .adapted_cycle()
-            .checked_sub(first)
-            .ok_or(ChunkingError::Dimension)?;
+        let Some(first) = self.start.checked_add(rows) else {
+            return Err(ChunkingError::Dimension);
+        };
+        let Some(prefix) = call.adapted_cycle().checked_sub(first) else {
+            return Err(ChunkingError::Dimension);
+        };
         Ok(prefix.min(available))
     }
 
@@ -70,10 +68,9 @@ impl PortQueue {
         io: &MemoryLayout,
         bytecode: &Bytecode,
     ) -> Result<PortRam<'_>, ChunkingError> {
-        let cycle = self
-            .start
-            .checked_add(rows)
-            .ok_or(ChunkingError::Dimension)?;
+        let Some(cycle) = self.start.checked_add(rows) else {
+            return Err(ChunkingError::Dimension);
+        };
         let event = self
             .calls
             .get(self.accepted)

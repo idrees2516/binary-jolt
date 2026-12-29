@@ -41,7 +41,7 @@ exponent is the shape's native sheet exponent.
 How to read it: `view.traceColumns` is $256 \cdot 2^{\log P_T}$, and `traceWidth s` is
 $256 \cdot 2^{\text{nativeLogSheets}}$. Rust passes the layout's sheets as $\log P_T$.
 `stages/reduce/cycles/family/hosted.rs::FamilyMember::trace_columns`,
-`crates/binary-jolt-verifier/src/stages/reduce/cycles/verify.rs:314` (`layout().log_sheets()`) -/
+`crates/binary-jolt-verifier/src/stages/reduce/cycles/verify.rs:323` (`layout().log_sheets()`) -/
 theorem traceWidth_eq_traceColumns_iff (s : Shape) {admitted : Verifier.Admitted}
     {O : OracleBundle} (view : Reduce.Cycles.TableView admitted O) :
     view.traceColumns = traceWidth s ↔

@@ -38,11 +38,11 @@ the points of `a`. The lemmas here say the spec would not move.
   binary record products and the Xbigint records before the port members
   (`crates/binary-jolt-verifier/src/verifier/memory/stream.rs::verify`). The
   binary record products read $\mathrm{inc}_{\rm hi}$ and $r_5$ of the memory value output
-  (`crates/binary-jolt-verifier/src/verifier/memory/stream.rs::verify`, `:149-155`). So `preceding`
+  (`crates/binary-jolt-verifier/src/verifier/memory/stream.rs::verify`, `:148-154`). So `preceding`
   depends on `a` as well. The other three read only earlier stages.
 * The BitZ bridge's record checks. The port prefix reads the bridge's deltas and the cycle
   stage's draws (`crates/binary-jolt-verifier/src/verifier/memory/stream.rs::verify`,
-  `:167-175`). It reads nothing of the memory output.
+  `:166-174`). It reads nothing of the memory output.
 
 ## Main results
 

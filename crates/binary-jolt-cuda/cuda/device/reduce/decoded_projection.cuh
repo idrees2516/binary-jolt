@@ -1,30 +1,27 @@
 #pragma once
 
-template <bool WithFlip>
-__device__ __forceinline__ void chunk_delta(const F128* table, unsigned digits, uint64_t set,
-                                            bool flip, F128& v, F128& flipped) {
+__device__ __forceinline__ void chunk_delta(const F128* table, unsigned digits, uint64_t set, bool flip,
+                                             F128& v, F128& flipped) {
   while (set != 0) {
     const unsigned digit = __ffsll(static_cast<long long>(set));
     v = f128_add(v, table[digit]);
-    if constexpr (WithFlip)
-      if (flip) flipped = f128_add(flipped, table[digits + digit]);
+    if (flip) flipped = f128_add(flipped, table[digits + digit]);
     set &= set - 1;
   }
 }
 
-template <bool WithFlip>
 __device__ __forceinline__ void chunk_anchor(const F128* table, unsigned digits, uint64_t anchor,
                                              bool flip, F128& v, F128& flipped) {
   v = table[0];
-  if constexpr (WithFlip)
-    if (flip) flipped = table[digits];
-  chunk_delta<WithFlip>(table, digits, anchor, flip, v, flipped);
+  if (flip) flipped = table[digits];
+  chunk_delta(table, digits, anchor, flip, v, flipped);
 }
 
-template <int Decoded, int SourceRound, bool WithFlip>
+template <int Decoded, int SourceRound>
 __device__ __forceinline__ bool chunk_endpoint(const Args& a, unsigned c, uint64_t first,
                                                F128& v, F128& flipped) {
   const Source& s = source(a);
+  const unsigned stride = s.chunk[a.chunks];
   const unsigned digits = 1u << a.widths[c];
   const unsigned indicators = digits - 1;
   const unsigned start = a.starts[c], offset = start & 15u, word = start >> 4;
@@ -33,20 +30,20 @@ __device__ __forceinline__ bool chunk_endpoint(const Args& a, unsigned c, uint64
   unsigned cycle_stride;
   const uint16_t* row0 = source_row_base<SourceRound>(a, first, cycle_stride);
   const uint64_t anchor = stored_bits<SourceRound>(a, word, offset, indicators, mask, row0);
-  const bool flip = WithFlip ? certified(a, c) : false;
-  chunk_anchor<WithFlip>(table, digits, anchor, flip, v, flipped);
+  const bool flip = certified(a, c);
+  chunk_anchor(table, digits, anchor, flip, v, flipped);
   uint64_t changes = 0;
   // The equality weights sum to one. Only the indicator changes from the
   // first row need weighted contributions.
 #pragma unroll 1
   for (unsigned b = 1; b < (1u << Decoded); ++b) {
-    table += s.chunk[a.chunks];
+    table += stride;
     const uint64_t changed =
         anchor ^ stored_bits<SourceRound>(a, word, offset, indicators, mask, row0 + b * cycle_stride);
-    if constexpr (WithFlip) changes |= changed;
-    chunk_delta<WithFlip>(table, digits, changed, flip, v, flipped);
+    changes |= changed;
+    chunk_delta(table, digits, changed, flip, v, flipped);
   }
-  return WithFlip ? ((changes | (anchor & (anchor - 1))) == 0) : false;
+  return (changes | (anchor & (anchor - 1))) == 0;
 }
 
 // B has at least one row or one byte per factor per cycle. The first
@@ -100,37 +97,33 @@ __device__ __forceinline__ InitialDigits initial_digits(const Args& a, unsigned 
   return {m0, m1, x, y};
 }
 
-template <bool WithFlip>
 __device__ __forceinline__ void initial_values(const Args& a, unsigned c, InitialDigits d,
-                                               F128Mul mul, F128* mirror, F128& c0, F128& c1) {
+                                               F128Mul mul, F128 (&mirror)[3], F128& c0, F128& c1) {
   const unsigned start = source(a).chunk[c];
   if (d.canonical() && has_mirror_pairs<false>(a)) {
     const F128* direct = chunk_decode(a, 1) + start;
     c0 = direct[d.x];
     c1 = direct[d.y];
-    if constexpr (WithFlip) d.add_slope(a, c, mirror[2]);
+    d.add_slope(a, c, mirror[2]);
     return;
   }
   const unsigned digits = 1u << a.widths[c];
-  const bool flip = WithFlip ? certified(a, c) : false;
-  F128 f0 = zero(), f1 = zero();
+  const bool flip = certified(a, c);
+  F128 f0, f1;
   const F128* table = chunk_decode(a, 0) + start;
-  chunk_anchor<WithFlip>(table, digits, d.m0, flip, c0, f0);
-  chunk_anchor<WithFlip>(table, digits, d.m1, flip, c1, f1);
-  if constexpr (WithFlip) {
-    if (!flip) return;
-    if (d.x == kMultiple)
-      mirror[0] = f128_add(mirror[0], f128_add(mul(c0, f0), a.scratch[kMirrorEndpoints + c]));
-    if (d.y == kMultiple)
-      mirror[1] = f128_add(mirror[1], f128_add(mul(c1, f1), a.scratch[kMirrorEndpoints + c]));
-    if (d.m0 != d.m1)
-      mirror[2] = f128_add(mirror[2], mul(f128_add(c0, c1), f128_add(f0, f1)));
-  }
+  chunk_anchor(table, digits, d.m0, flip, c0, f0);
+  chunk_anchor(table, digits, d.m1, flip, c1, f1);
+  if (!flip) return;
+  if (d.x == kMultiple)
+    mirror[0] = f128_add(mirror[0], f128_add(mul(c0, f0), a.scratch[kMirrorEndpoints + c]));
+  if (d.y == kMultiple)
+    mirror[1] = f128_add(mirror[1], f128_add(mul(c1, f1), a.scratch[kMirrorEndpoints + c]));
+  if (d.m0 != d.m1)
+    mirror[2] = f128_add(mirror[2], mul(f128_add(c0, c1), f128_add(f0, f1)));
 }
 
-template <bool WithFlip>
 __device__ __forceinline__ bool bound_pair(const Args& a, unsigned c, uint64_t i, F128Mul mul,
-                                           F128* mirror, F128& c0, F128& c1) {
+                                          F128 (&mirror)[3], F128& c0, F128& c1) {
   const uint8_t* plane = digit_plane(a, c);
   if (!plane || !certified(a, c) || !has_mirror_pairs<true>(a)) return false;
   const uint32_t packed = reinterpret_cast<const uint32_t*>(plane)[i];
@@ -141,20 +134,18 @@ __device__ __forceinline__ bool bound_pair(const Args& a, unsigned c, uint64_t i
   const auto* table = reinterpret_cast<const BoundPair*>(a.dst) + 4u * source(a).pairs4[c];
   c0 = table[x].direct;
   c1 = table[y].direct;
-  if constexpr (WithFlip) {
-    mirror[0] = f128_add(mirror[0], table[x].correction);
-    mirror[1] = f128_add(mirror[1], table[y].correction);
-    if (x != y) {
-      const F128 df = f128_add(table[x].flipped, table[y].flipped);
-      mirror[2] = f128_add(mirror[2], mul(f128_add(c0, c1), df));
-    }
+  mirror[0] = f128_add(mirror[0], table[x].correction);
+  mirror[1] = f128_add(mirror[1], table[y].correction);
+  if (x != y) {
+    const F128 df = f128_add(table[x].flipped, table[y].flipped);
+    mirror[2] = f128_add(mirror[2], mul(f128_add(c0, c1), df));
   }
   return true;
 }
 
-template <int Decoded, bool WithFlip>
+template <int Decoded>
 __device__ __forceinline__ bool projected_endpoint(const Args& a, unsigned c, uint64_t first,
-                                                   F128& v, F128& flipped) {
+                                                    F128& v, F128& flipped) {
   static_assert(Decoded == 2 || Decoded == 3);
   constexpr unsigned span = 1u << Decoded;
   constexpr uint64_t ones = 0x0101010101010101ULL >> (64 - 8 * span);
@@ -166,19 +157,17 @@ __device__ __forceinline__ bool projected_endpoint(const Args& a, unsigned c, ui
     if constexpr (span == 8) packed = *reinterpret_cast<const uint64_t*>(p);
   }
   if (!plane || (packed & (ones * kMultiple)))
-    return chunk_endpoint<Decoded, 0, WithFlip>(a, c, first, v, flipped);
+    return chunk_endpoint<Decoded, 0>(a, c, first, v, flipped);
 
   const unsigned anchor = packed & 255;
   const unsigned digits = 1u << a.widths[c];
-  const bool flip = WithFlip ? certified(a, c) : false;
+  const bool flip = certified(a, c);
   const F128* table = chunk_decode(a, 0) + source(a).chunk[c];
   v = table[0];
-  if constexpr (WithFlip)
-    if (flip) flipped = table[digits];
+  if (flip) flipped = table[digits];
   if (anchor) {
     v = f128_add(v, table[anchor]);
-    if constexpr (WithFlip)
-      if (flip) flipped = f128_add(flipped, table[digits + anchor]);
+    if (flip) flipped = f128_add(flipped, table[digits + anchor]);
   }
   uint64_t changes = packed ^ (ones * anchor);
   const bool canonical = changes == 0;
@@ -187,21 +176,20 @@ __device__ __forceinline__ bool projected_endpoint(const Args& a, unsigned c, ui
     const unsigned digit = (packed >> (8 * slot)) & 255;
     const F128* weighted = table + slot * source(a).chunk[a.chunks];
     v = f128_add(v, digit_delta(weighted, anchor, digit));
-    if constexpr (WithFlip)
-      if (flip) flipped = f128_add(flipped, digit_delta(weighted + digits, anchor, digit));
+    if (flip) flipped = f128_add(flipped, digit_delta(weighted + digits, anchor, digit));
     changes &= ~(uint64_t(255) << (8 * slot));
   }
   return canonical;
 }
 
 template <int Decoded, bool Projected>
-__device__ __forceinline__ void bits_pair(const Args& a, unsigned leg, uint64_t i,
+__device__ __forceinline__ void bits_pair(const Args& a, unsigned leg, uint64_t i, F128 r,
                                           const F128* eq_w, const F128 (*bits)[16],
                                           unsigned offset, bool use_bits, F128Mul mul,
                                           F128& v0, F128& v1) {
   const uint64_t cycles = uint64_t(1) << a.log_t;
   if constexpr (!Projected || Decoded == 0) {
-    nibble_pair<Decoded>(a, leg, i, eq_w, bits, offset, use_bits, mul, v0, v1);
+    nibble_pair<Decoded>(a, leg, i, r, eq_w, bits, offset, use_bits, mul, v0, v1);
     if constexpr (Projected) {
       F128* dst = a.dst + mirror_capacity(a) + leg * cycles;
       dst[bank_index(2 * i, cycles)] = v0;
@@ -219,14 +207,11 @@ __device__ __forceinline__ void bits_pair(const Args& a, unsigned leg, uint64_t 
       fold_four(folded, half, i, *a.draws[1], mul, v0, v1);
     } else {
       // Replay the r1 fold so that the first bank write never aliases its input.
-#pragma unroll 1
-      for (unsigned h = 0; h < 2; ++h) {
-        F128 x, y;
-        fold_four(folded, half, 2 * i + h, *a.draws[1], mul, x, y);
-        const F128 v = f128_add(x, mul(*a.draws[2], f128_add(x, y)));
-        if (h == 0) v0 = v;
-        else v1 = v;
-      }
+      F128 x, y;
+      fold_four(folded, half, 2 * i, *a.draws[1], mul, x, y);
+      v0 = f128_add(x, mul(*a.draws[2], f128_add(x, y)));
+      fold_four(folded, half, 2 * i + 1, *a.draws[1], mul, x, y);
+      v1 = f128_add(x, mul(*a.draws[2], f128_add(x, y)));
       put_pair(a, leg, i, v0, v1);
     }
   }

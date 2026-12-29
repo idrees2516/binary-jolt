@@ -31,7 +31,7 @@ not by the rows of `memory.bytecode` alone when the ports draw (`portBatch_not_e
 `PortSegments.lean` gives the segments of the two stages in that form.
 
 For a committed program the ledger's batch rows end with the static column point. Rust draws it
-after the host batch (`crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs:1116-1118`,
+after the host batch (`crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs:1145-1147`,
 `static_columns`). The Lean host batch and the port batch stop at the terminal messages. So
 exact pricing holds exactly for public programs (`memoryBytecode_exactlyPricedBy_iff`). Rust
 agrees with the ledger here: the Lean batch lacks that draw. `BytecodeColumns.lean` appends the
@@ -268,7 +268,7 @@ theorem memoryBytecode_exactlyPricedBy (shape : Hosted.NativeShape)
 /-- **Exact pricing of the host batch holds exactly for public programs.** For a committed
 program the batch rows end with the static column point, one node that the host batch does not
 draw, so no path uses it. Rust draws that point after the host batch.
-`crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs:1116-1118` (`static_columns`) -/
+`crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs:1145-1147` (`static_columns`) -/
 theorem memoryBytecode_exactlyPricedBy_iff (shape : Hosted.NativeShape)
     (shapes : List Hosted.MemberShape) (claims : shape.claimCount = 1)
     (rounds : shape.rounds = full.base.logKBytecode)

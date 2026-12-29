@@ -11,11 +11,14 @@ use super::family::{
     CarryKind, ClassId, CyclePoint, Functional, Pointer, PortError, PortFamily, Selector,
 };
 use super::reads::{PortReads, ReadPlan};
+use super::straddle::StraddleRead;
 use crate::bitz::bridge::ports::PortView;
 use crate::bitz::bridge::weights::Omega;
 use crate::stages::link::pointer::{mirror_summand, MirrorCoefficients};
 use crate::stages::link::record::{RecordCheck, RecordRelation};
 use crate::stages::memory::read::ports::RamPortFields;
+use binary_jolt_arith::family::capacity::RecordType;
+use binary_jolt_arith::family::dyadic_tiles::DyadicTile;
 use jolt_field::{One, Zero, F128};
 
 /// One member read.
@@ -31,6 +34,8 @@ pub enum PortColumn {
     JointTile { class: ClassId },
     /// The trace gather's already live-masked weight at the word-bit point.
     TraceWeight,
+    /// `K_T` on each record of a straddle tile `T`: its class code and offset.
+    Codes,
     /// The pushed weight of port `π`'s virtual view, before activity.
     Pushed { port: usize, view: PortView },
     /// A committed read at the endpoint.
@@ -45,6 +50,8 @@ pub struct PortMember {
     pub(super) point: Vec<F128>,
     pub(super) selector: Selector,
     pub(super) trace: Option<(Omega, Vec<F128>)>,
+    /// The straddle tiles' codes, for a member that reads `Codes`.
+    pub(super) codes: Option<Vec<(DyadicTile<RecordType>, F128)>>,
 }
 
 impl PortMember {
@@ -70,6 +77,7 @@ impl PortMember {
             | PortColumn::Tile { .. }
             | PortColumn::TraceWeight
             | PortColumn::JointTile { .. }
+            | PortColumn::Codes
             | PortColumn::Pushed { .. } => None,
         })
     }
@@ -84,7 +92,7 @@ pub struct PortParameters {
     pub residual: bool,
     /// The width of `τ_P`, the longest fixed zero-check.
     pub tau: usize,
-    /// `η_π`, one per port.
+    /// One `η` per port, then one per neutral equality.
     pub bounds: usize,
 }
 
@@ -114,7 +122,41 @@ impl PortFamily {
             protected: self.lowering.writes() && fields.read_writers > 0,
             residual: self.lowering.increment_residual(),
             tau: self.records,
-            bounds: self.lowering.ports(),
+            bounds: self.etas(),
+        }
+    }
+
+    /// One `η` per port, then one per neutral equality.
+    fn etas(&self) -> usize {
+        self.lowering.ports() + self.neutral_etas()
+    }
+
+    /// The `η`s after the ports' of the payloads that a neutral record holds
+    /// at zero under private activity: the base in `PortBounds`, then per
+    /// increment word `LinkWeights`'s `[ℓ < 1]` and whole-lane terms.
+    fn neutral_etas(&self) -> usize {
+        match &self.selector {
+            Selector::Tiles(tiles) if tiles.activity() => 1 + 2 * self.increment_words().count(),
+            Selector::Tiles(_) | Selector::Flags => 0,
+        }
+    }
+
+    fn increment_words(&self) -> impl Iterator<Item = PortColumn> + '_ {
+        (self.lowering.active()).flat_map(|(_, port, lowering)| words(lowering.increment_forms(port)))
+    }
+
+    /// `E_u (1 − a) Σ_w (η_w [ℓ < 1] + η′_w) W_w`, target 0: a neutral
+    /// store record's increment words are zero. `LinkWeights` hosts it, as it
+    /// carries the lanes, `E_u` and the activity.
+    pub(super) fn neutral_words(&self, builder: &mut Builder<'_>, [mask, equality, activity]: [usize; 3]) {
+        let mut eta = self.lowering.ports() + 1;
+        for word in self.increment_words() {
+            let word = builder.column(word);
+            for lanes in [&[mask][..], &[]] {
+                builder.indexed(Coefficient::Eta(eta), &[equality, word], lanes);
+                builder.indexed(Coefficient::Eta(eta), &[equality, activity, word], lanes);
+                eta += 1;
+            }
         }
     }
 
@@ -213,16 +255,17 @@ impl PortFamily {
         builder.finish(RecordRelation::PortWrite, true)
     }
 
-    /// `PortBounds_P`: `E_g Σ_π η_π Σ_{f using π} s_f Ovf_{π, n_{f,π}−1}`, target 0.
+    /// `PortBounds_P`: `E_g Σ_π η_π Σ_{f using π} s_f Ovf_{π, n_{f,π}−1}`, and
+    /// under activity `η_B E_g (1 − a) Base`, target 0.
     pub fn bounds(
         &self,
         reads: &PortReads,
         tau: &[F128],
         eta: &[F128],
     ) -> Result<PortMember, PortError> {
-        if tau.len() != self.records || eta.len() != self.lowering.ports() {
+        if tau.len() != self.records || eta.len() != self.etas() {
             return Err(PortError::Geometry(
-                "one τ_g coordinate per record bit and one η per port",
+                "one τ_g coordinate per record bit and one η per port and neutral equality",
             ));
         }
         let values = MemberValues {
@@ -278,6 +321,14 @@ impl PortFamily {
                 let chain = builder.chain(starts)?;
                 builder.carry(Coefficient::Eta(port), &[equality, selector], chain, end);
             }
+        }
+        if self.neutral_etas() > 0 {
+            // `(1 − a) X = X + a X` in characteristic 2.
+            let eta = Coefficient::Eta(self.lowering.ports());
+            let base = builder.column(PortColumn::Read(Functional::Straddle(StraddleRead::Base)));
+            let activity = builder.column(builder.selector(0));
+            builder.indexed(eta, &[equality, base], &[]);
+            builder.indexed(eta, &[equality, activity, base], &[]);
         }
         builder.finish(RecordRelation::PortBounds, false)
     }
@@ -398,7 +449,7 @@ impl<'a> MemberValues<'a> {
                 .and_then(|beta| beta.mirror)
                 .ok_or_else(missing),
             Coefficient::MirrorConstant(pointer) => Ok(certificate(pointer)?.constant()),
-            Coefficient::StraddleClass => Ok(self.reads.straddle()?.class_sum),
+            Coefficient::StraddleClass => self.reads.straddle()?.class_sum(),
             Coefficient::StraddleAddress => {
                 let [_, alpha] = self.reads.straddle()?.draws.alpha;
                 Ok(alpha)

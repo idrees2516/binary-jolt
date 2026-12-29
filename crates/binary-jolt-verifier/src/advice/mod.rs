@@ -35,7 +35,8 @@ const VERSION: u8 = 1;
 const UNTRUSTED_ROLE: u8 = 2;
 const PACKED_LE64: u8 = 1;
 const RATE_ONE_EIGHTH: u8 = 3;
-const MIN_LOG_WORDS: u8 = 5;
+/// The least word exponent of an advice region's reduction and opening.
+pub const MIN_LOG_WORDS: u8 = 5;
 pub(crate) const MAX_LOG_WORDS: u8 = 22;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

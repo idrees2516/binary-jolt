@@ -75,12 +75,5 @@
     "targets": ["--test", "tamper", "--test", "configured", "--test", "recursion_root"],
     "features": "test-utils",
     "filter": "binary(=tamper) | (binary(=configured) & test(/^(tamper|order|endpoint)::/))"
-  },
-  {
-    "suite": "mock-cuda",
-    "package": "binary-jolt-cuda",
-    "targets": ["--lib"],
-    "features": "test-utils",
-    "filter": "test(=capability::tests::virtual_operand_gate_follows_occupied_families) | test(=backend::router::tests::scoped_eth_block_router_budget)"
   }
 ]

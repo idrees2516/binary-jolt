@@ -1,33 +1,71 @@
 //! Public Fq coefficient tensors of the recursive BitZ levels.
 
-use super::plan::PARTIAL_ROW_LOG;
+use super::{piop::IntegerPads, plan::PARTIAL_ROW_LOG};
 use binary_jolt_integer::{ProofPrime, Residue};
 use std::ops::Range;
 
-/// `prod_v factors[v][bit_v(s)]` at index s, coordinate 0 lowest. The first
+/// `head[s mod |head|] prod_v factors[v][bit_v(s / |head|)]` at index s,
+/// coordinate 0 lowest, where an empty head is the entry one. The first
 /// level's tensor is `eq_Fq(r, .)`; each later level's comes from
 /// [`Self::next_level`], so the verifier never trusts a later row structure.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CoefficientTensor<'q> {
+    head: Vec<Residue<'q>>,
     factors: Vec<[Residue<'q>; 2]>,
 }
 
 impl<'q> CoefficientTensor<'q> {
     pub fn new(factors: Vec<[Residue<'q>; 2]>) -> Self {
-        Self { factors }
+        Self {
+            head: Vec::new(),
+            factors,
+        }
     }
 
-    pub fn factors(&self) -> &[[Residue<'q>; 2]] {
-        &self.factors
+    /// The explicit table `head` on the low coordinates; none unless its
+    /// length is a power of two of at least two.
+    pub(super) fn with_head(
+        head: Vec<Residue<'q>>,
+        factors: Vec<[Residue<'q>; 2]>,
+    ) -> Option<Self> {
+        (head.len() >= 2 && head.len().is_power_of_two()).then_some(Self { head, factors })
+    }
+
+    /// The pad block of `specs/zk-bitz.md` ("Reduction to one column"): the
+    /// pad weights `lambda_i`, zero-extended over the pad-index coordinates
+    /// of [`IntegerPads::block_logs`], on the low axis and `2^j mod q` for
+    /// the bit position j on the high axis. None unless `lambda` has one
+    /// weight per pad.
+    pub fn pads(
+        prime: &ProofPrime<'q>,
+        lambda: &[Residue<'q>],
+        pads: &IntegerPads,
+    ) -> Option<Self> {
+        let [pad_log, bit_log] = pads.block_logs();
+        let len = 1usize.checked_shl(pad_log.into())?;
+        let mut head = lambda.to_vec();
+        (head.len() == pads.residues()).then(|| head.resize(len, prime.zero()))?;
+        let mut factors = Vec::with_capacity(bit_log.into());
+        let mut power = prime.add(prime.one(), prime.one());
+        for _ in 0..bit_log {
+            factors.push([prime.one(), power]);
+            power = prime.mul(power, power);
+        }
+        Self::with_head(head, factors)
+    }
+
+    fn head_log(&self) -> usize {
+        self.head.len().checked_ilog2().unwrap_or(0) as usize
     }
 
     pub fn len_log(&self) -> usize {
-        self.factors.len()
+        self.head_log() + self.factors.len()
     }
 
     /// Entries over the coordinates `range`, low coordinate first; an empty
-    /// range gives the single entry one. The first factor supplies the first
-    /// two entries. Each further factor `(1, f)` or `(1 - f, f)` costs one
+    /// range gives the single entry one. A range from zero takes the whole
+    /// head, and one that starts inside the head gives no entries. Without a
+    /// head, the first factor supplies the first two entries. Each further factor `(1, f)` or `(1 - f, f)` costs one
     /// product per new entry.
     pub fn table(&self, prime: &ProofPrime<'q>, range: Range<usize>) -> Vec<Residue<'q>> {
         self.table_with(
@@ -70,15 +108,33 @@ impl<'q> CoefficientTensor<'q> {
         sub: impl Fn(R, R) -> R,
     ) -> Vec<R> {
         let one = prime.one();
-        let factors = self.factors.get(range).unwrap_or_default();
-        let Some((&first, remaining)) = factors.split_first() else {
-            return vec![lift(one)];
-        };
-        let mut table = vec![lift(prime.zero()); 1 << factors.len()];
-        table[0] = lift(first[0]);
-        table[1] = lift(first[1]);
-        let mut len = 2;
-        for &[low, high] in remaining {
+        let head = self.head_log();
+        let end = range.end.max(range.start);
+        let (mut table, mut len, factors);
+        if range.start == 0 && head > 0 {
+            factors = (self.factors)
+                .get(..end.saturating_sub(head))
+                .unwrap_or_default();
+            table = vec![lift(prime.zero()); self.head.len() << factors.len()];
+            for (entry, &value) in table.iter_mut().zip(&self.head) {
+                *entry = lift(value);
+            }
+            len = self.head.len();
+        } else if range.start < head {
+            return Vec::new();
+        } else {
+            let all = (self.factors)
+                .get(range.start - head..end - head)
+                .unwrap_or_default();
+            let Some((&first, remaining)) = all.split_first() else {
+                return vec![lift(one)];
+            };
+            table = vec![lift(prime.zero()); 1 << all.len()];
+            table[0] = lift(first[0]);
+            table[1] = lift(first[1]);
+            (len, factors) = (2, remaining);
+        }
+        for &[low, high] in factors {
             let (existing, next) = table[..2 * len].split_at_mut(len);
             if low == one {
                 for (src, dst) in existing.iter().zip(next) {
@@ -109,10 +165,10 @@ impl<'q> CoefficientTensor<'q> {
     pub fn next_level(&self, prime: &ProofPrime<'q>, row_log: usize) -> Self {
         let doubling =
             (0..PARTIAL_ROW_LOG).map(|v| [prime.one(), prime.reduce_u128(1u128 << (1u32 << v))]);
-        let columns = self.factors.get(row_log..).unwrap_or_default();
-        Self {
-            factors: doubling.chain(columns.iter().copied()).collect(),
-        }
+        let columns = (self.factors)
+            .get(row_log.saturating_sub(self.head_log())..)
+            .unwrap_or_default();
+        Self::new(doubling.chain(columns.iter().copied()).collect())
     }
 }
 

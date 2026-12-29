@@ -261,7 +261,7 @@ pub(crate) fn validate_opening_shape(
     Ok(())
 }
 
-fn validate_leaf_bounds(
+pub(crate) fn validate_leaf_bounds(
     level: &Level,
     leaves: &Leaves,
     digests: &[DigestLanes],

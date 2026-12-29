@@ -4,6 +4,7 @@
 //! (`specs/zk-whir.md`, "Catalogue and certification").
 
 use binary_jolt_arith::family::planner::PLACEMENT_RULE_VERSION;
+use binary_jolt_verifier::whir::lanes::CarryMode;
 use binary_jolt_verifier::HashSuite;
 use serde_json::{json, Value};
 
@@ -20,16 +21,26 @@ const ZK_SCHEDULE_VERSION: u32 = 1;
 /// prices.
 const ZK_SUITES: [HashSuite; 2] = [HashSuite::Sha3_256, HashSuite::Keccak256];
 
-/// A record's identity: its set, role, logical trace exponent and level.
-fn id(t: u32, level: usize) -> Value {
-    json!({ "set": ZK_TRACE_SET, "role": Role::Trace.name(), "t": t, "level": level })
+/// A record's identity: its set, role, carry mode, logical trace exponent, level and, on
+/// more than one committed sheet, its sheets.
+fn id((mode, sheets): (CarryMode, u32), t: u32, level: usize) -> Value {
+    let role = Role::Trace.name();
+    let mut id =
+        json!({ "set": ZK_TRACE_SET, "role": role, "mode": mode.name(), "t": t, "level": level });
+    if sheets > 0 {
+        id["sheets"] = json!(sheets);
+    }
+    id
 }
 
 /// The records of `certified`, row by row and level by level.
 pub(crate) fn zk_records(certified: &CertifiedZk) -> Result<Vec<Value>, ManifestError> {
     let mut records = Vec::new();
     for (row, _) in certified.rows() {
-        let RowId::Private { t, .. } = row.id else {
+        let RowId::Private {
+            t, mode, sheets, ..
+        } = row.id
+        else {
             return Err(ManifestError::new(format!(
                 "{} is not a private row",
                 row.id
@@ -44,7 +55,7 @@ pub(crate) fn zk_records(certified: &CertifiedZk) -> Result<Vec<Value>, Manifest
                 .as_ref()
                 .ok_or_else(|| ManifestError::new(format!("{}: a clear level", row.id)))?;
             let (logical, padded, entry) = match index {
-                0 => (t + 1, row.mu(), json!({ "rate": rate })),
+                0 => (t + sheets + 1, row.mu(), json!({ "rate": rate })),
                 _ => (
                     level.k + level.c,
                     level.k + level.c,
@@ -54,12 +65,12 @@ pub(crate) fn zk_records(certified: &CertifiedZk) -> Result<Vec<Value>, Manifest
             let neighbour = |other: Option<usize>| {
                 let other = other.filter(|&other| other <= last);
                 other
-                    .map(|other| id(t, other))
+                    .map(|other| id((mode, sheets), t, other))
                     .into_iter()
                     .collect::<Vec<_>>()
             };
             records.push(json!({
-                "id": id(t, index),
+                "id": id((mode, sheets), t, index),
                 "suites": ZK_SUITES.map(HashSuite::id),
                 "model": "none",
                 "placement_rule_version": PLACEMENT_RULE_VERSION,

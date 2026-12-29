@@ -3,8 +3,6 @@
 #include <cstdint>
 #include <cuda_runtime.h>
 
-#include "preload.cuh"
-
 constexpr unsigned THREADS = 256;
 constexpr uint64_t MAX_BLOCKS = 4096;
 constexpr uint64_t DIGEST_WORDS = 4;
@@ -39,10 +37,6 @@ __device__ __forceinline__ void whir_gather(const WhirGatherArgs& args) {
   }
 }
 
-__global__ void __launch_bounds__(THREADS) binary_jolt_whir_digest_gather(WhirGatherArgs args) {
-  whir_gather<DIGEST_WORDS>(args);
-}
-
 template <uint64_t WIDTH>
 __global__ void __launch_bounds__(THREADS) binary_jolt_whir_oracle_gather(WhirGatherArgs leaves,
                                                                         WhirGatherArgs digests) {
@@ -62,16 +56,6 @@ static bool gatherable(const WhirGatherArgs* args, uint64_t width) {
          args->count <= args->indices_len - args->index_offset &&
          args->count <= UINT64_MAX / width && args->output_offset <= args->output_len &&
          args->count * width <= args->output_len - args->output_offset;
-}
-
-extern "C" int binary_jolt_launch_whir_digest_gather(cudaStream_t stream,
-                                                     const WhirGatherArgs* args) {
-  if (args->count == 0 || !gatherable(args, DIGEST_WORDS) ||
-      args->blocks != grid_for(args->count * DIGEST_WORDS)) {
-    return int(cudaErrorInvalidValue);
-  }
-  binary_jolt_whir_digest_gather<<<args->blocks, THREADS, 0, stream>>>(*args);
-  return int(cudaGetLastError());
 }
 
 extern "C" int binary_jolt_launch_whir_oracle_gather(cudaStream_t stream,
@@ -97,15 +81,4 @@ extern "C" int binary_jolt_launch_whir_oracle_gather(cudaStream_t stream,
     default: return int(cudaErrorInvalidValue);
   }
   return int(cudaGetLastError());
-}
-
-extern "C" int binary_jolt_preload_whir_gather() {
-  return binary_jolt_preload(
-      binary_jolt_whir_digest_gather,
-      binary_jolt_whir_oracle_gather<2>,
-      binary_jolt_whir_oracle_gather<4>,
-      binary_jolt_whir_oracle_gather<8>,
-      binary_jolt_whir_oracle_gather<16>,
-      binary_jolt_whir_oracle_gather<32>,
-      binary_jolt_whir_oracle_gather<64>);
 }

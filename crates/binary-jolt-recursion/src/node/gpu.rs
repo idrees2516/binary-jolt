@@ -1,3 +1,8 @@
+use std::{
+    panic::resume_unwind,
+    thread::{Builder as ThreadBuilder, JoinHandle},
+};
+
 use binary_jolt_arith::{
     family::capacity::{RecordEntries, RecordEntry, RecordType},
     integer::MOpcode,
@@ -8,14 +13,15 @@ use binary_jolt_cuda::{device::ExpandCapacity, CudaBackend, GpuError, MemoryWork
 use binary_jolt_isa::PortCall;
 use binary_jolt_prover::{
     continuation::capacity::CapacityPolicy, error::BinaryJoltProverError,
-    optimized::source::SourcePreparation, prover::prove_with_untrusted_advice_in,
+    optimized::source::SourcePreparation, plane::BinaryJoltWitness,
+    prover::prove_with_untrusted_advice_in,
 };
 use binary_jolt_verifier::statement::FamilyDescriptor;
 
 use super::{
     AdviceRegion, BinaryJoltBackend, CheckedInputs, Error, Execution, GuestImage, HostNode,
-    NodeImage, NodeKind, NodeProof, NodeProver, NodeResult, PipelineResult, PreparedNode,
-    RegistrationDescriptor, SerializedNodeProof,
+    LeafPreparation, NodeImage, NodeKind, NodeProof, NodeProver, NodeResult, PipelineResult,
+    PreparedNode, RegistrationDescriptor, SerializedNodeProof,
 };
 
 /// Proves recursion nodes on one CUDA device, allocating or replanning its arena on dispatch.
@@ -24,20 +30,31 @@ pub struct GpuNodeProver {
     ordinal: usize,
     arena: Option<Arena>,
     idle: Option<CudaBackend>,
+    retiring: Option<JoinHandle<()>>,
 }
 
 struct Arena {
     program: [u8; 32],
-    families: FamilyDescriptor,
     advice_log_words: u8,
     expansion: ExpandCapacity,
+    families: FamilyDescriptor,
     shape: Shape,
     backend: CudaBackend,
 }
 
+struct GpuNodePlan {
+    program: [u8; 32],
+    advice_log_words: u8,
+    expansion: ExpandCapacity,
+    families: FamilyDescriptor,
+    shape: Shape,
+}
+
 pub struct GpuNodeRequest {
     prepared: PreparedNode,
+    #[cfg(all(test, unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
     records: RecordEntries,
+    plan: GpuNodePlan,
 }
 
 fn device(error: impl Into<Box<dyn Error + Send + Sync>>) -> BinaryJoltProverError {
@@ -50,10 +67,32 @@ impl GpuNodeProver {
             ordinal,
             arena: None,
             idle: None,
+            retiring: None,
         }
     }
 
+    fn join_retiring(&mut self) {
+        if let Some(handle) = self.retiring.take() {
+            if let Err(payload) = handle.join() {
+                resume_unwind(payload);
+            }
+        }
+    }
+
+    fn retire_witness(&mut self, witness: BinaryJoltWitness, advice: Vec<u8>) {
+        // Keep at most one retired witness unmapping off the GPU thread at a time.
+        self.join_retiring();
+        self.retiring = ThreadBuilder::new()
+            .name("jolt-node-drop".to_owned())
+            .spawn(move || {
+                drop(witness);
+                drop(advice);
+            })
+            .ok();
+    }
+
     fn finish_backends(&mut self) -> Result<(), GpuError> {
+        self.join_retiring();
         let mut first_error = None;
         if let Some(arena) = self.arena.take() {
             if let Err(error) = arena.backend.finish_idle() {
@@ -66,6 +105,14 @@ impl GpuNodeProver {
             }
         }
         first_error.map_or(Ok(()), Err)
+    }
+}
+
+impl Drop for GpuNodeProver {
+    fn drop(&mut self) {
+        if let Some(handle) = self.retiring.take() {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -120,7 +167,9 @@ impl NodeProver for GpuNodeProver {
     ) -> PipelineResult<NodeImage<HostNode>> {
         // Release any arena from an earlier run before a new base stream allocates on the card.
         self.finish_backends()?;
-        HostNode::load(image, kind, row, key)
+        let loaded = HostNode::load(image, kind, row, key)?;
+        loaded.prepared.prewarm();
+        Ok(loaded)
     }
 
     fn prepare(node: &HostNode, public: &[u8], advice: &[u8]) -> NodeResult<GpuNodeRequest> {
@@ -153,9 +202,37 @@ impl NodeProver for GpuNodeProver {
                 )?);
             }
         }
+        let records = RecordEntries::new(entries)?;
+        #[cfg(all(test, unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
+        let saved_records = records.clone();
+        let pre = &node.preprocessing;
+        let checked = CheckedInputs::of_record_header(
+            pre,
+            &prepared.statement,
+            prepared.witness.trace_exponent()?,
+            u8::try_from(prepared.witness.layout().log_K_ram())?,
+            records,
+            prepared.witness.final_pc(),
+            true,
+        )?;
+        let region = AdviceRegion::new(
+            &prepared.statement.device.memory_layout,
+            prepared.advice.len() as u64,
+        )?;
+        let expansion = ExpandCapacity::of_witness(&prepared.witness).map_err(device)?;
+        let shape = Shape::strict_node(pre, &checked, region, expansion).map_err(device)?;
+        let plan = GpuNodePlan {
+            program: node.program_digest,
+            advice_log_words: region.log_words(),
+            expansion,
+            families: checked.families().clone(),
+            shape,
+        };
         Ok(GpuNodeRequest {
             prepared,
-            records: RecordEntries::new(entries)?,
+            #[cfg(all(test, unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
+            records: saved_records,
+            plan,
         })
     }
 
@@ -164,33 +241,26 @@ impl NodeProver for GpuNodeProver {
         node: &HostNode,
         request: GpuNodeRequest,
     ) -> NodeResult<SerializedNodeProof> {
-        let PreparedNode {
-            statement,
-            witness,
-            advice,
-            expanded_rows,
-        } = request.prepared;
+        let GpuNodeRequest {
+            prepared:
+                PreparedNode {
+                    statement,
+                    witness,
+                    advice,
+                    expanded_rows,
+                },
+            #[cfg(all(test, unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
+                records: _,
+            plan,
+        } = request;
         let pre = &node.preprocessing;
-        let checked = CheckedInputs::of_record_header(
-            pre,
-            &statement,
-            witness.trace_exponent()?,
-            u8::try_from(witness.layout().log_K_ram())?,
-            request.records,
-            witness.final_pc(),
-            true,
-        )?;
-        let region = AdviceRegion::new(&statement.device.memory_layout, advice.len() as u64)?;
-        let program = *pre.program().binding_digest();
-        let expansion = ExpandCapacity::of_witness(&witness).map_err(device)?;
         let matches_arena = self.arena.as_ref().is_some_and(|arena| {
-            arena.program == program
-                && arena.advice_log_words == region.log_words()
-                && arena.expansion.holds(expansion)
-                && &arena.families == checked.families()
+            arena.program == plan.program
+                && arena.advice_log_words == plan.advice_log_words
+                && arena.expansion.holds(plan.expansion)
+                && arena.families == plan.families
         });
         if !matches_arena {
-            let shape = Shape::strict_node(pre, &checked, region, expansion).map_err(device)?;
             if !cfg!(feature = "cuda") {
                 return Err(device("GpuNodeProver requires the cuda feature").into());
             }
@@ -201,46 +271,57 @@ impl NodeProver for GpuNodeProver {
                 .map(|arena| arena.backend)
                 .or_else(|| self.idle.take());
             let backend = match existing {
-                Some(backend) => backend.replan(&shape).map_err(device)?,
-                None => CudaBackend::new(self.ordinal, &shape).map_err(device)?,
+                Some(backend) => backend.replan(&plan.shape).map_err(device)?,
+                None => CudaBackend::new(self.ordinal, &plan.shape).map_err(device)?,
             };
             self.arena = Some(Arena {
-                program,
-                advice_log_words: region.log_words(),
-                expansion,
-                families: checked.families().clone(),
-                shape,
+                program: plan.program,
+                advice_log_words: plan.advice_log_words,
+                expansion: plan.expansion,
+                families: plan.families,
+                shape: plan.shape,
                 backend,
             });
         }
-        let arena = self
-            .arena
-            .as_ref()
-            .ok_or_else(|| device("missing node CUDA arena"))?;
-        drop(checked);
-        let session = arena.backend.session(&arena.shape).map_err(device)?;
-        if !session.stage_image(pre) {
-            return Err(device("could not stage the node image").into());
-        }
-        let wire = prove_with_untrusted_advice_in(
-            pre,
-            &statement,
-            &witness,
-            &BinaryJoltBackend::optimized(),
-            &session,
-            &advice,
-            SourcePreparation::Cpu,
-        )?;
-        if !session.strict_release_completions().published
-            || session.memory_fallbacks() != MemoryWork::default()
-        {
-            return Err(device("incomplete strict CUDA node proof").into());
-        }
+        let wire = {
+            let arena = self
+                .arena
+                .as_ref()
+                .ok_or_else(|| device("missing node CUDA arena"))?;
+            let session = arena.backend.session(&arena.shape).map_err(device)?;
+            if !session.stage_image(pre) {
+                return Err(device("could not stage the node image").into());
+            }
+            let wire = prove_with_untrusted_advice_in(
+                pre,
+                &statement,
+                &witness,
+                &BinaryJoltBackend::optimized(),
+                &session,
+                &advice,
+                SourcePreparation::Cpu,
+            )?;
+            if !session.strict_release_completions().published
+                || session.memory_fallbacks() != MemoryWork::default()
+            {
+                return Err(device("incomplete strict CUDA node proof").into());
+            }
+            wire
+        };
+        self.retire_witness(witness, advice);
         Ok(SerializedNodeProof {
             statement,
             wire,
             expanded_rows,
         })
+    }
+
+    fn prepare_ahead(
+        _active: Option<&GpuNodeRequest>,
+    ) -> Option<LeafPreparation<HostNode, GpuNodeRequest>> {
+        rayon::current_thread_index()
+            .is_none()
+            .then_some(Self::prepare)
     }
 
     fn expanded_rows(request: &GpuNodeRequest) -> Option<usize> {

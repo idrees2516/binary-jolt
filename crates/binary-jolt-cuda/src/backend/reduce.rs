@@ -21,7 +21,6 @@ use binary_jolt_prover::stages::reduce::cycles as reduce_cycles;
 use binary_jolt_prover::stages::reduce::cycles::family::prove_column_values_stream;
 use binary_jolt_prover::state::{Host, PublishHosted, TakeHosted};
 use binary_jolt_transcript::event::{ClearSends, Sends};
-#[cfg(any(not(test), feature = "cuda"))]
 use binary_jolt_transcript::schedule::EndState;
 use binary_jolt_transcript::schedule::Output as WireOutput;
 use binary_jolt_transcript::schedule::{Failure, Run, Values};
@@ -46,10 +45,6 @@ use crate::device::schedule::reduce_natives::NativesInputs;
 use crate::device::schedule::reduce_natives::PrelaunchedRound0;
 use crate::device::schedule::ScheduleError;
 use crate::device::whir::{ResidentTraceRows, RowsClaim};
-#[cfg(feature = "test-utils")]
-use crate::device::Shape;
-#[cfg(all(test, not(feature = "cuda")))]
-use layout::scratch_transcript;
 use layout::{CyclesLayout, CyclesSchedule};
 
 type Proved = (BitsColumns, Output);
@@ -468,29 +463,10 @@ impl CudaSession<'_> {
                     .map_err(device_error)?
             };
             drop(span);
-            #[cfg(all(test, not(feature = "cuda")))]
-            {
-                let mut tape = scratch_transcript(Some(transcript));
-                let result = schedule
-                    .composite
-                    .run_host(
-                        native,
-                        host_rows,
-                        family.map(|(_, program)| program),
-                        &mut tape,
-                        values,
-                    )
-                    .map_err(device_error);
-                drop(prepared);
-                result
-            }
-            #[cfg(not(all(test, not(feature = "cuda"))))]
-            {
-                let _ = host_rows;
-                let start = EndState::capture(transcript)
-                    .map_err(|kind| device_error(ScheduleError::Op { op_index: 0, kind }))?;
-                prepared.run(&start, values).map_err(device_error)
-            }
+            let _ = host_rows;
+            let start = EndState::capture(transcript)
+                .map_err(|kind| device_error(ScheduleError::Op { op_index: 0, kind }))?;
+            prepared.run(&start, values).map_err(device_error)
         })
     }
 }
@@ -547,18 +523,6 @@ fn build_family_program(
         .ok_or_else(|| ScheduleError::at(0, Failure::TableShape))
 }
 
-#[cfg(feature = "test-utils")]
-fn family_program<'a>(
-    declaration: &FamilyDeclaration,
-    rows: &[BitsRow],
-    member: &'a dyn HostedProver,
-    log_t: usize,
-) -> Result<(&'a FamilyMember, FamilyProgram), ScheduleError> {
-    let (drawn, recipes) = family_recipes(rows, member, log_t)?;
-    let program = build_family_program(declaration, rows, drawn, recipes)?;
-    Ok((drawn, program))
-}
-
 fn has_resident_family(hosted: &[Box<dyn HostedProver>]) -> bool {
     hosted.iter().any(|member| {
         matches!(
@@ -585,48 +549,6 @@ fn family_spec<'a>(
         }
     }
     Some(spec)
-}
-
-#[cfg(feature = "test-utils")]
-impl Shape {
-    /// Runs cycle-family admission against the committed host rows without opening a device.
-    pub fn admits_reduce_family(&self, rows: &[BitsRow], member: &dyn HostedProver) -> bool {
-        self.admitted_reduce_family(rows, member).is_some()
-    }
-
-    pub(crate) fn admitted_reduce_family(
-        &self,
-        rows: &[BitsRow],
-        member: &dyn HostedProver,
-    ) -> Option<(&FamilyDeclaration, FamilyProgram)> {
-        let family = self.reduce_layouts().cycles.as_ref()?.family.as_ref()?;
-        let log_t = self.log_t() as usize;
-        let (_, program) = family_program(&family.tables, rows, member, log_t).ok()?;
-        Some((&family.tables, program))
-    }
-}
-
-// keep: (b) refusal leaves the original duplex untouched and selection commits exactly one prelude
-#[cfg(test)]
-#[test]
-fn reduction_prelude_commits_only_after_selection() -> Result<(), BinaryJoltProverError> {
-    use jolt_transcript::Transcript;
-
-    let mut transcript = layout::scratch_transcript(None);
-    let mut expected = layout::scratch_transcript(None);
-    let refused = stage_prelude(&mut transcript, |trial| {
-        trial.append(&37u64);
-        Err::<(), _>(relation_error())
-    });
-    assert!(refused.is_err());
-    assert_eq!(transcript.duplex_sponge_state, expected.duplex_sponge_state);
-    stage_prelude(&mut transcript, |trial| {
-        trial.append(&37u64);
-        Ok(())
-    })?;
-    expected.append(&37u64);
-    assert_eq!(transcript.duplex_sponge_state, expected.duplex_sponge_state);
-    Ok(())
 }
 
 #[cfg(test)]

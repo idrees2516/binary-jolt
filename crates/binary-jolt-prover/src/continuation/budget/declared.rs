@@ -25,12 +25,14 @@ use std::{
 };
 
 const MIN_HEIGHT: u8 = FamilyKind::Keccak.spec().records.n_min();
+// Cap Cartesian multi-domain ladder probing to 16 non-entry combinations (17 total states)
+// so small multi-domain crossings avoid exact segment replay without combinatorial blow-up.
+const MAX_MULTI_DOMAIN_LADDER_STATES: usize = 17;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct DeclaredKey {
     census: ChunkCensus,
     ram_bits: u8,
-    roles_mask: u8,
     family_rows: Option<u64>,
 }
 
@@ -43,23 +45,8 @@ impl Hash for DeclaredKey {
         self.census.calls.carryless.hash(state);
         self.census.straddles.hash(state);
         self.ram_bits.hash(state);
-        self.roles_mask.hash(state);
         self.family_rows.hash(state);
     }
-}
-
-fn roles_mask(roles: &[Role]) -> u8 {
-    let mut mask = 0_u8;
-    for &role in roles {
-        let bit = match role {
-            Role::Single => 1 << 0,
-            Role::First => 1 << 1,
-            Role::Middle => 1 << 2,
-            Role::Last => 1 << 3,
-        };
-        mask |= bit;
-    }
-    mask
 }
 
 #[derive(Default)]
@@ -178,7 +165,7 @@ impl ChunkCensus {
 /// Outcome of classifying one segment for off-thread joint admission verification.
 pub(in crate::continuation) enum DeferredSegment {
     /// Segment stayed inside already-checked buckets and RAM exponent, and is committed.
-    FastAccepted,
+    FastAccepted { any_added: bool },
     /// Segment requires checking these exact `(census, ram_bits)` probes off-thread.
     NeedProbes {
         joint: Box<JointBudget>,
@@ -256,7 +243,10 @@ impl RecordBudget {
         let Some(joint) = joint else {
             return self.accept_segment(census, added, None);
         };
-        if joint.checked {
+        if self.try_fast_accept_segment(census, added, joint).is_some() {
+            return true;
+        }
+        if joint.checked && self.reservation.is_none() {
             if let Some(m_added) = self.check_added(added, true) {
                 let ram_ok = match &mut joint.ram {
                     JointRam::Pinned(_) => true,
@@ -287,7 +277,7 @@ impl RecordBudget {
         }
         let transitions = self.segment_transitions(added, m_added, joint, census.highest_word);
         if transitions > 1 {
-            if !self.accept_single_domain_ladder(added, joint, verifier, ram_after) {
+            if !self.accept_domain_ladder(added, joint, verifier, ram_after) {
                 return false;
             }
             if let JointRam::Dynamic(ram) = &mut joint.ram {
@@ -333,61 +323,22 @@ impl RecordBudget {
         true
     }
 
-    /// When only one reserved domain crosses multiple ladder rungs and RAM stays
-    /// in the same exponent, the sequence of intermediate declared shapes is
-    /// uniquely determined. Checking every intermediate rung preserves exact
-    /// non-monotonic cut positions without replaying all segment rows.
-    fn accept_single_domain_ladder<S: BitsCommitmentScheme>(
+    /// When reserved domains cross ladder rungs and RAM stays in the same
+    /// exponent, checking every reachable intermediate rung combination preserves
+    /// exact non-monotonic cut positions without replaying all segment rows.
+    fn accept_domain_ladder<S: BitsCommitmentScheme>(
         &self,
         added: &[u64],
         joint: &mut JointBudget,
         verifier: &VerifierPreprocessing<S>,
         ram_after: u8,
     ) -> bool {
-        if !joint.checked || joint.ram.exponent() != Some(ram_after) {
-            return false;
-        }
-        let Some(r) = &self.reservation else {
+        let Some(probes) = self.collect_domain_ladder(added, joint, ram_after) else {
             return false;
         };
-        let mut active: Option<(usize, u64, u64)> = None;
-        for (d, (&old, &delta)) in self.counts.iter().zip(added).enumerate() {
-            if delta == 0 {
-                continue;
-            }
-            let Some(new_total) = old.checked_add(delta) else {
-                return false;
-            };
-            let cap = r.capacity(d);
-            if new_total > cap {
-                if active.is_some() {
-                    return false;
-                }
-                active = Some((d, old, new_total));
-            }
-        }
-        let Some((domain, old, target)) = active else {
-            return false;
-        };
-        let mut step_cap = r.capacity(domain);
-        let mut step_added = vec![0_u64; self.counts.len()];
-        while step_cap < target {
-            let Some(next_rung) = step_cap.checked_add(1).and_then(rounded) else {
-                return false;
-            };
-            step_added[domain] = next_rung.saturating_sub(old);
-            let Ok(projected) = self
-                .project_segment(&step_added)
-                .and_then(|projection| projection.reserved().census())
-            else {
-                return false;
-            };
-            if !joint.admits_exact(verifier, &projected, Some(ram_after)) {
-                return false;
-            }
-            step_cap = next_rung;
-        }
-        true
+        probes
+            .into_iter()
+            .all(|(projected, ram)| joint.admits_exact(verifier, &projected, Some(ram)))
     }
 
     /// Classifies one segment for off-thread joint admission checking without
@@ -401,7 +352,10 @@ impl RecordBudget {
         if added.len() != self.counts.len() {
             return DeferredSegment::SyncRequired;
         }
-        if joint.checked {
+        if let Some(any_added) = self.try_fast_accept_segment(census, added, joint) {
+            return DeferredSegment::FastAccepted { any_added };
+        }
+        if joint.checked && self.reservation.is_none() {
             if let Some(m_added) = self.check_added(added, true) {
                 let ram_ok = match &mut joint.ram {
                     JointRam::Pinned(_) => true,
@@ -411,7 +365,7 @@ impl RecordBudget {
                 };
                 if ram_ok {
                     self.add_counts(added, m_added);
-                    return DeferredSegment::FastAccepted;
+                    return DeferredSegment::FastAccepted { any_added: true };
                 }
             }
         }
@@ -439,10 +393,10 @@ impl RecordBudget {
                 ram.access = ram.access.max(DynamicRam::word_bits(census.highest_word));
             }
             self.add_counts(added, m_added);
-            return DeferredSegment::FastAccepted;
+            return DeferredSegment::FastAccepted { any_added: true };
         }
         if transitions > 1 {
-            if let Some(probes) = self.collect_single_domain_ladder(added, joint, ram_after) {
+            if let Some(probes) = self.collect_domain_ladder(added, joint, ram_after) {
                 return DeferredSegment::NeedProbes {
                     joint: Box::new(joint.clone()),
                     probes,
@@ -473,7 +427,7 @@ impl RecordBudget {
         }
     }
 
-    fn collect_single_domain_ladder(
+    fn collect_domain_ladder(
         &self,
         added: &[u64],
         joint: &JointBudget,
@@ -483,33 +437,56 @@ impl RecordBudget {
             return None;
         }
         let r = self.reservation.as_ref()?;
-        let mut active: Option<(usize, u64, u64)> = None;
+        let mut crossing: Vec<(usize, Vec<u64>)> = Vec::new();
+        let mut total_states = 1_usize;
         for (d, (&old, &delta)) in self.counts.iter().zip(added).enumerate() {
             if delta == 0 {
                 continue;
             }
-            let new_total = old.checked_add(delta)?;
-            let cap = r.capacity(d);
-            if new_total > cap {
-                if active.is_some() {
-                    return None;
-                }
-                active = Some((d, old, new_total));
+            let target = old.checked_add(delta)?;
+            let mut step_cap = r.capacity(d);
+            if target <= step_cap {
+                continue;
+            }
+            let mut deltas = vec![0_u64];
+            while step_cap < target {
+                let next_rung = step_cap.checked_add(1).and_then(rounded)?;
+                deltas.push(next_rung.saturating_sub(old));
+                step_cap = next_rung;
+            }
+            total_states = total_states.checked_mul(deltas.len())?;
+            crossing.push((d, deltas));
+            if crossing.len() > 1 && total_states > MAX_MULTI_DOMAIN_LADDER_STATES {
+                return None;
             }
         }
-        let (domain, old, target) = active?;
-        let mut step_cap = r.capacity(domain);
+        if crossing.is_empty() {
+            return None;
+        }
         let mut step_added = vec![0_u64; self.counts.len()];
-        let mut probes = Vec::new();
-        while step_cap < target {
-            let next_rung = step_cap.checked_add(1).and_then(rounded)?;
-            step_added[domain] = next_rung.saturating_sub(old);
+        let mut indices = vec![0_usize; crossing.len()];
+        let mut probes = Vec::with_capacity(total_states - 1);
+        loop {
+            let mut pos = 0;
+            while pos < indices.len() {
+                indices[pos] += 1;
+                let (domain, ref deltas) = crossing[pos];
+                if indices[pos] < deltas.len() {
+                    step_added[domain] = deltas[indices[pos]];
+                    break;
+                }
+                indices[pos] = 0;
+                step_added[domain] = 0;
+                pos += 1;
+            }
+            if pos == indices.len() {
+                break;
+            }
             let projected = self
                 .project_segment(&step_added)
                 .and_then(|projection| projection.reserved().census())
                 .ok()?;
             probes.push((projected, ram_after));
-            step_cap = next_rung;
         }
         Some(probes)
     }
@@ -596,13 +573,29 @@ impl JointBudget {
         let metadata = verifier.program().metadata();
         let trace = TraceExponent::try_from(u64::from(self.log_T)).ok()?;
         let bytecode_bits = u8::try_from(metadata.geometry.log_K_bytecode()).ok()?;
-        let mask = roles_mask(roles);
         let mut records: Option<RecordEntries> = None;
         self.choices(minimum).find(|&ram_bits| {
+            let dimensions = Dimensions {
+                trace_bits: self.log_T,
+                ram_bits,
+                bytecode_bits,
+            };
+            if !roles.iter().all(|&role| {
+                self.row
+                    .validate_context::<S>(&DomainContext {
+                        dimensions,
+                        role,
+                        mode: verifier.program().mode(),
+                        parameter_set: self.row.fields().parameter_set,
+                        metadata,
+                    })
+                    .is_ok()
+            }) {
+                return false;
+            }
             let key = DeclaredKey {
                 census: *census,
                 ram_bits,
-                roles_mask: mask,
                 family_rows: self.family_rows,
             };
             if let Some(&cached) = self
@@ -614,47 +607,29 @@ impl JointBudget {
             {
                 return cached;
             }
-            let dimensions = Dimensions {
-                trace_bits: self.log_T,
-                ram_bits,
-                bytecode_bits,
+            let entries = match records.as_ref() {
+                Some(entries) => Some(entries),
+                None => match census.geometry_records() {
+                    Ok(built) => Some(&*records.insert(built)),
+                    Err(_) => None,
+                },
             };
-            let ok = roles.iter().all(|&role| {
-                self.row
-                    .validate_context::<S>(&DomainContext {
-                        dimensions,
-                        role,
-                        mode: verifier.program().mode(),
-                        parameter_set: self.row.fields().parameter_set,
-                        metadata,
-                    })
-                    .is_ok()
-            }) && {
-                let entries = match records.as_ref() {
-                    Some(entries) => Some(entries),
-                    None => match census.geometry_records() {
-                        Ok(built) => Some(&*records.insert(built)),
-                        Err(_) => None,
-                    },
-                };
-                entries.is_some_and(|entries| {
-                    CheckedInputs::of_record_header(
-                        verifier,
-                        &self.genesis,
-                        trace,
-                        ram_bits,
-                        entries.clone(),
-                        metadata.entry_pc,
-                        true,
-                    )
-                    .is_ok_and(|checked| {
-                        self.family_rows.is_none_or(|cap| {
-                            check_family_rows(checked.families().placement().log_rows(), cap)
-                                .is_ok()
-                        })
+            let ok = entries.is_some_and(|entries| {
+                CheckedInputs::of_record_header(
+                    verifier,
+                    &self.genesis,
+                    trace,
+                    ram_bits,
+                    entries.clone(),
+                    metadata.entry_pc,
+                    true,
+                )
+                .is_ok_and(|checked| {
+                    self.family_rows.is_none_or(|cap| {
+                        check_family_rows(checked.families().placement().log_rows(), cap).is_ok()
                     })
                 })
-            };
+            });
             let _ = self
                 .declared_cache
                 .lock()

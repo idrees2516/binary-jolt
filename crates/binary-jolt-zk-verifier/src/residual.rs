@@ -9,12 +9,12 @@ use binary_jolt_verifier::sumcheck::round;
 use binary_jolt_verifier::transcript::{absorb_send, absorb_tag, SessionTranscript};
 use binary_jolt_verifier::{ClearDomain, WireFormat};
 use binary_jolt_zk_common::residual::{eq_table, mask_term, row_variables, Cells, Tables, DEGREE};
-use binary_jolt_zk_common::rows::{affine_batch, combine, ObligationId, RowError};
+use binary_jolt_zk_common::rows::{affine_batch, combine, RowError};
 use binary_jolt_zk_common::{AffineRow, PadIndex, ResidualVar, F128};
 use thiserror::Error;
 
 use crate::entry::with_stream;
-use crate::rows::{Recorded, Resolved};
+use crate::rows::{Obligation, Recorded, Resolved};
 
 /// Draws of each covered coordinate before the sampler gives up.
 pub const COVER_ATTEMPTS: usize = 4;
@@ -196,7 +196,7 @@ impl Equation {
 /// The stage obligations, then the residual suffix.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Opening {
-    pub obligations: Vec<(ObligationId, AffineRow<F128>)>,
+    pub obligations: Vec<Obligation>,
     pub equations: [(Equation, AffineRow<F128>); 6],
 }
 

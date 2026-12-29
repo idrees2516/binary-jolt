@@ -1,9 +1,8 @@
 // Trace expansion on the proof arena: the six (Zicclsm: eight) trace words and
 // the bytecode index of every cycle, decoded from the resident committed rows,
 // a static bytecode table, per-segment register checkpoints, a RAM-read tape
-// and a patch list. `src/device/expand/host.rs` builds the inputs and holds the
-// same algorithm as `run_reference`, which the host-model tests compare with
-// the CPU's trace words.
+// and a patch list. Single-pass trace expansion emits these inputs directly,
+// and `src/device/expand/pack.rs` packs single-cut witnesses.
 //
 // One warp expands one segment of `segment` cycles, 32 cycles per step. Within
 // a step the register file and the word-0 RAM carry are chained through shared
@@ -33,7 +32,7 @@ constexpr unsigned FULL = 0xffffffffu;
 struct ExpandArgs {
   const uint64_t* rows;
   const uint64_t* statics;
-  uint64_t* checkpoints;
+  const uint64_t* checkpoints;
   const uint64_t* explicit_bits;
   const uint64_t* tape;
   const uint64_t* patches;
@@ -58,9 +57,8 @@ struct ExpandArgs {
   uint64_t suffix_words[kWords];
   uint32_t suffix_index;
   uint32_t suffix_pad;
-  const uint64_t* checkpoint_updates;
 };
-static_assert(sizeof(ExpandArgs) == 384);
+static_assert(sizeof(ExpandArgs) == 376);
 
 namespace {
 
@@ -178,20 +176,7 @@ __global__ void __launch_bounds__(kExpandThreads)
   const uint64_t begin = segment * a.segment;
   if (begin >= a.prefix) return;
   const uint64_t end = begin + a.segment < a.prefix ? begin + a.segment : a.prefix;
-  uint64_t* checkpoint = a.checkpoints + segment * kCheckpointWords;
-  if (a.checkpoint_updates != nullptr) {
-    // One bit per mutable word, from x1 through the RAM carry and tape offset.
-    const uint64_t header = a.checkpoint_updates[segment];
-    const uint64_t offset = header >> (kCheckpointWords - 1);
-    for (unsigned bit = lane; bit < kCheckpointWords - 1; bit += 32) {
-      const uint64_t flag = uint64_t(1) << bit;
-      if (header & flag) {
-        const unsigned rank = __popcll(header & (flag - 1));
-        checkpoint[bit + 1] = a.checkpoint_updates[offset + rank];
-      }
-    }
-    __syncwarp();
-  }
+  const uint64_t* checkpoint = a.checkpoints + segment * kCheckpointWords;
   s.state[lane] = lane == 0 ? 0 : checkpoint[lane];
   uint64_t carry = checkpoint[kRegisters];
   uint64_t offset = checkpoint[kRegisters + 1];

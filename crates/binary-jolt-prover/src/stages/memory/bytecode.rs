@@ -1,5 +1,6 @@
 //! Local memory_bytecode prover driver and kernel registry.
 use crate::backend::{delegate_kernels, BinaryJoltBackend};
+use crate::bitz::front::shape;
 use crate::error::BinaryJoltProverError;
 use crate::optimized::address::BytecodeReadAddressPrepare;
 use crate::plane::{BinaryJoltPlane, DigitWord};
@@ -226,7 +227,8 @@ pub fn prove_stream<
 where
     MemoryBytecodeBatchSumchecks<F128>: StageProver<F128, B, BinaryProofState<D>>,
 {
-    let inputs = verify::from_upstream(
+    let stall = inputs.stall;
+    let mut inputs = verify::from_upstream(
         checked,
         inputs.router_slots,
         inputs.router_cycles,
@@ -234,6 +236,11 @@ where
         inputs.memory_value,
         inputs.bigint_lanes,
     )?;
+    if let Some(read) = stall {
+        let index = usize::try_from(verify::final_index(checked)?).map_err(|_| shape())?;
+        let address = inputs.batch.bytecode_read_address;
+        inputs.batch.bytecode_read_address = address.with_stall(index, read);
+    }
     let (_, output) = run(
         checked,
         kernels,
@@ -326,7 +333,7 @@ where
         .then(|| static_columns(transcript, Face::Bytecode))
         .transpose()
         .map_err(BinaryJoltVerifierError::from)?;
-    let output = verify::finish(
+    let mut output = verify::finish(
         &ClearDomain,
         checked,
         &batch,
@@ -334,6 +341,10 @@ where
         &challenges,
         column_point,
     )?;
+    if challenges.bytecode_read_address.stall.is_some() {
+        let h = verify::endpoint_bits(checked)?.split_off(64);
+        verify::add_stall(&mut output, &h, &challenges, &mut ClearDomain)?;
+    }
     Ok((proved.recorded.proof, output))
 }
 

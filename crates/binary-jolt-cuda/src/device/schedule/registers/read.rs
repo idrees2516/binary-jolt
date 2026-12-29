@@ -11,8 +11,6 @@
 
 mod paired;
 
-#[cfg(test)]
-pub(super) use paired::PairedReadCore;
 pub use paired::{
     pack_paired_operands, paired_read_constants, PairedReadSizes, PairedReadTables,
     PairedRegistersRead,
@@ -21,20 +19,21 @@ pub use paired::{
 use std::ffi::c_void;
 use std::ptr;
 
-use binary_jolt_transcript::schedule::{EndState, Failure, FieldSource, Op, Run, Values};
+use binary_jolt_transcript::schedule::{Failure, FieldSource, Op};
 use jolt_field::F128;
 
 use super::launch::{
-    launch_all, ClaimsArgs, CopyArgs, Cuda, CycleMessageArgs, DecodeArgs, DeltasArgs, FinishArgs,
-    Kernels, Launch, PackedAddressMessageArgs, PointArgs, PrefixArgs, RoundArgs, ScanArgs,
-    TerminalPacket,
+    bjg_registers_claims, bjg_registers_copy, bjg_registers_cycle_message, bjg_registers_decode,
+    bjg_registers_deltas, bjg_registers_finish, bjg_registers_packed_address_message,
+    bjg_registers_point, bjg_registers_prefix, bjg_registers_round, bjg_registers_scan, launch_seq,
+    ClaimsArgs, CopyArgs, CycleMessageArgs, DecodeArgs, DeltasArgs, FinishArgs,
+    PackedAddressMessageArgs, PointArgs, PrefixArgs, RoundArgs, ScanArgs, TerminalPacket,
 };
 use super::{
     admit, chunking, draws, field, grid, round_windows, split_equality, windows_end, writes_a,
-    Adapter, Member, MemberPlan, MemberStep, PreparedMember, Slots, Table, MAX_BLOCKS, MAX_CHUNKS,
-    WARPS,
+    Member, MemberPlan, MemberStep, Slots, MAX_BLOCKS, MAX_CHUNKS, WARPS,
 };
-use crate::device::schedule::{ProducerStep, ScheduleError, TailMode};
+use crate::device::schedule::ScheduleError;
 use crate::device::DeviceTable;
 
 const DEGREE: [u8; 2] = [2, 3];
@@ -57,7 +56,7 @@ const COEFFICIENTS: usize = 3;
 /// Fields of each table of a read check.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReadSizes {
-    /// [`pack_operands`]: four cycles a field.
+    /// Packed operands: four cycles a field.
     pub operands: usize,
     /// The lifted increments, one a cycle.
     pub inc: usize,
@@ -145,17 +144,6 @@ impl SplitPoint {
 /// The address scan's split equality, then each cycle round's window.
 fn windows(log_t: usize) -> Vec<[usize; 4]> {
     round_windows(log_t, 1, SplitPoint::new(log_t).fields())
-}
-
-/// Each cycle's `(rs1, rs2, rd)` and store flag as one word, `rs1` in bits 0-5, `rs2`
-/// in 6-11, `rd` in 12-17 and the flag in bit 18, four words a field low first. The
-/// registers must be below the configuration's register count.
-pub fn pack_operands(cycles: impl IntoIterator<Item = ([usize; 3], bool)>) -> Vec<F128> {
-    pack_paired_operands(
-        cycles
-            .into_iter()
-            .map(|(registers, store)| (registers, store, false)),
-    )
 }
 
 /// `[c_rs1, c_rs2, c_rd]`, the initial lifted registers, then `r_cycle`.
@@ -286,23 +274,21 @@ enum ValuePair<T> {
 }
 
 /// Immutable across capture and replay. All pointers come from the current step.
-struct Terminal<T> {
-    operands: T,
-    scratch: T,
-    value: ValuePair<T>,
+struct Terminal<'a> {
+    operands: &'a DeviceTable<F128>,
+    scratch: &'a DeviceTable<F128>,
+    value: ValuePair<&'a DeviceTable<F128>>,
     bits: usize,
     log_t: usize,
 }
 
-impl<T: Table> Terminal<T> {
-    fn new(plan: &MemberPlan, tables: ReadTables<T>) -> Result<Self, ScheduleError> {
+impl<'a> Terminal<'a> {
+    fn new(
+        plan: &MemberPlan,
+        tables: ReadTables<&'a DeviceTable<F128>>,
+    ) -> Result<Self, ScheduleError> {
         if plan.member() != Member::Read {
             return Err(ScheduleError::at(0, Failure::TableShape));
-        }
-        // A batch has no standalone steps. Batch::declare checks complete ordered
-        // coverage before the composite projects nonempty local intersections.
-        if !plan.steps().is_empty() {
-            Self::check_partition(plan)?;
         }
         let log_t = plan.log_t();
         let value = if !banked(log_t) {
@@ -321,34 +307,9 @@ impl<T: Table> Terminal<T> {
         })
     }
 
-    fn check_partition(plan: &MemberPlan) -> Result<(), ScheduleError> {
-        let mut next = 0;
-        for (position, &(index, local)) in plan.steps().iter().enumerate().skip(plan.rounds()) {
-            let invalid = || ScheduleError::at(index, Failure::TableShape);
-            let MemberStep::Terminal { first, len, slot } = local else {
-                return Err(invalid());
-            };
-            let op = *plan.ops.get(position).ok_or_else(invalid)?;
-            let _ = Publication::checked(op, first, len)
-                .map_err(|kind| ScheduleError::at(index, kind))?;
-            if first != next
-                || !matches!(op, Op::Absorb { values, .. }
-                if values.start == slot && values.len as usize == len)
-            {
-                return Err(invalid());
-            }
-            next += len;
-        }
-        if next != Member::Read.outputs() {
-            return Err(ScheduleError::at(plan.ops.len(), Failure::TableShape));
-        }
-        Ok(())
-    }
-
     fn emit(
         &self,
-        step: &impl Slots<T>,
-        kernels: &impl Kernels,
+        step: &impl Slots<&'a DeviceTable<F128>>,
         first: usize,
         len: usize,
     ) -> Result<(i32, u8), Failure> {
@@ -362,10 +323,51 @@ impl<T: Table> Terminal<T> {
         let (out, stream) = step.destination();
         let status = match publication {
             Publication::Evaluate { len } => {
-                let evaluation = self.evaluate(step, scratch, packet, out, len)?;
+                let split = SplitPoint::new(self.log_t);
+                let cycles = 1usize << self.log_t;
+                let blocks = grid(cycles);
+                let value = match self.value {
+                    ValuePair::Tail => field(scratch, VALUE_TAIL),
+                    ValuePair::Bank(table) => step.input(table)?,
+                };
+                let point = PointArgs {
+                    bound: draws(step, self.bits + 1, self.log_t)?,
+                    out: packet.0,
+                    hi_offset: split.high_offset() as u64,
+                    lo_bits: split.lo as u32,
+                    hi_bits: split.hi as u32,
+                };
+                let claims = ClaimsArgs {
+                    operands: step.input(self.operands)?,
+                    eq: point.out.cast_const(),
+                    partials: scratch.cast_mut(),
+                    address: draws(step, 1, self.bits)?,
+                    cycles: cycles as u64,
+                    hi_offset: point.hi_offset,
+                    lo_bits: point.lo_bits,
+                    bits: self.bits as u32,
+                    reserved: 0,
+                    blocks: blocks as u32,
+                };
+                let finish = FinishArgs {
+                    partials: claims.partials.cast_const(),
+                    value,
+                    out,
+                    challenge: step.draw(last)?,
+                    blocks: blocks as u64,
+                    packet,
+                    len,
+                    reserved: 0,
+                };
                 // SAFETY: the leased scratch covers both uses of POINT. Claims
                 // finishes reading it before Finish writes the packet.
-                unsafe { evaluation.launch(kernels, stream) }
+                unsafe {
+                    launch_seq!(
+                        bjg_registers_point(&point, stream),
+                        bjg_registers_claims(&claims, stream),
+                        bjg_registers_finish(&finish, stream),
+                    )
+                }
             }
             Publication::Copy { first, len } => {
                 let copy = CopyArgs {
@@ -376,134 +378,66 @@ impl<T: Table> Terminal<T> {
                 };
                 // SAFETY: the checked partition starts with Finish on this stream.
                 // The packet outlives every slice and the projection bounds out.
-                unsafe { kernels.launch(Launch::Copy(&copy), stream) }
+                unsafe { bjg_registers_copy(&copy, stream) }
             }
         };
         Ok((status, 0))
     }
-
-    fn evaluate(
-        &self,
-        step: &impl Slots<T>,
-        scratch: *const c_void,
-        packet: TerminalPacket,
-        out: *mut c_void,
-        len: u32,
-    ) -> Result<Evaluation, Failure> {
-        let split = SplitPoint::new(self.log_t);
-        let cycles = 1usize << self.log_t;
-        let blocks = grid(cycles);
-        let value = match self.value {
-            ValuePair::Tail => field(scratch, VALUE_TAIL),
-            ValuePair::Bank(table) => step.input(table)?,
-        };
-        let point = PointArgs {
-            bound: draws(step, self.bits + 1, self.log_t)?,
-            out: packet.0,
-            hi_offset: split.high_offset() as u64,
-            lo_bits: split.lo as u32,
-            hi_bits: split.hi as u32,
-        };
-        let claims = ClaimsArgs {
-            operands: step.input(self.operands)?,
-            eq: point.out.cast_const(),
-            partials: scratch.cast_mut(),
-            address: draws(step, 1, self.bits)?,
-            cycles: cycles as u64,
-            hi_offset: point.hi_offset,
-            lo_bits: point.lo_bits,
-            bits: self.bits as u32,
-            reserved: 0,
-            blocks: blocks as u32,
-        };
-        let finish = FinishArgs {
-            partials: claims.partials.cast_const(),
-            value,
-            out,
-            challenge: step.draw(self.bits + self.log_t)?,
-            blocks: blocks as u64,
-            packet,
-            len,
-            reserved: 0,
-        };
-        Ok(Evaluation {
-            point,
-            claims,
-            finish,
-        })
-    }
 }
 
-struct Evaluation {
-    point: PointArgs,
-    claims: ClaimsArgs,
-    finish: FinishArgs,
-}
-
-impl Evaluation {
-    /// # Safety
-    /// The step leases every argument through completion on this stream.
-    unsafe fn launch(&self, kernels: &impl Kernels, stream: *mut c_void) -> i32 {
-        let launches = [
-            Launch::Point(&self.point),
-            Launch::Claims(&self.claims),
-            Launch::Finish(&self.finish),
-        ];
-        // SAFETY: the caller supplies the leases for all three launches.
-        unsafe { launch_all(kernels, stream, &launches) }
-    }
-}
-
-/// The checked launches of a read-check plan over fixed tables.
-pub(crate) struct ReadCore<'a, T> {
+/// The register read check's batched device producer.
+pub struct RegistersRead<'a> {
     plan: &'a MemberPlan,
-    terminal: Terminal<T>,
-    tables: ReadTables<T>,
+    terminal: Terminal<'a>,
+    tables: ReadTables<&'a DeviceTable<F128>>,
     windows: Vec<[usize; 4]>,
+    inputs: Vec<&'a DeviceTable<F128>>,
 }
 
-impl<'a, T: Table> ReadCore<'a, T> {
-    /// Refuses a value plan, short or read-only written tables, and overlaps.
-    pub(crate) fn new(plan: &'a MemberPlan, tables: ReadTables<T>) -> Result<Self, ScheduleError> {
-        admit(&tables.declarations(plan))?;
-        Ok(Self {
-            plan,
-            terminal: Terminal::new(plan, tables)?,
-            tables,
-            windows: windows(plan.log_t()),
-        })
+impl<'a> RegistersRead<'a> {
+    pub(crate) fn batch_inputs(&self) -> &[&'a DeviceTable<F128>] {
+        &self.inputs
     }
 
-    /// Matches the step's op against the plan and enqueues its launches.
-    pub(crate) fn enqueue(
+    pub(crate) fn emit_batch(
         &self,
-        step: &impl Slots<T>,
-        kernels: &impl Kernels,
-    ) -> Result<(i32, u8), Failure> {
-        self.emit(step, kernels, self.plan.step_for(step)?)
-    }
-
-    pub(super) fn emit(
-        &self,
-        step: &impl Slots<T>,
-        kernels: &impl Kernels,
+        step: &impl Slots<&'a DeviceTable<F128>>,
         local: MemberStep,
     ) -> Result<(i32, u8), Failure> {
         let bits = self.plan.bits();
         match local {
-            MemberStep::Round { round } if round < bits => self.address(step, kernels, round),
-            MemberStep::Round { round } => self.cycle(step, kernels, round - bits),
-            MemberStep::Terminal { first, len, .. } => {
-                self.terminal.emit(step, kernels, first, len)
-            }
+            MemberStep::Round { round } if round < bits => self.address(step, round),
+            MemberStep::Round { round } => self.cycle(step, round - bits),
+            MemberStep::Terminal { first, len, .. } => self.terminal.emit(step, first, len),
         }
+    }
+
+    /// A read check of `plan` ([`Member::Read`]) over `tables`.
+    pub fn new(
+        plan: &'a MemberPlan,
+        tables: ReadTables<&'a DeviceTable<F128>>,
+    ) -> Result<Self, ScheduleError> {
+        admit(&tables.declarations(plan))?;
+        let terminal = Terminal::new(plan, tables)?;
+        let inputs = tables
+            .sources()
+            .into_iter()
+            .chain(tables.workspace(plan.log_t()))
+            .collect();
+        Ok(Self {
+            plan,
+            terminal,
+            tables,
+            windows: windows(plan.log_t()),
+            inputs,
+        })
     }
 
     /// The two columns of the last decoded level: bank `a`, or the scratch's tail
     /// on a shape with no fused round.
     fn decoded_level(
         &self,
-        step: &impl Slots<T>,
+        step: &impl Slots<&'a DeviceTable<F128>>,
         scratch: *const c_void,
     ) -> Result<[*mut c_void; 2], Failure> {
         if banked(self.plan.log_t()) {
@@ -513,7 +447,7 @@ impl<'a, T: Table> ReadCore<'a, T> {
         }
     }
 
-    fn leased(&self, step: &impl Slots<T>) -> Result<Leased, Failure> {
+    fn leased(&self, step: &impl Slots<&'a DeviceTable<F128>>) -> Result<Leased, Failure> {
         let t = &self.tables;
         Ok(Leased {
             operands: step.input(t.operands)?,
@@ -527,30 +461,13 @@ impl<'a, T: Table> ReadCore<'a, T> {
 
     fn address(
         &self,
-        step: &impl Slots<T>,
-        kernels: &impl Kernels,
+        step: &impl Slots<&'a DeviceTable<F128>>,
         bit: usize,
     ) -> Result<(i32, u8), Failure> {
         let l = self.leased(step)?;
         let (log_t, bits) = (self.plan.log_t(), self.plan.bits() as u32);
         let (chunks, chunk_len) = chunking(log_t);
         let split = SplitPoint::new(log_t);
-        let deltas = DeltasArgs {
-            operands: l.operands,
-            inc: l.inc,
-            initial: field(l.constants, COEFFICIENTS),
-            checkpoints: l.checkpoints.cast_mut(),
-            chunks: chunks as u64,
-            chunk_len: chunk_len as u64,
-            bits,
-            reserved: 0,
-        };
-        let prefix = PrefixArgs {
-            checkpoints: l.checkpoints.cast_mut(),
-            chunks: chunks as u64,
-            bits,
-            reserved: 0,
-        };
         let mode = if !bit.is_multiple_of(2) {
             2
         } else {
@@ -593,27 +510,49 @@ impl<'a, T: Table> ReadCore<'a, T> {
             mode,
             reserved: 0,
         };
-        let launches = [
-            Launch::Deltas(&deltas),
-            Launch::Prefix(&prefix),
-            Launch::Scan(&scan),
-            Launch::PackedAddressMessage(&message),
-        ];
-        let launches = if bit == 0 {
-            &launches[..]
+        let status = if bit == 0 {
+            let deltas = DeltasArgs {
+                operands: l.operands,
+                inc: l.inc,
+                initial: field(l.constants, COEFFICIENTS),
+                checkpoints: l.checkpoints.cast_mut(),
+                chunks: chunks as u64,
+                chunk_len: chunk_len as u64,
+                bits,
+                reserved: 0,
+            };
+            let prefix = PrefixArgs {
+                checkpoints: l.checkpoints.cast_mut(),
+                chunks: chunks as u64,
+                bits,
+                reserved: 0,
+            };
+            // SAFETY: every address is a leased input, this step's destination or a draw
+            // slot, sized and disjoint as `new` checked.
+            unsafe {
+                launch_seq!(
+                    bjg_registers_deltas(&deltas, stream),
+                    bjg_registers_prefix(&prefix, stream),
+                    bjg_registers_scan(&scan, stream),
+                    bjg_registers_packed_address_message(&message, stream),
+                )
+            }
         } else {
-            &launches[2..]
+            // SAFETY: every address is a leased input, this step's destination or a draw
+            // slot, sized and disjoint as `new` checked.
+            unsafe {
+                launch_seq!(
+                    bjg_registers_scan(&scan, stream),
+                    bjg_registers_packed_address_message(&message, stream),
+                )
+            }
         };
-        // SAFETY: every address is a leased input, this step's destination or a draw
-        // slot, sized and disjoint as `new` checked.
-        let status = unsafe { launch_all(kernels, stream, launches) };
         Ok((status, DEGREE[0]))
     }
 
     fn cycle(
         &self,
-        step: &impl Slots<T>,
-        kernels: &impl Kernels,
+        step: &impl Slots<&'a DeviceTable<F128>>,
         cycle: usize,
     ) -> Result<(i32, u8), Failure> {
         let l = self.leased(step)?;
@@ -646,10 +585,9 @@ impl<'a, T: Table> ReadCore<'a, T> {
             coordinate: cycle as u32,
             reset: u32::from(cycle == 0),
         };
-        let (decode, round);
-        let first = if cycle < DECODED {
+        let status = if cycle < DECODED {
             let written = cycle + 1 == decoded;
-            decode = DecodeArgs {
+            let decode = DecodeArgs {
                 operands: l.operands,
                 inc: l.inc,
                 checkpoints: l.checkpoints,
@@ -672,15 +610,20 @@ impl<'a, T: Table> ReadCore<'a, T> {
                 bits: bits as u32,
                 reserved: 0,
             };
-            Launch::Decode(&decode)
+            // SAFETY: as in `address`.
+            unsafe {
+                launch_seq!(
+                    bjg_registers_decode(&decode, stream),
+                    bjg_registers_cycle_message(&message, stream),
+                )
+            }
         } else {
             let from_a = writes_a(cycle - 1, decoded);
-            let from = self
-                .tables
-                .bank(step, from_a)?
-                .map(<*mut c_void>::cast_const);
-            round = RoundArgs {
-                from,
+            let round = RoundArgs {
+                from: self
+                    .tables
+                    .bank(step, from_a)?
+                    .map(<*mut c_void>::cast_const),
                 to: self.tables.bank(step, !from_a)?,
                 eq: l.eq,
                 partials: l.scratch.cast_mut(),
@@ -691,63 +634,14 @@ impl<'a, T: Table> ReadCore<'a, T> {
                 lo_bits: lo_bits as u32,
                 blocks: blocks as u32,
             };
-            Launch::Round(&round)
+            // SAFETY: as in `address`; a fused round reads one bank and writes the other.
+            unsafe {
+                launch_seq!(
+                    bjg_registers_round(&round, stream),
+                    bjg_registers_cycle_message(&message, stream),
+                )
+            }
         };
-        // SAFETY: as in `address`; a fused round reads one bank and writes the other.
-        let status =
-            unsafe { launch_all(kernels, stream, &[first, Launch::CycleMessage(&message)]) };
         Ok((status, DEGREE[1]))
-    }
-}
-
-/// The register read check's device producer, run on a [`PreparedMember`].
-pub struct RegistersRead<'a> {
-    core: ReadCore<'a, &'a DeviceTable<F128>>,
-    inputs: Vec<&'a DeviceTable<F128>>,
-}
-
-impl<'a> RegistersRead<'a> {
-    pub(crate) fn batch_inputs(&self) -> &[&'a DeviceTable<F128>] {
-        &self.inputs
-    }
-
-    pub(crate) fn emit_batch(
-        &self,
-        step: &impl Slots<&'a DeviceTable<F128>>,
-        local: MemberStep,
-    ) -> Result<(i32, u8), Failure> {
-        self.core.emit(step, &Cuda, local)
-    }
-
-    /// A read check of `plan` ([`Member::Read`]) over `tables`.
-    pub fn new(
-        plan: &'a MemberPlan,
-        tables: ReadTables<&'a DeviceTable<F128>>,
-    ) -> Result<Self, ScheduleError> {
-        let core = ReadCore::new(plan, tables)?;
-        let inputs = tables
-            .sources()
-            .into_iter()
-            .chain(tables.workspace(plan.log_t()))
-            .collect();
-        Ok(Self { core, inputs })
-    }
-
-    /// Runs the read check on `schedule` from `start` and `values`. The schedule
-    /// need not carry the plan this producer was built from: an independently admitted
-    /// schedule whose plan equals it runs ([`MemberPlan`] equality is structural).
-    /// Refuses, before any launch, a schedule whose plan differs.
-    pub fn run(
-        &self,
-        schedule: &PreparedMember<'_>,
-        start: &EndState,
-        values: &Values,
-        mode: TailMode,
-    ) -> Result<Run, ScheduleError> {
-        let producer = Adapter {
-            inputs: &self.inputs,
-            enqueue: |step: ProducerStep<'_>| self.core.enqueue(&step, &Cuda),
-        };
-        schedule.run(self.core.plan, &producer, start, values, mode)
     }
 }

@@ -1,13 +1,15 @@
-//! The zero-knowledge commitment backend. It shares WHIR's types, static key
-//! and codecs, and binds its private trace only through [`bind_trace`], since
-//! the private schedule depends on the row and the trace exponent, which the
-//! scheme's own hooks do not see.
+//! The zero-knowledge commitment backend. It shares WHIR's types and codecs,
+//! keeps its own static key slot ([`StaticSlot`]), and binds its private trace
+//! only through [`bind_trace`], since the private schedule depends on the row
+//! and the trace exponent, which the scheme's own hooks do not see.
 
+use crate::COMMITMENT_MARKER;
 use binary_jolt_arith::Configuration;
 use binary_jolt_verifier::admission::descriptor::RegistrationDescriptor;
 use binary_jolt_verifier::admission::wire_bound::BackendWireBound;
 use binary_jolt_verifier::commitment::{
-    BitsCommitmentScheme, BitsGeometry, BitsOpening, CommittedInput, StaticGeometry, StaticOpening,
+    BitsCommitmentScheme, BitsGeometry, BitsOpening, ByteSink, CommittedInput, StaticGeometry,
+    StaticOpening, StaticWire,
 };
 use binary_jolt_verifier::error::ProofDecodeError;
 use binary_jolt_verifier::hash_suite::HashSuite;
@@ -39,19 +41,75 @@ pub fn tree_tag(nonce: &[u8; 16], [role, side, object, c, level]: [u64; 5]) -> T
     TreeTag(out)
 }
 
-/// Binds the private trace commitment `root || answers` of `row` on its
-/// private trace `schedule`: `W(set)` in place of the wire prefix, then the
-/// root, the sample draws and the answers (`specs/zk-formats.md`, "Standalone
-/// commitment C"). The trace is the only tree of the Single session with
-/// `nonce`, so its level `ℓ` is the session's commitment `ℓ`.
+/// The tags of a join's `levels` tail trees in the Single session with `nonce`:
+/// they follow the trace's root, so tail level `i` is the session's commitment
+/// and level `i + 1`.
+pub(crate) fn join_tags(nonce: &[u8; 16], levels: usize) -> Vec<TreeTag> {
+    let (role, object) = (Role::Single.code(), Object::Join.code());
+    let levels = 1..=levels as u64;
+    levels
+        .map(|l| tree_tag(nonce, [role, 0, object, l, l]))
+        .collect()
+}
+
+/// A ZK key's static slot `byte(convention) || ff || byte(set) || root`
+/// (`specs/zk-formats.md`, S7). A freshly committed slot has no convention until its
+/// key takes the row's. The static table has no commit samples.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StaticSlot {
+    pub convention: Option<u8>,
+    pub root: [u8; 32],
+}
+
+impl StaticSlot {
+    /// The static component's set: the Single set, the only one version 1 admits.
+    pub const SET: u8 = 128;
+
+    pub fn commitment(&self) -> WhirCommitment {
+        WhirCommitment {
+            parameters: ParameterSet::UNPREFIXED,
+            root: self.root,
+            samples: Vec::new(),
+        }
+    }
+}
+
+impl StaticWire for StaticSlot {
+    fn write(&self, out: &mut impl ByteSink) {
+        let convention = self.convention.unwrap_or_default();
+        out.append(&[convention, COMMITMENT_MARKER, Self::SET]);
+        out.append(&self.root);
+    }
+
+    fn read(bytes: &[u8], _: StaticGeometry) -> Option<Self> {
+        let [convention, COMMITMENT_MARKER, Self::SET, root @ ..] = bytes else {
+            return None;
+        };
+        let (convention, root) = (Some(*convention), root.try_into().ok()?);
+        Some(Self { convention, root })
+    }
+
+    fn under_convention(self, c: u8) -> Option<Self> {
+        let convention = Some(c);
+        (self.convention.is_none() || self.convention == convention)
+            .then_some(Self { convention, ..self })
+    }
+}
+
+/// Binds the private commitment `root || answers` of `row` on its private
+/// `schedule`: `W(set)` in place of the wire prefix, then the root, the sample
+/// draws and the answers (`specs/zk-formats.md`, "Standalone commitment C").
+/// The tree of `object` is the first that the session of `role` with `nonce`
+/// creates, and its level `ℓ` is the session's commitment `ℓ`; a join's tail
+/// trees follow the trace's ([`join_tags`]).
 pub(crate) fn bind_trace<T: SessionTranscript>(
     row: &RegistrationDescriptor,
     schedule: Schedule,
-    nonce: &[u8; 16],
+    (nonce, role, object): (&[u8; 16], Role, Object),
     (root, samples): ([u8; 32], Vec<F128>),
     transcript: &mut T,
 ) -> Result<PrivateTrace, WhirError> {
-    let (role, object) = (Role::Single.code(), Object::Trace.code());
+    let (role, object) = (role.code(), object.code());
     let levels = 0..schedule.levels().len() as u64;
     let tags = levels.map(|l| tree_tag(nonce, [role, 0, object, l, l]));
     transcript.append(&u64::from(row.fields().parameter_set));
@@ -72,7 +130,7 @@ impl BitsCommitmentScheme for ZkBits {
     type VerifierState = PrivateTrace;
     type OpeningProof = WhirOpeningProof;
     type Error = WhirError;
-    type StaticKey = WhirCommitment;
+    type StaticKey = StaticSlot;
     type StaticState = WhirStaticState;
     type StaticOpeningProof = StaticOpeningProof;
     type CommittedOpeningProof = CommittedOpeningProof;
@@ -137,14 +195,18 @@ impl BitsCommitmentScheme for ZkBits {
         WhirBits::read_opening(bytes, geometry, opening, commitment)
     }
 
+    /// Binds `W(set)` and the static key at the private trace's width.
     fn verify_static_commit<T: FieldTranscript<F128>>(
-        setup: &(),
+        (): &(),
         suite: HashSuite,
         geometry: StaticGeometry,
-        key: &WhirCommitment,
+        key: &StaticSlot,
         transcript: &mut T,
     ) -> Result<WhirStaticState, WhirError> {
-        WhirBits::verify_static_commit(setup, suite, geometry, key, transcript)
+        let schedule = Schedule::private_static(geometry)?;
+        transcript.append(&u64::from(StaticSlot::SET));
+        let key = &key.commitment();
+        WhirBits::verify_static_commit_on(suite, (geometry, schedule), key, transcript)
     }
 
     /// Refuses: the trace binds through [`bind_trace`].

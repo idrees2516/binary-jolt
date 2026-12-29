@@ -136,7 +136,7 @@ impl Scenario {
                     })
                 });
         let entries = RecordEntries::new(entries).unwrap();
-        let tiles = TileTable::straddle(&entries, family).unwrap();
+        let tiles = TileTable::straddle(&entries, family, false).unwrap();
         let kind = RecordType::straddle(family.pairs()[0]).unwrap().family();
         let mut ordered = Vec::with_capacity(records.len());
         for tile in entries.class_tiles(kind).unwrap().tiles() {

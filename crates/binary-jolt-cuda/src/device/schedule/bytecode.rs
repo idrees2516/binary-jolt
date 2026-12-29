@@ -13,13 +13,13 @@
 //! when `j` is odd and `b` when it is even, so no round writes a table of the
 //! full address domain.
 
-mod host;
 mod host_public;
 pub(crate) mod hosted;
+mod inputs;
 mod job;
 pub mod projection;
-use host::{BytecodeInputs, Scalars};
 use host_public::{launch_public, PublicArgs};
+use inputs::{BytecodeInputs, Scalars};
 use job::STATIC_ROWS_ROLE;
 pub use job::{BytecodeJob, BytecodeLayout, DeviceBytecode};
 
@@ -971,11 +971,6 @@ impl Translation {
         Ok(Self { events, written })
     }
 
-    #[cfg(test)]
-    pub(crate) fn events(&self) -> &[(Action, EventId<'static>)] {
-        &self.events
-    }
-
     /// Checks that the plan skips every input slot of `schedule`, which the
     /// schedule's values derive, and marks as derived each computed slot
     /// whose cell the plan skips.
@@ -1149,5 +1144,5 @@ pub(crate) fn receipt_values(
     Some((values, claims))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "cuda"))]
 mod tests;

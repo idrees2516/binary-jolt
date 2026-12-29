@@ -354,7 +354,7 @@ impl LinkGroup {
         first: bool,
     ) -> Result<Self, SumcheckError<F128>> {
         let eq = EqHalves::new(&draw.u);
-        if ranks.len() != records.len() {
+        if ranks.len() != records.iter().filter(|record| record.flavour.is_some()).count() {
             return Err(missing("straddle rank count disagrees with replay"));
         }
         let mut weights = CycleSupport::gather(ranks.len(), 1, |ordinal, pushes| {

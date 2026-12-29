@@ -1,22 +1,14 @@
-#[cfg(any(feature = "cuda", all(test, feature = "test-utils")))]
+#[cfg(feature = "cuda")]
 mod messages;
-#[cfg(all(test, feature = "test-utils"))]
+#[cfg(all(test, feature = "cuda", feature = "test-utils"))]
 pub(in crate::backend) mod oracle;
-#[cfg(any(feature = "cuda", all(test, feature = "test-utils")))]
+#[cfg(feature = "cuda")]
 pub(in crate::backend) mod writer;
-#[cfg(all(not(feature = "cuda"), test, feature = "test-utils"))]
-use std::sync::Arc;
-#[cfg(any(feature = "cuda", all(test, feature = "test-utils")))]
+#[cfg(feature = "cuda")]
 use writer::Layout as WriterLayout;
-#[cfg(all(not(feature = "cuda"), test, feature = "test-utils"))]
-use writer::{ArithmeticWriter, Scatter};
 
-#[cfg(all(not(feature = "cuda"), test, feature = "test-utils"))]
-use super::shared::Shared;
 use crate::backend::CudaSession;
 use crate::bitz::aux_reduce::records_projection::PlacedRows;
-#[cfg(all(not(feature = "cuda"), test, feature = "test-utils"))]
-use crate::bitz::aux_reduce::records_projection::ScatterRows;
 use crate::bitz::aux_reduce::records_projection::{folded_view, split_catalogue};
 use crate::bitz::compact::{
     CompactSource, PayloadWriter, RecordError, RecordMetadata, RecordTables, ScatterReceipt,
@@ -24,20 +16,12 @@ use crate::bitz::compact::{
 use crate::bitz::launch::BitzBitViewArgs;
 use crate::device::DeviceTable;
 use binary_jolt_integer::Modulus;
-#[cfg(all(not(feature = "cuda"), test, feature = "test-utils"))]
-use binary_jolt_prover::bitz::front::IntegerRun;
 use binary_jolt_prover::bitz::front::PlacedGeometry;
 use binary_jolt_prover::error::BinaryJoltProverError;
-#[cfg(all(not(feature = "cuda"), test, feature = "test-utils"))]
-use binary_jolt_transcript::schedule::Output;
 use binary_jolt_verifier::bitz::auxiliary::AuxSource;
 use binary_jolt_verifier::bitz::leaves::PieceClass;
 use binary_jolt_verifier::bitz::piop::IntegerLayout;
 use binary_jolt_verifier::bitz::plan::{BitzPlan, PrimeSource};
-#[cfg(all(not(feature = "cuda"), test, feature = "test-utils"))]
-use binary_jolt_verifier::grinding::VectorProver;
-#[cfg(all(not(feature = "cuda"), test, feature = "test-utils"))]
-use binary_jolt_verifier::transcript::BinaryJoltTranscript;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use jolt_field::F128;
@@ -51,11 +35,9 @@ use crate::device::{ProofContext, Shape, TableId, BITZ_FRONT, OUTER};
 
 use super::partials::PartialLayout;
 use super::piop::BitzPiopLayout;
-#[cfg(any(feature = "cuda", all(test, feature = "test-utils")))]
+#[cfg(feature = "cuda")]
 use super::piop::PrimeParameters;
 use super::{device_error, BitzError};
-#[cfg(all(not(feature = "cuda"), test, feature = "test-utils"))]
-use crate::backend::outer::sparse::JointOuter;
 use crate::backend::outer::sparse::{SparseLayout, SparseReplay};
 
 #[derive(Debug, thiserror::Error)]
@@ -97,7 +79,7 @@ pub(crate) struct BitzLayouts {
     tree: Box<PlacedForestLayout>,
     auxiliary: Option<Auxiliary>,
     guard: TableId<F128>,
-    #[cfg(any(feature = "cuda", all(test, feature = "test-utils")))]
+    #[cfg(feature = "cuda")]
     writer: Option<WriterLayout>,
     catalogue: (TableId<F128>, Vec<[u64; 10]>),
     fault_slot: Option<TableId<F128>>,
@@ -192,64 +174,6 @@ impl BitzLayouts {
 
     pub(crate) fn auxiliary_whir(&self) -> Option<&AuxiliaryWhir> {
         self.auxiliary.as_ref().map(|a| &a.whir)
-    }
-
-    #[cfg(all(not(feature = "cuda"), test, feature = "test-utils"))]
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "mirrors submit::Input fields for host-backed tests"
-    )]
-    pub(in crate::backend) fn submit_placed_host<'a>(
-        &self,
-        ctx: &ProofContext,
-        source: CompactSource,
-        native: Option<(&'a CudaSession<'a>, ScatterRows<'a>, PlacedGeometry<'a>)>,
-        transcript: &'a mut BinaryJoltTranscript,
-        scatter: &'a mut Scatter<'a>,
-        keccak: Option<Shared<'a, '_>>,
-        vectors: Option<&'a mut VectorProver>,
-        wire: &'a mut Output,
-    ) -> Result<IntegerRun, BinaryJoltProverError> {
-        let error = |e| BinaryJoltProverError::Device(Box::new(e));
-        if native
-            .as_ref()
-            .is_some_and(|(_, _, p)| !self.admits_placed(p))
-        {
-            return Err(error(BitzError::Shape));
-        }
-        let joint = (!self.sparse.is_empty()).then(|| Arc::new(JointOuter::default()));
-        let native = native.map(|(session, rows, _)| {
-            (
-                session,
-                SparseReplay {
-                    rows,
-                    writer: joint.clone(),
-                },
-            )
-        });
-        let mut pending = crate::backend::memory::replay_verifier(transcript);
-        let mut writer = ArithmeticWriter {
-            layouts: self,
-            ctx,
-            source,
-            transcript: &mut pending,
-            wire,
-            scatter,
-            keccak,
-            vectors,
-        };
-        let run = self
-            .produce(
-                ctx,
-                BorrowedArithmetic {
-                    source,
-                    native,
-                    writer: &mut writer,
-                },
-            )
-            .map_err(error)?;
-        transcript.duplex_sponge_state = pending.duplex_sponge_state;
-        Ok(run)
     }
 
     #[cfg(not(feature = "cuda"))]
@@ -365,6 +289,7 @@ impl BitzLayouts {
         let ticket = NEXT
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |x| x.checked_add(1))
             .map_err(|_| BitzError::ScheduleReceipt)?;
+        let scatter_span = tracing::info_span!("cuda.bitz.scatter").entered();
         let (bound, recipe, jobs, scatter) = self.piop.records.prepare_placed(
             ctx,
             source,
@@ -378,6 +303,7 @@ impl BitzLayouts {
                 )
             },
         )?;
+        drop(scatter_span);
         let records = bound.tables(source).map_err(device_error)?;
         let workspace = ArithmeticWorkspace {
             ticket,
@@ -552,7 +478,7 @@ impl BitzLayouts {
             tree,
             auxiliary,
             guard,
-            #[cfg(any(feature = "cuda", all(test, feature = "test-utils")))]
+            #[cfg(feature = "cuda")]
             writer: Some(WriterLayout::declare(shape, integer, plan, split_pieces)?),
             catalogue,
             fault_slot: None,

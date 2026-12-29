@@ -23,8 +23,6 @@ use std::ptr;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 mod ffi;
-#[cfg(test)]
-pub(crate) mod model;
 pub mod program;
 mod recipes;
 

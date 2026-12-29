@@ -196,8 +196,23 @@ impl<D: DigitWord>
         session.source.release_plan()?;
         drop_in_background_thread(plan);
         drop(trace);
-        let [h_router, h_read, h_val, h_pc] =
+        let [mut h_router, h_read, h_val, h_pc] =
             bytecode_tables_with_weights(witness.bytecode, &weights)?;
+        match (inputs.relation.stall_index(), inputs.challenges.stall) {
+            (Some(index), Some(weight)) => {
+                *h_router
+                    .get_mut(index)
+                    .ok_or(KernelError::InvariantViolation {
+                        reason: "final bytecode row exceeds the address domain",
+                    })? += weight;
+            }
+            (None, None) => {}
+            _ => {
+                return Err(KernelError::geometry(
+                    "the stall term lacks its index or weight",
+                ))
+            }
+        }
         let pairs = vec![(h_router, router), (h_read, read), (h_val, val), (h_pc, pc)];
         let membership =
             BytecodeMembership::new(witness.bytecode, inputs.relation, inputs.challenges.kappa)?;

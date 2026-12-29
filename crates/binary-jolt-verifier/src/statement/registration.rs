@@ -29,6 +29,7 @@ pub(super) struct IntegerRegistration {
     digest: DescriptorDigest,
     parameter_set: u16,
     pub(super) placement_digest: Option<[u8; 32]>,
+    zero_knowledge: bool,
 }
 
 impl IntegerRegistration {
@@ -42,11 +43,17 @@ impl IntegerRegistration {
             digest,
             parameter_set: fields.parameter_set,
             placement_digest,
+            zero_knowledge: row.is_zero_knowledge(),
         }
     }
 }
 
 impl FamilyDescriptor {
+    /// Whether the bound row is zero-knowledge, so that its crossing records stay private.
+    pub(super) fn hides_crossings(&self) -> bool {
+        self.registration.is_some_and(|row| row.zero_knowledge)
+    }
+
     pub(crate) fn matches_native_context(
         &self,
         entries: &[FamilyEntry],

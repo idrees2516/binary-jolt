@@ -5,6 +5,7 @@ use crate::commitment::BitsGeometry;
 use crate::grinding::GrindBits;
 use crate::whir::error::{try_vec, WhirError, WhirPart};
 use crate::whir::join_schedule::JoinSchedule;
+use crate::whir::lanes::{FinalizerSites, JoinSites, PrivateJoin};
 
 fn cap_grinding(site: Option<GrindBits>, cap: GrindBits) -> Option<GrindBits> {
     site.map(|bits| if bits.get() > cap.get() { cap } else { bits })
@@ -144,6 +145,119 @@ impl Schedule {
             });
         }
         schedule.parameters = parameters;
+        Ok(schedule)
+    }
+}
+
+impl Schedule {
+    /// The join that the experimental policy gives a private trace on this schedule and a
+    /// key's static table of `mu_s ≥ 5` variables, both at the trace's width, carrying no
+    /// soundness claim: the tail takes this schedule's later levels and sites on the least
+    /// power of two of main rows over both messages, and the static table enters with the
+    /// trace's level-0 query count when it fits, every position otherwise.
+    ///
+    /// An `advice` source enters third, after the static table, and the tail carries its
+    /// extra rows after the trace's.
+    pub fn committed_join(
+        &self,
+        mu_s: usize,
+        advice: Option<&Schedule>,
+    ) -> Result<PrivateJoin, WhirError> {
+        let invalid = WhirError::InvalidSchedule { level: 0 };
+        let (Lanes::Private { entry, base, .. }, Some((first, later))) =
+            (self.lanes, self.levels.split_first())
+        else {
+            return Err(invalid);
+        };
+        let lanes = self.private_level(0)?.ok_or(invalid.clone())?;
+        let advised = advice.map(|advice| advice.private_level(0)).transpose()?;
+        let advised = advised
+            .map(|lanes| lanes.ok_or(invalid.clone()))
+            .transpose()?;
+        let static_c = mu_s.checked_sub(first.k).ok_or(invalid.clone())?;
+        let messages = (1usize << first.c).checked_add(1 << static_c);
+        let message = advised.map_or(0, |advice| advice.coefficients() - advice.extra());
+        let messages = messages.and_then(|m| m.checked_add(message));
+        let main = messages.and_then(usize::checked_next_power_of_two);
+        let top = main.ok_or(invalid.clone())?.trailing_zeros() as usize;
+        let mut mu = top;
+        let mut levels = try_vec(WhirPart::Levels, later.len())?;
+        for at in later {
+            mu = mu.checked_sub(at.k).ok_or(invalid.clone())?;
+            let d = mu + at.d.saturating_sub(at.c);
+            let level = Level {
+                c: mu,
+                d,
+                ..at.clone()
+            };
+            levels.push(level);
+        }
+        let ends = &self.parameters.closing_grind_bits;
+        let (head, last) = (
+            ends.first().copied().flatten(),
+            ends.last().copied().flatten(),
+        );
+        let mut closing = vec![head; mu.saturating_sub(1)];
+        closing.push(last);
+        let carry = lanes.extra() + advised.map_or(0, |advice| advice.extra());
+        let finalizer = FinalizerSites::default();
+        let tail = Self {
+            mu: top,
+            res: mu,
+            levels,
+            parameters: OpeningParameters {
+                bridge_grind_bits: None,
+                closing_grind_bits: closing,
+            },
+            // The tail's entry is the first transition, so its sites are the
+            // trace's later sites (`specs/zk-whir.md`, "Private join").
+            lanes: Lanes::Private {
+                carry,
+                entry: first.next_batch_grind_bits,
+                base,
+                finalizer,
+            },
+        };
+        tail.check_lanes()?;
+        let queries = match first.queries {
+            Queries::Count(q) if u64::from(q) < 1 << (static_c + 3) => first.queries,
+            Queries::Count(_) | Queries::All => Queries::All,
+        };
+        let statics = Self::static_entrance(mu_s, first.k, queries, None)?;
+        let sites = JoinSites {
+            bridge: self.parameters.bridge_grind_bits,
+            entry,
+            rounds: first.fold_grind_bits.clone(),
+        };
+        let sources = [self.clone(), statics].into_iter().chain(advice.cloned());
+        PrivateJoin::new(sources.collect(), sites, tail)
+    }
+
+    /// The private advice source that the experimental policy joins to this trace
+    /// schedule, carrying no soundness claim: [`Self::ADVICE_MU`] packed variables in two
+    /// Johnson levels, the first folding the trace's level-0 `k` with its queries.
+    pub fn private_advice(&self) -> Result<Self, WhirError> {
+        let first = self.levels.first();
+        let first = first.ok_or(WhirError::InvalidSchedule { level: 0 })?;
+        let c = Self::ADVICE_MU.checked_sub(first.k + 3);
+        let c = c.ok_or(WhirError::InvalidSchedule { level: 0 })?;
+        let geometry = BitsGeometry {
+            log_rows: Self::ADVICE_MU - 1,
+        };
+        let levels = [
+            (first.k, c + 3, c + 7, first.queries, None),
+            (3, c, c + 6, Queries::Count(64), None),
+        ];
+        let mut schedule = Self::from_levels(geometry, &levels)?
+            .with_johnson_level(0)?
+            .with_johnson_level(1)?;
+        schedule.lanes = Lanes::Private {
+            carry: 0,
+            entry: None,
+            base: None,
+            finalizer: FinalizerSites::default(),
+        };
+        schedule.check_lanes()?;
         Ok(schedule)
     }
 }

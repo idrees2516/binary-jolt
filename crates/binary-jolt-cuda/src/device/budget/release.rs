@@ -249,23 +249,6 @@ impl StrictReleaseCapacities {
         })
     }
 
-    /// Derives capacities from the staged descriptor, checking port presence.
-    pub fn from_families(
-        families: &FamilyDescriptor,
-        ports_present: bool,
-    ) -> Result<Self, Rv64iPlanError> {
-        let (_, links, ports) = families.staged_ports()?;
-        if ports_present == ports.is_empty() {
-            return Err(Rv64iPlanError::Geometry);
-        }
-        let rows = Self::bytecode_rows(families.layout().log_K_bytecode())?;
-        let capacities = Self::from_descriptor(families, rows, &links)?;
-        if ports_present && capacities.reduce_family.is_none() {
-            return Err(Rv64iPlanError::Geometry);
-        }
-        Ok(capacities)
-    }
-
     fn bytecode_rows(log_k: usize) -> Result<usize, Refusal> {
         1_usize
             .checked_shl(u32::try_from(log_k).map_err(|_| Refusal::Overflow)?)
@@ -388,11 +371,7 @@ impl Shape {
             false,
         )?;
         shape.continuation_advice(advice)?;
-        let chains = checked
-            .chains()
-            .map_err(BinaryJoltVerifierError::ProofShape)?;
-        let bytes = keccak::capacity(chains, checked.families())?;
-        shape.finish_node(bytes).map_err(Into::into)
+        shape.finish_node(None).map_err(Into::into)
     }
 
     pub(super) fn finish_node(mut self, gkr: Option<usize>) -> Result<Self, Refusal> {
@@ -558,6 +537,7 @@ impl Shape {
         }
         shape.reduce_cycles(layout, capacities.reduce_family)?;
         shape.expand(capacity)?;
+        shape.declare_keccak(keccak::capacity(chains, families)?)?;
         check_whir_close(checked, &admitted, commit, &shape).map_err(|error| match error {
             BitzError::Capacity(refusal) => Rv64iPlanError::Capacity(refusal),
             _ => Rv64iPlanError::Geometry,
@@ -656,9 +636,7 @@ impl Shape {
         let arith = families.record_arithmetic(prepared.as_ref());
         let chains = Chains::of_families(arith.map(|a| &a.plan().schedule.levels), families)
             .map_err(|_| Rv64iPlanError::Geometry)?;
-        if matches!(self.storage, Storage::Working { .. }) {
-            self.declare_keccak(keccak::capacity(chains, families)?)?;
-        }
+        self.declare_keccak(keccak::capacity(chains, families)?)?;
         let hosting =
             Hosting::for_staged_descriptor(families).map_err(|_| Rv64iPlanError::Geometry)?;
         let (plan, links, ports) = families
@@ -723,6 +701,9 @@ impl Shape {
         self.declare_router_bridge_if_fits(capacities.prefix_members, capacities.projection)?;
         self.reduce_cycles(layout, capacities.reduce_family)?;
 
+        let keccak = self.keccak.take();
+        #[cfg(not(feature = "cuda"))]
+        let _ = keccak;
         let layouts = ContinuationLayouts {
             outer_products: self.outer_products.take(),
             families: families.clone(),
@@ -730,6 +711,8 @@ impl Shape {
             routers: mem::take(&mut self.routers),
             reduce: mem::take(&mut self.reduce),
             bitz: self.bitz.take(),
+            #[cfg(feature = "cuda")]
+            keccak,
         };
         let binding = StrictReleaseCutBinding {
             families: families.clone(),

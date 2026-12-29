@@ -3,6 +3,7 @@ use super::{
     advice::{CommittedAdvice, StagedHeader},
     *,
 };
+use crate::bitz::piop::IntegerMask;
 use binary_jolt_verifier::advice::AdviceError;
 
 /// Prove a standalone execution with a kind-5 header. The verifier must
@@ -51,27 +52,32 @@ pub fn prove_staged<S: BitsCommitmentProver>(
     )
 }
 
-/// Proves on the CPU an execution without M or Xbigint, which `admission`
+/// Proves on the CPU an execution without Xbigint, which `admission`
 /// admitted under `statement` and `preprocessing`, and whose caller writes the
-/// front: `header` holds the bytes before the trace commitment and
-/// `transcript` binds them, `commit` commits the trace rows on it and returns
-/// the commitment's bytes and the trace state, and every stage send passes
-/// through `sends`. `S` writes the openings.
+/// front: `header` holds the bytes before the trace commitment, `classes` the
+/// row's crossing classes, and `transcript` binds them. `commit` commits the
+/// trace rows on it and returns the commitment's bytes and the trace state.
+/// Every stage send passes through `sends`, and `mask` pads the prime sends of
+/// M. The hidden advice of a zero-knowledge genesis's admission runs its host
+/// and reduction, and `S` opens it with the trace. `S` writes the openings.
 pub fn prove_with_front<S: BitsCommitmentDriver, T: PreparedTranscript, E: StageSink>(
     preprocessing: &ProverPreprocessing<S>,
     (statement, admission): (&Statement, &WitnessAdmission),
     witness: &BinaryJoltWitness,
     backend: &BinaryJoltBackend,
-    sends: &mut E,
-    (header, transcript): (Vec<u8>, T),
+    (sends, mask): (&mut E, Option<&dyn IntegerMask>),
+    (header, classes, transcript): (Vec<u8>, CrossingRecords, T),
     commit: impl FnOnce(&[BitsRow], &mut T) -> Result<(Vec<u8>, S::TraceState), BinaryJoltProverError>,
 ) -> Result<Vec<u8>, BinaryJoltProverError> {
-    if !admission.admits(preprocessing, statement, witness)? {
+    if !admission.admits_hidden(preprocessing, statement, witness)? {
         return Err(BinaryJoltProverError::AdmissionMismatch);
     }
     let checked = admission.checked(preprocessing, statement, witness)?;
-    let configuration = checked.layout().configuration();
-    if configuration.m() || configuration.xbigint() {
+    let checked = match mask {
+        Some(mask) => checked.with_arithmetic(mask.arithmetic().clone())?,
+        None => checked,
+    };
+    if checked.layout().configuration().xbigint() {
         let unsupported = DomainError::Context("configuration");
         return Err(BinaryJoltVerifierError::Descriptor(unsupported).into());
     }
@@ -79,9 +85,13 @@ pub fn prove_with_front<S: BitsCommitmentDriver, T: PreparedTranscript, E: Stage
     let trace = admission.trace(witness)?;
     let front: Front<'_, T, S::TraceState> = Box::new(|rows, transcript| {
         let (frame, state) = commit(rows, transcript)?;
-        Ok(([header, frame].concat(), state))
+        Ok((([header, frame].concat(), classes), state))
     });
-    let proved = ProofExecution::new(SourcePreparation::Cpu).run(|execution| {
+    let mut prepared = ProofExecution::new(SourcePreparation::Cpu);
+    if checked.layout().configuration().m() {
+        execution::bridged::install_integer_slot(&mut prepared, &checked, witness)?;
+    }
+    let proved = prepared.run(|execution| {
         prove_in_execution_with(
             preprocessing,
             checked,
@@ -89,11 +99,14 @@ pub fn prove_with_front<S: BitsCommitmentDriver, T: PreparedTranscript, E: Stage
             trace,
             admission.family(),
             backend,
-            (SinkBackend::default(), sends),
+            (
+                mask.map_or_else(SinkBackend::default, SinkBackend::masked),
+                sends,
+            ),
             &parameters,
             execution,
             (Some(transcript), Some(front)),
-            (),
+            admission.hidden().cloned(),
             |_| {},
         )
     });

@@ -79,7 +79,7 @@ takes the errors of the run of rows that `w` gives it. The premises are those of
 segments `segs` against a rest at any span map (`cert`), the closing script at `closeSpan`
 (`close`), and `w` is the pieces' span maps in order, then `closeSpan` (`span_eq`).
 `crates/binary-jolt-verifier/src/verifier.rs::verify_body`,
-`crates/binary-jolt-verifier/src/stages/reduce/cycles/verify.rs:301`, `:306-317` (a joint draw) -/
+`crates/binary-jolt-verifier/src/stages/reduce/cycles/verify.rs:310`, `:315-326` (a joint draw) -/
 theorem scheduledWithRunView_spanChecked (H : Host) (σ : Shape → Type)
     (facts : Shape → DerivedFacts)
     (batches : ∀ s, HostBatches (H.Route s × H.Instance s) (H.Bundle s) (σ s))

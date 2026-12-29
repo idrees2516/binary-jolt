@@ -535,7 +535,11 @@ fn straddle_fixture(
     (family, records)
 }
 
-fn straddle_draws(family: &PortFamily, kind: StraddleKind, seed: u128) -> (Draws, Vec<PortMember>) {
+pub(super) fn straddle_draws(
+    family: &PortFamily,
+    kind: StraddleKind,
+    seed: u128,
+) -> (Draws, Vec<PortMember>) {
     let mut draws = Draws::new(family, seed);
     let mut rng = random_fields(seed ^ 0xbeef);
     let bits = StraddleKind::ALL.map(|k| (k == kind).then_some(family.records));

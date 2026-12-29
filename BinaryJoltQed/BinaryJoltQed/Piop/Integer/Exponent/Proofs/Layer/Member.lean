@@ -47,7 +47,7 @@ attribute [local instance] fieldComparison lawfulFieldComparison
 /-- **The equality weight of two points**: the product over coordinates of
 `(1 - x k) · (1 - r k) + x k · r k`. It is Rust's `eq`, which in characteristic two multiplies
 the factors `1 + x k + r k`.
-`crates/binary-jolt-verifier/src/points.rs:85` (`eq`) -/
+`crates/binary-jolt-verifier/src/points.rs:86` (`eq`) -/
 def eqWeight {n : ℕ} (x r : Fin n → F) : F :=
   ∏ k, ((1 - x k) * (1 - r k) + x k * r k)
 

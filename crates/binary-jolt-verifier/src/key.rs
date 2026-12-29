@@ -4,9 +4,11 @@
 //! authenticates a cache supplied by an untrusted party.
 
 pub(crate) mod staged;
-pub use staged::{registered_key_prefix, static_transcript_descriptor};
+pub use staged::{registered_key_prefix, static_transcript_descriptor, zk_key_convention};
 
-use crate::admission::descriptor::{DescriptorDigest, RegistrationDescriptor, ENVELOPE_VERSION};
+use crate::admission::descriptor::{
+    DescriptorDigest, DomainError, RegistrationDescriptor, ENVELOPE_VERSION,
+};
 pub use crate::error::KeyError;
 use crate::format::{KeyKind, FORMAT_EPOCH};
 use crate::hash_suite::{HashSuite, SuiteHasher};
@@ -360,6 +362,8 @@ impl<S: BitsCommitmentScheme> ProgramKey<S> {
     ) -> Result<Self, KeyError<S::Error>> {
         metadata.validate().map_err(KeyError::with_scheme)?;
         row.validate_metadata::<S>(&metadata, ProgramMode::Committed)?;
+        let static_key = static_key.under_convention(zk_key_convention(row));
+        let static_key = static_key.ok_or(DomainError::Context("key convention"))?;
         let suite = row.hash_suite();
         let mut transcript: BinaryJoltVerifierTranscript<'static> =
             staged::static_transcript_admitted(row, &program_digest, &metadata)

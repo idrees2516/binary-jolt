@@ -12,7 +12,7 @@
 // `raw_j` is a register's pre-write value at `j`, `P_w` the running sum of `S` through the
 // write's cycle and `raw_end` the register after the chunk, its next checkpoint.
 
-#include "ram/wire.cuh"
+#include "launch.cuh"
 
 #include <stddef.h>
 
@@ -2391,17 +2391,6 @@ extern "C" int bjg_registers_paired_value_terminal(const PairedValueTerminalArgs
       args->len > kPairedValueOpenings - args->first)
     return kInvalidValue;
   paired_value_terminal<<<1, 32, 0, cudaStream_t(stream)>>>(*args, multiplier());
-  return int(cudaGetLastError());
-}
-
-namespace {
-__global__ void memory_pad_tail(F128* wire, const F128* point, unsigned degree, F128Mul mul) {
-  wire[0] = wire[1] = bjg::wire::bind(mul, wire, degree, *point);
-}
-}
-
-extern "C" int bjg_memory_pad_tail(F128* wire, const F128* point, uint32_t degree, void* stream) {
-  memory_pad_tail<<<1, 1, 0, cudaStream_t(stream)>>>(wire, point, degree, multiplier());
   return int(cudaGetLastError());
 }
 

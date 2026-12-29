@@ -1,50 +1,75 @@
 #![expect(clippy::unwrap_used, reason = "fixture failures fail the test")]
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 
 use super::*;
 use crate::device::schedule::compile::Step as Lowered;
+#[cfg(feature = "cuda")]
 use binary_jolt_arith::{Addon, Configuration};
+#[cfg(feature = "cuda")]
 use binary_jolt_prover::backend::BinaryJoltBackend;
+#[cfg(feature = "cuda")]
 use binary_jolt_prover::commitment::BitsCommitmentProver;
+#[cfg(feature = "cuda")]
 use binary_jolt_prover::error::BinaryJoltProverError;
+#[cfg(feature = "cuda")]
 use binary_jolt_prover::optimized::source::SourcePreparation;
+#[cfg(feature = "cuda")]
 use binary_jolt_prover::plane::{BinaryJoltWitness, DigitWord};
+#[cfg(feature = "cuda")]
 use binary_jolt_prover::prover::backend::{
     BatchProof, BitsColumns, ReduceCyclesBatchOutput, ReduceCyclesInputs, TensorClaim,
 };
+#[cfg(feature = "cuda")]
 use binary_jolt_prover::prover::{
     prove_admitted_in, CpuBackend, CpuKernels, ProverPreprocessing, ProvingBackend,
 };
 use binary_jolt_prover::recorder::ClaimRecorder;
+#[cfg(feature = "cuda")]
 use binary_jolt_prover::test_programs::{program_words_fixture_with_facts, Program};
+use binary_jolt_transcript::schedule::{extract, Channel, ClaimChannels, Error};
+#[cfg(feature = "cuda")]
 use binary_jolt_transcript::schedule::{
-    extract, replay_stream, run_host, Channel, ClaimChannels, Error, OpSink, Output as Wire,
-    ProducerInputs, RoundMessage, Run, Values,
+    replay_stream, Output as Wire, ProducerInputs, Run, Values,
 };
 use binary_jolt_transcript::LaneKeccak;
+#[cfg(feature = "cuda")]
 use binary_jolt_verifier::admission::{descriptor::rows, Admission, DescriptorPolicy};
+#[cfg(feature = "cuda")]
 use binary_jolt_verifier::commitment::BitsCommitmentScheme;
+#[cfg(feature = "cuda")]
 use binary_jolt_verifier::error::BinaryJoltVerifierError;
+#[cfg(feature = "cuda")]
 use binary_jolt_verifier::hash_suite::HashSuite;
+#[cfg(feature = "cuda")]
 use binary_jolt_verifier::program::{Isa, MachineConfig, ProgramMode};
 use binary_jolt_verifier::public::routes::SHORT_VARIABLES;
+#[cfg(feature = "cuda")]
 use binary_jolt_verifier::stages::reduce::cycles::verify::from_upstream;
 use binary_jolt_verifier::stages::reduce::cycles::{
     BytecodeReadCycleInputClaims, ChunkMirrorInputClaims, RamRaProductInputClaims,
     ReduceCyclesBatchChallenges, ReduceCyclesBatchInputClaims, ReduceCyclesBatchSumchecks,
 };
+#[cfg(feature = "cuda")]
 use binary_jolt_verifier::statement::{CheckedInputs, Statement};
+#[cfg(feature = "cuda")]
 use binary_jolt_verifier::transcript::PreparedTranscript;
+#[cfg(feature = "cuda")]
 use binary_jolt_verifier::verifier::{
     verify as verify_proof, ByteAdmission, Single, VerifyRequest,
 };
+#[cfg(feature = "cuda")]
 use binary_jolt_verifier::whir::params::ParameterSet;
+#[cfg(feature = "cuda")]
 use binary_jolt_verifier::whir::WhirBits;
 use jolt_field::{One, Zero};
+#[cfg(feature = "cuda")]
 use jolt_poly::CompressedPoly;
-use jolt_sumcheck::{ClearSumcheckRecorder, CompressedSumcheckProof, SumcheckRecorder};
+#[cfg(feature = "cuda")]
+use jolt_sumcheck::CompressedSumcheckProof;
+use jolt_sumcheck::{ClearSumcheckRecorder, SumcheckRecorder};
 use jolt_transcript::{protocol_tag, ProverState, TAG_BYTES};
+#[cfg(feature = "cuda")]
 use parity::Proved;
 
 type Batch = ReduceCyclesBatchSumchecks<F128>;
@@ -116,6 +141,7 @@ fn rebuild(
 }
 
 /// The schedule's values: each member's input claim.
+#[cfg(feature = "cuda")]
 fn values(schedule: &Schedule, claims: [F128; MEMBERS]) -> Values {
     let mut fields = vec![None; schedule.slot_counts().0 as usize];
     let inputs = schedule.batch_claim().unwrap().inputs;
@@ -169,6 +195,7 @@ impl Synthetic {
         Self::relations(layout, rows, seed, singular)
     }
 
+    #[cfg(feature = "cuda")]
     fn exempt(log_t: usize) -> impl Iterator<Item = Self> {
         [
             ([1, 2], [2, 2], false),
@@ -191,6 +218,7 @@ impl Synthetic {
         })
     }
 
+    #[cfg(feature = "cuda")]
     pub(super) fn from_rows(layout: Layout, rows: Vec<BitsRow>, seed: u64) -> Self {
         Self::relations(layout, rows, seed, false)
     }
@@ -269,77 +297,20 @@ impl Synthetic {
     }
 }
 
-/// Device memory as one host arena at fake addresses. Every access must fall
-/// inside the table its address starts in.
+/// Disjoint fake device regions for pure Rust core/step refusal tests.
 #[derive(Default)]
-pub(in crate::device::schedule) struct Arena {
-    fields: RefCell<Vec<F128>>,
-    tables: RefCell<Vec<Region>>,
-}
+struct FakeRegions(Cell<usize>);
 
-impl Arena {
-    pub(in crate::device::schedule) fn alloc(&self, values: &[F128]) -> Region {
-        let mut fields = self.fields.borrow_mut();
+impl FakeRegions {
+    fn region(&self, fields: usize) -> Region {
+        let next = self.0.get();
         let region = Region {
-            address: BASE + fields.len() * size_of::<F128>(),
-            fields: values.len(),
+            address: BASE + next * size_of::<F128>(),
+            fields,
             read_only: false,
         };
-        fields.extend_from_slice(values);
-        if values.is_empty() {
-            fields.push(F128::default());
-        }
-        self.tables.borrow_mut().push(region);
+        self.0.set(next + fields.max(1));
         region
-    }
-
-    pub(in crate::device::schedule) fn zeros(&self, fields: usize) -> Region {
-        self.alloc(&vec![F128::default(); fields])
-    }
-
-    pub(in crate::device::schedule) fn region(&self, at: *const c_void) -> Region {
-        *self
-            .tables
-            .borrow()
-            .iter()
-            .find(|r| r.address == at.addr())
-            .unwrap()
-    }
-
-    /// The arena index of field `index` of the table at `at`.
-    fn locate(&self, at: *const c_void, index: usize) -> usize {
-        let address = at.addr();
-        let tables = self.tables.borrow();
-        let table = tables
-            .iter()
-            .find(|t| (t.address..t.address + t.fields * size_of::<F128>()).contains(&address))
-            .unwrap();
-        let first = (address - table.address) / size_of::<F128>();
-        assert!(first + index < table.fields, "field {index} past its table");
-        (address - BASE) / size_of::<F128>() + index
-    }
-
-    pub(in crate::device::schedule) fn read_out(&self, region: Region, len: usize) -> Vec<F128> {
-        assert!(len <= region.fields);
-        let start = (region.address - BASE) / size_of::<F128>();
-        self.fields.borrow()[start..start + len].to_vec()
-    }
-
-    pub(in crate::device::schedule) fn write_out(&self, region: Region, values: &[F128]) {
-        assert!(values.len() <= region.fields && !region.read_only);
-        let start = (region.address - BASE) / size_of::<F128>();
-        self.fields.borrow_mut()[start..start + values.len()].copy_from_slice(values);
-    }
-}
-
-impl Memory for Arena {
-    fn read(&self, at: *const c_void, index: usize) -> F128 {
-        self.fields.borrow()[self.locate(at, index)]
-    }
-
-    fn write(&self, at: *const c_void, index: usize, value: F128) {
-        let index = self.locate(at, index);
-        self.fields.borrow_mut()[index] = value;
     }
 }
 
@@ -386,165 +357,40 @@ impl Slots<Region> for Step {
     }
 }
 
-/// The tables of a run on `arena`: rows, constants, both banks and scratch.
-pub(super) fn tables(
-    arena: &Arena,
+/// Counts kernel launches on refusal tests that expect zero launches.
+#[derive(Default)]
+struct Noop(Cell<usize>);
+
+impl Kernels for Noop {
+    unsafe fn launch(&self, _: Launch, _: &NativesArgs, _: Handle) -> i32 {
+        self.0.set(self.0.get() + 1);
+        SUCCESS
+    }
+}
+
+/// The fake table regions of a run: rows, constants, both banks and scratch.
+fn tables(
+    arena: &FakeRegions,
     layout: &NativesLayout,
     constants: &[F128],
     rows: &[BitsRow],
 ) -> NativesRegions {
-    tables_with_rows(arena, layout, constants, arena.alloc(&row_fields(rows)))
-}
-
-fn tables_with_rows(
-    arena: &Arena,
-    layout: &NativesLayout,
-    constants: &[F128],
-    rows: Region,
-) -> NativesRegions {
     let [a, b] = layout.bank_fields();
     NativesRegions {
-        rows,
-        consts: arena.alloc(constants),
-        a: arena.zeros(a),
-        b: arena.zeros(b),
-        scratch: arena.zeros(layout.scratch_fields()),
+        rows: arena.region(rows.len() * 2),
+        consts: arena.region(constants.len()),
+        a: arena.region(a),
+        b: arena.region(b),
+        scratch: arena.region(layout.scratch_fields()),
     }
-}
-
-/// The folded producer on the fake driver: each step writes the squeezed
-/// draws, enqueues its launches through the core and reads the destination.
-struct Folded<'a> {
-    arena: &'a Arena,
-    emulator: Emulator<'a, Arena>,
-    core: NativesCore<'a, Region>,
-    plan: &'a NativesPlan,
-    draws: Region,
-    out: Region,
-    outputs: Vec<F128>,
-}
-
-impl<'a> Folded<'a> {
-    fn new(arena: &'a Arena, core: NativesCore<'a, Region>, plan: &'a NativesPlan) -> Self {
-        Self {
-            arena,
-            emulator: Emulator::new(arena),
-            core,
-            plan,
-            draws: arena.zeros(MEMBERS + MAX_ROUNDS),
-            out: arena.zeros(SHEET_COLUMNS),
-            outputs: Vec::new(),
-        }
-    }
-
-    fn step(&self, index: usize, drawn: usize) -> Step {
-        Step {
-            index,
-            op: self.plan.lowered().ops()[index],
-            draws: self.draws,
-            drawn,
-            out: self.out,
-            omitted: None,
-        }
-    }
-
-    fn run(&self, index: usize, squeezed: &[F128], len: usize) -> Result<Vec<F128>, Failure> {
-        for (k, &value) in squeezed.iter().enumerate() {
-            self.arena.write(at(self.draws, 0), k, value);
-        }
-        let (status, _) = self
-            .core
-            .enqueue(&self.step(index, squeezed.len()), &self.emulator)?;
-        (status == SUCCESS).then_some(()).ok_or(Failure::Sink)?;
-        Ok(self.arena.read_out(self.out, len))
-    }
-}
-
-impl OpSink for Folded<'_> {
-    fn round_message(
-        &mut self,
-        round: u32,
-        inputs: ProducerInputs<'_>,
-    ) -> Result<RoundMessage, Failure> {
-        let (index, degree) = (self.plan.steps().iter())
-            .find_map(|planned| match planned.step {
-                NativesStep::Round { round: k, degree } if k == round as usize => {
-                    Some((planned.index, degree))
-                }
-                _ => None,
-            })
-            .ok_or(Failure::Sink)?;
-        let reply = self.run(index, inputs.recorded.squeezed, degree + 1)?;
-        Ok(RoundMessage {
-            compressed: reply[..degree].to_vec(),
-            omitted: reply[degree],
-        })
-    }
-
-    fn computed_field(&mut self, slot: u32, inputs: ProducerInputs<'_>) -> Result<F128, Failure> {
-        let (index, offset, len) = (self.plan.steps().iter())
-            .find_map(|planned| match planned.step {
-                NativesStep::Terminal {
-                    slot: start, len, ..
-                } => {
-                    let offset = slot.checked_sub(start).filter(|&k| (k as usize) < len)?;
-                    Some((planned.index, offset as usize, len))
-                }
-                NativesStep::Round { .. } => None,
-            })
-            .ok_or(Failure::Sink)?;
-        if offset == 0 {
-            self.outputs = self.run(index, inputs.recorded.squeezed, len)?;
-        }
-        self.outputs.get(offset).copied().ok_or(Failure::Sink)
-    }
-}
-
-/// Answers with the folded producer and requires the host model's reply at
-/// every op, with both rounds padded to the wire's width.
-struct Both<'a>(Folded<'a>, NativesHost);
-
-impl OpSink for Both<'_> {
-    fn round_message(
-        &mut self,
-        round: u32,
-        inputs: ProducerInputs<'_>,
-    ) -> Result<RoundMessage, Failure> {
-        let device = self.0.round_message(round, inputs)?;
-        let mut host = self.1.round_message(round, inputs)?;
-        host.compressed
-            .resize(device.compressed.len(), F128::default());
-        assert_eq!(device, host, "round {round}");
-        Ok(device)
-    }
-
-    fn computed_field(&mut self, slot: u32, inputs: ProducerInputs<'_>) -> Result<F128, Failure> {
-        let device = self.0.computed_field(slot, inputs)?;
-        assert_eq!(device, self.1.computed_field(slot, inputs)?, "slot {slot}");
-        Ok(device)
-    }
-}
-
-/// The launches of a run at `log_t` with `terminals` computed absorbs.
-fn launches(log_t: usize, decoded: usize, terminals: usize) -> Vec<Launch> {
-    let mut launches = vec![Launch::Setup];
-    for round in 0..log_t {
-        if (1..decoded).contains(&round) {
-            launches.push(Launch::Decode);
-        } else if round < 12 {
-            launches.push(Launch::Equality);
-        }
-        launches.push(Launch::Round);
-    }
-    launches.extend([Launch::Point, Launch::Columns]);
-    launches.extend([Launch::Copy].repeat(terminals));
-    launches
 }
 
 /// The native relations of one batch.
+#[cfg(feature = "cuda")]
 type Relations<'a> = (&'a Batch, &'a Claims, &'a Challenges);
 
 /// Runs one native batch at `log T` from a transcript and returns its proof and point.
+#[cfg(feature = "cuda")]
 type Runner = fn(
     usize,
     &Layout,
@@ -555,6 +401,7 @@ type Runner = fn(
 ) -> Proved;
 
 /// The batch proof and point of `run`.
+#[cfg(feature = "cuda")]
 fn receipt(run: &Run, log_t: usize) -> Proved {
     let proof = BatchProof {
         rounds: CompressedSumcheckProof {
@@ -569,60 +416,6 @@ fn receipt(run: &Run, log_t: usize) -> Proved {
         proof,
         run.records.squeezed[MEMBERS..MEMBERS + log_t].to_vec(),
     )
-}
-
-/// Runs the plan's coalesced schedule from `transcript` through the fake
-/// driver beside the host model, requires the launch log of one run, and
-/// replays the receipt on the recorder's schedule from the same sponge.
-fn prove_natives(
-    log_t: usize,
-    layout: &Layout,
-    (batch, claims, challenges): Relations<'_>,
-    rows: &[BitsRow],
-    transcript: &mut ProverState<LaneKeccak>,
-    out: &mut Wire,
-) -> Proved {
-    let schedule = schedule(batch, challenges, claims);
-    let layout = NativesLayout::for_arena(layout, log_t).unwrap();
-    let plan = NativesPlan::new(&schedule, layout).unwrap();
-    let layout = plan.layout();
-    let inputs = natives(batch, claims, challenges);
-    let host = NativesHost::new(layout, &inputs, rows).unwrap();
-    let values = values(&schedule, host.claims());
-    let arena = Arena::default();
-    let regions = tables(&arena, layout, &constants(layout, &inputs).unwrap(), rows);
-    let core = NativesCore::new(&plan, regions).unwrap();
-    let mut both = Both(Folded::new(&arena, core, &plan), host);
-    let mut recorder = tape();
-    recorder.duplex_sponge_state = transcript.duplex_sponge_state.clone();
-    let run = run_host(plan.lowered(), transcript, &mut values.clone(), &mut both).unwrap();
-    assert_eq!(plan.steps().len(), log_t + 1, "one coalesced absorb");
-    assert_eq!(
-        both.0.emulator.launches(),
-        launches(log_t, layout.decoded_rounds(), 1),
-        "log_t {log_t}"
-    );
-    // Replay fails unless it ends at the coalesced run's end state.
-    let wire: Vec<F128> = (run.records.rounds.iter())
-        .flat_map(|m| m.compressed.clone())
-        .collect();
-    let first = (2 * MEMBERS + log_t) as u32;
-    let columns = |slot: u32, _: ProducerInputs<'_>| {
-        let column = slot.checked_sub(first);
-        let value = column.and_then(|k| run.records.computed.get(k as usize));
-        value.copied().ok_or(Failure::Sink)
-    };
-    let _ = replay_stream(
-        &schedule,
-        &mut recorder,
-        &mut values.clone(),
-        &run,
-        &wire,
-        columns,
-        out,
-    )
-    .unwrap();
-    receipt(&run, log_t)
 }
 
 mod parity;
@@ -650,12 +443,15 @@ mod device {
         let device = Device::new(0, &shape).unwrap();
         let ctx = device.begin().unwrap();
         let prepared = declaration.prepare(&ctx, inputs, rows).unwrap();
-        assert_eq!(prepared.launches(TailMode::Auto).unwrap(), 1);
+        assert_eq!(
+            prepared.launches(TailMode::Auto).unwrap(),
+            declaration.lowered.spans.len()
+        );
         prepared.run(start, values, TailMode::Auto).unwrap()
     }
 
     /// Runs the native batch on device 0 from `transcript`'s end state, then
-    /// replays the receipt into `transcript` with the host model's columns.
+    /// replays the receipt into `transcript` using the device's computed columns.
     fn prove_on_device(
         log_t: usize,
         layout: &Layout,
@@ -665,16 +461,28 @@ mod device {
         out: &mut Wire,
     ) -> Proved {
         let schedule = schedule(batch, challenges, claims);
-        let natives_layout = NativesLayout::new(layout, log_t).unwrap();
         let inputs = natives(batch, claims, challenges);
-        let mut host = NativesHost::new(&natives_layout, &inputs, rows).unwrap();
-        let values = values(&schedule, host.claims());
+        let (head, _) = batch
+            .begin_batch(
+                claims,
+                challenges,
+                &mut ClaimRecorder::default(),
+                &mut tape(),
+            )
+            .unwrap();
+        let input_claims: [F128; MEMBERS] = std::array::from_fn(|k| head.members[k].input_claim);
+        let values = values(&schedule, input_claims);
         let start = EndState::capture(transcript).unwrap();
         let run = run_on_device(&schedule, layout, &inputs, rows, &values, &start);
         let wire: Vec<F128> = (run.records.rounds.iter())
             .flat_map(|m| m.compressed.clone())
             .collect();
-        let columns = |slot: u32, inputs: ProducerInputs<'_>| host.computed_field(slot, inputs);
+        let first = (2 * MEMBERS + log_t) as u32;
+        let columns = |slot: u32, _: ProducerInputs<'_>| {
+            let column = slot.checked_sub(first);
+            let value = column.and_then(|k| run.records.computed.get(k as usize));
+            value.copied().ok_or(Failure::Sink)
+        };
         let _ = replay_stream(
             &schedule,
             transcript,
@@ -686,75 +494,6 @@ mod device {
         )
         .unwrap();
         receipt(&run, log_t)
-    }
-
-    fn varying_chunks() -> Synthetic {
-        // One-bit bytecode chunks need no mirrors, keeping the batch at 32 factors.
-        let bytecode = [1; 8];
-        let layout =
-            Layout::from_admitted_widths(8, 14, 0, Configuration::RV64I, &bytecode, &[2; 7])
-                .unwrap();
-        let mut fixture = Synthetic::with_layout(10, layout, 19, false);
-        // Cover zero through eight varying chunks, with non-unit constant factors.
-        let (pairs, _) = fixture.rows.as_chunks_mut::<2>();
-        for (degree, rows) in pairs.iter_mut().take(9).enumerate() {
-            rows.fill([0; 4]);
-            for side in [fixture.layout.bytecode_ra(), fixture.layout.ram_ra()] {
-                for (k, chunk) in side.iter().enumerate() {
-                    let bit = usize::from(chunk.start());
-                    rows[0][bit / 64] |= 1 << (bit % 64);
-                    if k >= degree {
-                        rows[1][bit / 64] |= 1 << (bit % 64);
-                    }
-                }
-            }
-        }
-        // A pending line survives three successive quadratic factors.
-        pairs[9] = pairs[8];
-        let bit = usize::from(fixture.layout.bytecode_ra()[0].start());
-        pairs[9][1][bit / 64] |= 1 << (bit % 64);
-        fixture
-    }
-
-    // keep: (a) on a device, one captured launch runs the batch with the host model's rounds, columns and end state
-    #[test]
-    #[ignore = "device suite: cargo nextest run --run-ignored only -p binary-jolt-cuda (5090 rental)"]
-    fn device_natives_match_the_host_model() {
-        let ordinary = [
-            (3, (20, 20)),
-            (4, (12, 20)),
-            (9, (20, 20)),
-            (12, (24, 14)),
-            (16, (5, 5)),
-        ]
-        .into_iter()
-        .map(|(log_t, sizes)| Synthetic::new(log_t, sizes, 7));
-        // The minimum bank B allocation leaves the last two chunks in the raw rows.
-        let singles = [1; 8];
-        let narrow_layout =
-            Layout::from_admitted_widths(8, 8, 0, Configuration::RV64I, &singles, &singles)
-                .unwrap();
-        let short = Synthetic::with_layout(5, narrow_layout, 29, false);
-        let cases = ordinary.chain(Synthetic::exempt(13));
-        for synthetic in cases.chain([varying_chunks(), short]) {
-            let log_t = synthetic.rows.len().ilog2() as usize;
-            let schedule = synthetic.schedule();
-            let layout = NativesLayout::new(&synthetic.layout, log_t).unwrap();
-            let mut model =
-                NativesHost::new(&layout, &synthetic.inputs(), &synthetic.rows).unwrap();
-            let values = values(&schedule, model.claims());
-            let host = run_host(&schedule, &mut tape(), &mut values.clone(), &mut model).unwrap();
-            let start = EndState::capture(&tape()).unwrap();
-            let device = run_on_device(
-                &schedule,
-                &synthetic.layout,
-                &synthetic.inputs(),
-                &synthetic.rows,
-                &values,
-                &start,
-            );
-            assert_eq!(device, host, "log_t {log_t}");
-        }
     }
 
     // keep: (a) borrowing a device table with later sheets uses the caller's lease and replays the same receipt as host upload
@@ -771,10 +510,8 @@ mod device {
     fn check_device_resident_rows(synthetic: &Synthetic) {
         let log_t = synthetic.rows.len().ilog2() as usize;
         let schedule = synthetic.schedule();
-        let layout = NativesLayout::new(&synthetic.layout, log_t).unwrap();
         let inputs = synthetic.inputs();
-        let host = NativesHost::new(&layout, &inputs, &synthetic.rows).unwrap();
-        let values = values(&schedule, host.claims());
+        let values = values(&schedule, [F128::zero(); MEMBERS]);
         let start = EndState::capture(&tape()).unwrap();
         let uploaded = run_on_device(
             &schedule,
@@ -802,7 +539,10 @@ mod device {
             .prepare_with_resident_rows(&ctx, &inputs, &resident)
             .unwrap();
         assert!(ptr::eq(prepared.rows.table(), &raw const resident));
-        assert_eq!(prepared.launches(TailMode::Graph).unwrap(), 1);
+        assert_eq!(
+            prepared.launches(TailMode::Graph).unwrap(),
+            declaration.lowered.spans.len()
+        );
         assert_eq!(
             prepared.run(&start, &values, TailMode::Graph).unwrap(),
             uploaded

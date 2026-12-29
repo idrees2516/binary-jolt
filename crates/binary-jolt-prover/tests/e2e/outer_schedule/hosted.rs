@@ -8,7 +8,7 @@
 
 use crate::support::{counting_loop, narrow, proof_state};
 use crate::witness::router_batches::replay_slots;
-use binary_jolt_arith::family::capacity::RecordEntries;
+use binary_jolt_arith::family::capacity::{RecordEntries, Reservations};
 use binary_jolt_prover::backend::BinaryJoltBackend;
 use binary_jolt_prover::commitment::{transparent::TransparentBits, BitsCommitmentProver};
 use binary_jolt_prover::error::BinaryJoltProverError;
@@ -460,7 +460,7 @@ fn verify_outer(
 /// Draws `spartan.outer` with no statement members.
 fn outer<'s>(
     log_t: usize,
-    records: &'s RecordEntries,
+    records: &'s Reservations,
     transcript: &mut RecordedTranscript,
     vectors: &mut VectorProver,
 ) -> Read<Outer<'s, F128>> {

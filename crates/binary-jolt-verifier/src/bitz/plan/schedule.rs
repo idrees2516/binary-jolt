@@ -29,7 +29,7 @@ use std::sync::OnceLock;
 mod cut;
 mod frontier;
 mod generate;
-#[cfg(any(test, feature = "fixture-generation"))]
+#[cfg(any(test, feature = "test-utils"))]
 mod zk;
 pub(crate) use cut::BigintFrontier;
 #[cfg(test)]
@@ -37,8 +37,8 @@ pub(crate) use cut::BigintFrontier;
 mod tests_policy;
 #[cfg(feature = "fixture-generation")]
 pub use generate::{render_frontier, vector_frontiers};
-#[cfg(feature = "fixture-generation")]
-pub use zk::{zk_candidates, Splits, ZkCandidate, ZkInputs};
+#[cfg(any(test, feature = "test-utils"))]
+pub use zk::{zk_schedule, Splits, ZkCandidate, ZkInputs, ZkSchedule};
 
 /// Bytes of one encoded H or Fq element.
 const ELEMENT_BYTES: u64 = 16;

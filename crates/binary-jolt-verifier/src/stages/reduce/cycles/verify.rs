@@ -15,7 +15,7 @@ use crate::domain::{
 };
 use crate::error::{BinaryJoltVerifierError, ProofDecodeError};
 use crate::grinding::RoundBatch;
-use crate::ids::{BitsReductionDerived, BytecodeCycleDerived, DerivedId, OpeningId};
+use crate::ids::{BitsReductionDerived, BytecodeCycleDerived, CycleWeight, DerivedId, OpeningId};
 use crate::proof::stream::ProofChannel;
 use crate::stages::engine::{self, Batch, Checked, Evidence, Hosted, Instance, Members, Wire};
 use crate::stages::memory::bytecode::{BytecodeFolds, Output as MemoryBytecodeBatchOutput};
@@ -65,6 +65,9 @@ pub struct CyclesClaims<V = F128> {
     /// Sent bytecode folds that the domain holds as values. Their relation
     /// coefficients are then one; otherwise the relation holds the folds.
     pub bytecode_folds: Option<[V; 5]>,
+    /// A zero-knowledge row's stall term of the router fold, which the domain
+    /// holds as a value beside the public folds.
+    pub stall: Option<V>,
 }
 
 impl<V> CyclesClaims<V> {
@@ -106,6 +109,7 @@ impl From<ReduceCyclesBatchInputClaims<F128>> for CyclesClaims {
             chunk_mirror: claims.chunk_mirror,
             straddle: Vec::new(),
             bytecode_folds: None,
+            stall: None,
         }
     }
 }
@@ -180,13 +184,17 @@ pub fn from_upstream<S: BitsCommitmentScheme, V: Clone + 'static>(
     let r_3 = Arc::new(router_cycles.r_3().to_vec());
     let r_4 = Arc::new(memory_read.r_4().map_err(fail)?.to_vec());
     let r_5 = Arc::new(memory_value.r_5().to_vec());
-    let (folds, bytecode_folds) = match &memory_bytecode.bytecode_folds {
-        BytecodeFolds::Public(folds) => (*folds, None),
+    let (mut folds, bytecode_folds, mut stall) = match &memory_bytecode.bytecode_folds {
+        BytecodeFolds::Public { folds, router } => (*folds, None, router.clone()),
         BytecodeFolds::Sent(folds) => match clear_ref::<_, [F128; 5]>(folds, "bytecode folds") {
-            Ok(folds) => (*folds, None),
-            Err(_) => ([F128::one(); 5], Some(folds.clone())),
+            Ok(folds) => (*folds, None, None),
+            Err(_) => ([F128::one(); 5], Some(folds.clone()), None),
         },
     };
+    if let (Some(Ok(term)), [router, ..]) = (stall.as_ref().map(|t| clear_ref::<_, F128>(t, "")), &mut folds) {
+        *router += *term;
+        stall = None;
+    }
     let bytecode_read_cycle = BytecodeReadCycle::new_shared(
         checked.layout(),
         folds,
@@ -265,6 +273,7 @@ pub fn from_upstream<S: BitsCommitmentScheme, V: Clone + 'static>(
         chunk_mirror: ChunkMirrorInputClaims::new(),
         straddle,
         bytecode_folds,
+        stall,
     };
     Ok(Inputs {
         batch: ReduceCyclesBatchSumchecks {
@@ -572,6 +581,18 @@ impl<D: StageDomain> Batch<D> for Prepared<'_, D::Value> {
         let ram = &batch.ram_ra_product;
         let mirror = &batch.chunk_mirror;
         let folds = self.inputs.claims.bytecode_folds.as_ref();
+        let router = DerivedId::BytecodeReadCycle(BytecodeCycleDerived::BytecodeFold(CycleWeight::Router));
+        let derive = |id: &DerivedId| {
+            bytecode.derive_output_term(
+                id,
+                &inputs.bytecode_read_cycle,
+                &points.bytecode_read_cycle,
+                &challenges.bytecode_read_cycle,
+            )
+        };
+        let stall = (self.inputs.claims.stall.as_ref())
+            .map(|stall| Ok::<_, VerifierError>(domain.add(&domain.constant(derive(&router)?), stall)))
+            .transpose()?;
         let terms = vec![
             terminal_with(
                 domain,
@@ -583,14 +604,10 @@ impl<D: StageDomain> Batch<D> for Prepared<'_, D::Value> {
                         DerivedId::BytecodeReadCycle(BytecodeCycleDerived::BytecodeFold(weight)),
                         Some(folds),
                     ) => Ok(Factor::Private(fold(folds, *weight).clone())),
-                    (id, _) => bytecode
-                        .derive_output_term(
-                            id,
-                            &inputs.bytecode_read_cycle,
-                            &points.bytecode_read_cycle,
-                            &challenges.bytecode_read_cycle,
-                        )
-                        .map(Factor::Public),
+                    (id, _) => match stall.as_ref().filter(|_| *id == router) {
+                        Some(stall) => Ok(Factor::Private(stall.clone())),
+                        None => derive(id).map(Factor::Public),
+                    },
                 },
             )?,
             terminal(

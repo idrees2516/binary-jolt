@@ -114,7 +114,7 @@ theorem logicalVector_planXbigintPosition (live : (cls : CatalogueClass) → ℕ
 /-- **The record projection with each Xbigint record read from its source words.** The M
 records are `mRead`, as in `LeafSources.records`. The Xbigint record of call `call` at rank
 `rank` is the record of its source words `sources table call rank`.
-`crates/binary-jolt-verifier/src/bitz/leaves/compile.rs:645-687` (`bigint_original`) -/
+`crates/binary-jolt-verifier/src/bitz/leaves/compile.rs:644-686` (`bigint_original`) -/
 def planSourceRead {logRows : ℕ} (mRead : ConfiguredBits logRows → Records.MOpcode → ℕ →
       Records.MRecord) (sources : ConfiguredBits logRows → Call → ℕ → XbigintSourceWords) :
     ConfiguredBits logRows → (cls : CatalogueClass) → ℕ → cls.Record
@@ -201,8 +201,8 @@ class of the plan's Xbigint layout and its compiled piece at query weight `weigh
 piece's endpoint holds on the source words' bits (`sourceClassBits`), the piece's claim on the
 base's logical vector holds (`XbigintBoundLeaf.PieceClaim`). This is `xbigintEndpointsGivePieces`
 with its placement premise discharged at the base.
-`crates/binary-jolt-verifier/src/bitz/leaves/compile.rs:645-687` (`bigint_original`),
-`crates/binary-jolt-verifier/src/bitz/leaves.rs:270-354` (`normalize_endpoints`) -/
+`crates/binary-jolt-verifier/src/bitz/leaves/compile.rs:644-686` (`bigint_original`),
+`crates/binary-jolt-verifier/src/bitz/leaves.rs:272-363` (`normalize_endpoints`) -/
 theorem planSourceBase_pieceClaim (table : ConfiguredBits logRows)
     (weight : Fin (2 ^ (planBase capacities counts widenMask logRows
       (planSourceRead mRead sources)).system.logBits) → ConcreteBF128Ghash)
@@ -233,7 +233,7 @@ the value of class `i` to its compiled piece. If every piece's endpoint holds on
 source words of the configured table that the oracles hold, and every auxiliary claim holds on
 the committed payload, the claims are in `exponentClaimsLanguage`. This is
 `planClaims_of_endpoints` with its placement premise discharged at the base.
-`crates/binary-jolt-verifier/src/bitz/leaves/compile.rs:645-687` (`bigint_original`),
+`crates/binary-jolt-verifier/src/bitz/leaves/compile.rs:644-686` (`bigint_original`),
 `crates/binary-jolt-verifier/src/bitz/bridge/bigint.rs:345-359` (`RegisteredBigint::register`) -/
 theorem planSourceBase_claims_of_endpoints
     {region : Finset (planBase capacities counts widenMask logRows

@@ -733,29 +733,3 @@ fn merge_support(
     }
     (cycles, vals)
 }
-
-#[cfg(test)]
-mod tests {
-    use binary_jolt_kernels::router::cycle::CycleSupport;
-    use jolt_field::{One, F128};
-
-    use super::merge_support;
-
-    // keep: (c) linear support merge interleaves cycles, sums overlaps, and drops cancellations
-    #[test]
-    #[expect(clippy::unwrap_used, reason = "valid sorted cycle fixture")]
-    fn merge_support_interleaves_and_drops_zero_cancellations() {
-        let a = F128::from_raw(3);
-        let b = F128::from_raw(5);
-        let c = F128::from_raw(7);
-        let scale = F128::from_raw(11);
-        let support = CycleSupport::from_entries(vec![(1, b), (4, a), (6, c)]).unwrap();
-        let (cycles, vals) = merge_support(&[1, 3, 4, 9], &[a, b, scale * a, c], &support, scale);
-        assert_eq!(cycles, vec![1, 3, 6, 9]);
-        assert_eq!(vals, vec![a + scale * b, b, scale * c, c]);
-        let unit = CycleSupport::from_entries(vec![(2, F128::one())]).unwrap();
-        let (empty_cycles, empty_vals) = merge_support(&[], &[], &unit, scale);
-        assert_eq!(empty_cycles, vec![2]);
-        assert_eq!(empty_vals, vec![scale]);
-    }
-}

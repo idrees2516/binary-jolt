@@ -8,12 +8,12 @@ import BinaryJoltQed.Piop.Integer.Proofs.Bigint.FrontError
 
 The first part of the integer front chooses the prime $q$ and runs the PIOP over
 $\mathbb{F}_q$ that reduces the integer equations of the M records to one query on their logical
-bits (`crates/binary-jolt-verifier/src/bitz/front.rs:379-387`):
+bits (`crates/binary-jolt-verifier/src/bitz/front.rs:382-390`):
 
-* the prime choice, `prime::verify_stream` (`front.rs:379`): a published Proth prime with no
+* the prime choice, `prime::verify_stream` (`front.rs:382`): a published Proth prime with no
   draw, or a sampled prime from the raw draws of the transcript
   (`crates/binary-jolt-verifier/src/bitz/prime/mod.rs:158-165`);
-* the PIOP over $\mathbb{F}_q$, `integer_query_stream` (`front.rs:437`): the joint draw of the
+* the PIOP over $\mathbb{F}_q$, `integer_query_stream` (`front.rs:451`): the joint draw of the
   zero-check point and the equation weights, the record rounds of degree two, the claimed
   residues, the claim weights, the bit rounds of degree two and the final bit value
   (`crates/binary-jolt-verifier/src/bitz/piop/verify.rs:148`, `verify_stream`).
@@ -84,7 +84,7 @@ is that the carried claims hold and the integer equations hold on the record bit
 (`IntegerStage.inputLanguage`); the output claim is that the carried claims hold and the query is
 true, with a positive modulus that fits every exponent level (`IntegerStage.queryLanguage`). An
 honest run fails only when the sampler aborts.
-`crates/binary-jolt-verifier/src/bitz/front.rs:379-387` -/
+`crates/binary-jolt-verifier/src/bitz/front.rs:382-390` -/
 def bitzPrefixOStage :
     OStage ctx.Bundle ctx.Bundle ctx.front.Stage (ctx.front.Stage × BitQuery ctx.front.plan.system)
     where

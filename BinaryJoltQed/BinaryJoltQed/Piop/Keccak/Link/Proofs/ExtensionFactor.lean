@@ -41,7 +41,7 @@ open Verifier.Transcript (F128)
 coordinates, or fewer than 64 and the index does not fit them. Otherwise it is the product, over
 coordinates `x` with position `bit`, of `x` when bit `bit` of the index is set and `1 - x`
 elsewhere. Rust's machine word has 64 bits.
-`crates/binary-jolt-verifier/src/points.rs:97`, `eq_index` -/
+`crates/binary-jolt-verifier/src/points.rs:98`, `eq_index` -/
 def rustEqIndex (point : List F128) (index : ℕ) : Option F128 :=
   if 64 < point.length ∨ (point.length < 64 ∧ 2 ^ point.length ≤ index) then none
   else some (List.ofFn fun bit : Fin point.length =>

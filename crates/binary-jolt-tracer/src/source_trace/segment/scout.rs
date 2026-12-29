@@ -5,7 +5,9 @@ use std::{
 };
 
 #[cfg(feature = "transpile-experimental")]
-use crate::transpile::{NativeSegmentProgram, TranspiledProgram};
+use crate::transpile::{
+    NativeOutcome, NativeSegmentProgram, NativeSegmentSession, TranspiledProgram,
+};
 use crate::BinaryJoltProgram;
 use binary_jolt_arith::{family::capacity::RecordType, Bytecode};
 use binary_jolt_isa::{DecodeMode, PortCall, PortWords, SourceTraceError};
@@ -18,7 +20,6 @@ use rayon::prelude::{
     IndexedParallelIterator, IntoParallelIterator, ParallelIterator, ParallelSlice,
     ParallelSliceMut,
 };
-use tracing::trace_span;
 
 use super::super::{
     port_scratch, DecodedInstruction, ScoutInput, SourceExecution, SourceProgram,
@@ -218,7 +219,7 @@ enum Engine {
         straddles: [u8; RecordType::STRADDLE_CLASSES],
     },
     #[cfg(feature = "transpile-experimental")]
-    Native(Box<NativeSegmentProgram>),
+    Native(Box<NativeSegmentSession>),
 }
 
 /// Serial execution state and the flat arrays produced since the last handoff.
@@ -229,6 +230,8 @@ pub struct Scout<C = ScoutState> {
     domain_count: usize,
     capture: C,
     lowest_address: u64,
+    word_zero_observable: bool,
+    halt_pcs: Box<[(u64, TerminalEffect)]>,
     longest_unaligned_run: usize,
     halted: bool,
     refusal: Option<SourceTraceError>,
@@ -379,6 +382,16 @@ impl<C> Scout<C> {
             .heap_end
             .checked_sub(lowest_address)
             .ok_or(SegmentError::Geometry)?;
+        let word_zero_observable = execution.cpu.ram.is_observable(lowest_address, false);
+        let mut halt_pcs: Vec<(u64, TerminalEffect)> = execution
+            .program
+            .instructions
+            .iter()
+            .filter_map(|inst| {
+                TerminalEffect::decode(inst.kind).map(|effect| (inst.instruction.address(), effect))
+            })
+            .collect();
+        halt_pcs.sort_unstable_by_key(|&(pc, _)| pc);
         Ok(Scout {
             execution,
             data: SegmentData::default(),
@@ -386,6 +399,8 @@ impl<C> Scout<C> {
             domain_count,
             capture: capture(layout_bytes)?,
             lowest_address,
+            word_zero_observable,
+            halt_pcs: halt_pcs.into_boxed_slice(),
             longest_unaligned_run: 0,
             halted: false,
             refusal: None,
@@ -479,13 +494,14 @@ impl Scout {
 
     #[cfg(feature = "transpile-experimental")]
     pub(crate) fn native(
-        execution: SourceExecution,
+        mut execution: SourceExecution,
         kernel: NativeSegmentProgram,
         domains: usize,
     ) -> Result<Self, SegmentError> {
+        let session = NativeSegmentSession::new(kernel, &mut execution)?;
         let mut scout = Self::from_execution(
             execution,
-            Engine::Native(Box::new(kernel)),
+            Engine::Native(Box::new(session)),
             domains,
             ScoutState::new,
         )?;
@@ -701,32 +717,46 @@ impl Scout {
     /// Runs to the next aligned segment boundary or halt. If execution refuses
     /// a row after completing a prefix, the next call returns the refusal.
     pub fn next_segment(&mut self) -> Result<Option<Segment>, SegmentError> {
-        let _ = self
+        let mut segment = Segment::default();
+        Ok(self.next_segment_into(&mut segment)?.then_some(segment))
+    }
+
+    /// Runs to the next aligned segment boundary or halt, writing the segment
+    /// metadata in place into `segment` to avoid return-by-value copies.
+    pub fn next_segment_into(&mut self, segment: &mut Segment) -> Result<bool, SegmentError> {
+        if self
             .capture
             .post_origin
             .checked_add(self.data.post_words.len() as u64)
             .and_then(|n| n.checked_add((SEGMENT_ROWS as u64 + 1) * 25))
-            .ok_or(SegmentError::Geometry)?;
+            .is_none()
+        {
+            return Err(SegmentError::Geometry);
+        }
         #[cfg(feature = "transpile-experimental")]
         if matches!(self.engine, Engine::Native(_)) {
-            return self.advance_with(|scout, segment, _| {
-                let state = &mut scout.capture;
-                let Engine::Native(kernel) = &scout.engine else {
+            return self.advance_into(segment, |scout, segment, _, _| {
+                let Engine::Native(session) = &mut scout.engine else {
                     return Err(SegmentError::Geometry);
                 };
-                kernel.run(
+                match session.run(
                     &mut scout.execution,
                     &mut scout.data,
-                    &mut state.undo,
-                    &mut state.dirty,
+                    &mut scout.capture.undo,
+                    &mut scout.capture.dirty,
                     &mut segment.census,
                     &mut scout.scratch,
                     &mut scout.call_counts,
-                    &mut state.terminal,
-                )
+                    &mut scout.capture.terminal,
+                    SEGMENT_ROWS,
+                )? {
+                    NativeOutcome::Finished => Ok(Ok(false)),
+                    NativeOutcome::Budget => Ok(Ok(true)),
+                    NativeOutcome::Error(error) => Ok(Err(error)),
+                }
             });
         }
-        self.advance::<false, _, _>(|_, _| false, |_| {})
+        self.advance_mode::<false, _, _>(segment, |_, _| false, |_| {})
     }
 }
 
@@ -1006,6 +1036,22 @@ impl<C> Scout<C> {
             .try_reserve(record_counts.saturating_sub(data.record_counts.len()));
     }
 
+    /// Installs a recycled empty slab onto the scout when its current slab is empty,
+    /// preserving `tape_origin` and reusing already-faulted pages.
+    pub fn install_recycled_slab(&mut self, mut spare: SegmentData) {
+        if !self.data.tape.is_empty()
+            || !self.data.checkpoints.is_empty()
+            || !self.data.ports.is_empty()
+            || !self.data.post_words.is_empty()
+            || !self.data.record_counts.is_empty()
+        {
+            return;
+        }
+        spare.clear_retaining_capacity();
+        spare.tape_origin = self.data.tape_origin;
+        self.data = spare;
+    }
+
     fn replace_slab(&mut self) -> SegmentData {
         self.replace_slab_with(None)
     }
@@ -1018,18 +1064,48 @@ impl<C> Scout<C> {
         mem::replace(&mut self.data, next)
     }
 
+    #[inline]
+    fn word_zero(&self) -> u64 {
+        if self.word_zero_observable {
+            self.execution
+                .cpu
+                .ram
+                .peek_doubleword_raw(self.lowest_address)
+        } else {
+            0
+        }
+    }
+
     pub fn checkpoint(&self) -> Checkpoint {
         self.checkpoint_at(self.data.tape_origin + self.data.tape.len() as u64)
     }
 
     fn checkpoint_at(&self, tape_cursor: u64) -> Checkpoint {
-        let cpu = &self.execution.cpu;
-        let word_zero = if cpu.ram.is_observable(self.lowest_address, false) {
-            cpu.ram.peek_doubleword_raw(self.lowest_address)
+        Checkpoint::capture(&self.execution.cpu, tape_cursor, self.word_zero())
+    }
+
+    #[inline]
+    fn check_halt_at_pc(&mut self) -> bool
+    where
+        C: Capture,
+    {
+        let pc = self.execution.cpu.read_pc();
+        let found = if self.halt_pcs.len() <= 8 {
+            self.halt_pcs.iter().find(|&&(addr, _)| addr == pc).copied()
         } else {
-            0
+            self.halt_pcs
+                .binary_search_by_key(&pc, |&(addr, _)| addr)
+                .ok()
+                .map(|i| self.halt_pcs[i])
         };
-        Checkpoint::capture(cpu, tape_cursor, word_zero)
+        let Some((_, effect)) = found else {
+            return false;
+        };
+        let panicked = &mut self.execution.cpu.ram.jolt_device.panic;
+        let before = *panicked;
+        self.capture.terminal(effect, before);
+        *panicked = effect.panicked(before);
+        true
     }
 
     fn advance<const TRACK: bool, P: FnMut(Option<u8>, u64) -> bool, F: FnMut(StepPrefix<'_>)>(
@@ -1040,7 +1116,26 @@ impl<C> Scout<C> {
     where
         C: Capture,
     {
-        self.advance_with(|scout, segment, checkpoint| {
+        let mut segment = Segment::default();
+        Ok(self
+            .advance_mode::<TRACK, _, _>(&mut segment, trigger, observe)?
+            .then_some(segment))
+    }
+
+    fn advance_mode<
+        const TRACK: bool,
+        P: FnMut(Option<u8>, u64) -> bool,
+        F: FnMut(StepPrefix<'_>),
+    >(
+        &mut self,
+        segment: &mut Segment,
+        trigger: P,
+        observe: F,
+    ) -> Result<bool, SegmentError>
+    where
+        C: Capture,
+    {
+        self.advance_into(segment, |scout, segment, entry_row, entry_tape_cursor| {
             let (starts, straddles) = match &scout.engine {
                 Engine::Interpreter { starts, straddles } => (starts, *straddles),
                 #[cfg(feature = "transpile-experimental")]
@@ -1067,8 +1162,8 @@ impl<C> Scout<C> {
                         straddles,
                         lowest_address: scout.lowest_address,
                         capture: &mut scout.capture,
-                        first_row: checkpoint.row,
-                        first_word: checkpoint.tape_cursor - scout.data.tape_origin,
+                        first_row: entry_row,
+                        first_word: entry_tape_cursor - scout.data.tape_origin,
                         domain: None,
                         call: None,
                         port_extent: 0,
@@ -1082,14 +1177,16 @@ impl<C> Scout<C> {
         })
     }
 
-    fn advance_with(
+    fn advance_into(
         &mut self,
+        segment: &mut Segment,
         produce: impl FnOnce(
             &mut Self,
             &mut Segment,
-            Checkpoint,
+            u64,
+            u64,
         ) -> Result<Result<bool, SourceTraceError>, SegmentError>,
-    ) -> Result<Option<Segment>, SegmentError>
+    ) -> Result<bool, SegmentError>
     where
         C: Capture,
     {
@@ -1097,70 +1194,86 @@ impl<C> Scout<C> {
             return Err(error.into());
         }
         if self.halted {
-            return Ok(None);
+            return Ok(false);
         }
-        let _span = trace_span!("trace.scout").entered();
-        let checkpoint = self
-            .data
-            .checkpoints
-            .last()
-            .copied()
-            .unwrap_or_else(|| self.checkpoint());
+        let (entry_row, entry_tape_cursor, needs_initial) = match self.data.checkpoints.last() {
+            Some(last) => (last.row, last.tape_cursor, false),
+            None => (
+                self.execution.cpu.trace_len as u64,
+                self.data.tape_origin + self.data.tape.len() as u64,
+                true,
+            ),
+        };
         let max_rows = SEGMENT_ROWS + self.longest_unaligned_run.max(1);
-        let _ = self
+        if self
             .execution
             .dimensions
             .trace_length
             .checked_add(max_rows)
-            .ok_or(SegmentError::Geometry)?;
-        let _ = checkpoint
-            .tape_cursor
-            .checked_add((max_rows * 42) as u64)
-            .ok_or(SegmentError::Geometry)?;
-        if self.data.checkpoints.is_empty() {
-            self.data.checkpoints.push(checkpoint);
-        }
-        if self
-            .execution
-            .program
-            .halt_at_pc(&mut self.execution.cpu, |effect, before| {
-                self.capture.terminal(effect, before);
-            })
+            .is_none()
         {
+            return Err(SegmentError::Geometry);
+        }
+        if entry_tape_cursor
+            .checked_add((max_rows * 42) as u64)
+            .is_none()
+        {
+            return Err(SegmentError::Geometry);
+        }
+        if needs_initial {
+            let word_zero = self.word_zero();
+            Checkpoint::push_captured(
+                &mut self.data.checkpoints,
+                &self.execution.cpu,
+                entry_tape_cursor,
+                word_zero,
+            );
+        }
+        if self.check_halt_at_pc() {
             self.halted = true;
-            return Ok(None);
+            return Ok(false);
         }
         let entry = (self.data.checkpoints.len() - 1) as u64;
-        let mut segment = Segment {
-            entry,
-            exit: entry + 1,
-            port_start: self.data.ports.len() as u64,
-            port_end: self.data.ports.len() as u64,
-            census: Census {
-                record_start: self.data.record_counts.len() as u64,
-                ..Census::default()
-            },
+        let first_count = self.data.record_counts.len();
+        segment.entry = entry;
+        segment.exit = entry + 1;
+        segment.port_start = self.data.ports.len() as u64;
+        segment.port_end = segment.port_start;
+        segment.census = Census {
+            record_start: first_count as u64,
+            ..Census::default()
         };
         let cpu = &self.execution.cpu;
         self.capture.start(entry, &cpu.ram.jolt_device);
-        let first_count = self.data.record_counts.len();
-        self.data
-            .record_counts
-            .resize(first_count + self.domain_count, 0);
-        let more = produce(self, &mut segment, checkpoint)?;
+        let counts = &mut self.data.record_counts;
+        if counts.capacity() - first_count < self.domain_count {
+            counts.reserve(self.domain_count);
+        }
+        // SAFETY: `counts` has capacity for `self.domain_count` new zeroed `u64`s.
+        unsafe {
+            std::ptr::write_bytes(counts.as_mut_ptr().add(first_count), 0, self.domain_count);
+            counts.set_len(first_count + self.domain_count);
+        }
+        let more = produce(self, segment, entry_row, entry_tape_cursor)?;
         match more {
             Ok(more) => self.halted = !more,
             Err(error) => self.refusal = Some(error),
         }
-        let exit = self.checkpoint();
+        let exit_tape_cursor = self.data.tape_origin + self.data.tape.len() as u64;
         segment.port_end = self.data.ports.len() as u64;
-        segment.census.tape_words = exit.tape_cursor - checkpoint.tape_cursor;
+        segment.census.tape_words = exit_tape_cursor - entry_tape_cursor;
         if segment.census.rows == 0 {
             self.data.record_counts.truncate(first_count);
-            return more.map(|_| None).map_err(SegmentError::from);
+            return more.map(|_| false).map_err(SegmentError::from);
         }
-        self.data.checkpoints.push(exit);
-        Ok(Some(segment))
+        let word_zero = self.word_zero();
+        Checkpoint::push_captured(
+            &mut self.data.checkpoints,
+            &self.execution.cpu,
+            exit_tape_cursor,
+            word_zero,
+        );
+        Ok(true)
     }
 }
 

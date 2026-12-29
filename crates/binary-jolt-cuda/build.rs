@@ -2,10 +2,11 @@
 //! compiles a `clmad` probe and CUDA sources for `sm_120` (plus `compute_120` PTX)
 //! into a static library, and links it and the static CUDA runtime.
 //! Default builds generate round and record headers without a CUDA toolkit.
-//! `test-utils` also compiles host C++ implementations of the numerical kernels.
 
 #[path = "../binary-jolt-integer/src/field/recipe.rs"]
 mod affine_recipe;
+#[path = "build/engine_codegen.rs"]
+mod engine_codegen;
 #[path = "build/nvcc_cache.rs"]
 mod nvcc_cache;
 #[path = "build/record_codegen.rs"]
@@ -33,7 +34,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
 use nvcc_cache::{DryRun, KeyInputs, ObjectCache, SharedInputs, Snapshot, Stamp, ToolIdentity};
-use sources::{DEVICE_SOURCES, HOST_KERNEL_FILES, SOURCES};
+use sources::{DEVICE_SOURCES, SOURCES};
 
 /// `clmad` (carry-less multiply-add) first appears in CUDA 13.3.
 const MINIMUM: (u32, u32) = (13, 3);
@@ -622,6 +623,7 @@ fn port_limits(out: &Path) -> Result<(), Box<dyn Error>> {
 
 fn main() -> Result<(), Box<dyn Error>> {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=build/engine_codegen.rs");
     println!("cargo:rerun-if-changed=build/nvcc_cache.rs");
     println!("cargo:rerun-if-changed=build/record_codegen.rs");
     println!("cargo:rerun-if-changed=build/round_codegen.rs");
@@ -662,34 +664,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     port_limits(&out)?;
     round_codegen::generate(&out)?;
     record_codegen::generate(&out)?;
-    if env::var_os("CARGO_FEATURE_TEST_UTILS").is_some() {
-        println!("cargo:rustc-link-search=native={}", out.display());
-        let mut bitz_objects = Vec::new();
-        for &(source, path) in HOST_KERNEL_FILES {
-            let object = out.join(format!("{source}_host.o"));
-            let result = Command::new("c++")
-                .args(["-c", "-O2", "-std=c++17"])
-                .arg("-I")
-                .arg(&out)
-                .args(["-I", "cuda", path])
-                .arg("-o")
-                .arg(&object)
-                .output()?;
-            if !result.status.success() {
-                return Err(fail(String::from_utf8_lossy(&result.stderr).into_owned()));
-            }
-            bitz_objects.push(object);
-        }
-        let result = Command::new("ar")
-            .arg("crs")
-            .arg(out.join("libbinary_jolt_cuda_host.a"))
-            .args(bitz_objects)
-            .output()?;
-        if !result.status.success() {
-            return Err(fail("CUDA host archive failed".into()));
-        }
-        println!("cargo:rustc-link-lib=static=binary_jolt_cuda_host");
-    }
+    engine_codegen::generate(&out)?;
     if env::var_os("CARGO_FEATURE_CUDA").is_none() {
         return Ok(());
     }

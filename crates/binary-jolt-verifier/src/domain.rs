@@ -2,12 +2,13 @@
 
 mod prime;
 
-pub use prime::{PrimeDomain, PrimeWork};
+pub use prime::{BatchedTarget, PrimeDomain, PrimeWork};
 
 use crate::bitz::front::BITZ;
 use crate::error::{BinaryJoltVerifierError, ProofDecodeError};
 use crate::field::add_product;
 use crate::ids::{ChallengeId, DerivedId, FamilyExpr, OpeningId};
+use crate::statement::PointerCells;
 use binary_jolt_transcript::event::{Action, EventId};
 use jolt_field::F128;
 use jolt_protocol_traits::claims::{MapCells, SumcheckChallenges};
@@ -17,8 +18,77 @@ use jolt_verifier::VerifierError;
 use std::any::{Any, TypeId};
 use std::borrow::Cow;
 use std::convert::Infallible;
+use std::sync::Arc;
 
 type Read<T> = Result<T, BinaryJoltVerifierError>;
+
+/// The private trace read that a deferred opening claim names
+/// (`specs/zk-hidden-shape.md`, "Shape columns and check order", rule 4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TraceRead {
+    /// The trace's tensor evaluation at `row_point` and `column_point`.
+    Columns {
+        row_point: Vec<F128>,
+        column_point: Vec<F128>,
+    },
+    /// Cycle column `column` of the role's shape columns at `point`, or with
+    /// `shift` its successor with value 1 at row `T`.
+    Cycle {
+        column: usize,
+        point: Vec<F128>,
+        shift: bool,
+    },
+    /// The packed increment word `Inc` at `point`.
+    Increment { point: Vec<F128> },
+    /// `Σ_i eq(point, i) v_(i + shift)` over the `len` bits `v` of the shape
+    /// stream's Classes range from its bit `start`, zero from `v_len` on and,
+    /// when shifted, at each class start in `breaks`.
+    Classes {
+        start: u64,
+        len: u64,
+        point: Vec<F128>,
+        shift: bool,
+        breaks: Vec<u64>,
+    },
+    /// `Σ_k scale_k Σ_i eq(point_k, i) a_(start_k + i)` over the runs
+    /// `(start_k, point_k, scale_k)` of `2^|point_k|` bits of the activity `a`,
+    /// the first column of the Classes range.
+    Activity { runs: ActivityRuns },
+    /// `Σ_i eq(point, i) v_(i + shift)` over the global ranks `v_r` of `len`
+    /// crossing records, zero from `v_len` on: pointer bit `bit` of rank `r`,
+    /// the sum of the trace bits of `r`'s indicators in `cells` whose digit
+    /// value sets it.
+    Pointer {
+        cells: Arc<PointerCells>,
+        len: u64,
+        point: Vec<F128>,
+        bit: usize,
+        shift: bool,
+    },
+    /// `Σ_j weights[j] v_j` over the bits `v` of the integer pad region
+    /// `J_bits` that follows the shape stream.
+    Integer { weights: Vec<F128> },
+    /// `Σ_c weights[c]·T(row_point, c)` over the columns `c` of the static
+    /// face whose first row is `start` in a committed program's static table.
+    Face {
+        start: usize,
+        row_point: Vec<F128>,
+        weights: Vec<F128>,
+    },
+    /// An advised genesis's prefix column `z` of the shape stream at `point`, or with
+    /// `shift` its successor with value 0 past the capacity.
+    Prefix { point: Vec<F128>, shift: bool },
+    /// The advice source's tensor evaluation at `row_point` and `column_point`.
+    Advice {
+        row_point: Vec<F128>,
+        column_point: Vec<F128>,
+    },
+    /// The advice source's bytes `Σ_x eq(point, x)·byte_x`, each byte packed on the raw basis.
+    AdviceBytes { point: Vec<F128> },
+}
+
+/// Runs of the records host's activity: first rank, point and scale.
+pub type ActivityRuns = Vec<(u64, Vec<F128>, F128)>;
 
 /// A vector whose original wire message is absorbed after the terminal check.
 pub struct Bound<V> {
@@ -98,10 +168,10 @@ pub trait StageDomain: ClaimDomain<F128, Value: 'static> {
     /// that undoes per-element transformations keys them by this identity.
     fn receive(&mut self, _event: &EventId<'_>) {}
 
-    /// Registers the trace claim `Σ_c eq(column_point, c)·columns[c]` as the
-    /// next deferred opening claim, produced by the last event on the tape.
-    /// The clear verifier opens the claim itself.
-    fn oblige_trace(&mut self, _columns: &[Self::Value], _column_point: &[F128]) {}
+    /// Registers the value and trace read that `obligation` gives as the next
+    /// deferred opening claim, produced by the last event on the tape. The
+    /// clear verifier opens its claims itself and never calls `obligation`.
+    fn oblige_trace(&mut self, _obligation: impl FnOnce(&Self) -> (Self::Value, TraceRead)) {}
 
     /// Notes a planned skip or absorb in tape order; it takes no read.
     fn step(&mut self, _event: &EventId<'_>, _action: Action) {}
@@ -109,9 +179,9 @@ pub trait StageDomain: ClaimDomain<F128, Value: 'static> {
     /// Runs `work` over the prime-field domain that replays the BitZ front
     /// beside this one. By default, a domain whose values are `F128` runs it
     /// over [`ClearDomain`], and any other stops with `HiddenValue`.
-    fn prime<W: PrimeWork>(&mut self, work: W) -> Read<W::Output> {
+    fn prime<'q, W: PrimeWork<'q>>(&mut self, work: W) -> Read<W::Output> {
         require_clear::<Self::Value>(BITZ)?;
-        Ok(work.run(&mut ClearDomain))
+        work.run(&mut ClearDomain)
     }
 
     fn record_scalar(&self, _label: &'static str, _value: &Self::Value) {}

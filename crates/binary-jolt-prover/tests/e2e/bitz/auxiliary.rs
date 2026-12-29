@@ -133,6 +133,7 @@ fn prove_case(case: &Case, root: Option<AuxRoot>) -> Proved {
             tensor: &tensor,
             target: prime.reduce_u128(case.target),
             levels: &levels,
+            pads: None,
         };
         let witness = BitzWitness::new(&input, &case.words).unwrap();
         let mut transcript = recorded_fixture(SESSION);
@@ -219,6 +220,7 @@ fn verify_case(
             tensor: &tensor,
             target: prime.reduce_u128(case.target),
             levels: &levels,
+            pads: None,
         };
         let source = AuxSource::new(&levels, root.as_ref()).unwrap();
         let committed =

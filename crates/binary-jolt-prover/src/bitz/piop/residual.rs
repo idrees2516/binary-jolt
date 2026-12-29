@@ -80,7 +80,7 @@ where
     }
     let bits = Support::Field.bits(fq, BATCH_LOSS);
     let _ = transcript.grind(bits.map_err(ProverError::from)?)?;
-    // The pad block of the exponent circuit, not yet proved, takes `theta`.
+    // The verifier folds the rows with `theta`. A pad block takes its weights from a replay of that fold.
     let _theta = transcript.challenge(fq, Support::Field)?;
     Ok(())
 }

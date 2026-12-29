@@ -645,7 +645,7 @@ fn piece_value(piece: &Piece, witness: &Witness, layout: &IntegerLayout) -> F128
         PieceClass::BigintAdvice { .. } | PieceClass::BigintNative { .. } => {
             panic!("M fixture has no bigint advice")
         }
-        PieceClass::Auxiliary(_) => panic!("fixture has no auxiliary table"),
+        PieceClass::Auxiliary(_) | PieceClass::Pads => panic!("fixture has no auxiliary table"),
     };
     let (_, block) = layout.m_blocks().find(|&(op, _)| op == opcode).unwrap();
     let PieceWeight::Original(omega) = &piece.weight else {
@@ -663,7 +663,7 @@ fn piece_value(piece: &Piece, witness: &Witness, layout: &IntegerLayout) -> F128
             PieceClass::BigintAdvice { .. } | PieceClass::BigintNative { .. } => {
                 panic!("M fixture has no bigint advice")
             }
-            PieceClass::Auxiliary(_) => panic!("fixture has no auxiliary table"),
+            PieceClass::Auxiliary(_) | PieceClass::Pads => panic!("fixture has no auxiliary table"),
         },
     )
 }

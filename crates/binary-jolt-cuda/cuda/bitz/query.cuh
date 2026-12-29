@@ -1,11 +1,7 @@
 #pragma once
 #include "compact.cuh"
 
-#ifdef __CUDACC__
 #define BJC_QUERY_INLINE __host__ __device__ __forceinline__
-#else
-#define BJC_QUERY_INLINE inline
-#endif
 
 struct BitzQueryArgs {
   bjc::PrimeConstants constants;
@@ -691,7 +687,6 @@ BJC_QUERY_INLINE void round_packet(const BitzQueryArgs& a, uint64_t packet, uint
   }
 }
 
-#ifdef __CUDACC__
 constexpr unsigned WEIGHT_TILES_PER_QUERY_TILE = 8;
 __device__ inline void column_weights(const BitzQueryArgs& a) {
   constexpr unsigned WARP_LOG = 5;
@@ -816,7 +811,6 @@ __device__ inline void column_sums(const BitzQueryArgs& a) {
     __syncthreads();
   }
 }
-#endif
 }
 
 #undef BJC_QUERY_INLINE

@@ -646,7 +646,8 @@ fn every_stream_role_rejects_a_malformed_prefix_identically() {
     ));
 }
 
-// keep: (e) a shape header reserves capacities without live counts, refuses every clear read of them
+// keep: (e) a shape header reserves capacities without live counts, tiles
+// straddles by capacity and refuses every clear read of them
 #[test]
 fn shape_header_reserves_without_live_counts() {
     let configuration = (Configuration::RV64I.with(Addon::M).with(Addon::Zbc)).with(Addon::Zicclsm);
@@ -656,16 +657,11 @@ fn shape_header_reserves_without_live_counts() {
     let dimensions = (TraceExponent::literal::<4>(), 25);
     for ty in [RecordType::StraddleLoad(0), RecordType::StraddleStore(0)] {
         let straddle = Reservations::new([Reservation::new(ty, 1).unwrap()]).unwrap();
-        let (refused, probe) = crate::proof::header_probe::observe(|| {
-            shape_header(&preprocessing, &statement, dimensions, straddle, None).map(drop)
-        });
+        let shaped = shape_header(&preprocessing, &statement, dimensions, straddle, None);
         assert!(matches!(
-            refused,
-            Err(BinaryJoltVerifierError::HiddenValue {
-                check: "straddle live counts"
-            })
+            shaped.unwrap().1.records(),
+            Err(ProofDecodeError::ProofShape)
         ));
-        assert_eq!(probe.count_geometry, 0);
     }
     let reserve = |mul| {
         let types = [

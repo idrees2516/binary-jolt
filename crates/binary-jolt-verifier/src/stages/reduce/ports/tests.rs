@@ -399,6 +399,7 @@ fn one_class_tile_columns_match_prefix_mass() {
                 let point: Vec<F128> = random.by_ref().take(log).collect();
                 let ends = MemberEnds {
                     trace: None,
+                    codes: None,
                     slots: 0,
                     selector: &selector,
                     member: &u,

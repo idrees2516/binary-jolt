@@ -21,7 +21,7 @@ use crate::{
         sparse::SparsePrologue,
     },
     commitment::{BitsCommitmentScheme, BitsGeometry},
-    domain::{clear_ref, StageDomain},
+    domain::{StageDomain, TraceRead},
     error::{BinaryJoltVerifierError, ProofDecodeError},
     grinding::{GrindBits, StreamPhases},
     proof::{
@@ -36,7 +36,7 @@ use crate::{
         router::slots::Output as RouterOutput,
         spartan::lane::{verify::OutputClaims, Output as SpartanOutput},
     },
-    statement::CheckedInputs,
+    statement::{records::Entries, CheckedInputs},
     transcript::SessionTranscript,
     verifier::{
         outer::{verify_outer_stream, OuterShape},
@@ -45,7 +45,7 @@ use crate::{
     },
     whir::WhirVerifierState,
 };
-use binary_jolt_arith::family::capacity::RecordEntries;
+use binary_jolt_arith::family::capacity::Reservations;
 use jolt_field::F128;
 use jolt_transcript::{ClearDomain, FieldTranscript};
 
@@ -59,7 +59,7 @@ pub struct RouterSession<'a, 'wire, T, St, V = F128> {
     pub trace: St,
     pub log_rows: usize,
     pub genesis: Option<WhirVerifierState>,
-    pub auxiliary: Option<AuxPending>,
+    pub auxiliary: Option<AuxPending<V>>,
     pub arithmetic_claims: Option<Vec<TensorClaim<V>>>,
     pub bigint_claims: Option<Vec<TensorClaim<V>>>,
     pub bigint: Option<RegisteredBigint<V>>,
@@ -186,7 +186,7 @@ pub(in crate::verifier) fn read_body<
     let (outer, auxiliary, product, sparse) = outer_stream(
         checked.log_T(),
         front.as_mut().zip(shape),
-        checked.records()?,
+        checked.declared_capacities()?.as_ref(),
         &mut channel,
         &mut phases,
         domain,
@@ -210,9 +210,19 @@ pub(in crate::verifier) fn read_body<
     let products = product
         .iter()
         .map(|endpoint| {
-            phases.with(&mut channel.stream, &mut channel.transcript, |t, v| {
-                RegisteredProduct::register(domain, checked.records()?, endpoint, (t, v))
-            })
+            phases.with(
+                &mut channel.stream,
+                &mut channel.transcript,
+                |t, v| match checked.entries()? {
+                    Entries::Clear(records) => {
+                        RegisteredProduct::register(domain, records, endpoint, (t, v))
+                    }
+                    #[cfg(any(test, feature = "shape-replay"))]
+                    Entries::Reserved(records) => {
+                        RegisteredProduct::register(domain, records, endpoint, (t, v))
+                    }
+                },
+            )
         })
         .collect::<Result<Vec<_>, _>>()?;
     for registered in &products {
@@ -232,7 +242,7 @@ pub(in crate::verifier) fn read_body<
         .filter(|g| g.family.lowering.straddle_family().is_some())
     {
         let point = phases.with(&mut channel.stream, &mut channel.transcript, |t, v| {
-            ValuePoint::draw(geometry, checked.records()?, t, v)
+            ValuePoint::draw(geometry, checked, t, v)
         })?;
         let (_, id) = straddle_value_event(point.slot);
         domain.receive(&id);
@@ -383,16 +393,19 @@ fn register_integer<S: BitsCommitmentScheme, T: SessionTranscript, D: StageDomai
 fn outer_stream<'a, S: Source<'a>, T: FieldTranscript<F128>, D: StageDomain>(
     log_T: usize,
     arithmetic: Option<(&mut IntegerFront<D::Value>, &ArithmeticShape)>,
-    records: &RecordEntries,
+    records: &Reservations,
     channel: &mut Channel<'a, S, T>,
     phases: &mut StreamPhases,
     domain: &mut D,
 ) -> Read<(
     SpartanOutput<D::Value>,
-    Option<AuxPending>,
+    Option<AuxPending<D::Value>>,
     Vec<ProductEndpoint<D::Value>>,
     Option<SparseEndpoints<D::Value>>,
 )> {
+    let pad_bits = arithmetic
+        .as_ref()
+        .and_then(|&(_, shape)| shape.plan.schedule.levels.pads());
     let (mut front, prologue) = if let Some((front, shape)) = arithmetic {
         let bits = shape.sparse.prologue_bits()?;
         let grind = (bits != 0).then(|| GrindBits::new(bits));
@@ -411,6 +424,16 @@ fn outer_stream<'a, S: Source<'a>, T: FieldTranscript<F128>, D: StageDomain>(
     } else {
         (None, None)
     };
+    let pads = front
+        .as_deref_mut()
+        .map(|front| std::mem::take(&mut front.normalized.pads));
+    for pad in pads.unwrap_or_default() {
+        let (_, shape) = pad_bits.ok_or(FrontError::Shape)?;
+        let weights = shape
+            .bit_weights(&pad.terms)
+            .map_err(|_| FrontError::Shape)?;
+        domain.oblige_trace(|_| (pad.value, TraceRead::Integer { weights }));
+    }
     let claims;
     let auxiliary = match front.as_deref_mut() {
         Some(front) => match &front.auxiliary {
@@ -447,8 +470,7 @@ fn outer_stream<'a, S: Source<'a>, T: FieldTranscript<F128>, D: StageDomain>(
     let pending = match front.and_then(|front| front.auxiliary.take()) {
         Some(committed) => {
             let (endpoint, partials) = hosted.next().ok_or(FrontError::Shape)?;
-            let partials: &Vec<F128> = clear_ref(partials, "auxiliary partials")?;
-            let partials = partials.as_slice().try_into();
+            let partials = partials.clone().try_into();
             let partials = partials.map_err(|_| FrontError::Shape)?;
             let pending = committed.into_pending(&endpoint.point, partials);
             Some(pending.map_err(FrontError::from)?)

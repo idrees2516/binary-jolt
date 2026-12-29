@@ -1,6 +1,10 @@
 //! Integer and Bigint share the prime, PIOP, auxiliary and exponent sessions.
 
 use super::*;
+use crate::bitz::piop::{IntegerMask, Proved};
+use binary_jolt_integer::{LeasePool, ProofPrime, Residue};
+use binary_jolt_transcript::public_replica;
+use binary_jolt_verifier::bitz::{piop::IntegerPads, tensor::CoefficientTensor};
 
 impl AuxiliaryCommitted {
     pub fn send(&self, source: &AuxSource, out: &mut Output) -> Result<(), BinaryJoltProverError> {
@@ -354,6 +358,11 @@ impl IntegerRun {
         #[cfg(not(target_os = "zkvm"))] chains: ChainInput<'_, '_>,
     ) -> Result<Self, BinaryJoltProverError> {
         let layout = logical.layout();
+        let mask = match (plan.schedule.levels.pads(), proving.integer_mask()) {
+            (None, None) => None,
+            (Some((_, pads)), Some(mask)) => Some((pads, mask)),
+            _ => return Err(shape()),
+        };
         let selected = tracing::info_span!("bitz.prime")
             .in_scope(|| prime::prove_planned(transcript, &plan.schedule, version))?;
         transcript.record_prime(selected.modulus.value());
@@ -365,28 +374,33 @@ impl IntegerRun {
             .modulus
             .with_lease(|fq| {
                 let pool = fq.lease_pool(rayon::current_num_threads()).map_err(error)?;
-                let piop = tracing::info_span!("bitz.fq_piop")
-                    .in_scope(|| {
-                        transcript.with_integer_prover(|prime_transcript| {
-                            piop::prove_packed(
-                                &fq,
-                                &pool,
-                                logical,
-                                prime_transcript,
-                                output.as_deref_mut(),
-                            )
-                        })
-                    })
-                    .map_err(error)?;
+                let (piop, masked) = tracing::info_span!("bitz.fq_piop").in_scope(|| {
+                    let Some(mask) = mask else {
+                        let piop = transcript.with_integer_prover(|prime_transcript| {
+                            let output = output.as_deref_mut();
+                            piop::prove_packed(&fq, &pool, logical, prime_transcript, output)
+                        });
+                        return Ok((piop.map_err(error)?, None));
+                    };
+                    let out = output.as_deref_mut().ok_or_else(shape)?;
+                    let (piop, masked) = masked_piop((&fq, &pool), logical, mask, transcript, out)?;
+                    Ok::<_, BinaryJoltProverError>((piop, Some(masked)))
+                })?;
                 let tensor = query_tensor(&fq, layout, &piop.query).map_err(error)?;
                 let input = PublicInput {
                     prime: fq,
                     tensor: &tensor.tensor,
-                    target: tensor.target,
+                    target: masked.as_ref().map_or(tensor.target, |m| m.0),
                     levels: &plan.schedule.levels,
+                    pads: masked.as_ref().map(|m| &m.1),
                 };
                 let tables = tracing::info_span!("bitz.exponent_tables")
-                    .in_scope(|| BitzWitness::new_with_source(&input, logical.words(), source))
+                    .in_scope(|| match &masked {
+                        None => BitzWitness::new_with_source(&input, logical.words(), source),
+                        Some((.., bits)) => {
+                            BitzWitness::with_pads(&input, (logical.words(), bits), source)
+                        }
+                    })
                     .map_err(error)?;
                 let committed = source
                     .map(|source| {
@@ -456,6 +470,44 @@ impl IntegerRun {
             })),
         }
     }
+}
+
+/// The masked PIOP of `logical` under `mask` on its pad `block`, written to
+/// `out`, with the batched target, the pad weights and the pad table.
+fn masked_piop<'q, T: PreparedTranscript>(
+    (fq, pool): (&ProofPrime<'q>, &LeasePool<'q>),
+    logical: &PackedLogical,
+    (block, mask): (&IntegerPads, &dyn IntegerMask),
+    transcript: &mut T,
+    out: &mut Output,
+) -> Result<(Proved<'q>, Masked<'q>), BinaryJoltProverError> {
+    block.check_modulus(fq).map_err(error)?;
+    let pads: Vec<_> = mask.pads().iter().map(|p| fq.reduce_le_bytes(p)).collect();
+    if pads.len() != block.residues() {
+        return Err(shape());
+    }
+    let before = public_replica(transcript.integer_prover_transcript());
+    let start = out.position();
+    let prime = transcript.integer_prover_transcript();
+    let proved = piop::prove_packed_masked(fq, pool, logical, prime, &pads, out).map_err(error)?;
+    let body = out.bytes().get(start..).ok_or_else(shape)?;
+    let batched = mask.batch(fq, (logical.layout(), block), body, before)?;
+    let weights = CoefficientTensor::pads(fq, &batched.weights, block).ok_or_else(shape)?;
+    let table = pad_table(block, mask.pads()).ok_or_else(shape)?;
+    Ok((proved, (batched.target, weights, table)))
+}
+
+/// The batched target, the pad weights and the pad table of a masked PIOP.
+type Masked<'q> = (Residue<'q>, CoefficientTensor<'q>, Vec<u64>);
+
+/// The table of a pad `block`, each bit at its [`IntegerPads::bit_index`].
+fn pad_table(block: &IntegerPads, pads: &[Vec<u8>]) -> Option<Vec<u64>> {
+    let [pad_log, bit_log] = block.block_logs().map(u32::from);
+    let mut table = vec![0u64; 1usize.checked_shl(pad_log + bit_log)?.div_ceil(64)];
+    for [_, s] in block.set_bits(pads) {
+        *table.get_mut(s / 64)? |= 1 << (s % 64);
+    }
+    Some(table)
 }
 
 #[cfg(all(test, feature = "test-utils", not(target_os = "zkvm")))]
@@ -620,6 +672,7 @@ mod tests {
                         tensor: &tensor,
                         target,
                         levels: &plan.schedule.levels,
+                        pads: None,
                     };
                     let a = BitzWitness::new_with_source(&input, logical.words(), source.as_ref())
                         .unwrap();

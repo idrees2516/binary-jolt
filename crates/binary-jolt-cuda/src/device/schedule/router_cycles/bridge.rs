@@ -797,9 +797,6 @@ pub mod device_ffi {
     }
 }
 
-#[cfg(feature = "test-utils")]
-pub mod host;
-
 #[cfg(test)]
 #[expect(clippy::expect_used, clippy::unwrap_used, reason = "fixed test values")]
 mod tests;

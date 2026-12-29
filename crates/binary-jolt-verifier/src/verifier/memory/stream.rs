@@ -5,7 +5,7 @@ use super::{
 };
 use crate::stages::memory::read::verify::ReadInputs;
 use crate::{
-    advice::AdvisedExecutionBinding,
+    advice::AdviceRegion,
     commitment::BitsCommitmentScheme,
     domain::{clear, clear_all, StageDomain},
     error::{BinaryJoltVerifierError, ProofDecodeError},
@@ -13,7 +13,7 @@ use crate::{
     stages::memory::bytecode::verify::{AddressInputs, Sender, Shape},
     stages::memory::value::verify::SnapshotEvaluations,
     stages::reduce::ports::prepare_ports_stream,
-    statement::CheckedInputs,
+    statement::{records::Entries, CheckedInputs},
     transcript::SessionTranscript,
     verifier::{reduce::in_batch, CycleSession, RouterSession},
 };
@@ -27,7 +27,7 @@ type Read<T> = Result<T, BinaryJoltVerifierError>;
 )]
 pub(in crate::verifier) fn verify<S: BitsCommitmentScheme, T: SessionTranscript, D: StageDomain>(
     checked: &CheckedInputs<'_, S>,
-    binding: Option<AdvisedExecutionBinding<'_>>,
+    region: Option<AdviceRegion>,
     router: &mut RouterSession<'_, '_, T, S::VerifierState, D::Value>,
     cycles: &CycleSession<D::Value>,
     domain: &mut D,
@@ -60,7 +60,6 @@ pub(in crate::verifier) fn verify<S: BitsCommitmentScheme, T: SessionTranscript,
         .map_err(|error| in_batch(error, "memory.image"))?;
     let address = read.a_ram().map_err(|_| ProofDecodeError::ProofShape)?;
     record!(read_points(&read, address));
-    let region = (binding.filter(|_| router.genesis.is_some())).map(|a| a.identity.region());
     let advice_eval = match &region {
         Some(region) => Some(advice::reduction::verify_stream(
             region, address, r_bit, channel, domain,
@@ -105,7 +104,7 @@ pub(in crate::verifier) fn verify<S: BitsCommitmentScheme, T: SessionTranscript,
 
     record!(stage("memory.bytecode"));
     let bytecode_error = |error| in_batch(error, "memory.bytecode");
-    let endpoint = memory_bytecode::verify::receive_endpoint(checked, channel, &mut *domain)
+    let endpoint = memory_bytecode::verify::receive_endpoint(checked, r_3, channel, &mut *domain)
         .map_err(bytecode_error)?;
     let upstream = (&router.slots, &cycles.output, &read, &value);
     let lanes = cycles.bigint_values.as_ref().map(|b| b.lane_claims());
@@ -147,14 +146,17 @@ pub(in crate::verifier) fn verify<S: BitsCommitmentScheme, T: SessionTranscript,
             &mut channel.transcript,
             |t, v| {
                 let inc_hi = value.claims.registers_val_evaluation.inc_hi.as_ref();
-                reg.prepare(
-                    &mut *domain,
-                    families,
-                    checked.records()?,
-                    (weights, count, inc_hi),
-                    (r_bit, r_3, value.r_5()),
-                    (t, v),
-                )
+                let pushed = (&weights[..], count, inc_hi);
+                let points = (r_bit, r_3, value.r_5());
+                match checked.entries()? {
+                    Entries::Clear(records) => {
+                        reg.prepare(&mut *domain, families, records, pushed, points, (t, v))
+                    }
+                    #[cfg(any(test, feature = "shape-replay"))]
+                    Entries::Reserved(records) => {
+                        reg.prepare(&mut *domain, families, records, pushed, points, (t, v))
+                    }
+                }
             },
         )?);
     }

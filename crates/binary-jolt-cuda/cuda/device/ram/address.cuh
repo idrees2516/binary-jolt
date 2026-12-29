@@ -1,6 +1,6 @@
-// Unified RAM address path: fused compaction + 2-pass MSD radix sort (bits 2..=30,
-// bits % 10 != 1; occupied and non-occupied, with native raw-history validation), phase
-// weight/delta materialization in unused cycle banks, 2/3/4-bit packed parallel-store
+// Unified RAM address path: fused compaction + 2-pass MSD radix sort (bits 2..=30;
+// occupied and non-occupied, with native raw-history validation), phase
+// weight/delta materialization in unused cycle banks, 1/2/3/4-bit packed parallel-store
 // zero-atomic scans, and decoupled protected-store settlement. Included in `cuda/device/ram.cu`.
 #pragma once
 
@@ -2149,6 +2149,150 @@ __global__ void __launch_bounds__(kBlockThreads, 3)
   finish_scan_moments<9, 9>(a, mul, &s_sums2[0][0], f16(a, 14) + uint64_t(blockIdx.x) * 32);
 }
 
+__device__ __forceinline__ F128 shfl_down_f128(F128 v, unsigned offset) {
+  return {uint64_t(__shfl_down_sync(0xffffffffu, unsigned(v.lo), offset)) |
+              (uint64_t(__shfl_down_sync(0xffffffffu, unsigned(v.lo >> 32), offset)) << 32),
+          uint64_t(__shfl_down_sync(0xffffffffu, unsigned(v.hi), offset)) |
+              (uint64_t(__shfl_down_sync(0xffffffffu, unsigned(v.hi >> 32), offset)) << 32)};
+}
+
+// 1-bit final-phase scan (`projected == 2`, `bit == 0`, `phase > 0`, 3 moments `[d0, d1, ex]`).
+__global__ void __launch_bounds__(kBlockThreads, 2)
+    scan_stripes1_fast(const __grid_constant__ AddressArgs ext, F128Mul mul) {
+  const auto& a = ext.stage.args;
+  const auto& raw = ext.stage.raw;
+  if (__syncthreads_or(history_failed(raw))) return;
+
+  const unsigned tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const unsigned r_shift = a.x[2];
+  const uint32_t* meta = meta_ptr(a);
+  const uint32_t flags = meta[3];
+  const bool w_mat = (flags & kFlagWeightsMat) != 0;
+  const bool i_mat = (flags & kFlagIncMat) != 0;
+  const bool p_tab = (flags & kFlagProtTable) != 0;
+  const bool occ = is_occupied(a);
+  const bool prot_fallback = (a.x[20] != 0) && !p_tab;
+
+  __shared__ F128 s_changes[kWarps][2];
+  __shared__ F128 s_sums1[kWarps][3];
+  F128 d0 = {0, 0}, d1 = {0, 0}, ex = {0, 0};
+  F128 p0 = {0, 0}, p1 = {0, 0};
+  auto accum_pair = [&](F128 v0, F128 v1, F128 u0, F128 u1) {
+    if ((v0.lo | v0.hi) && (u0.lo | u0.hi)) d0 = add(d0, mul(v0, u0));
+    if ((v1.lo | v1.hi) && (u1.lo | u1.hi)) d1 = add(d1, mul(v1, u1));
+    if ((v0.lo | v0.hi) && (u1.lo | u1.hi)) ex = add(ex, mul(v0, u1));
+    if ((v1.lo | v1.hi) && (u0.lo | u0.hi)) ex = add(ex, mul(v1, u0));
+  };
+
+  const uint64_t live = live_blocks(a);
+  const uint64_t* records = records_mut(a);
+
+  for (uint64_t b = blockIdx.x; b < live; b += gridDim.x) {
+    const uint64_t start = u64(a, 4)[3 * b], end = u64(a, 4)[3 * b + 1];
+    const unsigned rows = unsigned(end - start);
+    const unsigned first = (rows * warp) / kWarps, last = (rows * (warp + 1)) / kWarps;
+    F128 later0 = {0, 0}, later1 = {0, 0};
+    F128 ch0 = {0, 0}, ch1 = {0, 0};
+
+    for (unsigned step = (last - first + 31) / 32; step-- > 0;) {
+      const unsigned pos = first + step * 32 + lane;
+      const bool active = pos < last;
+      const uint64_t row_idx = start + pos;
+      const uint64_t rec = active ? records[row_idx] : 0;
+      const uint64_t addr = active ? rec_addr(a, rec) : 0;
+      const unsigned target = unsigned(addr >> r_shift) & 1u;
+      const bool store = active && rec_store(rec);
+      const F128 weight =
+          active ? load_row_weight(ext, a, row_idx, rec, addr, w_mat, r_shift, 0, {1, 0}, mul)
+                 : F128{0, 0};
+
+      const F128 w0 = (active && target == 0) ? weight : F128{0, 0};
+      const F128 w1 = (active && target == 1) ? weight : F128{0, 0};
+      F128 s0 = w0, s1 = w1;
+#pragma unroll
+      for (unsigned off = 1; off < 32; off <<= 1) {
+        const F128 hi0 = shfl_down_f128(s0, off);
+        const F128 hi1 = shfl_down_f128(s1, off);
+        if (lane + off < 32) {
+          s0 = add(s0, hi0);
+          s1 = add(s1, hi1);
+        }
+      }
+
+      if (store) {
+        const F128 delta = load_row_delta(ext, a, rec, addr, i_mat, r_shift, 0, {1, 0}, mul);
+        if (delta.lo | delta.hi) {
+          const F128 after0 = add(later0, add(s0, w0));
+          const F128 after1 = add(later1, add(s1, w1));
+          if (target == 0) {
+            if (after0.lo | after0.hi) d0 = add(d0, mul(delta, after0));
+            if (after1.lo | after1.hi) ex = add(ex, mul(delta, after1));
+          } else {
+            if (after1.lo | after1.hi) d1 = add(d1, mul(delta, after1));
+            if (after0.lo | after0.hi) ex = add(ex, mul(delta, after0));
+          }
+        }
+        if (target == 0) ch0 = add(ch0, delta);
+        else ch1 = add(ch1, delta);
+        if (prot_fallback && !(occ && (rec & TAGGED_ROW))) {
+          const F128 pt = mul(delta16(a, rec), weight);
+          if (target == 0) p0 = add(p0, pt);
+          else p1 = add(p1, pt);
+        }
+      }
+
+      later0 = add(later0, lane_f128(s0, 0));
+      later1 = add(later1, lane_f128(s1, 0));
+    }
+
+#pragma unroll
+    for (unsigned off = 16; off; off >>= 1) {
+      ch0 = add(ch0, shuffle_xor(ch0, off));
+      ch1 = add(ch1, shuffle_xor(ch1, off));
+    }
+    if (lane == 0) {
+      s_changes[warp][0] = ch0;
+      s_changes[warp][1] = ch1;
+    }
+    __syncthreads();
+
+    if (lane == 0) {
+      const F128* checkpoint = f16(a, 6) + b * 1024;
+      F128 init0 = checkpoint[0], init1 = checkpoint[1];
+      for (unsigned w = 0; w < warp; ++w) {
+        init0 = add(init0, s_changes[w][0]);
+        init1 = add(init1, s_changes[w][1]);
+      }
+      accum_pair(init0, init1, later0, later1);
+    }
+    __syncthreads();
+  }
+
+  if (a.x[20] != 0) {
+    const F128 pm0 = protected_mask_16(a, 0);
+    const F128 pm1 = protected_mask_16(a, 1);
+    if (prot_fallback) accum_pair(p0, p1, pm0, pm1);
+    if (p_tab && blockIdx.x == 0 && tid == 0) {
+      const F128* prot_phase = ext.buf_inc + uint64_t(meta[1]);
+      accum_pair(prot_phase[0], prot_phase[1], pm0, pm1);
+    }
+  }
+
+#pragma unroll
+  for (unsigned off = 16; off; off >>= 1) {
+    d0 = add(d0, shuffle_xor(d0, off));
+    d1 = add(d1, shuffle_xor(d1, off));
+    ex = add(ex, shuffle_xor(ex, off));
+  }
+  if (lane == 0) {
+    s_sums1[warp][0] = d0;
+    s_sums1[warp][1] = d1;
+    s_sums1[warp][2] = ex;
+  }
+  __syncthreads();
+  finish_scan_moments<3, 3>(a, mul, &s_sums1[0][0], f16(a, 14) + uint64_t(blockIdx.x) * 32);
+}
+
 __device__ __forceinline__ void add_prot_slot(F128* s_sums, unsigned pack_bits, unsigned own,
                                               unsigned d, F128 product) {
   if (pack_bits == 4u) xor_f128(s_sums + slot4(own, d), product);
@@ -2307,8 +2451,9 @@ static int launch_address(const AddressArgs& ext, uint32_t kind, cudaStream_t st
                                ext.cap_w1 == 0 || ext.cap_inc == 0;
   if (has_indexed || missing_scratch || a.x[31] != 0 || !raw.status ||
       bool(raw.native_old) != bool(raw.native_inc) || (occ && raw.native_old != 0) ||
-      a.x[22] > 1 || (a.x[22] && (!occ || !a.p[17])) || bits < 2 || bits > 30 ||
-      (bits % 10 == 1) || phase >= bits || width < 2 || width > 10 || width > bits - phase ||
+      a.x[22] > 1 || (a.x[22] && (!occ || !a.p[17])) || bits < 2 || bits > 30 || phase >= bits ||
+      width < 1 || (width == 1 && (phase == 0 || phase + 1 != bits)) || width > 10 ||
+      width > bits - phase ||
       bound < phase || bound >= phase + width || a.x[9] == 0 || a.x[9] > kMaxBlocks ||
       a.x[9] > a.n[6] / 32 || a.x[7] > 3 || a.x[7] > bound - phase ||
       controls.address_bits != bits || controls.phase != phase || controls.round != bound ||
@@ -2355,11 +2500,17 @@ static int launch_address(const AddressArgs& ext, uint32_t kind, cudaStream_t st
     const unsigned pack_bits = a.x[3] + 1u;
     const unsigned projected = 1u << (phase + width - bound);
     const unsigned bit = bound - phase;
-    if (pack_bits < 2u || pack_bits > 4u || bound + pack_bits > phase + width)
+    if (pack_bits < 1u || pack_bits > 4u || bound + pack_bits > phase + width)
       return int(cudaErrorInvalidValue);
     if (raw.native_old && bound == 0) {
       validate_history_fast<<<grid, kBlockThreads, 0, stream>>>(a, raw);
       if (cudaError_t e = cudaGetLastError(); e != cudaSuccess) return int(e);
+    }
+    if (pack_bits == 1u) {
+      if (projected != 2u || bit != 0 || phase == 0 || phase + 1 != bits || a.x[7] != 0)
+        return int(cudaErrorInvalidValue);
+      scan_stripes1_fast<<<grid, kBlockThreads, 0, stream>>>(ext, m);
+      return int(cudaGetLastError());
     }
     if (pack_bits == 4u) {
       if (projected != 16u || bit > 6u || grid < 3u) return int(cudaErrorInvalidValue);

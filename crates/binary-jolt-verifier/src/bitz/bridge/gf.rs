@@ -6,7 +6,7 @@ use super::failure;
 use super::weights::{Omega, OmegaTensor};
 use crate::domain::StageDomain;
 use crate::points::eq_index;
-use binary_jolt_arith::family::capacity::{RecordEntries, RecordType};
+use binary_jolt_arith::family::capacity::{Declared, RecordEntries, RecordType};
 use binary_jolt_arith::FamilyKind;
 use jolt_field::F128;
 use jolt_transcript::{ClearDomain, FieldTranscript};
@@ -80,9 +80,9 @@ pub fn roles(class: RecordType) -> Result<Roles, VerifierError> {
 
 /// Fix the virtual parts of the three product claims, then the two membership
 /// claims. The separate committed summand of P goes directly to reduction.
-pub fn register(
+pub fn register<E: Declared>(
     family: FamilyKind,
-    records: &RecordEntries,
+    records: &RecordEntries<E>,
     rho: &[F128],
     values: [F128; 3],
     tau: &[F128],
@@ -93,10 +93,10 @@ pub fn register(
     })
 }
 
-pub(super) fn register_with<D: StageDomain>(
+pub(super) fn register_with<D: StageDomain, E: Declared>(
     domain: &D,
     family: FamilyKind,
-    records: &RecordEntries,
+    records: &RecordEntries<E>,
     rho: &[F128],
     values: [D::Value; 3],
     tau: &[F128],

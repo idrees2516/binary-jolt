@@ -9,6 +9,7 @@ description = "Zero-knowledge prover for Binary Jolt"
 workspace = true
 
 [dependencies]
+binary-jolt-arith.workspace = true
 binary-jolt-integer.workspace = true
 binary-jolt-pcs.workspace = true
 binary-jolt-prover.workspace = true
@@ -20,8 +21,11 @@ shake = { workspace = true, features = ["zeroize"] }
 thiserror.workspace = true
 zeroize.workspace = true
 
+[features]
+test-utils = []
+
 [dev-dependencies]
-binary-jolt-arith.workspace = true
+binary-jolt-prover = { workspace = true, features = ["test-utils"] }
 binary-jolt-verifier = { workspace = true, features = ["test-utils"] }
 hex.workspace = true
 sha2.workspace = true

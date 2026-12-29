@@ -2,11 +2,7 @@
 #include "round/recipe_fields.cuh"
 #include "family/integer/record_weights.cuh"
 
-#ifdef __CUDACC__
 #define BJC_CERT_INLINE __device__ __forceinline__
-#else
-#define BJC_CERT_INLINE inline
-#endif
 
 enum class CertificateOperation : uint32_t { Project, Round = 2 };
 struct CertificateArgs {

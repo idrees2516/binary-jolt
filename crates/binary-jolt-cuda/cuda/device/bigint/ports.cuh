@@ -1,4 +1,4 @@
-// Shared host/device numerical core for resident Xbigint bridge, committed indicators,
+// Device numerical core for resident Xbigint bridge, committed indicators,
 // and resident Bytecode sumcheck rounds. Shares `cuda/device/ram/prefix.cuh::port_weight_core`
 // as the single owner of compact RAM prefix evaluation.
 
@@ -10,11 +10,7 @@
 #include "../ram/prefix.cuh"
 #include "round_recipes.cuh"
 
-#ifdef __CUDACC__
-#define BJC_BP_INLINE __host__ __device__ __forceinline__
-#else
-#define BJC_BP_INLINE inline
-#endif
+#define BJC_BP_INLINE __device__ __forceinline__
 
 namespace bjc {
 namespace bigint_ports {
@@ -122,37 +118,31 @@ struct BigintProductTerm {
   uint32_t factors[kMaxSumcheckFactors];
 };
 
-struct BigintSumcheckBindArgs {
+struct BigintSumcheckRoundArgs {
   const F128* src;
   F128* dst;
   const F128* challenge;
+  const BigintProductTerm* terms;
+  const F128* coefficient;
+  F128* out;
+  void* scratch;
+  uint64_t scratch_partials;
   uint32_t num_cols;
   uint32_t src_stride;
   uint32_t dst_stride;
   uint32_t pairs;
-};
-
-struct BigintSumcheckRoundArgs {
-  const F128* bank;
-  const BigintProductTerm* terms;
-  const F128* coefficient;
-  F128* out;
-  uint32_t col_stride;
-  uint32_t pairs;
   uint32_t num_terms;
   uint32_t degree;
-  uint32_t accumulate;
-  uint32_t reserved;
 };
 
 struct BigintSumcheckOutputsArgs {
   const BigintProductTerm* certificate;
   uint64_t certificate_len;
-  const F128* bank;
-  const uint32_t* col_indices;
-  const F128* constants;
+  const F128* src;
+  F128* dst;
+  const F128* challenge;
   F128* out;
-  uint32_t col_stride;
+  uint32_t num_cols;
   uint32_t count;
 };
 
@@ -187,8 +177,7 @@ static_assert(sizeof(BigintCommittedIndicatorArgs) == 256,
               "BigintCommittedIndicatorArgs ABI size");
 static_assert(sizeof(BigintProjectIndicatorArgs) == 80, "BigintProjectIndicatorArgs ABI size");
 static_assert(sizeof(BigintProductTerm) == 128, "BigintProductTerm ABI size");
-static_assert(sizeof(BigintSumcheckBindArgs) == 40, "BigintSumcheckBindArgs ABI size");
-static_assert(sizeof(BigintSumcheckRoundArgs) == 56, "BigintSumcheckRoundArgs ABI size");
+static_assert(sizeof(BigintSumcheckRoundArgs) == 88, "BigintSumcheckRoundArgs ABI size");
 static_assert(sizeof(BigintSumcheckOutputsArgs) == 56, "BigintSumcheckOutputsArgs ABI size");
 static_assert(sizeof(BigintPayloadCopyArgs) == 24, "BigintPayloadCopyArgs ABI size");
 static_assert(sizeof(BigintPrefixBitSumsJob) == 8, "BigintPrefixBitSumsJob ABI size");
@@ -213,11 +202,7 @@ BJC_BP_INLINE void build_bit_eq(const F128* r_bit, F128 eq_bit[64], uint64_t zer
 BJC_BP_INLINE F128 lift_word_with_eq(uint64_t word, const F128 eq_bit[64]) {
   F128 acc{0, 0};
   while (word != 0) {
-#if defined(__CUDA_ARCH__)
     const unsigned bit = static_cast<unsigned>(__ffsll(static_cast<long long>(word)) - 1);
-#else
-    const unsigned bit = static_cast<unsigned>(__builtin_ctzll(word));
-#endif
     acc = f128_add(acc, eq_bit[bit]);
     word &= word - 1;
   }
@@ -387,62 +372,110 @@ BJC_BP_INLINE void ram_claims_record_contribution(const BigintRamClaimsArgs& a,
   *wa_r4 = f128_add(*wa_r4, f128_mul(eq4, wa_addr_row, zero));
 }
 
-BJC_BP_INLINE F128 sumcheck_output(const BigintSumcheckOutputsArgs& a, uint32_t i,
-                                      uint64_t zero = 0) {
-  if (!a.certificate) {
-    const F128 val = a.bank[uint64_t(a.col_indices[i]) * a.col_stride];
-    return a.constants ? f128_add(val, a.constants[i]) : val;
+// Inverses of small GF(2^128) elements `0..31` mod x^128 + x^7 + x^2 + x + 1.
+static __device__ __constant__ const F128 kSmallInvDev[32] = {
+    {0x0000000000000000ULL, 0x0000000000000000ULL},
+    {0x0000000000000001ULL, 0x0000000000000000ULL},
+    {0x0000000000000043ULL, 0x8000000000000000ULL},
+    {0xffffffffffffff82ULL, 0xffffffffffffffffULL},
+    {0x0000000000000062ULL, 0xc000000000000000ULL},
+    {0x555555555555557eULL, 0x5555555555555555ULL},
+    {0xffffffffffffffc1ULL, 0x7fffffffffffffffULL},
+    {0xdb6db6db6db6db5aULL, 0x6db6db6db6db6db6ULL},
+    {0x0000000000000031ULL, 0x6000000000000000ULL},
+    {0x4924924924924936ULL, 0x2492492492492492ULL},
+    {0xaaaaaaaaaaaaaabfULL, 0x2aaaaaaaaaaaaaaaULL},
+    {0x2e5cb972e5cb9766ULL, 0x972e5cb972e5cb97ULL},
+    {0xffffffffffffffa3ULL, 0xbfffffffffffffffULL},
+    {0x3a74e9d3a74e9d77ULL, 0x9d3a74e9d3a74e9dULL},
+    {0x6db6db6db6db6dadULL, 0x36db6db6db6db6dbULL},
+    {0x333333333333332aULL, 0x3333333333333333ULL},
+    {0x000000000000005bULL, 0xb000000000000000ULL},
+    {0xeeeeeeeeeeeeee9bULL, 0xeeeeeeeeeeeeeeeeULL},
+    {0x249249249249249bULL, 0x1249249249249249ULL},
+    {0x6bc4d789af135e35ULL, 0x26bc4d789af135e2ULL},
+    {0x555555555555551cULL, 0x9555555555555555ULL},
+    {0x451451451451451eULL, 0x1451451451451451ULL},
+    {0x972e5cb972e5cbb3ULL, 0x4b972e5cb972e5cbULL},
+    {0x162c58b162c58b50ULL, 0x8b162c58b162c58bULL},
+    {0xffffffffffffff92ULL, 0xdfffffffffffffffULL},
+    {0x91eb23d647ac8f74ULL, 0x591eb23d647ac8f5ULL},
+    {0x9d3a74e9d3a74ef8ULL, 0xce9d3a74e9d3a74eULL},
+    {0xc71c71c71c71c712ULL, 0x1c71c71c71c71c71ULL},
+    {0xb6db6db6db6db695ULL, 0x9b6db6db6db6db6dULL},
+    {0x1a3468d1a3468d5fULL, 0x8d1a3468d1a3468dULL},
+    {0x9999999999999995ULL, 0x1999999999999999ULL},
+    {0x4a5294a5294a52ddULL, 0x94a5294a5294a529ULL},
+};
+
+BJC_BP_INLINE F128 small_inv(uint32_t x) { return kSmallInvDev[x]; }
+
+template <unsigned K, typename Field>
+BJC_BP_INLINE Field mul_zk(Field s) {
+  static_assert(K >= 1u && K <= 4u, "small power of z");
+  const uint64_t top = s.hi >> (64u - K);
+  const uint64_t red = top ^ (top << 1) ^ (top << 2) ^ (top << 7);
+  return {(s.lo << K) ^ red, (s.hi << K) | (s.lo >> (64u - K))};
+}
+
+template <typename Field>
+BJC_BP_INLINE Field mul_small(Field s, uint32_t x) {
+  Field r{0, 0};
+  if (x & 1u) r = f128_add(r, s);
+  if (x & 2u) r = f128_add(r, mul_zk<1>(s));
+  if (x & 4u) r = f128_add(r, mul_zk<2>(s));
+  if (x & 8u) r = f128_add(r, mul_zk<3>(s));
+  if (x & 16u) r = f128_add(r, mul_zk<4>(s));
+  return r;
+}
+
+template <typename Field>
+BJC_BP_INLINE Field eval_linear_small(Field v0, Field s0, Field s1, Field s2, Field s3, Field s4,
+                                      uint32_t x) {
+  Field r = v0;
+  if (x & 1u) r = f128_add(r, s0);
+  if (x & 2u) r = f128_add(r, s1);
+  if (x & 4u) r = f128_add(r, s2);
+  if (x & 8u) r = f128_add(r, s3);
+  if (x & 16u) r = f128_add(r, s4);
+  return r;
+}
+
+// Converts evaluations `vals[0..=degree]` at GF(2^128) points `0..=degree` (`degree < 32`)
+// in-place into monomial coefficients `c[0..=degree]` via Newton divided differences.
+template <typename Field, typename Mul>
+BJC_BP_INLINE void interpolate_small_points(Field* vals, uint32_t degree, Mul mul) {
+  for (uint32_t m = 1u; m <= degree; ++m) {
+    for (uint32_t k = degree; k >= m; --k) {
+      const F128 inv_raw = small_inv(k ^ (k - m));
+      const Field inv{inv_raw.lo, inv_raw.hi};
+      vals[k] = mul(f128_add(vals[k], vals[k - 1u]), inv);
+    }
   }
-  if (i + 1 < a.count) return a.bank[i + 1];
+  for (uint32_t m = degree; m >= 2u; --m) {
+    const uint32_t pt = m - 1u;
+    for (uint32_t k = pt; k < degree; ++k) {
+      vals[k] = f128_add(vals[k], mul_small(vals[k + 1u], pt));
+    }
+  }
+}
+
+BJC_BP_INLINE F128 sumcheck_output_from_bank(const BigintProductTerm* certificate,
+                                             uint64_t certificate_len, const F128* bank,
+                                             uint32_t count, uint32_t i, uint64_t zero = 0) {
+  if (i + 1 < count) return bank[i + 1];
   // J comprises the nonconstant certificate terms with the common equality removed.
   F128 sum{0, 0};
-  for (uint64_t t = 0; t < a.certificate_len; ++t) {
-    const auto& term = a.certificate[t];
+  for (uint64_t t = 0; t < certificate_len; ++t) {
+    const auto& term = certificate[t];
     if (term.num_factors <= 1) continue;
     F128 product = term.coeff;
     for (uint32_t k = 1; k < term.num_factors; ++k) {
-      product = f128_mul(product, a.bank[term.factors[k]], zero);
+      product = f128_mul(product, bank[term.factors[k]], zero);
     }
     sum = f128_add(sum, product);
   }
   return sum;
-}
-
-// Accumulates the monomial polynomial `coeff * prod_k (v0_k + (v0_k ^ v1_k) X)` for pair `j`.
-// Every factor in `0..term.num_factors` contributes, including constant (call-only) factors with
-// `v0 == v1` on lower-degree rounds where `term.num_factors > a.degree`.
-template <uint32_t MaxDeg = kMaxSumcheckDegree>
-BJC_BP_INLINE void accumulate_pair_poly(const BigintSumcheckRoundArgs& a, uint32_t j, F128* coeffs,
-                                        uint64_t zero = 0) {
-  static_assert(MaxDeg <= kMaxSumcheckDegree, "MaxDeg exceeds kMaxSumcheckDegree");
-  for (uint32_t t = 0; t < a.num_terms; ++t) {
-    const BigintProductTerm& term = a.terms[t];
-    if (term.num_factors > kMaxSumcheckFactors) continue;
-    F128 poly[MaxDeg + 1];
-    for (uint32_t p = 0; p <= MaxDeg; ++p) poly[p] = {0, 0};
-    poly[0] = term.coeff;
-    uint32_t cur_deg = 0;
-    for (uint32_t k = 0; k < term.num_factors; ++k) {
-      const uint64_t base = uint64_t(term.factors[k]) * a.col_stride;
-      const F128 v0 = a.bank[base + 2ull * j];
-      const F128 v1 = a.bank[base + 2ull * j + 1ull];
-      const F128 slope = f128_add(v0, v1);
-      if (slope.lo == 0 && slope.hi == 0) {
-        for (uint32_t p = 0; p <= cur_deg; ++p) {
-          poly[p] = f128_mul(poly[p], v0, zero);
-        }
-      } else {
-        for (int p = int(cur_deg); p >= 0; --p) {
-          if (uint32_t(p + 1) <= MaxDeg) {
-            poly[p + 1] = f128_add(poly[p + 1], f128_mul(poly[p], slope, zero));
-          }
-          poly[p] = f128_mul(poly[p], v0, zero);
-        }
-        if (cur_deg < MaxDeg) ++cur_deg;
-      }
-    }
-    for (uint32_t p = 0; p <= a.degree; ++p) coeffs[p] = f128_add(coeffs[p], poly[p]);
-  }
 }
 
 }  // namespace bigint_ports

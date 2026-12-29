@@ -6,8 +6,8 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 
 use binary_jolt_kernels::link::{
-    RecordColumnSpec, RecordColumnView, RecordKernel, RecordProductNode, SharedLevelStorage,
-    SharedLevelView,
+    FusedRecordSpec, RecordColumnSpec, RecordColumnView, RecordKernel, RecordProductNode,
+    SharedLevelStorage, SharedLevelView,
 };
 use binary_jolt_kernels::round::ProductNodeView;
 use binary_jolt_prover::stages::hosted::device::{
@@ -19,10 +19,12 @@ use binary_jolt_verifier::stages::hosted::gf;
 use jolt_field::F128;
 use jolt_sumcheck::ProveRounds;
 use jolt_transcript::ClearDomain;
+use rayon::prelude::*;
 
 use super::{HostedRecordError, GROUP, INDICATOR_BLOCKS, MAX_BLOCKS};
 
 const ZERO: F128 = F128::from_raw(0);
+const PAR_COPY_FIELDS: usize = 32_768;
 /// The widest round message a device round writes, in coefficients.
 pub const MAX_WIDTH: usize = 16;
 /// Tensor factors per column, after flattening nested tensors.
@@ -96,7 +98,6 @@ impl RecordCaps {
     }
 }
 
-/// One leaf table's sizing inputs for [`MemberShape::caps`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct LeafShape {
     pub binds: usize,
@@ -104,6 +105,18 @@ pub(crate) struct LeafShape {
     pub period: usize,
     pub lookup: usize,
     pub index_bytes: usize,
+}
+
+impl LeafShape {
+    pub(crate) const fn dense(binds: usize, prefix: usize) -> Self {
+        Self {
+            binds,
+            prefix,
+            period: 1,
+            lookup: 0,
+            index_bytes: 0,
+        }
+    }
 }
 
 /// Terminal output sizing for [`MemberShape::caps`].
@@ -147,88 +160,54 @@ pub(super) fn binary_equality_chunks(rounds: usize) -> impl ExactSizeIterator<It
 }
 
 impl MemberShape {
-    /// Exact arena field counts `[inputs, meta, levels, scratch]` that
-    /// [`RecordImage::lower_strict`] emits for a member with this structure.
     pub(crate) fn caps(&self) -> Result<RecordCaps, HostedRecordError> {
         if self.rounds > MAX_ROUNDS {
             return Err(HostedRecordError::Shape("hosted record exceeds 32 rounds"));
         }
-        let overflow = || HostedRecordError::Shape("an offset exceeds u32");
-        let mut inputs = self.terms;
-        let mut levels = 0_usize;
-        let mut total_levels = 0_usize;
-        let mut total_binds = 0_usize;
-        let mut index_bytes = 0_usize;
+        let ovf = || HostedRecordError::Shape("an offset exceeds u32");
+        let add = |a: usize, b: usize| a.checked_add(b).ok_or_else(ovf);
+        let mul = |a: usize, b: usize| a.checked_mul(b).ok_or_else(ovf);
+        let (mut inputs, mut levels, mut total_levels, mut total_binds, mut index_bytes) =
+            (self.terms, 0, 0, 0, 0);
         for leaf in &self.leaves {
-            inputs = inputs
-                .checked_add(leaf.prefix)
-                .and_then(|n| n.checked_add(leaf.period))
-                .and_then(|n| n.checked_add(leaf.lookup))
-                .ok_or_else(overflow)?;
-            let mut len = leaf.prefix.max(leaf.index_bytes);
-            let mut period_len = leaf.period;
+            inputs = add(add(add(inputs, leaf.prefix)?, leaf.period)?, leaf.lookup)?;
+            let (mut len, mut period_len) = (leaf.prefix.max(leaf.index_bytes), leaf.period);
             for _ in 0..leaf.binds {
                 (len, period_len) = next_fold_step(len, period_len);
-                levels = levels
-                    .checked_add(len)
-                    .and_then(|n| n.checked_add(period_len))
-                    .ok_or_else(overflow)?;
+                levels = add(add(levels, len)?, period_len)?;
             }
-            total_levels = total_levels
-                .checked_add(1)
-                .and_then(|n| n.checked_add(leaf.binds))
-                .ok_or_else(overflow)?;
-            total_binds = total_binds.checked_add(leaf.binds).ok_or_else(overflow)?;
-            index_bytes = index_bytes
-                .checked_add(leaf.index_bytes)
-                .ok_or_else(overflow)?;
+            total_levels = add(add(total_levels, 1)?, leaf.binds)?;
+            total_binds = add(total_binds, leaf.binds)?;
+            index_bytes = add(index_bytes, leaf.index_bytes)?;
         }
-        let mut meta_words = total_levels.checked_mul(LEVEL_WORDS).ok_or_else(overflow)?;
-        let views_words = (self.rounds + 1)
-            .checked_mul(self.columns)
-            .and_then(|n| n.checked_mul(VIEW_WORDS))
-            .ok_or_else(overflow)?;
-        meta_words = meta_words.checked_add(views_words).ok_or_else(overflow)?;
-        let terms_words = self
-            .terms
-            .checked_mul(TERM_WORDS)
-            .and_then(|n| n.checked_add(self.term_factors))
-            .ok_or_else(overflow)?;
-        meta_words = meta_words.checked_add(terms_words).ok_or_else(overflow)?;
+        let mut meta_words = mul(total_levels, LEVEL_WORDS)?;
+        meta_words = add(
+            meta_words,
+            mul(mul(self.rounds + 1, self.columns)?, VIEW_WORDS)?,
+        )?;
+        meta_words = add(
+            meta_words,
+            add(mul(self.terms, TERM_WORDS)?, self.term_factors)?,
+        )?;
         if self.rounds > 0 {
             meta_words = meta_words
                 .checked_next_multiple_of(JOB_WORDS)
-                .ok_or_else(overflow)?;
-            let jobs_words = total_binds.checked_mul(JOB_WORDS).ok_or_else(overflow)?;
-            meta_words = meta_words.checked_add(jobs_words).ok_or_else(overflow)?;
+                .ok_or_else(ovf)?;
+            meta_words = add(meta_words, mul(total_binds, JOB_WORDS)?)?;
         }
-        meta_words = meta_words
-            .checked_next_multiple_of(2)
-            .ok_or_else(overflow)?;
-        let output_words = match self.outputs {
-            OutputShape::Columns(count) => count,
-            OutputShape::Indicators { words, .. } => {
-                let records = 1_usize
-                    .checked_shl(self.rounds as u32)
-                    .ok_or_else(overflow)?;
-                words
-                    .checked_mul(records)
-                    .and_then(|n| n.checked_mul(2))
-                    .ok_or_else(overflow)?
+        meta_words = meta_words.checked_next_multiple_of(2).ok_or_else(ovf)?;
+        let (output_words, indicators) = match self.outputs {
+            OutputShape::Columns(count) => (count, 0),
+            OutputShape::Indicators { count, words } => {
+                let records = 1_usize.checked_shl(self.rounds as u32).ok_or_else(ovf)?;
+                (mul(mul(words, records)?, 2)?, count)
             }
         };
-        let before_bytes = meta_words.checked_add(output_words).ok_or_else(overflow)?;
+        let before_bytes = add(meta_words, output_words)?;
         check_span(before_bytes, index_bytes)?;
         let _ = offset(inputs)?;
         let _ = offset(levels)?;
-        let meta = before_bytes
-            .checked_add(index_bytes.div_ceil(4))
-            .ok_or_else(overflow)?
-            .div_ceil(4);
-        let indicators = match self.outputs {
-            OutputShape::Indicators { count, .. } => count,
-            OutputShape::Columns(_) => 0,
-        };
+        let meta = add(before_bytes, index_bytes.div_ceil(4))?.div_ceil(4);
         Ok(RecordCaps {
             inputs: inputs.max(1),
             meta: meta.max(1),
@@ -294,6 +273,77 @@ pub struct Jobs {
     pub(super) widest: u32,
 }
 
+enum InputSpan<'a> {
+    Slice(&'a [F128]),
+    Owned(Vec<F128>),
+    Scalar(F128),
+}
+
+impl InputSpan<'_> {
+    fn as_slice(&self) -> &[F128] {
+        match self {
+            Self::Slice(slice) => slice,
+            Self::Owned(vec) => vec,
+            Self::Scalar(value) => std::slice::from_ref(value),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct InputSlices<'a> {
+    spans: Vec<(usize, InputSpan<'a>)>,
+    len: usize,
+}
+
+impl<'a> InputSlices<'a> {
+    fn push(&mut self, span: InputSpan<'a>) {
+        let len = span.as_slice().len();
+        if len != 0 {
+            self.spans.push((self.len, span));
+            self.len += len;
+        }
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.len
+    }
+
+    pub(super) fn copy_into(&self, first: usize, dst: &mut [F128]) {
+        if dst.len() <= PAR_COPY_FIELDS {
+            self.copy_range(first, dst);
+        } else {
+            dst.par_chunks_mut(PAR_COPY_FIELDS)
+                .enumerate()
+                .for_each(|(chunk, out)| self.copy_range(first + chunk * PAR_COPY_FIELDS, out));
+        }
+    }
+
+    fn copy_range(&self, first: usize, mut dst: &mut [F128]) {
+        if dst.is_empty() {
+            return;
+        }
+        let mut idx = self.spans.partition_point(|&(start, _)| start <= first) - 1;
+        let mut pos = first;
+        while !dst.is_empty() {
+            let (start, span) = &self.spans[idx];
+            let src = span.as_slice();
+            let off = pos - start;
+            let take = (src.len() - off).min(dst.len());
+            let (head, tail) = dst.split_at_mut(take);
+            head.copy_from_slice(&src[off..off + take]);
+            dst = tail;
+            pos += take;
+            idx += 1;
+        }
+    }
+
+    pub(super) fn materialize(&self) -> Vec<F128> {
+        let mut out = vec![ZERO; self.len];
+        self.copy_into(0, &mut out);
+        out
+    }
+}
+
 /// The device image of one hosted record member. The word offsets address
 /// [`Self::meta`], four little-endian `u32` words per field. Lowering checks
 /// that the whole metadata in words, the end of any index bytes in byte units
@@ -306,6 +356,7 @@ pub struct RecordImage {
     /// Coefficients each round message has before padding to its degree.
     pub(super) width: usize,
     pub(super) inputs: Vec<F128>,
+    pub(super) inputs_len: usize,
     pub(super) meta: Vec<F128>,
     pub(super) levels: usize,
     pub(super) scratch: usize,
@@ -322,8 +373,6 @@ pub struct RecordImage {
 }
 
 impl RecordImage {
-    /// Exact arena caps for an outer binary product of `rounds` variables and
-    /// at most `capacity` stored rows, derived through [`MemberShape::caps`].
     pub(crate) fn outer_product_caps(
         rounds: usize,
         capacity: usize,
@@ -331,28 +380,10 @@ impl RecordImage {
         if rounds > MAX_ROUNDS || capacity > 1_usize << rounds {
             return Err(HostedRecordError::Shape("outer product capacity"));
         }
-        let chunks = binary_equality_chunks(rounds);
-        let mut leaves = Vec::with_capacity(chunks.len() + 4);
-        for range in chunks {
-            let bits = range.len();
-            leaves.push(LeafShape {
-                binds: bits,
-                prefix: 1_usize << bits,
-                period: 1,
-                lookup: 0,
-                index_bytes: 0,
-            });
-        }
-        leaves.resize(
-            leaves.len() + 4,
-            LeafShape {
-                binds: rounds,
-                prefix: capacity,
-                period: 1,
-                lookup: 0,
-                index_bytes: 0,
-            },
-        );
+        let mut leaves: Vec<_> = binary_equality_chunks(rounds)
+            .map(|range| LeafShape::dense(range.len(), 1_usize << range.len()))
+            .collect();
+        leaves.resize(leaves.len() + 4, LeafShape::dense(rounds, capacity));
         MemberShape {
             rounds,
             leaves,
@@ -372,36 +403,27 @@ impl RecordImage {
         if rounds > MAX_ROUNDS || rows.len() > 1_usize << rounds {
             return Err(HostedRecordError::Shape("outer product domain"));
         }
-        let mut builder = Builder {
-            rounds,
-            ..Builder::default()
-        };
+        let mut builder = Builder::new(rounds, None);
         builder.domain(rounds, |_| {
             let [a, b, p, h] = rows.first().copied().unwrap_or_default();
             Ok(a * b + p + h)
         })?;
         builder.equality(tau)?;
         for column in 0..4 {
-            let prefix = rows.iter().map(|row| row[column]).collect::<Vec<_>>();
-            builder.full(RecordColumnView {
-                identity: column,
-                prefix: &prefix,
-                logical_len: 1 << rounds,
-                tail: ZERO,
-            })?;
+            let prefix = rows.iter().map(|row| row[column]).collect();
+            builder.full_span(column, InputSpan::Owned(prefix), ZERO)?;
         }
         for factors in [vec![0, 1, 2], vec![0, 3], vec![0, 4]] {
             builder.term(F128::from_raw(1), factors)?;
         }
-        builder.finish(
+        let (mut image, inputs) = builder.finish_parts(
             &gf::degrees(rounds),
             RecordOutputs::Columns(vec![1, 2, 3, 4]),
-        )
+        )?;
+        image.inputs = inputs.materialize();
+        Ok(image)
     }
 
-    /// Lowers a hosted member's descriptor, read before its first bind.
-    /// `degrees` are the member's declared round degrees; every round's
-    /// message must fit them.
     pub fn lower(
         spec: &HostedDeviceSpec<'_>,
         degrees: &[usize],
@@ -409,31 +431,80 @@ impl RecordImage {
         Self::lower_strict(spec, degrees)
     }
 
-    /// Lowers a hosted member's descriptor inside an admitted strict release plan.
     pub(crate) fn lower_strict(
         spec: &HostedDeviceSpec<'_>,
         degrees: &[usize],
     ) -> Result<Self, HostedRecordError> {
-        if degrees.len() > MAX_ROUNDS {
-            return Err(HostedRecordError::Shape("hosted record exceeds 32 rounds"));
+        Self::lower_with_inputs(
+            spec,
+            degrees,
+            |e| e,
+            |mut image, inputs| {
+                image.inputs = inputs.materialize();
+                Ok(image)
+            },
+        )
+    }
+
+    /// Lowers a hosted member while keeping dense leaf inputs borrowed until `consume`
+    /// stages or materializes them.
+    pub(super) fn lower_with_inputs<T, E>(
+        spec: &HostedDeviceSpec<'_>,
+        degrees: &[usize],
+        mut map_err: impl FnMut(HostedRecordError) -> E,
+        consume: impl FnOnce(Self, &InputSlices<'_>) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let rounds = degrees.len();
+        if rounds > MAX_ROUNDS {
+            return Err(map_err(HostedRecordError::Shape(
+                "hosted record exceeds 32 rounds",
+            )));
         }
-        let mut builder = Builder {
-            rounds: degrees.len(),
-            ..Builder::default()
+        let finish = |builder: Builder<'_>,
+                      outputs: Result<RecordOutputs, HostedRecordError>,
+                      map_err: &mut dyn FnMut(HostedRecordError) -> E| {
+            let outputs = outputs.map_err(&mut *map_err)?;
+            let (image, inputs) = builder.finish_parts(degrees, outputs).map_err(map_err)?;
+            consume(image, &inputs)
         };
-        let outputs = match spec {
-            HostedDeviceSpec::KeccakLink(spec) => builder.keccak(spec)?,
-            HostedDeviceSpec::BinaryRecord(spec) => builder.binary(spec)?,
-            HostedDeviceSpec::BigintRecord(spec) => builder.bigint(spec)?,
-            _ => return Err(HostedRecordError::Unsupported),
-        };
-        builder.finish(degrees, outputs)
+        match spec {
+            HostedDeviceSpec::BinaryRecord(spec) => {
+                let kernel = spec.kernel;
+                let unavailable = |_| {
+                    HostedRecordError::Shape("binary record group already bound or unavailable")
+                };
+                if kernel.num_rounds() != rounds {
+                    return Err(map_err(HostedRecordError::Shape("degrees miss the rounds")));
+                }
+                let singleton_claim = (rounds == 0)
+                    .then(|| kernel.initial_sum().map_err(|e| map_err(unavailable(e))))
+                    .transpose()?;
+                kernel
+                    .inspect_device(|group| {
+                        let mut builder = Builder::new(rounds, singleton_claim);
+                        let outputs = builder.binary_group(spec, group);
+                        finish(builder, outputs, &mut map_err)
+                    })
+                    .map_err(|e| map_err(unavailable(e)))?
+            }
+            HostedDeviceSpec::KeccakLink(spec) => {
+                let mut builder = Builder::new(rounds, None);
+                let outputs = builder.keccak(spec);
+                finish(builder, outputs, &mut map_err)
+            }
+            HostedDeviceSpec::BigintRecord(spec) => {
+                let mut builder = Builder::new(rounds, None);
+                let outputs = builder.bigint(spec);
+                finish(builder, outputs, &mut map_err)
+            }
+            _ => Err(map_err(HostedRecordError::Unsupported)),
+        }
     }
 
     /// The fields of the uploaded inputs, metadata, folded levels and scratch.
     pub fn fields(&self) -> [usize; 4] {
         [
-            self.inputs.len(),
+            self.inputs_len,
             self.meta.len(),
             self.levels.max(1),
             self.scratch,
@@ -443,7 +514,7 @@ impl RecordImage {
     /// Arena caps required to host this lowered image (minimum one field per table).
     pub fn caps(&self) -> RecordCaps {
         RecordCaps {
-            inputs: self.inputs.len().max(1),
+            inputs: self.inputs_len.max(1),
             meta: self.meta.len().max(1),
             levels: self.levels.max(1),
             scratch: self.scratch,
@@ -467,7 +538,7 @@ impl RecordImage {
 struct Builder<'a> {
     rounds: usize,
     singleton_claim: Option<F128>,
-    inputs: Vec<F128>,
+    inputs: InputSlices<'a>,
     levels: Vec<Level>,
     level_fields: usize,
     leaves: Vec<Leaf>,
@@ -475,7 +546,7 @@ struct Builder<'a> {
     columns: Vec<Column>,
     terms: Vec<Term>,
     bytes: Vec<u8>,
-    /// Borrowed until `finish` has checked that its words fit the metadata.
+    /// Borrowed until `finish_parts` has checked that its words fit the metadata.
     bank: &'a [u64],
 }
 
@@ -507,6 +578,14 @@ pub(super) fn check_span(words: usize, bytes: usize) -> Result<(), HostedRecordE
 }
 
 impl<'a> Builder<'a> {
+    fn new(rounds: usize, singleton_claim: Option<F128>) -> Self {
+        Self {
+            rounds,
+            singleton_claim,
+            ..Self::default()
+        }
+    }
+
     /// A singleton has no final round message. Its initial sum is already the terminal claim.
     fn domain(
         &mut self,
@@ -522,15 +601,23 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
-    fn full(&mut self, view: RecordColumnView<'_>) -> Result<(), HostedRecordError> {
-        let bits = self.rounds;
-        if view.logical_len != 1 << bits {
+    fn full(&mut self, view: RecordColumnView<'a>) -> Result<(), HostedRecordError> {
+        if view.logical_len != 1 << self.rounds {
             return Err(HostedRecordError::Shape("a full column misses the domain"));
         }
+        self.full_span(view.identity, InputSpan::Slice(view.prefix), view.tail)
+    }
+
+    fn full_span(
+        &mut self,
+        identity: usize,
+        prefix: InputSpan<'a>,
+        tail: F128,
+    ) -> Result<(), HostedRecordError> {
+        let bits = self.rounds;
         let binds: Vec<_> = (0..bits).collect();
-        let key = (view.identity, binds.clone());
-        let leaf = self.leaf(key, binds, |this| {
-            this.dense(view.prefix, &[view.tail], bits)
+        let leaf = self.leaf((identity, binds.clone()), binds, |this| {
+            this.dense_span(prefix, InputSpan::Scalar(tail), bits)
         })?;
         self.columns.push(Column {
             varies: (1 << bits) - 1,
@@ -550,7 +637,7 @@ impl<'a> Builder<'a> {
             let leaf = self.add_leaf(binds, |this| {
                 let values = equality_table(chunk)
                     .map_err(|_| HostedRecordError::Shape("binary equality table"))?;
-                this.dense(&values, &[ZERO], bits)
+                this.dense_span(InputSpan::Owned(values), InputSpan::Scalar(ZERO), bits)
             })?;
             factors.push(Factor { leaf, bits });
         }
@@ -561,53 +648,43 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
-    fn binary(&mut self, spec: &BinaryRecordSpec<'_>) -> Result<RecordOutputs, HostedRecordError> {
-        let kernel = spec.kernel;
-        let unavailable =
-            |_| HostedRecordError::Shape("binary record group already bound or unavailable");
-        self.domain(kernel.num_rounds(), |_| {
-            kernel.initial_sum().map_err(unavailable)
-        })?;
-        kernel
-            .inspect_device(|group| {
-                let (point, scale) = group
-                    .weight
-                    .ok_or(HostedRecordError::Shape("missing record weight"))?;
-                if point.len() != self.rounds
-                    || !(1..=group.columns.len()).contains(&spec.first_output)
-                {
-                    return Err(HostedRecordError::Shape("invalid binary record columns"));
+    fn binary_group(
+        &mut self,
+        spec: &BinaryRecordSpec<'_>,
+        group: FusedRecordSpec<'a>,
+    ) -> Result<RecordOutputs, HostedRecordError> {
+        let (point, scale) = group
+            .weight
+            .ok_or(HostedRecordError::Shape("missing record weight"))?;
+        if point.len() != self.rounds || !(1..=group.columns.len()).contains(&spec.first_output) {
+            return Err(HostedRecordError::Shape("invalid binary record columns"));
+        }
+        self.equality(point)?;
+        for column in group.columns.iter().skip(1) {
+            self.full(column.device_view())?;
+        }
+        for &(coefficient, node, weighted) in group.terms {
+            for mut factors in products(group.nodes, node)? {
+                let mut coefficient = coefficient;
+                if weighted {
+                    coefficient *= scale;
+                    factors.push(0);
                 }
-                // Column zero is a placeholder in the shared bank. Its equality
-                // table factors over disjoint low-first chunks of the record point.
-                self.equality(point)?;
-                for column in group.columns.iter().skip(1) {
-                    self.full(column.device_view())?;
-                }
-                for &(coefficient, node, weighted) in group.terms {
-                    for mut factors in products(group.nodes, node)? {
-                        let mut coefficient = coefficient;
-                        if weighted {
-                            coefficient *= scale;
-                            factors.push(0);
-                        }
-                        self.term(coefficient, factors)?;
-                    }
-                }
-                let end = if kernel.member_index() == 0 {
-                    group.columns.len()
-                } else {
-                    spec.first_output
-                };
-                let outputs = (spec.first_output..end)
-                    .map(offset)
-                    .collect::<Result<_, _>>()?;
-                Ok(RecordOutputs::Columns(outputs))
-            })
-            .map_err(unavailable)?
+                self.term(coefficient, factors)?;
+            }
+        }
+        let end = if spec.kernel.member_index() == 0 {
+            group.columns.len()
+        } else {
+            spec.first_output
+        };
+        let outputs = (spec.first_output..end)
+            .map(offset)
+            .collect::<Result<_, _>>()?;
+        Ok(RecordOutputs::Columns(outputs))
     }
 
-    fn keccak(&mut self, spec: &KeccakLinkSpec<'_>) -> Result<RecordOutputs, HostedRecordError> {
+    fn keccak(&mut self, spec: &KeccakLinkSpec<'a>) -> Result<RecordOutputs, HostedRecordError> {
         let kernel: &RecordKernel = spec.kernel;
         self.domain(kernel.num_rounds(), |_| Ok(kernel.initial_sum()))?;
         for column in kernel.device_columns() {
@@ -669,35 +746,22 @@ impl<'a> Builder<'a> {
         let rounds = self.rounds;
         let records = 1usize << rounds;
         let (count, words) = (spec.indicator_count, spec.words_per_record);
-        // The descriptor's own geometry, checked before any table or the bank
-        // is copied: every count the indicator launch narrows fits `u32` and
-        // the bank holds `words` words per record.
-        let geometry = |ok: bool| {
-            ok.then_some(()).ok_or(HostedRecordError::Shape(
+        if !(words.checked_mul(64).is_some_and(|bits| bits >= count)
+            && u32::try_from(count).is_ok()
+            && u32::try_from(words).is_ok()
+            && words.checked_mul(records) == Some(bank.len()))
+        {
+            return Err(HostedRecordError::Shape(
                 "the indicator bank misses its geometry",
-            ))
-        };
-        geometry(
-            words.checked_mul(64).is_some_and(|bits| bits >= count)
-                && u32::try_from(count).is_ok()
-                && u32::try_from(words).is_ok()
-                && words.checked_mul(records) == Some(bank.len()),
-        )?;
-        let all = (1u64 << rounds) - 1;
+            ));
+        }
         for (index, table) in spec.tables.iter().enumerate() {
             if table.len() != records {
                 return Err(HostedRecordError::Shape(
                     "a record table misses the records",
                 ));
             }
-            let binds: Vec<_> = (0..rounds).collect();
-            let leaf = self.leaf((index, binds.clone()), binds, |this| {
-                this.dense(table, &[ZERO], rounds)
-            })?;
-            self.columns.push(Column {
-                varies: all,
-                factors: vec![Factor { leaf, bits: rounds }],
-            });
+            self.full_span(index, InputSpan::Slice(table), ZERO)?;
         }
         let mut path = Vec::new();
         self.trie(spec.products, &mut path)?;
@@ -745,7 +809,9 @@ impl<'a> Builder<'a> {
             .map_err(|_| invalid())?;
         let mut outputs = Vec::with_capacity(values.len());
         for value in values {
-            let leaf = self.add_leaf(Vec::new(), |this| this.dense(&[value], &[ZERO], 0))?;
+            let leaf = self.add_leaf(Vec::new(), |this| {
+                this.dense_span(InputSpan::Scalar(value), InputSpan::Scalar(ZERO), 0)
+            })?;
             outputs.push(offset(self.columns.len())?);
             self.columns.push(Column {
                 varies: 0,
@@ -839,64 +905,67 @@ impl<'a> Builder<'a> {
         Ok(leaf)
     }
 
-    fn dense(
+    fn dense_span(
         &mut self,
-        prefix: &[F128],
-        period: &[F128],
+        prefix: InputSpan<'a>,
+        period: InputSpan<'a>,
         vars: usize,
     ) -> Result<(Level, LeafShape), HostedRecordError> {
-        if prefix.len() > 1 << vars || !period.len().is_power_of_two() || period.len() > 1 << vars {
+        let prefix_len = prefix.as_slice().len();
+        let period_len = period.as_slice().len();
+        if prefix_len > 1 << vars || !period_len.is_power_of_two() || period_len > 1 << vars {
             return Err(HostedRecordError::Shape("a level exceeds its domain"));
         }
-        let at = offset(self.inputs.len())?;
-        self.inputs.extend_from_slice(prefix);
-        self.inputs.extend_from_slice(period);
+        let at = offset(self.inputs.len)?;
+        self.inputs.push(prefix);
+        let period_at = offset(self.inputs.len)?;
+        self.inputs.push(period);
         Ok((
             Level {
                 store: Store::Inputs,
                 prefix: at,
-                len: offset(prefix.len())?,
-                period: offset(self.inputs.len() - period.len())?,
-                period_len: offset(period.len())?,
+                len: offset(prefix_len)?,
+                period: period_at,
+                period_len: offset(period_len)?,
                 indexed: None,
             },
             LeafShape {
-                binds: 0,
-                prefix: prefix.len(),
-                period: period.len(),
-                lookup: 0,
-                index_bytes: 0,
+                period: period_len,
+                ..LeafShape::dense(0, prefix_len)
             },
         ))
     }
 
     fn shared(
         &mut self,
-        view: SharedLevelView<'_>,
+        view: SharedLevelView<'a>,
     ) -> Result<(Level, LeafShape), HostedRecordError> {
         let vars = variables_of(view)?;
         match view.storage() {
-            SharedLevelStorage::Dense(values) => self.dense(values, view.period(), vars),
-            // The index bytes are the prefix, bounded by the domain; the
-            // lookup is a separate table of 1..=256 values that every index
-            // must address, whatever the domain.
+            SharedLevelStorage::Dense(values) => self.dense_span(
+                InputSpan::Slice(values),
+                InputSpan::Slice(view.period()),
+                vars,
+            ),
             SharedLevelStorage::Indexed { indices, lookup } => {
                 if indices.len() > 1 << vars {
                     return Err(HostedRecordError::Shape(
                         "an index prefix exceeds its domain",
                     ));
                 }
-                if lookup.is_empty()
-                    || lookup.len() > MAX_LOOKUP
-                    || indices
-                        .iter()
-                        .any(|&index| usize::from(index) >= lookup.len())
-                {
+                let out_of_range = lookup.len() < MAX_LOOKUP
+                    && if indices.len() > PAR_COPY_FIELDS {
+                        indices.par_iter().any(|&i| usize::from(i) >= lookup.len())
+                    } else {
+                        indices.iter().any(|&i| usize::from(i) >= lookup.len())
+                    };
+                if lookup.is_empty() || lookup.len() > MAX_LOOKUP || out_of_range {
                     return Err(HostedRecordError::Shape("an index misses its lookup"));
                 }
-                let (mut level, mut shape) = self.dense(&[], view.period(), vars)?;
-                let at = offset(self.inputs.len())?;
-                self.inputs.extend_from_slice(lookup);
+                let (mut level, mut shape) =
+                    self.dense_span(InputSpan::Slice(&[]), InputSpan::Slice(view.period()), vars)?;
+                let at = offset(self.inputs.len)?;
+                self.inputs.push(InputSpan::Slice(lookup));
                 level.indexed = Some((at, offset(self.bytes.len())?));
                 level.len = offset(indices.len())?;
                 self.bytes.extend_from_slice(indices);
@@ -910,11 +979,11 @@ impl<'a> Builder<'a> {
         }
     }
 
-    fn finish(
-        self,
+    fn finish_parts(
+        mut self,
         degrees: &[usize],
         outputs: RecordOutputs,
-    ) -> Result<RecordImage, HostedRecordError> {
+    ) -> Result<(RecordImage, InputSlices<'a>), HostedRecordError> {
         let rounds = self.rounds;
         let mut width = 1;
         for (round, &degree) in degrees.iter().enumerate() {
@@ -949,23 +1018,23 @@ impl<'a> Builder<'a> {
         }
         let terms_at = meta.at()?;
         let mut factor_at = terms_at as usize + TERM_WORDS * self.terms.len();
-        let mut inputs = self.inputs;
         for term in &self.terms {
             meta.extend([
-                offset(inputs.len())?,
+                offset(self.inputs.len)?,
                 offset(factor_at)?,
                 offset(term.factors.len())?,
                 0,
             ]);
-            inputs.push(term.coefficient);
+            self.inputs.push(InputSpan::Scalar(term.coefficient));
             factor_at += term.factors.len();
         }
         for term in &self.terms {
             for &factor in &term.factors {
-                meta.extend([offset(factor)?]);
+                meta.words.push(offset(factor)?);
             }
         }
         let mut jobs = Vec::with_capacity(rounds);
+        let ovf = || HostedRecordError::Shape("an offset exceeds u32");
         for round in 0..rounds {
             meta.align(JOB_WORDS);
             let mut range = Jobs {
@@ -976,12 +1045,9 @@ impl<'a> Builder<'a> {
             for leaf in &self.leaves {
                 if let Some(k) = leaf.binds.iter().position(|&bind| bind == round) {
                     let next = self.levels[leaf.levels[k + 1]];
-                    let written = next.len.checked_add(next.period_len);
-                    range.count = (range.count.checked_add(1))
-                        .ok_or(HostedRecordError::Shape("an offset exceeds u32"))?;
-                    range.widest = range
-                        .widest
-                        .max(written.ok_or(HostedRecordError::Shape("an offset exceeds u32"))?);
+                    range.count = range.count.checked_add(1).ok_or_else(ovf)?;
+                    let written = next.len.checked_add(next.period_len).ok_or_else(ovf)?;
+                    range.widest = range.widest.max(written);
                     meta.extend([
                         offset(leaf.levels[k])?,
                         offset(leaf.levels[k + 1])?,
@@ -1033,7 +1099,7 @@ impl<'a> Builder<'a> {
             RecordOutputs::Indicators { count, .. } => count,
             RecordOutputs::Columns(_) => 0,
         };
-        let _ = offset(inputs.len())?;
+        let _ = offset(self.inputs.len)?;
         let expected_caps = MemberShape {
             rounds,
             leaves: self.leaves.iter().map(|leaf| leaf.shape).collect(),
@@ -1054,7 +1120,8 @@ impl<'a> Builder<'a> {
             degrees: degrees.to_vec(),
             singleton_claim: self.singleton_claim,
             width,
-            inputs,
+            inputs: Vec::new(),
+            inputs_len: self.inputs.len,
             meta: meta.fields(),
             levels: self.level_fields,
             scratch: scratch_fields(indicators)?,
@@ -1069,7 +1136,7 @@ impl<'a> Builder<'a> {
         if image.caps() != expected_caps {
             return Err(HostedRecordError::Shape("lowered image caps mismatch"));
         }
-        Ok(image)
+        Ok((image, self.inputs))
     }
 
     /// Column `column`'s view before round `round` binds: its remaining
@@ -1191,13 +1258,16 @@ impl Meta {
 
     fn fields(mut self) -> Vec<F128> {
         self.align(4);
-        (self.words.chunks(4))
-            .map(|w| {
+        self.words
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&[w0, w1, w2, w3]| {
                 F128::from_raw(
-                    u128::from(w[0])
-                        | u128::from(w[1]) << 32
-                        | u128::from(w[2]) << 64
-                        | u128::from(w[3]) << 96,
+                    u128::from(w0)
+                        | u128::from(w1) << 32
+                        | u128::from(w2) << 64
+                        | u128::from(w3) << 96,
                 )
             })
             .collect()

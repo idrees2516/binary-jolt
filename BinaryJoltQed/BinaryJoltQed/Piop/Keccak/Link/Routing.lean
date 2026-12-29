@@ -44,7 +44,7 @@ open Verifier.Transcript (F128)
 /-- **The equality polynomial at a Boolean index.** It is the product over coordinates of
 $r_i$ where bit $i$ of `index` is set and $1 + r_i$ elsewhere. Coordinates come least
 significant first. In characteristic two, $1 + r_i = 1 - r_i$.
-`crates/binary-jolt-verifier/src/points.rs:97`, `eq_index` -/
+`crates/binary-jolt-verifier/src/points.rs:98`, `eq_index` -/
 def eqIndex {n : ℕ} (point : Fin n → F128) (index : ℕ) : F128 :=
   ∏ i : Fin n, if index.testBit i.val then point i else 1 + point i
 

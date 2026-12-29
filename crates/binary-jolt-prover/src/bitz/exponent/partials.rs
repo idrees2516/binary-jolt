@@ -1,19 +1,20 @@
 //! The integer side of BitZ: every level's partials `T_j = sum_i lift(a_i)
 //! x_ij` and the bit tables they become. No transcript.
 
-use super::{store::PartialStore, BitzProveError};
+use super::{
+    store::{PartialStore, StoreError},
+    BitzError, BitzProveError,
+};
 use binary_jolt_arith::fill_subset_sums_with;
 use binary_jolt_integer::ProofPrime;
 use binary_jolt_kernels::product_tree::{live_columns, window};
+#[cfg(any(test, feature = "test-utils"))]
+use binary_jolt_verifier::bitz::plan::Levels;
 #[cfg(feature = "test-utils")]
 use binary_jolt_verifier::bitz::plan::{AuxRoot, BitzVersion};
 use binary_jolt_verifier::bitz::{
-    auxiliary::AuxSource,
-    exponent::PublicInput,
-    plan::{Level, Levels},
-    tensor::CoefficientTensor,
+    auxiliary::AuxSource, exponent::PublicInput, plan::Level, tensor::CoefficientTensor,
 };
-use jolt_transcript::ClearDomain;
 use rayon::prelude::*;
 use std::sync::Arc;
 
@@ -21,11 +22,22 @@ use std::sync::Arc;
 const WINDOW_LOG: u32 = 3;
 
 /// The input bits, nonterminal tables in their final committed rows, and disclosed terminal
-/// partials. Table zero is the input; table `k + 1` contains level `k`'s partial bits.
+/// partials. Table zero is the input; table `k + 1` contains level `k`'s partial bits; a chain
+/// with a pad block reads its pad bits as table `Levels::len`, commits its quotient digits as
+/// the next table, and keeps the merged terminal's rows followed by the digits.
 pub struct BitzWitness<'x> {
     input: &'x [u64],
+    pads: Option<&'x [u64]>,
+    merged: Vec<u64>,
     store: PartialStore,
-    table_live_words: Vec<usize>,
+    live_words: Vec<usize>,
+}
+
+/// The bits a forest's leaves read: a table, or the merged terminal's rows.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Leaves {
+    Table(usize),
+    Merged,
 }
 
 impl<'x> BitzWitness<'x> {
@@ -41,39 +53,80 @@ impl<'x> BitzWitness<'x> {
         bits: &'x [u64],
         source: Option<&AuxSource>,
     ) -> Result<Self, BitzProveError> {
+        Self::build(input, (bits, None), source)
+    }
+
+    /// [`Self::new_with_source`] for a chain with a pad block, whose table `pads` holds bit
+    /// j of pad i at `i + 2^l j` for the `l` pad-index coordinates of the block.
+    pub fn with_pads(
+        input: &PublicInput<'_, '_>,
+        (bits, pads): (&'x [u64], &'x [u64]),
+        source: Option<&AuxSource>,
+    ) -> Result<Self, BitzProveError> {
+        Self::build(input, (bits, Some(pads)), source)
+    }
+
+    fn build(
+        input: &PublicInput<'_, '_>,
+        (bits, pads): (&'x [u64], Option<&'x [u64]>),
+        source: Option<&AuxSource>,
+    ) -> Result<Self, BitzProveError> {
         let tensors = input.level_tensors()?;
-        check_bits(input.levels, bits)?;
-        let mut store = PartialStore::new(input.levels, source)?;
-        let mut live_words = nonzero_prefix_len(bits);
-        let mut table_live_words = Vec::with_capacity(input.levels.len());
-        for (index, (level, tensor)) in input.levels.as_slice().iter().zip(&tensors).enumerate() {
-            table_live_words.push(live_words);
-            if level.is_terminal() {
-                let (table, partials) = store.terminal_io(bits)?;
-                let _ = level_partials(
-                    &input.prime,
-                    tensor,
-                    *level,
-                    &table[..live_words],
-                    PartialOutput::Terminal(&mut *partials),
-                );
-                input.check_target(*level, tensor, partials, &mut ClearDomain)?;
+        let levels = input.levels;
+        let [witness_log, pad_log] = levels.input_logs();
+        if pad_log.is_some() != pads.is_some() {
+            return Err(BitzError::PadBlock.into());
+        }
+        check_bits(witness_log, bits)?;
+        check_bits(pad_log, pads.unwrap_or_default())?;
+        let mut store = PartialStore::new(levels, source)?;
+        let mut live_words = vec![0; levels.len() + 1];
+        live_words[0] = nonzero_prefix_len(bits);
+        live_words[levels.len()] = nonzero_prefix_len(pads.unwrap_or_default());
+        let mut merged = Vec::new();
+        for (index, (level, tensor)) in levels.as_slice().iter().zip(&tensors).enumerate() {
+            let table = levels.input_table(index);
+            if let (true, Some(parts)) = (level.is_terminal(), levels.merged()) {
+                merged = merge_tables(parts, |table| {
+                    (table.checked_sub(1)).map_or(Some(bits), |previous| store.table(previous))
+                })
+                .ok_or(StoreError::Table { table: index })?;
+                let mut total = [0];
+                let output = PartialOutput::Terminal(&mut total);
+                let _ = level_partials(&input.prime, tensor, *level, &merged, output);
+                let quotient = quotient(input, total[0], level.r())?;
+                store.write_quotient(quotient)?;
+                merged.resize(level.rows() / 64, 0);
+                merged.push(quotient);
+            } else if level.is_terminal() {
+                let (source, partials) = store.terminal_io(bits)?;
+                let source = &source[..live_words[table]];
+                let output = PartialOutput::Terminal(&mut *partials);
+                let _ = level_partials(&input.prime, tensor, *level, source, output);
+                input.check_target(*level, tensor, partials)?;
             } else {
-                let (table, words) = store.nonterminal_io(index, bits)?;
+                let (previous, first) = match (table.checked_sub(1), pads) {
+                    (None, _) => (None, bits),
+                    (Some(_), Some(pads)) if table == levels.len() => (None, pads),
+                    (Some(previous), _) => (Some(previous), bits),
+                };
+                let (source, words) = store.nonterminal_io(index, previous, first)?;
                 let live = level_partials(
                     &input.prime,
                     tensor,
                     *level,
-                    &table[..live_words],
+                    &source[..live_words[table]],
                     PartialOutput::Words(words),
                 );
-                live_words = nonzero_prefix_len(&words[..2 * live]);
+                live_words[index + 1] = nonzero_prefix_len(&words[..2 * live]);
             }
         }
         Ok(Self {
             input: bits,
+            pads,
+            merged,
             store,
-            table_live_words,
+            live_words,
         })
     }
 
@@ -93,31 +146,43 @@ impl<'x> BitzWitness<'x> {
         partials: Vec<Vec<u128>>,
         source: Option<&AuxSource>,
     ) -> Result<Self, BitzProveError> {
-        check_bits(levels, bits)?;
+        if levels.pad_first().is_some() {
+            return Err(BitzError::PadBlock.into());
+        }
+        check_bits(levels.input_logs()[0], bits)?;
         let store = PartialStore::supplied(levels, source, partials)?;
-        let table_live_words = std::iter::once(bits.len())
+        let live_words = std::iter::once(bits.len())
             .chain(levels.as_slice().iter().map(|level| 2 * level.columns()))
             .take(levels.len())
+            .chain([0])
             .collect();
         Ok(Self {
             input: bits,
+            pads: None,
+            merged: Vec::new(),
             store,
-            table_live_words,
+            live_words,
         })
     }
 
-    /// The bit table level `index` reads.
+    /// The bit table `index` in the type's table numbering.
     pub fn table(&self, index: usize) -> Option<&[u64]> {
-        match index.checked_sub(1) {
-            None => Some(self.input),
-            Some(previous) => self.store.table(previous),
+        let pad_table = self.live_words.len().checked_sub(1);
+        match (index.checked_sub(1), self.pads) {
+            (None, _) => Some(self.input),
+            (Some(_), Some(pads)) if Some(index) == pad_table => Some(pads),
+            (Some(previous), Some(_)) if Some(previous) == pad_table => self.store.quotient(),
+            (Some(previous), _) => self.store.table(previous),
         }
     }
 
     /// Only the product trees omit the zero suffix. Commitments and split
     /// evaluations still use the original tables at their full lengths.
-    pub(super) fn live_table(&self, index: usize) -> Option<&[u64]> {
-        self.table(index)?.get(..*self.table_live_words.get(index)?)
+    pub(super) fn live_leaves(&self, leaves: Leaves) -> Option<&[u64]> {
+        match leaves {
+            Leaves::Table(index) => self.table(index)?.get(..*self.live_words.get(index)?),
+            Leaves::Merged => Some(&self.merged),
+        }
     }
 
     /// The disclosed partials of the terminal level; empty for an absent family.
@@ -135,6 +200,44 @@ impl<'x> BitzWitness<'x> {
     }
 }
 
+/// The merged terminal's rows: each part's `2^log` bits from the table it names, in order,
+/// then zeros to a whole word. A table shorter than its part reads as zeros past its end.
+fn merge_tables<'t>(
+    parts: [(usize, u8); 2],
+    table: impl Fn(usize) -> Option<&'t [u64]>,
+) -> Option<Vec<u64>> {
+    let total = parts.iter().try_fold(0usize, |sum, &(_, log)| {
+        sum.checked_add(1usize.checked_shl(log.into())?)
+    })?;
+    let mut merged = vec![0u64; total.div_ceil(64)];
+    let mut at = 0;
+    for (index, log) in parts {
+        let words = table(index)?;
+        let count = 1usize << log;
+        for bit in 0..count.min(64 * words.len()) {
+            if words[bit / 64] >> (bit % 64) & 1 == 1 {
+                merged[(at + bit) / 64] |= 1 << ((at + bit) % 64);
+            }
+        }
+        at += count;
+    }
+    Some(merged)
+}
+
+/// The committed quotient `k = (T - lift(u_*)) / q` of the merged terminal's partial `T`,
+/// which must be exact and below `2^r`.
+fn quotient(input: &PublicInput<'_, '_>, total: u128, r: u8) -> Result<u64, BitzProveError> {
+    let q = input.prime.modulus().value();
+    let excess = total
+        .checked_sub(input.prime.to_canonical(input.target))
+        .filter(|excess| excess % q == 0)
+        .ok_or(BitzProveError::Quotient)?;
+    let quotient = excess / q;
+    (u64::try_from(quotient).ok())
+        .filter(|&k| k.checked_shr(r.into()) == Some(0))
+        .ok_or(BitzProveError::QuotientRange { quotient })
+}
+
 fn nonzero_prefix_len(words: &[u64]) -> usize {
     words
         .iter()
@@ -142,25 +245,18 @@ fn nonzero_prefix_len(words: &[u64]) -> usize {
         .map_or(0, |i| i + 1)
 }
 
-fn check_bits(levels: &Levels, bits: &[u64]) -> Result<(), BitzProveError> {
-    if let Some(first) = levels.first() {
-        let Some(expected) = 1usize
-            .checked_shl(u32::from(first.n()))
-            .map(|total| total.div_ceil(64))
-        else {
-            return Err(BitzProveError::Bits {
-                expected: usize::MAX,
-                got: bits.len(),
-            });
-        };
-        if bits.len() > expected {
-            return Err(BitzProveError::Bits {
-                expected,
-                got: bits.len(),
-            });
-        }
+/// Bounds an input table by its block's term exponent `log`, if it has a block.
+fn check_bits(log: Option<u8>, bits: &[u64]) -> Result<(), BitzProveError> {
+    let Some(log) = log else {
+        return Ok(());
+    };
+    match 1usize.checked_shl(u32::from(log)) {
+        Some(total) if bits.len() <= total.div_ceil(64) => Ok(()),
+        total => Err(BitzProveError::Bits {
+            expected: total.map_or(usize::MAX, |total| total.div_ceil(64)),
+            got: bits.len(),
+        }),
     }
-    Ok(())
 }
 
 enum PartialOutput<'a> {

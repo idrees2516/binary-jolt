@@ -4,7 +4,6 @@
 #include <cuda_runtime.h>
 
 #include "f128.cuh"
-#include "preload.cuh"
 #include "reduce.cuh"
 
 using bjc::F128;

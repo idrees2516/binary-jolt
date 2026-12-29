@@ -1,4 +1,3 @@
-use binary_jolt_isa::INSTRUCTION_BYTES;
 use std::{collections::BTreeMap, fmt::Write};
 
 use binary_jolt_arith::{
@@ -67,7 +66,6 @@ impl SegmentCodegen {
         if let Some(domain) = self.domain(pc) {
             writeln!(out, "++segment->counts[{domain}];").unwrap();
         }
-        out.push_str("++count;\n");
     }
 
     #[expect(clippy::unwrap_used, reason = "writing into a String cannot fail")]
@@ -85,7 +83,7 @@ impl SegmentCodegen {
             if r == 0 {
                 "UINT64_C(0)".to_owned()
             } else {
-                format!("r{r}")
+                format!("s->x[{r}]")
             }
         };
         match binary {
@@ -98,47 +96,49 @@ impl SegmentCodegen {
                     };
                     writeln!(
                         out,
-                        "r{rd}=(uint64_t)(segment_clmul({},{})>>{shift});",
+                        "s->x[{rd}]=(uint64_t)(segment_clmul({},{})>>{shift});",
                         register(rs1),
                         register(rs2),
                     )
                     .unwrap();
                 }
                 self.count(out, pc);
-                writeln!(
-                    out,
-                    "ip={};goto dispatch;",
-                    literal(pc.wrapping_add(INSTRUCTION_BYTES))
-                )
-                .unwrap();
             }
             BinaryMultiply::Fmul128 | BinaryMultiply::Fmacc128 | BinaryMultiply::Fhorner128 => {
                 let (a0, a1, b0, b1) = match binary {
                     BinaryMultiply::Fhorner128 => (rd, rd + 1, rs1, rs1 + 1),
                     _ => (rs1, rs1 + 1, rs2, rs2 + 1),
                 };
-                writeln!(out, "{{u128 product=segment_gf(r{a0},r{a1},r{b0},r{b1});").unwrap();
+                writeln!(
+                    out,
+                    "{{u128 product=segment_gf({},{},{},{});",
+                    register(a0),
+                    register(a1),
+                    register(b0),
+                    register(b1),
+                )
+                .unwrap();
                 let xor = match binary {
                     BinaryMultiply::Fmacc128 => Some(rd),
                     BinaryMultiply::Fhorner128 => Some(rs2),
                     _ => None,
                 };
                 if let Some(r) = xor {
-                    writeln!(out, "product^=(u128)r{r}|((u128)r{}<<64);", r + 1).unwrap();
+                    writeln!(
+                        out,
+                        "product^=(u128){}|((u128){}<<64);",
+                        register(r),
+                        register(r + 1),
+                    )
+                    .unwrap();
                 }
                 writeln!(
                     out,
-                    "r{rd}=(uint64_t)product;r{}=(uint64_t)(product>>64);}}",
+                    "s->x[{rd}]=(uint64_t)product;s->x[{}]=(uint64_t)(product>>64);}}",
                     rd + 1
                 )
                 .unwrap();
                 self.count(out, pc);
-                writeln!(
-                    out,
-                    "ip={};goto dispatch;",
-                    literal(pc.wrapping_add(INSTRUCTION_BYTES))
-                )
-                .unwrap();
             }
         }
         Ok(())
@@ -169,7 +169,9 @@ pub(super) fn write_segment_ports<'a>(
         write_segment_bigint(out);
     }
     out.push_str(
-        "static int segment_fast_port(NodeLog *node,const uint64_t *bases,unsigned call,SegmentPort *port){\n\
+        "static int segment_fast_port(BaseLog *base,const uint64_t *bases,unsigned call,\
+         PortInput inputs[3],size_t *writer,uint64_t *post,uint64_t io_buf[25]){\n\
+         size_t io_used=0;(void)io_used;(void)io_buf;\n\
          switch(call){\n",
     );
     for (&code, &call) in &calls {
@@ -178,29 +180,40 @@ pub(super) fn write_segment_ports<'a>(
         let Some(writer) = writer else {
             continue;
         };
-        writeln!(out, "case {code}:").unwrap();
-        for port in &ports {
-            let base = port.base_register - PortCall::ROW_OPERANDS.0;
-            let offset = port.ram_first_word * 8;
-            let store = u8::from(port.access.writes());
-            writeln!(
-                out,
-                "if(bases[{base}]>UINT64_MAX-{offset} || !segment_port_ram(node,bases[{base}]+{offset},{},{store}))return 0;",
-                port.words
-            )
-            .unwrap();
-        }
+        writeln!(out, "case {code}: {{").unwrap();
         for (index, port) in ports.iter().enumerate() {
-            let base = port.base_register - PortCall::ROW_OPERANDS.0;
+            let base_reg = port.base_register - PortCall::ROW_OPERANDS.0;
             let offset = port.ram_first_word * 8;
             writeln!(
                 out,
-                "port->input[{index}]=(PortInput){{bases[{base}]+{offset},node->ram+(bases[{base}]+{offset}-BASE_RAM_START)/8,{}}};",
+                "if(bases[{base_reg}]>UINT64_MAX-{offset})return 0;\n\
+                 const uint64_t a{index}=bases[{base_reg}]+{offset};"
+            )
+            .unwrap();
+            if port.access.writes() {
+                writeln!(
+                    out,
+                    "const uint64_t *p{index}=segment_port_write_words(base,a{index},{});",
+                    port.words
+                )
+                .unwrap();
+            } else {
+                writeln!(
+                    out,
+                    "const uint64_t *p{index}=segment_port_read_words(base,a{index},{},io_buf,&io_used);",
+                    port.words
+                )
+                .unwrap();
+            }
+            writeln!(
+                out,
+                "if(!p{index})return 0;\n\
+                 inputs[{index}]=(PortInput){{a{index},p{index},{}}};",
                 port.words
             )
             .unwrap();
         }
-        writeln!(out, "port->writer={writer};").unwrap();
+        writeln!(out, "*writer={writer};").unwrap();
         match call {
             PortCall::Keccak(flavour) => {
                 let (state, message) = match flavour {
@@ -210,9 +223,10 @@ pub(super) fn write_segment_ports<'a>(
                         (0, ports[0].words + ports[1].words)
                     }
                 };
+                let second = if ports.len() > 1 { "p1" } else { "NULL" };
                 writeln!(
                     out,
-                    "jolt_segment_keccak(port->post,port->input[0].words,port->input[1].words,{state},{message},{},{});",
+                    "jolt_segment_keccak(post,p0,{second},{state},{message},{},{});",
                     literal(flavour.initialization_constant(8)),
                     literal(flavour.initialization_constant(16)),
                 )
@@ -220,18 +234,18 @@ pub(super) fn write_segment_ports<'a>(
             }
             PortCall::Bigint(flavour) if flavour.is_inverse() => writeln!(
                 out,
-                "if(!jolt_segment_invmod(port->post,port->input[0].words,{}))return 0;",
+                "if(!jolt_segment_invmod(post,p0,{}))return 0;",
                 flavour.prime_slot()
             )
             .unwrap(),
             PortCall::Bigint(flavour) => writeln!(
                 out,
-                "jolt_segment_mulmod(port->post,port->input[0].words,port->input[1].words,{});",
+                "jolt_segment_mulmod(post,p0,p1,{});",
                 flavour.prime_slot()
             )
             .unwrap(),
         }
-        out.push_str("return 1;\n");
+        out.push_str("return 1;\n}\n");
     }
     out.push_str("default:return 0;\n}\n}\n");
     out.push_str(include_str!("segment/port.c"));

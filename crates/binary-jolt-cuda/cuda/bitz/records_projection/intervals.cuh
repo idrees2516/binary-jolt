@@ -1,13 +1,6 @@
 #pragma once
 
-#ifndef __CUDACC__
-#ifndef BJC_TREE_HOST
-#define BJC_TREE_HOST
-#endif
-#define BJC_INTERVAL inline
-#else
 #define BJC_INTERVAL __device__ __forceinline__
-#endif
 #include "bitz/tree/tree.cuh"
 
 namespace bjc_intervals {
@@ -139,30 +132,7 @@ struct Bank {
     else if (run.recipe == 1) read_run(run,group,column+1,hi);
     else for (unsigned i = 0; i < A; ++i) hi[i] = lo[i];
   }
-
-  BJC_INTERVAL void read_pair(U group, U column, F128 (&lo)[A], F128 (&hi)[A]) const {
-    read_pair_at(map.find<false>(column),group,column,lo,hi);
-  }
 };
-
-// A materialized parent and its round contribution have the same representative.
-// The caller seeds each product sum with one, or zero for a virtual (linear) lane.
-template<unsigned A, class Reader>
-BJC_INTERVAL void pair(const Reader& input, const Map& next, const Equality& eq,
-                       U columns, U job, bool at_one, F128 (&sum)[4]) {
-  const U group = job / next.work, rank = job % next.work;
-  const auto& run = next.find<true>(rank);
-  const U first = run.first + rank - run.base, end = run.recipe == 1 ? first + 1 : run.end;
-  F128 lo[A], hi[A], eval[4];
-  input.read(group, 2 * first, lo);
-  input.read(group, 2 * first + 1, hi);
-  bjc_tree::evals<A>(at_one, lo, hi, eval);
-  const F128 weight = eq.mass(group * columns + first, group * columns + end);
-  for (unsigned h = 0; h < A; ++h) {
-    if constexpr (A > 1) eval[h] = f128_add(eval[h], One);
-    sum[h] = f128_add(sum[h], f128_mul(weight, eval[h]));
-  }
-}
 
 } // namespace bjc_intervals
 #undef BJC_INTERVAL

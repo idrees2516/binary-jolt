@@ -25,10 +25,12 @@ pub use registration::{
     PinnedIntegerRecipe, PinnedIntegerShape,
 };
 pub(crate) use registration::{IntegerHeader, RegisteredRecords};
+pub use straddle::PointerCells;
 
 use crate::admission::descriptor::RegistrationDescriptor;
 
 use crate::bitz::bigint::{reads::AdvicePlan, BigintPlacement};
+use crate::bitz::piop::IntegerPads;
 use crate::bitz::plan::Levels;
 use crate::bitz::prepared::ArithmeticShape;
 use crate::bitz::prepared::{IntegerPreparation, PreparedInteger};
@@ -221,10 +223,25 @@ impl<S: BitsCommitmentScheme> CheckedInputs<'_, S> {
         self.families.bigint_arithmetic.as_deref()
     }
 
+    /// `J_bits`, the integer pad bits that a zero-knowledge private trace
+    /// stores after its shape stream (`specs/zk-bitz.md`, "Integer pads").
+    pub fn integer_pad_bits(&self) -> u64 {
+        self.integer_pads().map_or(0, IntegerPads::bits)
+    }
+
+    /// The integer pads of a zero-knowledge schedule.
+    pub fn integer_pads(&self) -> Option<&IntegerPads> {
+        let pads = self.exponent_levels().and_then(Levels::pads);
+        pads.map(|(_, pads)| pads)
+    }
+
     pub(crate) fn exponent_levels(&self) -> Option<&Levels> {
-        self.families
-            .record_arithmetic(self.integer.as_deref())
-            .map(|shape| &shape.plan.schedule.levels)
+        self.arithmetic().map(|shape| &shape.plan.schedule.levels)
+    }
+
+    /// The BitZ schedule and geometry of the integer records.
+    pub fn arithmetic(&self) -> Option<&ArithmeticShape> {
+        self.families.record_arithmetic(self.integer.as_deref())
     }
 
     /// The exponent and Keccak layers of this admitted proof.
@@ -966,7 +983,8 @@ impl<'a, S: BitsCommitmentScheme> CheckedInputs<'a, S> {
         self.final_pc
     }
 
-    pub(crate) fn is_zero_knowledge(&self) -> bool {
+    /// Whether the admitted row is a zero-knowledge row.
+    pub fn is_zero_knowledge(&self) -> bool {
         (self.admitted_registration.as_ref()).is_some_and(RegistrationDescriptor::is_zero_knowledge)
     }
 

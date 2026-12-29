@@ -20,7 +20,7 @@ Rust writes every family's records into rectangles of the committed trace sheets
 commitment binds them all (`crates/binary-jolt-verifier/src/verifier/commitments.rs::bind_trace`).
 
 * Keccak corner records. Each occupied partition's padded records go into the partition's
-  rectangles (`crates/binary-jolt-prover/src/family.rs::prepare_keccak_jobs`;
+  rectangles (`crates/binary-jolt-prover/src/family.rs::FamilyWitness::write_committed_rows`;
   `crates/binary-jolt-prover/src/family/keccak_port.rs::collect_jobs`).
 * Xbigint class tables. Each class's records go into the class's rectangles
   (`crates/binary-jolt-prover/src/prover/bigint.rs::collect_jobs`). The live count is
@@ -91,7 +91,7 @@ from the admitted shape's record entries, and its records from `keccakRecords`.
 
 Why each premise: `admitted` makes every capacity positive. `hlogs` ties the Keccak shape's
 local exponents to the same entries.
-`crates/binary-jolt-prover/src/family.rs::prepare_keccak_jobs` -/
+`crates/binary-jolt-prover/src/family.rs::FamilyWitness::write_committed_rows` -/
 def committedCorners (admitted : s.IndexCompatible) {keccak : KeccakShape}
     (hlogs : LocalLogsOf keccak s.records)
     (keccakRecords : (committedBundle s).Data → Fin keccak.partitions.length → ℕ →

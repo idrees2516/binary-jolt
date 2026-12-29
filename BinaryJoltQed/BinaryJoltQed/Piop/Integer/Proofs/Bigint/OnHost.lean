@@ -6,7 +6,7 @@ import BinaryJoltQed.Piop.Router.Slots.Proofs.GatherSoundness
 
 The BitZ front's tail reads only the configured bits of the host's committed oracles, commits the
 auxiliary payload and runs the exponent forest
-(`crates/binary-jolt-verifier/src/bitz/front.rs:439` and `:388`). The library states that argument
+(`crates/binary-jolt-verifier/src/bitz/front.rs:463` and `:391`). The library states that argument
 on the leaf sources' own bundle, and it ends with the auxiliary payload added. On the host, the
 verifier queries the configured bits through the host's commitments, keeps the auxiliary payload
 as a commitment the later openings read, and the next stage starts from the host's commitments.
@@ -210,7 +210,7 @@ theorem toPublic_joinOn {B Post : OracleBundle} : {m : Choreo.Mode} → {c : Cho
 `s` reads its input oracles through `proj` from the host's committed oracles. Its run ends with
 `glue` of the host's oracles, unchanged, and the oracles `s` hands on. For the Xbigint front's
 tail, `s` hands on the configured bits with the auxiliary payload, which the verifier commits
-after the head (`crates/binary-jolt-verifier/src/bitz/front.rs:439`), and the glue keeps the
+after the head (`crates/binary-jolt-verifier/src/bitz/front.rs:463`), and the glue keeps the
 payload beside the host's commitments, where the later openings read it. -/
 def onHostJoin {H In Out Post : OracleBundle} {P Q S : Type} {p : OracleProtocolSpec}
     (proj : OracleMap H In) (glue : OracleMap (H.sum Out) Post)

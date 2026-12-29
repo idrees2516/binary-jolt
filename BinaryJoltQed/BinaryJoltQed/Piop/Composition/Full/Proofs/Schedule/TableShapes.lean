@@ -60,7 +60,7 @@ theorem admitted_logT_eq {admitted : Verifier.Admitted} (logT : admitted.logT = 
 /-! ### The sheets -/
 
 /-- **The ledger's committed sheets are the full table's**, the placement's exponent.
-`crates/binary-jolt-verifier/src/stages/reduce/cycles/verify.rs:313`
+`crates/binary-jolt-verifier/src/stages/reduce/cycles/verify.rs:322`
 (`placement().log_committed_sheets()`) -/
 theorem ledgerShape_logCommittedSheets :
     (s.ledgerShape inputs).base.logCommittedSheets = (fullTable s).logCommittedSheets :=

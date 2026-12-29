@@ -7,30 +7,30 @@ import BinaryJoltQed.Verifier.Stages.Memory.Bytecode.Halt
 With a public program the verifier reads the final row `f` and checks that it is the halt that
 the statement's panic bit claims (`check_public_halt`). With a committed program it cannot read
 rows, and `check_public_halt` does nothing
-(`crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs:325-349`, which returns at
+(`crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs:332-356`, which returns at
 lines 330-332 when the program has no public rows). Instead the batch of `memory.bytecode` tests
 the halt itself: the membership term `γ_κ eq(f, a) ∑_y col_y(a)` of the public batch becomes
 `γ_κ eq(f, a) H(c)`, where `c` are the 256 bytecode columns at the address point `a`, which the
 prover sends, and `H` is one linear form of them (`with_halt_check`,
-`crates/binary-jolt-verifier/src/stages/memory/bytecode/bytecode_read.rs:173-176`, called at
-`crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs:303-309`).
+`crates/binary-jolt-verifier/src/stages/memory/bytecode/bytecode_read.rs:188-191`, called at
+`crates/binary-jolt-verifier/src/stages/memory/bytecode/verify.rs:310-316`).
 
 `H` sums the lanes of `HaltSuccessor::columns`
-(`crates/binary-jolt-verifier/src/public/bytecode/halt.rs:74-97`), each times the field element
-of a 64-bit coefficient (`HaltSuccessor::coefficient`, `halt.rs:65-72`, embedded by
+(`crates/binary-jolt-verifier/src/public/bytecode/halt.rs:88-111`), each times the field element
+of a 64-bit coefficient (`HaltSuccessor::coefficient`, `halt.rs:67-74`, embedded by
 `BytecodeReadAddress::halt_coefficient`,
-`crates/binary-jolt-verifier/src/stages/memory/bytecode/bytecode_read.rs:92-94`):
+`crates/binary-jolt-verifier/src/stages/memory/bytecode/bytecode_read.rs:93-95`):
 
 * the selector lane of the halt variant (`SUCCESS` for `panic = 0`, `EBREAK` for `panic = 1`),
   with coefficient `1`, added without a product (the `code == 0` case of `expected_in`,
-  `crates/binary-jolt-verifier/src/stages/memory/bytecode/bytecode_read.rs:333-337`);
+  `crates/binary-jolt-verifier/src/stages/memory/bytecode/bytecode_read.rs:361-365`);
 * the 32 low immediate lanes, lane `138 + i` with coefficient `2^(i+1)`;
 * the 31 `rs1` lanes and the 31 `rs2` lanes of names `n = 1 … 31`, with coefficient `n · 2^33`.
 
 Field addition is the XOR of coordinates, so on a Boolean row `H` is the field element of the
 64-bit word `[halt] ⊕ 2 imm_{<32} ⊕ 2^33 (rs1 ⊕ rs2)` that Rust's public check compares with one
-(`HaltSuccessor::matches_encoded`, `halt.rs:99-105`, which sums the lanes in `packed`,
-`halt.rs:108-119`). On an arbitrary Boolean row `H = 1` does not mean that the row halts: `H`
+(`HaltSuccessor::matches_encoded`, `halt.rs:113-119`, which sums the lanes in `packed`,
+`halt.rs:122-133`). On an arbitrary Boolean row `H = 1` does not mean that the row halts: `H`
 reads no other variant lane, and two set `rs1` lanes can cancel an `rs2` lane. On a valid row of the
 packed sheet of encoded rows (`RowsEncoded`), one variant lane and at most one name lane of each
 register are set, and there `H = 1` is exactly the halt. `RowsEncoded` also admits invalid rows (the
@@ -70,12 +70,12 @@ open BinaryJoltQed.Verifier.Transcript (F128)
 
 /-- **The bit where the register part of a coefficient starts**: one bit for the halt lane and 32
 for the low immediate word.
-`crates/binary-jolt-verifier/src/public/bytecode/halt.rs::OPERANDS_SHIFT` (line 16) -/
+`crates/binary-jolt-verifier/src/public/bytecode/halt.rs::OPERANDS_SHIFT` (line 18) -/
 def haltOperandShift : ℕ := 33
 
 /-- **The coefficient of lane code `code`** as a 64-bit word: `2^code` below 33 (code 0 is the
 halt lane, codes 1 to 32 the immediate bits), and `(code - 32) · 2^33` for the register lane of
-name `code - 32`. `crates/binary-jolt-verifier/src/public/bytecode/halt.rs:65-72`
+name `code - 32`. `crates/binary-jolt-verifier/src/public/bytecode/halt.rs:67-74`
 (`HaltSuccessor::coefficient`) -/
 def haltCoefficientWord (code : ℕ) : BitVec 64 :=
   if code < haltOperandShift then BitVec.twoPow 64 code
@@ -84,14 +84,14 @@ def haltCoefficientWord (code : ℕ) : BitVec 64 :=
 /-- **The coefficient of lane code `code`** as a field element: the element whose low 64
 coordinates are the bits of `haltCoefficientWord code`. This is not the cast from `ℕ`, which in
 characteristic two keeps only the parity.
-`crates/binary-jolt-verifier/src/stages/memory/bytecode/bytecode_read.rs:92-94`
+`crates/binary-jolt-verifier/src/stages/memory/bytecode/bytecode_read.rs:93-95`
 (`halt_coefficient`) -/
 def haltCoefficient (code : ℕ) : F128 :=
   BF128Ghash.ofBitVec ((haltCoefficientWord code).setWidth 128)
 
 /-- **The selector position of the halt variant** that `panic` claims: `EBREAK` (position 37) for
 `panic = 1` and `SUCCESS` (position 44) for `panic = 0`, which is also its lane.
-`crates/binary-jolt-verifier/src/public/bytecode/halt.rs:29-35` (`HaltSuccessor::variant`) -/
+`crates/binary-jolt-verifier/src/public/bytecode/halt.rs:31-37` (`HaltSuccessor::variant`) -/
 def haltSelector (panic : Bool) : ℕ := if panic then 37 else 44
 
 /-- The halt variant is one of the 45 variant lanes. -/
@@ -100,7 +100,7 @@ theorem haltSelector_lt (panic : Bool) : haltSelector panic < 45 := by
 
 /-- **`haltSelector` is the RV64I selector of the halt variant**, Rust's
 `configuration.selector(Self::variant(panic))` at
-`crates/binary-jolt-verifier/src/public/bytecode/halt.rs:80-82`. -/
+`crates/binary-jolt-verifier/src/public/bytecode/halt.rs:94-96`. -/
 theorem rv64i_selector_haltVariant (panic : Bool) :
     Configuration.rv64i.selector (haltVariant panic) = some (haltSelector panic) := by
   cases panic <;> decide
@@ -108,9 +108,9 @@ theorem rv64i_selector_haltVariant (panic : Bool) :
 /-- **The packed halt term** `H(c)` of the 256 columns `c`: the selector lane of the halt variant,
 plus the low immediate lanes `138 + i` times `2^(i+1)`, plus the `rs1` lanes `45 + i` and the
 `rs2` lanes `76 + i` of name `i + 1` times `(i + 1) · 2^33`, in the order of Rust's lane list.
-`crates/binary-jolt-verifier/src/public/bytecode/halt.rs:74-97` (`HaltSuccessor::columns`),
-summed by `crates/binary-jolt-verifier/src/claims/bytecode_read.rs:487-511` (`output_value`) and
-`crates/binary-jolt-verifier/src/claims/bytecode_read.rs:513-526` (`membership`) -/
+`crates/binary-jolt-verifier/src/public/bytecode/halt.rs:88-111` (`HaltSuccessor::columns`),
+summed by `crates/binary-jolt-verifier/src/claims/bytecode_read.rs:491-515` (`output_value`) and
+`crates/binary-jolt-verifier/src/claims/bytecode_read.rs:517-530` (`membership`) -/
 def committedHaltTerm (panic : Bool) (cols : Fin 256 → F128) : F128 :=
   cols ⟨haltSelector panic, by have := haltSelector_lt panic; omega⟩ +
     ∑ i : Fin 32, cols ⟨138 + i.val, by omega⟩ * haltCoefficient (i.val + 1) +

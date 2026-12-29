@@ -1,10 +1,33 @@
+use super::staged::static_session;
 use super::{FamilyEntry, KeyError, ProgramKey, ProgramMetadata, StaticGeometry, StaticProfile};
-use crate::admission::descriptor::{rows, DescriptorDigest, DomainError};
+use crate::admission::descriptor::{rows, DescriptorDigest, DomainError, RegistrationDescriptor};
 use crate::admission::Admission;
 use crate::admission::DescriptorPolicy;
 use crate::format::KeyKind;
 use crate::whir::WhirBits;
 use binary_jolt_arith::{Addon, Configuration};
+
+fn bytes32(hex: &str) -> [u8; 32] {
+    let mut bytes = [0; 32];
+    for (byte, pair) in bytes.iter_mut().zip(hex.as_bytes().as_chunks::<2>().0) {
+        *byte = u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap();
+    }
+    bytes
+}
+
+fn metadata(configuration: Configuration) -> ProgramMetadata {
+    ProgramMetadata {
+        pad_index: None,
+        profile: StaticProfile::new(configuration),
+        pc_base: 16,
+        entry_pc: 16,
+        geometry: StaticGeometry::configured(configuration, 1, 2).unwrap(),
+        extent: 1,
+        lowest_address: 0,
+        image_start: 2,
+        families: FamilyEntry::of(configuration),
+    }
+}
 
 // keep: (e) rejects unadmitted and mismatched descriptor keys
 #[test]
@@ -21,13 +44,7 @@ fn descriptor_key_admits_the_expected_row_and_compares_the_wire() {
         "4c2a85c9c5c5ad9877988aac23e4028fdc72f0643eb923a4677978b6afd2efc9",
         "8ca6a6e349724883ec2bab771e6ee2021eecc389879d05c245a3a6a989846889",
     ]
-    .map(|hex| {
-        let mut digest = [0; 32];
-        for (byte, pair) in digest.iter_mut().zip(hex.as_bytes().as_chunks::<2>().0) {
-            *byte = u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap();
-        }
-        DescriptorDigest(digest)
-    });
+    .map(|hex| DescriptorDigest(bytes32(hex)));
     let mut bytes = Vec::new();
     KeyKind::Registered.write(&mut bytes);
     bytes.extend(committed.0);
@@ -70,17 +87,7 @@ fn descriptor_key_admits_the_expected_row_and_compares_the_wire() {
             ProgramKey::<WhirBits>::from_bytes_descriptor(&(), committed, &bytes, &admission),
             Err(KeyError::HeaderLength)
         ));
-        let metadata = ProgramMetadata {
-            pad_index: None,
-            profile: StaticProfile::new(configuration),
-            pc_base: 16,
-            entry_pc: 16,
-            geometry: StaticGeometry::configured(configuration, 1, 2).unwrap(),
-            extent: 1,
-            lowest_address: 0,
-            image_start: 2,
-            families: FamilyEntry::of(configuration),
-        };
+        let metadata = metadata(configuration);
         ProgramKey::<WhirBits>::check_descriptor_context(committed, &metadata, &admission).unwrap();
         {
             let admission =
@@ -91,4 +98,19 @@ fn descriptor_key_admits_the_expected_row_and_compares_the_wire() {
             ));
         };
     };
+}
+
+// keep: (d) a ZK key's live static session is the `static-key` probe of `specs/zk-formats.md`
+#[test]
+fn zk_static_session_matches_the_registry_probe() {
+    let configuration = Configuration::RV64I.with(Addon::M).with(Addon::Xbigint);
+    let mut fields = rows::fixture(configuration, 2).unwrap().fields().clone();
+    fields.commitment_backend = 3;
+    fields.parameter_set = 128;
+    let row = RegistrationDescriptor::from_fields_unchecked(fields);
+    let session = static_session(&row, &[0x22; 32], &metadata(configuration)).unwrap();
+    assert_eq!(
+        session.id(),
+        bytes32("e4acc1fe299926ccf9d5c157c359b571e5932a30a09abca632718bd92fa22d2d")
+    );
 }

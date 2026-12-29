@@ -331,3 +331,53 @@ fn word_map_split_matches_gathered_bits() {
         .unwrap();
     assert_eq!(split, [expected]);
 }
+
+// keep: (c) shared-source word jobs and nibble crossover match individual bit projections
+#[test]
+fn shared_source_word_jobs_match_individual_projections() {
+    let word = |i: usize| (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x55aa_00ff;
+    let fill = |_: usize, range: Range<usize>, out: &mut [u64]| {
+        out.iter_mut().zip(range).for_each(|(d, i)| *d = word(i));
+        Ok::<_, VerifierError>(())
+    };
+    let load = |range: Range<usize>, cols: &mut [Vec<u64>]| {
+        cols[0].clear();
+        cols[0].extend(range.map(word));
+        Ok::<_, VerifierError>(())
+    };
+    for live in [32usize, 128] {
+        let point: Vec<_> = (0..live.ilog2() as u128)
+            .map(|i| F128::from_raw(i + 5))
+            .collect();
+        let make = |seed: u128, coeff: F128| {
+            let bits = std::array::from_fn(|b| F128::from_raw(seed + b as u128));
+            Omega::tensors(vec![OmegaTensor::word_window(0, point.clone(), &bits)
+                .unwrap()
+                .scaled(coeff)])
+            .unwrap()
+        };
+        let omegas = [
+            make(10, F128::one()),
+            make(90, F128::from_raw(17)),
+            make(170, F128::one()),
+        ];
+        let reqs: Vec<_> = omegas
+            .iter()
+            .map(|omega| Request {
+                source: 0,
+                shape: SourceShape::Word,
+                omega,
+            })
+            .collect();
+        let combined = Projection::new(live, &reqs).unwrap();
+        let (gathered, split) = (
+            combined.gather(fill).unwrap(),
+            combined.split(load).unwrap(),
+        );
+        for (i, req) in reqs.iter().enumerate() {
+            let single = Projection::new(live, std::slice::from_ref(req)).unwrap();
+            assert_eq!(gathered[i], single.gather(fill).unwrap()[0]);
+            assert_eq!(split[i], single.split(load).unwrap()[0]);
+        }
+    }
+}

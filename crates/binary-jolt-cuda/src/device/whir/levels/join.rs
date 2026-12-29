@@ -14,8 +14,8 @@ use crate::device::encoding::limbs;
 use crate::device::launch::blocks_for;
 use crate::device::telemetry;
 use crate::device::whir::{
-    backend, geometry, refuse, ArenaLaunch, Bank, DeviceFold, Failure, FoldedWhirError, WhirArena,
-    WhirStream,
+    backend, geometry, refuse, ArenaLaunch, Bank, DeviceFold, Failure, FoldedWhirError, Stream,
+    WhirArena,
 };
 
 impl JoinPlace {
@@ -50,7 +50,7 @@ impl KeptLevels {
     /// one, encodes the joined oracle and makes it the tail's level 0.
     pub(in crate::device::whir) fn encode_join(
         &mut self,
-        stream: &dyn WhirStream,
+        stream: &Stream,
         arena: &WhirArena,
         request: &JoinEncode<'_>,
     ) -> Result<Digest, Failure> {
@@ -78,9 +78,7 @@ impl KeptLevels {
             request.bases(),
             &[interleave],
         )?;
-        if stream.context().is_some() {
-            telemetry::whir_interleaves(1);
-        }
+        telemetry::whir_interleaves(1);
         self.first = join.level;
         Ok(root)
     }
@@ -90,7 +88,7 @@ impl KeptLevels {
     /// the join samples' weights, then starts the tail's level-0 fold.
     pub(in crate::device::whir) fn prepare_join(
         &mut self,
-        stream: &dyn WhirStream,
+        stream: &Stream,
         arena: &WhirArena,
         request: &JoinTail,
     ) -> Result<(DeviceFold, Vec<ArenaLaunch>), Failure> {
@@ -100,7 +98,7 @@ impl KeptLevels {
 
     pub(in crate::device::whir) fn prepare_scalar_join(
         &mut self,
-        stream: &dyn WhirStream,
+        stream: &Stream,
         arena: &WhirArena,
         request: &JoinTail,
     ) -> Result<(ScalarFold, Vec<ArenaLaunch>), Failure> {
@@ -110,7 +108,7 @@ impl KeptLevels {
 
     fn induce_join(
         &mut self,
-        stream: &dyn WhirStream,
+        stream: &Stream,
         arena: &WhirArena,
         request: &JoinTail,
     ) -> Result<(LevelPlace, Vec<ArenaLaunch>), Failure> {

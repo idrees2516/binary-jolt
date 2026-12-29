@@ -2,8 +2,8 @@
 
 use std::ops::Range;
 
-use super::{NodeDispatch, Plan, PlanError, Schedule, Tree};
-use crate::{block_stream::CHUNK_CAP, PipelineResult};
+use super::{super::retry::TreeDag, ChunkBudget, GroupBudget, Plan, PlanError, Tree};
+use crate::{block_stream::CHUNK_CAP, node::NodeProof};
 
 fn shape(tree: &Tree) -> String {
     match tree {
@@ -17,56 +17,6 @@ fn shape(tree: &Tree) -> String {
 
 fn balanced(chunks: usize, arity: usize) -> String {
     shape(&Tree::balanced(chunks, arity).unwrap())
-}
-
-#[derive(Debug, PartialEq)]
-enum Dispatch {
-    Leaf(Range<usize>),
-    Merge(Range<usize>, Vec<Range<usize>>),
-}
-
-impl Dispatch {
-    fn interval(&self) -> &Range<usize> {
-        match self {
-            Self::Leaf(interval) | Self::Merge(interval, _) => interval,
-        }
-    }
-}
-
-/// A node program whose output is its interval; it records each dispatch.
-#[derive(Default)]
-struct Record(Vec<Dispatch>);
-
-impl NodeDispatch<usize, Range<usize>> for Record {
-    fn leaf(&mut self, interval: Range<usize>, chunk: usize) -> PipelineResult<Range<usize>> {
-        assert_eq!(interval, chunk..chunk + 1);
-        self.0.push(Dispatch::Leaf(interval.clone()));
-        Ok(interval)
-    }
-
-    fn merge(
-        &mut self,
-        interval: Range<usize>,
-        children: Vec<Range<usize>>,
-    ) -> PipelineResult<Range<usize>> {
-        self.0.push(Dispatch::Merge(interval.clone(), children));
-        Ok(interval)
-    }
-}
-
-/// Queues every leaf in chunk order, proving ready nodes after each leaf or once at the end.
-fn dispatches(tree: &Tree, chunks: usize, each_leaf: bool) -> Vec<Dispatch> {
-    let mut schedule = Schedule::new(Plan::new(tree, chunks).unwrap());
-    let mut record = Record::default();
-    for chunk in 0..chunks {
-        schedule.queue(chunk, chunk).unwrap();
-        if each_leaf {
-            schedule.run(&mut record).unwrap();
-        }
-    }
-    schedule.run(&mut record).unwrap();
-    assert_eq!(schedule.root().unwrap(), 0..chunks);
-    record.0
 }
 
 fn planned_merges(tree: &Tree, out: &mut Vec<(Range<usize>, Vec<Range<usize>>)>) -> Range<usize> {
@@ -175,80 +125,55 @@ fn node_waits_for_exactly_its_children() {
         let tree = Tree::balanced(chunks, arity).unwrap();
         let mut planned = Vec::new();
         let _ = planned_merges(&tree, &mut planned);
-        for each_leaf in [true, false] {
-            let dispatches = dispatches(&tree, chunks, each_leaf);
-            assert_eq!(dispatches.len(), chunks + planned.len());
-            for (position, dispatch) in dispatches.iter().enumerate() {
-                let Dispatch::Merge(interval, children) = dispatch else {
-                    continue;
-                };
-                let (_, expected) = planned.iter().find(|(node, _)| node == interval).unwrap();
-                assert_eq!(children, expected);
-                for child in children {
-                    assert!(dispatches[..position]
+        let mut completed = Vec::new();
+        let root = TreeDag::from_plan(Plan::new(&tree, chunks).unwrap())
+            .run_sync(|interval, children, retry| {
+                assert!(!retry);
+                assert!(!completed.contains(&interval));
+                if children.is_empty() {
+                    assert_eq!(interval.len(), 1);
+                } else {
+                    let actual: Vec<_> = children
                         .iter()
-                        .any(|earlier| earlier.interval() == child));
+                        .map(|child| child.proof.interval.clone())
+                        .collect();
+                    let (_, expected) = planned.iter().find(|(node, _)| node == &interval).unwrap();
+                    assert_eq!(&actual, expected);
+                    for child in &actual {
+                        assert!(completed.contains(child));
+                    }
                 }
-            }
-        }
-    }
-    let mut schedule =
-        Schedule::<usize, Range<usize>>::new(Plan::new(&Tree::balanced(2, 2).unwrap(), 2).unwrap());
-    schedule.queue(0, 0).unwrap();
-    assert_eq!(schedule.queue(0, 0), Err(PlanError::Order));
-    assert_eq!(schedule.queue(2, 2), Err(PlanError::Order));
-}
-
-// keep: (a) in prepared and export mode a merge is proved before a later chunk's leaf
-#[test]
-fn merge_runs_when_its_last_child_finishes() {
-    let tree = Tree::balanced(3, 2).unwrap();
-    for each_leaf in [true, false] {
-        assert_eq!(
-            dispatches(&tree, 3, each_leaf),
-            [
-                Dispatch::Leaf(0..1),
-                Dispatch::Leaf(1..2),
-                Dispatch::Merge(0..2, vec![0..1, 1..2]),
-                Dispatch::Leaf(2..3),
-                Dispatch::Merge(0..3, vec![0..2, 2..3]),
-            ]
-        );
+                completed.push(interval.clone());
+                Ok(NodeProof {
+                    interval,
+                    frame: Vec::new(),
+                    context: Vec::new(),
+                    expanded_rows: 1,
+                })
+            })
+            .unwrap();
+        assert_eq!(root.proof.interval, 0..chunks);
+        assert_eq!(completed.len(), chunks + planned.len());
     }
 }
 
 // keep: (a) adaptive budget grouping avoids row and advice overflows while keeping small runs together
 #[test]
 fn adaptive_grouping_respects_row_and_advice_caps() {
-    use super::{ChunkBudget, GroupBudget};
-
-    struct RecordGrouped(Vec<Dispatch>);
-    impl NodeDispatch<(), Range<usize>> for RecordGrouped {
-        fn leaf(&mut self, interval: Range<usize>, (): ()) -> PipelineResult<Range<usize>> {
-            self.0.push(Dispatch::Leaf(interval.clone()));
-            Ok(interval)
-        }
-        fn merge(
-            &mut self,
-            interval: Range<usize>,
-            children: Vec<Range<usize>>,
-        ) -> PipelineResult<Range<usize>> {
-            self.0.push(Dispatch::Merge(interval.clone(), children));
-            Ok(interval)
-        }
-    }
-
-    let run_plan = |chunks: &[ChunkBudget], budget: GroupBudget| {
-        let plan = Plan::grouped(chunks, budget).unwrap();
-        let leaves = plan.leaf_count();
-        let mut schedule = Schedule::new(plan);
-        for index in 0..leaves {
-            schedule.queue(index, ()).unwrap();
-        }
-        let mut record = RecordGrouped(Vec::new());
-        schedule.run(&mut record).unwrap();
-        assert_eq!(schedule.root().unwrap(), 0..chunks.len());
-        record.0
+    let planned = |chunks: &[ChunkBudget], budget: GroupBudget| {
+        let nodes = Plan::grouped(chunks, budget).unwrap().into_nodes();
+        assert_eq!(nodes.last().unwrap().interval, 0..chunks.len());
+        nodes
+            .iter()
+            .map(|node| {
+                let children: Vec<_> = node
+                    .children
+                    .iter()
+                    .map(|&child| nodes[child].interval.clone())
+                    .collect();
+                (node.interval.clone(), children)
+            })
+            .collect::<Vec<_>>()
     };
 
     let budget = GroupBudget {
@@ -277,11 +202,11 @@ fn adaptive_grouping_respects_row_and_advice_caps() {
         },
     ];
     assert_eq!(
-        run_plan(&heavy, budget),
+        planned(&heavy, budget),
         [
-            Dispatch::Leaf(0..2),
-            Dispatch::Leaf(2..4),
-            Dispatch::Merge(0..4, vec![0..2, 2..4]),
+            (0..2, Vec::new()),
+            (2..4, Vec::new()),
+            (0..4, vec![0..2, 2..4]),
         ]
     );
     for rows in [&[23; 4][..], &[19, 26, 29, 27, 20], &[23; 8]] {
@@ -294,25 +219,29 @@ fn adaptive_grouping_respects_row_and_advice_caps() {
             })
             .collect();
         let intervals: Vec<_> = (0..n).step_by(2).map(|i| i..n.min(i + 2)).collect();
-        let mut expected: Vec<_> = intervals.iter().cloned().map(Dispatch::Leaf).collect();
-        expected.push(Dispatch::Merge(0..n, intervals));
-        assert_eq!(run_plan(&chunks, budget), expected);
+        let mut expected: Vec<_> = intervals
+            .iter()
+            .cloned()
+            .map(|interval| (interval, Vec::new()))
+            .collect();
+        expected.push((0..n, intervals));
+        assert_eq!(planned(&chunks, budget), expected);
     }
     let light = [ChunkBudget {
         advice_bytes: 600_000,
         estimated_rows: 15_000_000,
     }; 4];
-    assert_eq!(run_plan(&light, budget), [Dispatch::Leaf(0..4)]);
+    assert_eq!(planned(&light, budget), [(0..4, Vec::new())]);
     let wide_advice = [ChunkBudget {
         advice_bytes: 2_200_000,
         estimated_rows: 5_000_000,
     }; 2];
     assert_eq!(
-        run_plan(&wide_advice, budget),
+        planned(&wide_advice, budget),
         [
-            Dispatch::Leaf(0..1),
-            Dispatch::Leaf(1..2),
-            Dispatch::Merge(0..2, vec![0..1, 1..2]),
+            (0..1, Vec::new()),
+            (1..2, Vec::new()),
+            (0..2, vec![0..1, 1..2]),
         ]
     );
 }

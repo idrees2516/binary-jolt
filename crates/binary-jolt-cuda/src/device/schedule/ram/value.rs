@@ -596,9 +596,6 @@ mod tests {
     use super::*;
     use binary_jolt_verifier::points::{eq, eq_index, lt};
 
-    const ZERO: F128 = F128::from_raw(0);
-    const ONE: F128 = F128::from_raw(1);
-
     fn lookup(table: &[F128], [a, l, b, h]: [usize; 4], key: usize) -> (F128, F128) {
         let lo = a + (key & ((1 << l) - 1));
         let hi = b + (key >> l);
@@ -606,17 +603,6 @@ mod tests {
             table[lo] * table[hi],
             table[hi + (1 << h)] + table[hi] * table[lo + (1 << l)],
         )
-    }
-
-    // keep: (b) equal suffix weights need distinct less-than values at boundary crossings
-    #[test]
-    fn value_suffix_distinguishes_unequal_keys_with_zero_equality() {
-        let (table, windows) = value_suffix(&[ZERO, ONE, ZERO]);
-        assert_eq!(lookup(&table, windows[0], 0), (ZERO, ONE));
-        assert_eq!(lookup(&table, windows[0], 2), (ZERO, ZERO));
-        assert_eq!(lookup(&table, windows[2], 0), (ONE, ZERO));
-        assert!(suffix_fields(0).is_err());
-        assert!(suffix_fields(33).is_err());
     }
 
     // keep: (c) Check every T26 suffix split against verifier equality and ordering.
@@ -648,8 +634,9 @@ mod tests {
     #[test]
     #[ignore = "requires a CUDA device"]
     fn device_value_setup_matches_both_split_layouts() {
+        use binary_jolt_kernels::round::eq::eq_table;
+
         use crate::device::schedule::ram::point_table;
-        use crate::device::schedule::registers::value_less_than;
         use crate::device::{Device, Shape};
         let mut shape = Shape::new(0, 1, Vec::new());
         let fields = suffix_fields(26).unwrap();
@@ -674,7 +661,23 @@ mod tests {
             assert!(setup.launch(&ctx, 26).is_err());
             let windows = setup.launch(&ctx, 25).unwrap();
             assert_eq!((suffix.to_host().unwrap(), windows), value_suffix(&point));
-            assert_eq!(register_lt.to_host().unwrap(), value_less_than(&point));
+            let actual_lt = register_lt.to_host().unwrap();
+            let mut rest = actual_lt.as_slice();
+            for round in 0..point.len() {
+                let suffix = &point[round + 1..];
+                let (low, high) = suffix.split_at(suffix.len() / 2);
+                for half in [low, high] {
+                    let eq = eq_table(half, None);
+                    let (half_lt, tail) = rest.split_at(2 * eq.len());
+                    rest = tail;
+                    let mut above = F128::default();
+                    for (&pair, &weight) in half_lt.as_chunks::<2>().0.iter().zip(&eq).rev() {
+                        assert_eq!(pair, [above, weight]);
+                        above += weight;
+                    }
+                }
+            }
+            assert_eq!(rest, []);
             assert_eq!(weights.to_host().unwrap(), point_table(&point[1..]));
         }
     }

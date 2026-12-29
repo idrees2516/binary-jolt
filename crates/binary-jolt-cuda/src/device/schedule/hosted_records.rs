@@ -22,6 +22,9 @@ pub use lower::{RecordCaps, RecordImage, RecordOutputs, MAX_ROUNDS, MAX_WIDTH};
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::ops::RangeInclusive;
+use std::ptr;
+
+use lower::VIEW_WORDS;
 
 use binary_jolt_prover::recorder::ClaimRecorder;
 use binary_jolt_prover::stages::hosted::device::{DeviceCompletion, DeviceMemberTerminal};
@@ -38,16 +41,13 @@ use thiserror::Error;
 
 use super::outer::{disjoint, Region, Slots, Table};
 use super::{PreparedSchedule, Producer, ProducerStep, ScheduleError, SchedulePlan, TailMode};
-#[cfg(not(feature = "cuda"))]
-use crate::device::ffi::ERROR_NO_DEVICE;
 use crate::device::ffi::{Handle, Status, SUCCESS};
-#[cfg(feature = "cuda")]
-use crate::device::telemetry;
 use crate::device::{DeviceTable, GpuError, PinnedUpload, PlanError, ProofContext, Shape, TableId};
 use crate::error::CapabilityMiss;
 
 /// Block partials a round writes, [`MAX_WIDTH`] fields each.
 pub const MAX_BLOCKS: usize = 1024;
+const ROUND_LAUNCH_MAX_BLOCKS: usize = 512;
 /// Record blocks per indicator group; each writes eight partials.
 pub const INDICATOR_BLOCKS: usize = 64;
 const THREADS: usize = 256;
@@ -410,26 +410,23 @@ pub(crate) struct FoldArgs {
 pub(crate) struct RoundArgs {
     pub(crate) inputs: *const c_void,
     pub(crate) meta: *const c_void,
-    pub(crate) levels: *const c_void,
-    pub(crate) partials: *const c_void,
+    pub(crate) levels: *mut c_void,
+    pub(crate) partials: *mut c_void,
+    pub(crate) coefficient: *const c_void,
+    pub(crate) out: *mut c_void,
+    pub(crate) challenge: *const c_void,
     pub(crate) pairs: u64,
     pub(crate) level_at: u32,
     pub(crate) view_at: u32,
     pub(crate) terms_at: u32,
     pub(crate) terms: u32,
     pub(crate) width: u32,
-    pub(crate) blocks: u32,
-}
-
-/// `HostedReplyArgs` in `cuda/device/hosted_records.cu`.
-#[repr(C)]
-pub(crate) struct ReplyArgs {
-    pub(crate) partials: *const c_void,
-    pub(crate) coefficient: *const c_void,
-    pub(crate) out: *const c_void,
-    pub(crate) blocks: u32,
-    pub(crate) width: u32,
     pub(crate) degree: u32,
+    pub(crate) blocks: u32,
+    pub(crate) num_cols: u32,
+    pub(crate) fold_jobs_at: u32,
+    pub(crate) fold_jobs: u32,
+    pub(crate) fold_widest: u32,
     pub(crate) reserved: u32,
 }
 
@@ -438,12 +435,15 @@ pub(crate) struct ReplyArgs {
 pub(crate) struct EndpointArgs {
     pub(crate) inputs: *const c_void,
     pub(crate) meta: *const c_void,
-    pub(crate) levels: *const c_void,
-    pub(crate) out: *const c_void,
+    pub(crate) levels: *mut c_void,
+    pub(crate) out: *mut c_void,
+    pub(crate) challenge: *const c_void,
     pub(crate) level_at: u32,
     pub(crate) view_at: u32,
     pub(crate) columns_at: u32,
     pub(crate) len: u32,
+    pub(crate) fold_jobs_at: u32,
+    pub(crate) fold_jobs: u32,
 }
 
 /// `HostedIndicatorArgs` in `cuda/device/hosted_records.cu`.
@@ -473,9 +473,8 @@ pub(crate) struct CollectArgs {
 }
 
 const _: () = assert!(size_of::<FoldArgs>() == 4 * 8 + 4 * 4);
-const _: () = assert!(size_of::<RoundArgs>() == 5 * 8 + 6 * 4);
-const _: () = assert!(size_of::<ReplyArgs>() == 3 * 8 + 4 * 4);
-const _: () = assert!(size_of::<EndpointArgs>() == 4 * 8 + 4 * 4);
+const _: () = assert!(size_of::<RoundArgs>() == 112);
+const _: () = assert!(size_of::<EndpointArgs>() == 64);
 const _: () = assert!(size_of::<IndicatorArgs>() == (3 + MAX_ROUNDS) * 8 + 6 * 4);
 const _: () = assert!(size_of::<CollectArgs>() == 2 * 8 + 4 * 4);
 
@@ -484,7 +483,6 @@ const _: () = assert!(size_of::<CollectArgs>() == 2 * 8 + 4 * 4);
 pub(crate) enum Launch<'a> {
     Fold(&'a FoldArgs),
     Round(&'a RoundArgs),
-    Reply(&'a ReplyArgs),
     Endpoint(&'a EndpointArgs),
     Indicators(&'a IndicatorArgs),
     Collect(&'a CollectArgs),
@@ -506,31 +504,37 @@ macro_rules! launchers {
         mod raw {
             use super::*;
             extern "C" {
-                $(#[link_name = $symbol] pub(super) fn $name(args: *const $args, stream: Handle) -> Status;)*
+                $(#[link_name = $symbol] pub(super) fn $name(
+                    args: *const $args,
+                    stream: $crate::device::ffi::Handle,
+                ) -> $crate::device::ffi::Status;)*
             }
         }
         $(
-            /// The launcher in `cuda/device/hosted_records.cu`, counted in the
-            /// device telemetry.
             #[cfg(feature = "cuda")]
-            unsafe fn $name(args: *const $args, stream: Handle) -> Status {
-                telemetry::called($symbol);
+            unsafe fn $name(
+                args: &$args,
+                stream: $crate::device::ffi::Handle,
+            ) -> $crate::device::ffi::Status {
+                $crate::device::telemetry::called($symbol);
                 // SAFETY: forwarded from the caller; the launcher copies `args`.
-                unsafe { raw::$name(args, stream) }
+                unsafe { raw::$name(std::ptr::from_ref(args), stream) }
             }
-            /// Without a device the launcher reports `cudaErrorNoDevice`.
             #[cfg(not(feature = "cuda"))]
-            unsafe fn $name(_: *const $args, _: Handle) -> Status {
-                ERROR_NO_DEVICE
+            unsafe fn $name(
+                _: &$args,
+                _: $crate::device::ffi::Handle,
+            ) -> $crate::device::ffi::Status {
+                $crate::device::ffi::ERROR_NO_DEVICE
             }
         )*
     };
 }
+pub(in crate::device::schedule) use launchers;
 
 launchers! {
     "bjg_hosted_records_fold" => fn bjg_hosted_records_fold(FoldArgs);
     "bjg_hosted_records_round" => fn bjg_hosted_records_round(RoundArgs);
-    "bjg_hosted_records_reply" => fn bjg_hosted_records_reply(ReplyArgs);
     "bjg_hosted_records_endpoint" => fn bjg_hosted_records_endpoint(EndpointArgs);
     "bjg_hosted_records_indicators" => fn bjg_hosted_records_indicators(IndicatorArgs);
     "bjg_hosted_records_collect" => fn bjg_hosted_records_collect(CollectArgs);
@@ -546,7 +550,6 @@ impl Kernels for Cuda {
             match launch {
                 Launch::Fold(args) => bjg_hosted_records_fold(args, stream),
                 Launch::Round(args) => bjg_hosted_records_round(args, stream),
-                Launch::Reply(args) => bjg_hosted_records_reply(args, stream),
                 Launch::Endpoint(args) => bjg_hosted_records_endpoint(args, stream),
                 Launch::Indicators(args) => bjg_hosted_records_indicators(args, stream),
                 Launch::Collect(args) => bjg_hosted_records_collect(args, stream),
@@ -692,40 +695,51 @@ impl<'a, T: Table> RecordCore<'a, T> {
             None => None,
         };
         let pairs = 1u64 << (image.rounds - round - 1);
-        let blocks = pairs.div_ceil(THREADS as u64).min(MAX_BLOCKS as u64) as u32;
+        let blocks = pairs
+            .div_ceil(THREADS as u64)
+            .min(ROUND_LAUNCH_MAX_BLOCKS as u64) as u32;
         let width = image.width.min(degree + 1) as u32;
+        let num_cols = (image.views[round + 1] - image.views[round]) / VIEW_WORDS as u32;
+        let (out, stream) = step.destination();
+        let fuse_fold = blocks == 1 && fold.is_some();
+        let (challenge, fold_jobs_at, fold_jobs, fold_widest) = match (&fold, fuse_fold) {
+            (Some(f), true) => (f.challenge, f.jobs_at, f.jobs, f.widest),
+            _ => (ptr::null(), 0, 0, 0),
+        };
         let args = RoundArgs {
             inputs: leased.inputs,
             meta: leased.meta,
-            levels: leased.levels,
-            partials: leased.scratch,
+            levels: leased.levels.cast_mut(),
+            partials: leased.scratch.cast_mut(),
+            coefficient: step.draw(0)?,
+            out,
+            challenge,
             pairs,
             level_at: image.level_at,
             view_at: image.views[round],
             terms_at: image.terms_at,
             terms: image.terms,
-            width: image.width as u32,
-            blocks,
-        };
-        let (out, stream) = step.destination();
-        let reply = ReplyArgs {
-            partials: leased.scratch,
-            coefficient: step.draw(0)?,
-            out: out.cast_const(),
-            blocks,
             width,
             degree: degree as u32,
+            blocks,
+            num_cols,
+            fold_jobs_at,
+            fold_jobs,
+            fold_widest,
             reserved: 0,
         };
-        let launches = fold.as_ref().map(Launch::Fold).into_iter();
-        let launches: Vec<_> = launches
-            .chain([Launch::Round(&args), Launch::Reply(&reply)])
-            .collect();
         let _span =
             tracing::info_span!("cuda.hosted_records.round", round, pairs, blocks).entered();
         // SAFETY: every address is a leased table or this step's draw slot, sized
-        // and disjoint as `new` checked, and the reply writes `degree + 1` fields.
-        let status = unsafe { launch_all(kernels, stream, &launches) };
+        // and disjoint as `new` checked, and the fused round writes `degree + 1` fields.
+        let status = unsafe {
+            match (&fold, fuse_fold) {
+                (Some(f), false) => {
+                    launch_all(kernels, stream, &[Launch::Fold(f), Launch::Round(&args)])
+                }
+                _ => launch_all(kernels, stream, &[Launch::Round(&args)]),
+            }
+        };
         Ok((
             status,
             u8::try_from(degree).map_err(|_| Failure::TableShape)?,
@@ -746,21 +760,26 @@ impl<'a, T: Table> RecordCore<'a, T> {
             _ => None,
         };
         let (out, stream) = step.destination();
+        let (challenge, fold_jobs_at, fold_jobs) = match &fold {
+            Some(f) => (f.challenge, f.jobs_at, f.jobs),
+            None => (ptr::null(), 0, 0),
+        };
         let args = EndpointArgs {
             inputs: leased.inputs,
             meta: leased.meta,
-            levels: leased.levels,
-            out: out.cast_const(),
+            levels: leased.levels.cast_mut(),
+            out,
+            challenge,
             level_at: image.level_at,
             view_at: image.views[image.rounds],
             columns_at: image.outputs_at + first as u32,
             len: len as u32,
+            fold_jobs_at,
+            fold_jobs,
         };
-        let launches = fold.as_ref().map(Launch::Fold).into_iter();
-        let launches: Vec<_> = launches.chain([Launch::Endpoint(&args)]).collect();
         let _span = tracing::info_span!("cuda.hosted_records.endpoint", first, len).entered();
         // SAFETY: as for `round`; the op's destination holds its `len` slots.
-        Ok(unsafe { launch_all(kernels, stream, &launches) })
+        Ok(unsafe { launch_all(kernels, stream, &[Launch::Endpoint(&args)]) })
     }
 
     fn indicators(

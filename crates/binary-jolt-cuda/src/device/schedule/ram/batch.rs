@@ -7,12 +7,13 @@ use binary_jolt_transcript::schedule::{
 };
 use jolt_field::F128;
 
+use super::super::hosted_records::launchers;
 use super::super::outer::Slots;
 use super::super::{Producer, ProducerStep, ScheduleError, SchedulePlan, TailMode};
-#[cfg(not(feature = "cuda"))]
-use crate::device::ffi::ERROR_NO_DEVICE;
-use crate::device::ffi::{cuda_memset_async, Handle, Status, SUCCESS};
+use crate::device::ffi::{Handle, Status, SUCCESS};
 use crate::device::{DeviceTable, ProofContext, Shape, TableId};
+
+const BATCH_MAX_JOBS: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Member {
@@ -36,7 +37,6 @@ pub(crate) struct Batch {
     stride: usize,
     pub(super) coefficients: Vec<usize>,
     pub(super) challenges: Vec<usize>,
-    pub(super) squeezes: Vec<usize>,
     pub(super) steps: Vec<Option<Step>>,
 }
 
@@ -64,7 +64,6 @@ impl Batch {
         }
         let mut coefficients = vec![None; members.len()];
         let mut challenges = Vec::new();
-        let mut squeezes = Vec::new();
         let mut steps = vec![None; schedule.ops().len()];
         let (mut drawn, mut rounds, mut outputs, mut widest) = (0, 0, 0, 1);
         let end = members
@@ -92,7 +91,6 @@ impl Batch {
                             }
                         }
                         if challenges.len() < rounds {
-                            squeezes.push(index);
                             challenges.push(drawn);
                         }
                         drawn += 1;
@@ -170,7 +168,6 @@ impl Batch {
             stride,
             coefficients,
             challenges,
-            squeezes,
             steps,
         })
     }
@@ -246,6 +243,10 @@ impl Projection<'_, '_> {
     pub(crate) fn previous_challenge(&self) -> Option<*const c_void> {
         self.previous
     }
+
+    pub(crate) fn scratch(&self) -> Handle {
+        self.step.scratch()
+    }
 }
 
 impl Slots<&DeviceTable<F128>> for Projection<'_, '_> {
@@ -290,6 +291,10 @@ impl Producer for Composite<'_, '_> {
         Ok(())
     }
 
+    fn auto_stream_rounds(&self, rounds: usize) -> Option<usize> {
+        Some(rounds)
+    }
+
     fn enqueue(&self, step: ProducerStep<'_>) -> Result<(Status, u8), Failure> {
         let batch = self.batch;
         let planned = batch
@@ -301,219 +306,272 @@ impl Producer for Composite<'_, '_> {
         let (out, stream) = step.destination();
         let work = step.input(self.work)?.cast_mut();
         let bytes = size_of::<F128>();
-        let direct_first = match planned {
-            Step::Round { round, degree } => batch.members.first().is_some_and(|first| {
-                round >= first.offset
-                    && round < first.end()
-                    && first.degrees[round - first.offset] == degree
-                    && (round + 1 < first.end() || first.end() == batch.challenges.len())
-            }),
-            Step::Outputs { .. } => false,
-        };
-        let round = match planned {
+        match planned {
             Step::Round { round, degree } => {
-                if !direct_first {
-                    // SAFETY: staging holds the compressed terms and omitted linear term.
-                    let status = unsafe {
-                        cuda_memset_async(out, 0, (usize::from(degree) + 1) * bytes, stream)
+                // Limit the direct writer to the first `BATCH_MAX_JOBS` members so it always
+                // initializes `out` before the first `add_round` flush; otherwise the first
+                // flush initializes `out` (`overwrite = 1`) and later flushes accumulate.
+                let direct_idx = batch
+                    .members
+                    .iter()
+                    .take(BATCH_MAX_JOBS)
+                    .position(|member| {
+                        round >= member.offset
+                            && round < member.end()
+                            && member.degrees[round - member.offset] == degree
+                            && (round + 1 < member.end() || member.end() == batch.challenges.len())
+                    });
+                let previous_opt = round
+                    .checked_sub(1)
+                    .map(|idx| Slots::<&DeviceTable<F128>>::draw(&step, batch.challenges[idx]))
+                    .transpose()?;
+                let previous = previous_opt.unwrap_or(ptr::null());
+
+                // Batch every member's leading-idle scale, activation scale, and trailing-idle
+                // bind before running active members so delayed members observe updated weights.
+                let mut prep = BatchPrepArgs::new(previous);
+                for (index, (geometry, claim)) in batch.members.iter().zip(self.claims).enumerate()
+                {
+                    let base = work.wrapping_byte_add(index * batch.stride * bytes);
+                    let weight = base.wrapping_byte_add((batch.stride - 1) * bytes);
+                    let job = if geometry.offset != 0 && round <= geometry.offset {
+                        let coefficient = if round == 0 {
+                            Slots::<&DeviceTable<F128>>::draw(&step, batch.coefficients[index])?
+                        } else {
+                            weight.cast_const()
+                        };
+                        let raw = claim.to_raw();
+                        Some(BatchPrepJob {
+                            coefficient,
+                            base,
+                            weight,
+                            claim: [raw as u64, (raw >> 64) as u64],
+                            kind: u32::from(round == geometry.offset),
+                            prev_degree: 0,
+                        })
+                    } else if round >= geometry.end() {
+                        let prev_degree = if round == geometry.end() {
+                            *geometry.degrees.last().ok_or(Failure::TableShape)?
+                        } else {
+                            1
+                        };
+                        Some(BatchPrepJob {
+                            coefficient: ptr::null(),
+                            base,
+                            weight: ptr::null_mut(),
+                            claim: [0, 0],
+                            kind: 2,
+                            prev_degree: u32::from(prev_degree),
+                        })
+                    } else {
+                        None
                     };
+                    if let Some(job) = job {
+                        prep.push(job);
+                        if prep.count as usize == BATCH_MAX_JOBS {
+                            let status = prep_round(&prep, stream);
+                            if status != SUCCESS {
+                                return Ok((status, degree));
+                            }
+                            prep.count = 0;
+                        }
+                    }
+                }
+                if prep.count != 0 {
+                    let status = prep_round(&prep, stream);
                     if status != SUCCESS {
                         return Ok((status, degree));
                     }
                 }
-                Some((round, degree))
-            }
-            Step::Outputs { .. } => None,
-        };
-        let final_challenge = match planned {
-            Step::Outputs { .. } => batch
-                .challenges
-                .last()
-                .map(|&draw| Slots::<&DeviceTable<F128>>::draw(&step, draw))
-                .transpose()?,
-            Step::Round { .. } => None,
-        };
-        let mut output_start = 0;
-        for (index, ((geometry, member), claim)) in batch
-            .members
-            .iter()
-            .zip(self.members)
-            .zip(self.claims)
-            .enumerate()
-        {
-            let base = work.wrapping_byte_add(index * batch.stride * bytes);
-            let weight = base.wrapping_byte_add((batch.stride - 1) * bytes);
-            let coefficient = Slots::<&DeviceTable<F128>>::draw(&step, batch.coefficients[index])?;
-            let projection = |destination, previous| Projection {
-                step: &step,
-                coefficient: if geometry.offset == 0 {
-                    coefficient
-                } else {
-                    weight.cast_const()
-                },
-                challenges: &batch.challenges[geometry.offset..geometry.end()],
-                previous,
-                out: destination,
-            };
-            if let Some((round, degree)) = round {
-                let previous_opt = round
-                    .checked_sub(1)
-                    .map(|index| Slots::<&DeviceTable<F128>>::draw(&step, batch.challenges[index]))
-                    .transpose()?;
-                let previous = previous_opt.unwrap_or(ptr::null());
-                if geometry.offset != 0 && round <= geometry.offset {
-                    let raw = claim.to_raw();
-                    let status = scale(
-                        ScaleRound {
-                            coefficient: if round == 0 {
+
+                // Emit active members and collect every non-direct member's round slot to sum.
+                let mut add = BatchAddArgs::new(out, degree, direct_idx.is_none());
+                for (index, (geometry, member)) in
+                    batch.members.iter().zip(self.members).enumerate()
+                {
+                    let base = work.wrapping_byte_add(index * batch.stride * bytes);
+                    let width = if round < geometry.offset || round >= geometry.end() {
+                        1
+                    } else {
+                        let weight = base.wrapping_byte_add((batch.stride - 1) * bytes);
+                        let coefficient =
+                            Slots::<&DeviceTable<F128>>::draw(&step, batch.coefficients[index])?;
+                        let projection = Projection {
+                            step: &step,
+                            coefficient: if geometry.offset == 0 {
                                 coefficient
                             } else {
                                 weight.cast_const()
                             },
-                            challenge: previous,
-                            weight,
-                            out: if round == geometry.offset {
-                                ptr::null_mut()
-                            } else {
-                                base
-                            },
-                            claim: [raw as u64, (raw >> 64) as u64],
-                        },
-                        stream,
-                    );
+                            challenges: &batch.challenges[geometry.offset..geometry.end()],
+                            previous: previous_opt,
+                            out: if direct_idx == Some(index) { out } else { base },
+                        };
+                        let local = round - geometry.offset;
+                        let (status, width) = (member.emit)(&projection, LocalStep::Round(local))?;
+                        if status != SUCCESS {
+                            return Ok((status, degree));
+                        }
+                        if width != geometry.degrees[local] {
+                            return Err(Failure::RoundWidth);
+                        }
+                        width
+                    };
+                    if direct_idx != Some(index) {
+                        add.push(base.cast_const(), width);
+                        if add.count as usize == BATCH_MAX_JOBS {
+                            let status = add_round(&add, stream);
+                            if status != SUCCESS {
+                                return Ok((status, degree));
+                            }
+                            add.count = 0;
+                            add.overwrite = 0;
+                        }
+                    }
+                }
+                if add.count != 0 {
+                    let status = add_round(&add, stream);
                     if status != SUCCESS {
                         return Ok((status, degree));
                     }
                 }
-                let width = if round < geometry.offset {
-                    1
-                } else if round >= geometry.end() {
-                    let previous_degree = if round == geometry.end() {
-                        *geometry.degrees.last().ok_or(Failure::TableShape)?
-                    } else {
-                        1
-                    };
-                    let status = pad_tail(base, previous, previous_degree, stream);
-                    if status != SUCCESS {
-                        return Ok((status, degree));
-                    }
-                    1
-                } else {
-                    let local = round - geometry.offset;
-                    let dest = if index == 0 && direct_first {
-                        out
-                    } else {
-                        base
-                    };
-                    let (status, width) =
-                        (member.emit)(&projection(dest, previous_opt), LocalStep::Round(local))?;
-                    if status != SUCCESS {
-                        return Ok((status, degree));
-                    }
-                    if width != geometry.degrees[local] {
-                        return Err(Failure::RoundWidth);
-                    }
-                    width
-                };
-                if !(index == 0 && direct_first) {
-                    let status = add_round(out, base, degree, width, stream);
-                    if status != SUCCESS {
-                        return Ok((status, degree));
-                    }
-                }
-            } else if let Step::Outputs { first, len } = planned {
-                let start = first.max(output_start);
-                let end = (first + len).min(output_start + geometry.outputs);
-                if start < end {
-                    let destination = out.wrapping_byte_add((start - first) * bytes);
-                    let local = LocalStep::Outputs {
-                        first: start - output_start,
-                        len: end - start,
-                    };
-                    let (status, _) =
-                        (member.emit)(&projection(destination, final_challenge), local)?;
-                    if status != SUCCESS {
-                        return Ok((status, 0));
-                    }
-                }
+                Ok((SUCCESS, degree))
             }
-            output_start += geometry.outputs;
+            Step::Outputs { first, len } => {
+                let final_challenge = batch
+                    .challenges
+                    .last()
+                    .map(|&draw| Slots::<&DeviceTable<F128>>::draw(&step, draw))
+                    .transpose()?;
+                let mut output_start = 0;
+                for (index, (geometry, member)) in
+                    batch.members.iter().zip(self.members).enumerate()
+                {
+                    let start = first.max(output_start);
+                    let end = (first + len).min(output_start + geometry.outputs);
+                    if start < end {
+                        let base = work.wrapping_byte_add(index * batch.stride * bytes);
+                        let weight = base.wrapping_byte_add((batch.stride - 1) * bytes);
+                        let coefficient =
+                            Slots::<&DeviceTable<F128>>::draw(&step, batch.coefficients[index])?;
+                        let destination = out.wrapping_byte_add((start - first) * bytes);
+                        let projection = Projection {
+                            step: &step,
+                            coefficient: if geometry.offset == 0 {
+                                coefficient
+                            } else {
+                                weight.cast_const()
+                            },
+                            challenges: &batch.challenges[geometry.offset..geometry.end()],
+                            previous: final_challenge,
+                            out: destination,
+                        };
+                        let local = LocalStep::Outputs {
+                            first: start - output_start,
+                            len: end - start,
+                        };
+                        let (status, _) = (member.emit)(&projection, local)?;
+                        if status != SUCCESS {
+                            return Ok((status, 0));
+                        }
+                    }
+                    output_start += geometry.outputs;
+                }
+                Ok((SUCCESS, 0))
+            }
         }
-        Ok((SUCCESS, round.map_or(0, |(_, degree)| degree)))
     }
 }
 
 #[repr(C)]
-struct ScaleRound {
+#[derive(Clone, Copy)]
+struct BatchPrepJob {
     coefficient: *const c_void,
-    challenge: *const c_void,
+    base: *mut c_void,
     weight: *mut c_void,
-    out: *mut c_void,
     claim: [u64; 2],
+    kind: u32,
+    prev_degree: u32,
 }
 
-#[cfg(feature = "cuda")]
-extern "C" {
-    fn bjg_reduce_add_round(
-        out: *mut c_void,
-        source: *const c_void,
-        degree: u32,
-        source_degree: u32,
-        stream: Handle,
-    ) -> Status;
-    fn bjg_reduce_scale_round(args: *const ScaleRound, stream: Handle) -> Status;
-    fn bjg_memory_pad_tail(
-        wire: *mut c_void,
-        challenge: *const c_void,
-        degree: u32,
-        stream: Handle,
-    ) -> Status;
+#[repr(C)]
+struct BatchPrepArgs {
+    previous: *const c_void,
+    count: u32,
+    reserved: u32,
+    jobs: [BatchPrepJob; BATCH_MAX_JOBS],
 }
 
-fn add_round(
+impl BatchPrepArgs {
+    fn new(previous: *const c_void) -> Self {
+        Self {
+            previous,
+            count: 0,
+            reserved: 0,
+            jobs: [BatchPrepJob {
+                coefficient: ptr::null(),
+                base: ptr::null_mut(),
+                weight: ptr::null_mut(),
+                claim: [0, 0],
+                kind: 0,
+                prev_degree: 0,
+            }; BATCH_MAX_JOBS],
+        }
+    }
+
+    fn push(&mut self, job: BatchPrepJob) {
+        self.jobs[self.count as usize] = job;
+        self.count += 1;
+    }
+}
+
+#[repr(C)]
+struct BatchAddArgs {
     out: *mut c_void,
-    source: *const c_void,
-    degree: u8,
-    source_degree: u8,
-    stream: Handle,
-) -> Status {
-    #[cfg(feature = "cuda")]
-    {
-        crate::device::telemetry::called("bjg_reduce_add_round");
-        // SAFETY: the composite leases scratch and bounds native widths against the schedule.
-        unsafe { bjg_reduce_add_round(out, source, degree.into(), source_degree.into(), stream) }
+    sources: [*const c_void; BATCH_MAX_JOBS],
+    source_degrees: [u8; BATCH_MAX_JOBS],
+    degree: u32,
+    count: u32,
+    overwrite: u32,
+    reserved: u32,
+}
+
+impl BatchAddArgs {
+    fn new(out: *mut c_void, degree: u8, overwrite: bool) -> Self {
+        Self {
+            out,
+            sources: [ptr::null(); BATCH_MAX_JOBS],
+            source_degrees: [0; BATCH_MAX_JOBS],
+            degree: u32::from(degree),
+            count: 0,
+            overwrite: u32::from(overwrite),
+            reserved: 0,
+        }
     }
-    #[cfg(not(feature = "cuda"))]
-    {
-        let _ = (out, source, degree, source_degree, stream);
-        ERROR_NO_DEVICE
+
+    fn push(&mut self, source: *const c_void, source_degree: u8) {
+        let idx = self.count as usize;
+        self.sources[idx] = source;
+        self.source_degrees[idx] = source_degree;
+        self.count += 1;
     }
 }
 
-fn scale(args: ScaleRound, stream: Handle) -> Status {
-    #[cfg(feature = "cuda")]
-    {
-        crate::device::telemetry::called("bjg_reduce_scale_round");
-        // SAFETY: the composite leases the weight and resolves the challenge through the schedule.
-        unsafe { bjg_reduce_scale_round(&raw const args, stream) }
-    }
-    #[cfg(not(feature = "cuda"))]
-    {
-        let _ = (args, stream);
-        ERROR_NO_DEVICE
-    }
+const _: () = assert!(size_of::<BatchPrepJob>() == 48);
+const _: () = assert!(size_of::<BatchPrepArgs>() == 16 + BATCH_MAX_JOBS * 48);
+const _: () = assert!(size_of::<BatchAddArgs>() == 8 + BATCH_MAX_JOBS * 8 + BATCH_MAX_JOBS + 16);
+
+launchers! {
+    "bjg_batch_prep_round" => fn prep_round_raw(BatchPrepArgs);
+    "bjg_batch_add_round" => fn add_round_raw(BatchAddArgs);
 }
 
-fn pad_tail(wire: *mut c_void, challenge: *const c_void, degree: u8, stream: Handle) -> Status {
-    #[cfg(feature = "cuda")]
-    {
-        crate::device::telemetry::called("bjg_memory_pad_tail");
-        // SAFETY: the wire holds the previous round's terms and the challenge is its device draw.
-        unsafe { bjg_memory_pad_tail(wire, challenge, degree.into(), stream) }
-    }
-    #[cfg(not(feature = "cuda"))]
-    {
-        let _ = (wire, challenge, degree, stream);
-        ERROR_NO_DEVICE
-    }
+fn prep_round(args: &BatchPrepArgs, stream: Handle) -> Status {
+    // SAFETY: every member work slot and draw address is leased on this stream.
+    unsafe { prep_round_raw(args, stream) }
+}
+
+fn add_round(args: &BatchAddArgs, stream: Handle) -> Status {
+    // SAFETY: every source slot and destination staging buffer is leased on this stream.
+    unsafe { add_round_raw(args, stream) }
 }

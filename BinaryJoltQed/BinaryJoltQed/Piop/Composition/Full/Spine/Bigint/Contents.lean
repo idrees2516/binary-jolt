@@ -35,11 +35,11 @@ registration and the record phase are gated by `occupied`, and the front by `fro
 
 * The front's head is a definition: `Integer.bitzFrontOn` on the committed bits of the host's
   bundle (`BigintParts.front`, `bitzFrontExchange`). What stays a parameter is what Rust's
-  front reads beyond it (`crates/binary-jolt-verifier/src/bitz/front.rs:364`): the integer
+  front reads beyond it (`crates/binary-jolt-verifier/src/bitz/front.rs:366`): the integer
   system and the prime source (tied to the ledger's front by `agrees`), the bits on the bundle,
   the transcript after the head, and the tail's exchange. The tail is the auxiliary commitment,
   whose oracle the host's bundle does not hold, and the exponent forest, which shares ticks with
-  the Keccak GKR (`front.rs:439` and `:388`, the shared ticks at `:520`). Its spec and rows are
+  the Keccak GKR (`front.rs:463` and `:391`, the shared ticks at `:551`). Its spec and rows are
   definitions of the forest and the Keccak side of the ticks (`FrontTail`). Its result `Fronted`
   holds the normalized endpoints that the registration reads
   (`crates/binary-jolt-verifier/src/verifier/commitments/stream.rs::read_body`, `:164`).
@@ -292,8 +292,8 @@ def frontUniform (s : Shape) : Choreo.HasUniformChallenges (C.frontSpec s) :=
 
 /-- **The ledger rows of the front**: where the shape has an Xbigint front, the prime phase and
 the integer argument of the ledger's front, then the tail's rows.
-`crates/binary-jolt-verifier/src/bitz/front.rs:379` (the prime),
-`crates/binary-jolt-verifier/src/bitz/front.rs:437` (the integer argument) -/
+`crates/binary-jolt-verifier/src/bitz/front.rs:382` (the prime),
+`crates/binary-jolt-verifier/src/bitz/front.rs:451` (the integer argument) -/
 def frontEvents (s : Shape) : List Ledger.Full.Event :=
   if frontRuns s = true then
     lift (xbigintArithmeticFront s).primeEvents ++
