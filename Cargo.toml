@@ -17,6 +17,7 @@ members = [
   "crates/binary-jolt-shrincs",
   "crates/binary-jolt-codec",
   "crates/binary-jolt-kestrel",
+  "crates/binary-jolt-omelette",
   "crates/binary-jolt-blake2s-gkr",
   "crates/binary-jolt-beep",
   "crates/binary-jolt-falcon-gkr",
@@ -262,6 +263,7 @@ binary-jolt-router = { path = "./crates/binary-jolt-router" }
 binary-jolt-shrincs = { path = "./crates/binary-jolt-shrincs" }
 binary-jolt-codec = { path = "./crates/binary-jolt-codec" }
 binary-jolt-kestrel = { path = "./crates/binary-jolt-kestrel" }
+binary-jolt-omelette = { path = "./crates/binary-jolt-omelette" }
 binary-jolt-arith = { path = "./crates/binary-jolt-arith" }
 binary-jolt-integer = { path = "./crates/binary-jolt-integer" }
 binary-jolt-verifier = { path = "./crates/binary-jolt-verifier" }
