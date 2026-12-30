@@ -19,7 +19,10 @@ verifier registers them in two draws
    claims of each source into one gather per source
    (`crates/binary-jolt-verifier/src/bitz/bridge/verify.rs:69-90`, `combine_gathers`).
 The arithmetic claims (`crates/binary-jolt-verifier/src/bitz/front.rs:98`, `advice_claims`)
-are computed from the front's leaves before either draw and pass through both unchanged.
+are computed from the front's leaves before either draw, so `registerIntegerStage` does not read
+them; a caller passes them in its input, which registration outputs unchanged. Rust reads each
+endpoint's weight from the claim it registers (`endpoint.claim.omega`), so `registerIntegerStage`
+takes the endpoint claims, each with its weight, as input.
 
 The stages read the registration through `RegisterView`, which holds only the public shape of the
 registration and the virtual sources. It does not carry `Verifier.Admitted`, whose row encoding
@@ -29,13 +32,27 @@ reads a view from the bridge's `BridgeView`.
 ## Main definitions
 
 * `RegisterView`: the registration's public shape and virtual sources.
+* `RegisteredClaim`, `RegisterView.withClaims`: an endpoint claim, its weight and value, and the
+  registration that reads each endpoint's weight from its claim.
+* `RegisterView.ClaimsTrue`: the endpoint claims are true at their own weights.
 * `RegisterView.EndpointsHold`, `RegisterView.MembershipHolds`: the true inputs.
 * `RegisterView.ClaimsHold`: every registered claim, endpoints and both membership claims, holds
   at a membership point.
 * `RegisterView.GathersHold`: every gather value is its gather's weighted claim.
 * `RegisterView.GatherSumHolds`: the sum of the gather values is the sum of their weighted
   claims, the claim that `router.slots` in prefix mode checks.
-* `membershipDrawStage`, `gatherCombineStage`, `registerIntegerStage`: the stages.
+* `membershipDrawStage`: the membership draw, from an input holding the endpoint claims to that
+  input with the membership point (`WithValue I (Fin view.logRecords → F128)`).
+* `gatherCombineStage`: the gather draw, from the input with the membership point to
+  `Registered`, the input with `CoverageOutput`.
+* `registerIntegerStage`: the two draws in sequence, from the input to `Registered`.
+* `RegisterInput`: endpoint values with other claims beside them.
+
+## Main statements
+
+* `RegisterView.withClaims_endpointWeight`: the weight of a registered endpoint is read from its
+  claim at the record slots of its opcode, and is zero elsewhere.
+* `RegisterView.withClaims_membershipHolds`: class membership does not depend on the claims.
 -/
 
 noncomputable section
@@ -67,7 +84,7 @@ structure RegisterView (O : OracleBundle) where
   /-- The virtual source tables over the record slots. -/
   virtualSource : Fin sourceCount → O.Data → Fin (2 ^ logRecords) → Fin (2 ^ wordBits) → F128
 
-variable {O : OracleBundle} {A : Type}
+variable {O : OracleBundle}
 
 /-- The registration view of the bridge's view. -/
 def RegisterView.ofBridge (view : BridgeView O) : RegisterView O :=
@@ -124,66 +141,129 @@ def RegisterView.GatherSumHolds (view : RegisterView O)
       (gatherWeight view.registration view.live output.membershipPoint output.coefficients source)
       (view.virtualSource source data)
 
-/-- The input of M registration: the endpoint values and the arithmetic claims. -/
-structure RegisterInput (n : ℕ) (A : Type) where
-  /-- The claimed endpoint values, in registration order. -/
-  endpoints : Fin n → F128
-  /-- The front's arithmetic claims, passed through. -/
-  arithmetic : A
+/-- **A registered endpoint claim**: the weight it puts on bit `b` of the `i`-th record of its
+opcode, and its claimed value. Rust's `VirtualBitClaim` carries the weight as the tensor `omega`,
+which the front and the endpoint compiler build from the points the verifier drew before
+registration; registration reads that tensor from the claim
+(`crates/binary-jolt-verifier/src/bitz/bridge/claims.rs:411-415`, `VirtualBitClaim`;
+`crates/binary-jolt-verifier/src/bitz/bridge/coverage.rs:93-101`, which charges
+`endpoint.claim.omega`). The opcode and the source of each endpoint are public: registration
+checks the gathers' sources against the program's composition
+(`crates/binary-jolt-verifier/src/verifier/commitments/stream.rs:369-377`). -/
+structure RegisteredClaim where
+  /-- The weight of bit `b` of the `i`-th record of the endpoint's opcode. -/
+  weight : ℕ → Fin (2 ^ wordBits) → F128
+  /-- The claimed value. -/
+  value : F128
 
-/-- The output of M registration: the membership point, the gather coefficients and the gather
-values, and the arithmetic claims passed through. -/
-structure RegisterOutput (logRecords sourceCount n : ℕ) (A : Type) where
+/-- The values of the registered claims. -/
+def claimValues {n : ℕ} (claims : Fin n → RegisteredClaim) : Fin n → F128 :=
+  fun i => (claims i).value
+
+/-- **The registration of the claims `claims`**: the view's opcodes, sources and placement, with
+the weight and value of endpoint `i` read from `claims i`. -/
+def RegisterView.withClaims (view : RegisterView O)
+    (claims : Fin view.endpointCount → RegisteredClaim) : RegisterView O :=
+  { view with
+    registration := { view.registration with
+      endpoint := fun i => { view.registration.endpoint i with
+        weight := (claims i).weight, value := (claims i).value } } }
+
+/-- **The weight of a registered endpoint is read from its claim**: at a record slot of the
+endpoint's opcode it is the claim's weight at the slot's index within the opcode, and zero
+elsewhere (`crates/binary-jolt-verifier/src/bitz/bridge/weights.rs::Omega::on_tiles`). -/
+theorem RegisterView.withClaims_endpointWeight (view : RegisterView O)
+    (claims : Fin view.endpointCount → RegisteredClaim) (i : Fin view.endpointCount)
+    (slot : Fin (2 ^ view.logRecords)) (bit : Fin (2 ^ wordBits)) :
+    (view.withClaims claims).registration.endpointWeight i slot bit =
+      match view.registration.placement.recordAt slot with
+      | some (opcode, localIndex) =>
+        if opcode = (view.registration.endpoint i).opcode then (claims i).weight localIndex bit
+        else 0
+      | none => 0 :=
+  rfl
+
+/-- Class membership reads only the placement and the two membership sources, which the
+claims do not change. -/
+theorem RegisterView.withClaims_membershipHolds (view : RegisterView O)
+    (claims : Fin view.endpointCount → RegisteredClaim) (data : O.Data) :
+    (view.withClaims claims).MembershipHolds data ↔ view.MembershipHolds data :=
+  Iff.rfl
+
+/-- **The registered claims are true**: each claim's value is its weighted claim, at the weight
+read from the claim, on the virtual source of its endpoint. -/
+def RegisterView.ClaimsTrue (view : RegisterView O)
+    (claims : Fin view.endpointCount → RegisteredClaim) (data : O.Data) : Prop :=
+  (view.withClaims claims).EndpointsHold (claimValues claims) data
+
+/-- The output of M registration: the input it read, which holds the registered claims, and the
+membership point, the gather coefficients and one gather value per source. -/
+structure Registered (I : Type) (logRecords sourceCount n : ℕ) where
+  /-- The input of registration, passed on. -/
+  input : I
   /-- The membership point, the coefficients and one gather value per source. -/
   coverage : CoverageOutput logRecords sourceCount n
-  /-- The front's arithmetic claims, unchanged. -/
-  arithmetic : A
+
+variable {I : Type}
 
 /-- **The membership draw.** The verifier draws $\tau \in \mathbb{F}^m$; the `Advice` and `Imm`
-claims at $\tau$ are public functions of $\tau$ (`registeredValue`). From true endpoints, class
-membership and true arithmetic claims, every registered claim holds at $\tau$; a failed
-membership survives only at a root of the nonzero membership error, with probability at most
-$m/q$ over $\tau$.
+claims at $\tau$ are public functions of $\tau$ (`registeredValue`), so it sends and checks
+nothing, and outputs its input with $\tau$. The endpoint claims `claimsOf x` and their weights
+are fixed before the draw. From true endpoint claims and class membership, every registered claim
+holds at $\tau$; a failed membership survives only at a root of the nonzero membership error, with
+probability at most $m/q$ over $\tau$.
 `crates/binary-jolt-verifier/src/bitz/bridge/classes.rs:21-30` (`draw_membership`),
 `crates/binary-jolt-verifier/src/bitz/bridge/coverage.rs:39-43` (`membership_groups`) -/
-def membershipDrawStage (view : RegisterView O) (Arith : A → O.Data → Prop) :
-    Stage O (RegisterInput view.endpointCount A)
-      (WithValue (RegisterInput view.endpointCount A) (Fin view.logRecords → F128)) :=
+def membershipDrawStage (view : RegisterView O) (claimsOf : I → Fin view.endpointCount →
+    RegisteredClaim) : Stage O I (WithValue I (Fin view.logRecords → F128)) :=
   drawStage (Fin view.logRecords → F128)
-    (fun x d => view.EndpointsHold x.endpoints d ∧ view.MembershipHolds d ∧ Arith x.arithmetic d)
-    (fun y d => view.ClaimsHold d y.claims.endpoints y.value ∧ Arith y.claims.arithmetic d)
+    (fun x d => view.ClaimsTrue (claimsOf x) d ∧ view.MembershipHolds d)
+    (fun y d => (view.withClaims (claimsOf y.claims)).ClaimsHold d (claimValues (claimsOf y.claims))
+      y.value)
     ((view.logRecords : ℝ≥0∞) / (Fintype.card F128 : ℝ≥0∞))
 
-/-- The gathers of the registered claims at the point `y.value` with the coefficients `c`. -/
-def gatherNext (view : RegisterView O)
-    (y : WithValue (RegisterInput view.endpointCount A) (Fin view.logRecords → F128))
-    (c : Fin (view.endpointCount + 2) → F128) :
-    RegisterOutput view.logRecords view.sourceCount view.endpointCount A :=
-  ⟨⟨y.value, c, gatherValue view.registration view.live y.value c y.claims.endpoints⟩,
-    y.claims.arithmetic⟩
+/-- **The gathers** of the endpoint claims `claims` and the membership claims at the point
+$\tau$, with the coefficients `c`: gather `j` is $\sum_{e \to j} c_e v_e$ over the registered
+claims `e` of source `j` (`gatherValue`).
+`crates/binary-jolt-verifier/src/bitz/bridge/verify.rs:69-90` (`combine_gathers`) -/
+def gatherOutput (view : RegisterView O) (claims : Fin view.endpointCount → RegisteredClaim)
+    (τ : Fin view.logRecords → F128) (c : Fin (view.endpointCount + 2) → F128) :
+    CoverageOutput view.logRecords view.sourceCount view.endpointCount :=
+  ⟨τ, c, gatherValue (view.withClaims claims).registration view.live τ c (claimValues claims)⟩
 
 /-- **The gather draw.** The verifier draws one coefficient per endpoint and per membership claim,
 endpoints first, with no message between them, and sums each source's weighted claims into its
-gather (`gatherNext`). Its output claim is the summed gather claim (`GatherSumHolds`), which
-`router.slots` reads next. True registered claims give true gathers, hence a true sum. Each claim
-belongs to one source, so the discrepancy of the sum is the combination, with the coefficients,
-of the claims' discrepancies: a false claim makes it a nonzero linear form in the uniform
-coefficients, which vanishes with probability at most $1/q$. The arithmetic claims pass through.
+gather (`gatherOutput`). Its output claim is the summed gather claim at the weights read from the
+claims (`GatherSumHolds`), which `router.slots` reads next. True registered claims give true
+gathers, hence a true sum. Each claim belongs to one source, so the discrepancy of the sum is the
+combination, with the coefficients, of the claims' discrepancies: a false claim makes it a nonzero
+linear form in the uniform coefficients, which vanishes with probability at most $1/q$.
 `crates/binary-jolt-verifier/src/bitz/bridge/verify.rs:69-90` (`combine_gathers`), and
 `crates/binary-jolt-verifier/src/bitz/bridge/mod.rs:60-65` (`draw`, one challenge per claim) -/
-def gatherCombineStage (view : RegisterView O) (Arith : A → O.Data → Prop) :
-    Stage O (WithValue (RegisterInput view.endpointCount A) (Fin view.logRecords → F128))
-      (RegisterOutput view.logRecords view.sourceCount view.endpointCount A) :=
-  drawMapStage (Fin (view.endpointCount + 2) → F128) (gatherNext view)
-    (fun y d => view.ClaimsHold d y.claims.endpoints y.value ∧ Arith y.claims.arithmetic d)
-    (fun z d => view.GatherSumHolds z.coverage d ∧ Arith z.arithmetic d)
+def gatherCombineStage (view : RegisterView O)
+    (claimsOf : I → Fin view.endpointCount → RegisteredClaim) :
+    Stage O (WithValue I (Fin view.logRecords → F128))
+      (Registered I view.logRecords view.sourceCount view.endpointCount) :=
+  drawMapStage (Fin (view.endpointCount + 2) → F128)
+    (fun y c => ⟨y.claims, gatherOutput view (claimsOf y.claims) y.value c⟩)
+    (fun y d => (view.withClaims (claimsOf y.claims)).ClaimsHold d (claimValues (claimsOf y.claims))
+      y.value)
+    (fun z d => (view.withClaims (claimsOf z.input)).GatherSumHolds z.coverage d)
     (Fintype.card F128 : ℝ≥0∞)⁻¹
 
-/-- **M registration with reserved M ranks**: the membership draw, then the gather draw. From
-true endpoints, class membership and true arithmetic claims it outputs one gather per source
-with a true summed claim, and the arithmetic claims; its error is $m/q + 1/q$. Rust keeps the
-gathers whenever M has reserved ranks, even with zero live records: it tests the record pointer
-(`FamilyDescriptor::has_integer_records`,
+/-- **M registration with reserved M ranks** (`m.register`): on an input `x` holding the endpoint
+claims `claimsOf x`, each with its weight and value, the verifier draws the membership point
+$\tau \in \mathbb{F}^m$ (`membershipDrawStage`), then one gather coefficient per registered claim
+(`gatherCombineStage`), and outputs `x`, $\tau$, the coefficients and one gather value per source
+(`Registered`). The weight of each endpoint is read from its claim (`RegisterView.withClaims`), as
+Rust reads `endpoint.claim.omega`; the claims, and so their weights, are fixed before either draw
+(`crates/binary-jolt-verifier/src/bitz/bridge/coverage.rs:93`). It sends nothing to the prover and
+checks nothing that depends on the proof. Its input claims are true endpoint claims and class
+membership on the live records; its output claim is the summed gather claim at the claims'
+weights (`RegisterView.GatherSumHolds`); its error is $m/q + 1/q$.
+
+Rust keeps the gathers whenever M has reserved ranks, even with zero live records: it tests the
+record pointer (`FamilyDescriptor::has_integer_records`,
 `crates/binary-jolt-verifier/src/statement/integer.rs:23-28`), which the placement keeps when
 the live counts drop to zero (`RecordPlacement::pointer`,
 `crates/binary-jolt-arith/src/integer/placement.rs:368-371`). Without reserved ranks it draws
@@ -192,11 +272,32 @@ and drops the gathers (`crates/binary-jolt-verifier/src/verifier/commitments/str
 Rust also checks public shape conditions that do not depend on the proof: the term budgets
 before the draws (`crates/binary-jolt-verifier/src/bitz/bridge/coverage.rs:94-111`) and the
 gather sources against the composition after them
-(`crates/binary-jolt-verifier/src/verifier/commitments/stream.rs:369-377`).
-`crates/binary-jolt-verifier/src/verifier/commitments/stream.rs:330-385` (`register_integer`) -/
-def registerIntegerStage (view : RegisterView O) (Arith : A → O.Data → Prop) :
-    Stage O (RegisterInput view.endpointCount A)
-      (RegisterOutput view.logRecords view.sourceCount view.endpointCount A) :=
-  (membershipDrawStage view Arith).seq (gatherCombineStage view Arith) id
+(`crates/binary-jolt-verifier/src/verifier/commitments/stream.rs:369-377`). The front's
+arithmetic claims (`crates/binary-jolt-verifier/src/verifier/commitments/stream.rs:358-360`,
+`front::advice_claims`) are computed before the draws; a caller passes them in `x`.
+`crates/binary-jolt-verifier/src/verifier/commitments/stream.rs:330-385` (`register_integer`),
+`crates/binary-jolt-verifier/src/bitz/bridge/coverage.rs:86-134` (`RegisteredCoverage::register`)
+-/
+def registerIntegerStage (view : RegisterView O)
+    (claimsOf : I → Fin view.endpointCount → RegisteredClaim) :
+    Stage O I (Registered I view.logRecords view.sourceCount view.endpointCount) :=
+  (membershipDrawStage view claimsOf).seq (gatherCombineStage view claimsOf) id
+
+/-- **The transcript of M registration**: the membership point $\tau$, then the gather
+coefficients `c`. -/
+def registerIntegerTranscript (view : RegisterView O)
+    (claimsOf : I → Fin view.endpointCount → RegisteredClaim) (τ : Fin view.logRecords → F128)
+    (c : Fin (view.endpointCount + 2) → F128) :
+    OracleTranscript (registerIntegerStage view claimsOf).spec :=
+  (membershipDrawStage view claimsOf).seqTranscript (gatherCombineStage view claimsOf) ⟨τ, ⟨⟩⟩
+    ⟨c, ⟨⟩⟩
+
+/-- The input of M registration on a bridge view with other claims beside it: the endpoint
+values and the claims passed through. -/
+structure RegisterInput (n : ℕ) (A : Type) where
+  /-- The claimed endpoint values, in registration order. -/
+  endpoints : Fin n → F128
+  /-- The claims passed through. -/
+  arithmetic : A
 
 end BinaryJoltQed.Piop.Stages.M

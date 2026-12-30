@@ -10,9 +10,6 @@ mod launch;
 pub mod lower;
 pub mod projection;
 
-#[cfg(test)]
-mod tests;
-
 pub use launch::{launch_port_reply, PortReplyArgs};
 pub use lower::{
     schedule_member_dag, CompactPortFamilyImage, CompactPortMemberImage, CompactRoundMembers,

@@ -37,8 +37,6 @@ open private CrossingRegistration.reader_mem from
   BinaryJoltQed.Piop.Composition.Proofs.Reduction.RamExit
 open private Configured.StraddlePlacement.load_gate from
   BinaryJoltQed.Piop.Composition.Configured.Proofs.Zicclsm.Placement.Agreement
-open private Straddle.decode_kind from BinaryJoltQed.Piop.Straddle.Proofs.Link
-open private Straddle.pair_fields from BinaryJoltQed.Piop.Straddle.Proofs.KeyLink.Agreement
 
 attribute [local instance] SpartanOuter.fieldComparison SpartanOuter.lawfulFieldComparison
 
@@ -103,7 +101,7 @@ private theorem load_separated (absent : f.ranks .store = 0)
   erw [time] at code
   unfold Placed.cycle at code
   erw [dite_eq_left j.isLt] at code
-  have kind := (Straddle.pair_fields (family := family) (pair := family.pair flag)
+  have kind := (KeyLink.pair_kind_offset (family := family) (pair := family.pair flag)
     (List.get_mem _ _)).1
   let recd : Rv64i.StraddleRecord := ⟨j.val, (family.pair flag).kind, (family.pair flag).offset,
     family.pair_straddles flag, (t.row i).baseWord, 0, 0, 0⟩
@@ -120,7 +118,7 @@ private theorem load_separated (absent : f.ranks .store = 0)
     exact ⟨⟨_, bound⟩, fetch⟩
   exact mul_eq_zero_of_left (Configured.StraddlePlacement.load_gate
     (bundle := Original.bundle f) plan.program plan.trace d selected j recd
-    (Straddle.decode_kind kind _ code) load) _
+    (KeyLink.decode_kindCode kind _ code) load) _
 
 /-- Carry the implication from a corrected opening through the record
 value check. Its antecedent comes from the read on this same transcript. -/

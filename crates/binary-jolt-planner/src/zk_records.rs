@@ -21,14 +21,17 @@ const ZK_SCHEDULE_VERSION: u32 = 1;
 /// prices.
 const ZK_SUITES: [HashSuite; 2] = [HashSuite::Sha3_256, HashSuite::Keccak256];
 
-/// A record's identity: its set, role, carry mode, logical trace exponent, level and, on
-/// more than one committed sheet, its sheets.
-fn id((mode, sheets): (CarryMode, u32), t: u32, level: usize) -> Value {
+/// A record's identity: its set, role, carry mode, logical trace exponent, level, on more
+/// than one committed sheet its sheets, and on a row with Keccak pads that flag.
+fn id((mode, sheets, keccak): (CarryMode, u32, bool), t: u32, level: usize) -> Value {
     let role = Role::Trace.name();
     let mut id =
         json!({ "set": ZK_TRACE_SET, "role": role, "mode": mode.name(), "t": t, "level": level });
     if sheets > 0 {
         id["sheets"] = json!(sheets);
+    }
+    if keccak {
+        id["keccak"] = json!(true);
     }
     id
 }
@@ -38,7 +41,11 @@ pub(crate) fn zk_records(certified: &CertifiedZk) -> Result<Vec<Value>, Manifest
     let mut records = Vec::new();
     for (row, _) in certified.rows() {
         let RowId::Private {
-            t, mode, sheets, ..
+            t,
+            mode,
+            sheets,
+            keccak,
+            ..
         } = row.id
         else {
             return Err(ManifestError::new(format!(
@@ -65,12 +72,12 @@ pub(crate) fn zk_records(certified: &CertifiedZk) -> Result<Vec<Value>, Manifest
             let neighbour = |other: Option<usize>| {
                 let other = other.filter(|&other| other <= last);
                 other
-                    .map(|other| id((mode, sheets), t, other))
+                    .map(|other| id((mode, sheets, keccak), t, other))
                     .into_iter()
                     .collect::<Vec<_>>()
             };
             records.push(json!({
-                "id": id((mode, sheets), t, index),
+                "id": id((mode, sheets, keccak), t, index),
                 "suites": ZK_SUITES.map(HashSuite::id),
                 "model": "none",
                 "placement_rule_version": PLACEMENT_RULE_VERSION,

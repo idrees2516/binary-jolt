@@ -35,7 +35,6 @@ open scoped ENNReal
 open Integer
 open Spec.Epoch1 (Shape)
 open private abort_of_return from BinaryJoltQed.Piop.Integer.Proofs.PrimePlan
-open private search_eq from BinaryJoltQed.Piop.Composition.Configured.Proofs.Integer.PrimePrice
 
 -- CHECK: crates/binary-jolt-verifier/src/bitz/prime/meter.rs::Meter::new
 /-- **One run of Rust's sampler for a plan aborts with probability at most $0.2555$** when the
@@ -57,7 +56,8 @@ theorem sampledSource_abort_le (primeCount : PublishedPrimeCountBound) {plan : S
     have draw : drawPrime (idealInterval plan.rank choice) work =
         drawPrime (publishedInterval primeCount plan.rank choice) work := by
       funext draws
-      simp only [drawPrime, runSampler, search_eq (i := idealInterval plan.rank choice)
+      simp only [drawPrime, runSampler,
+        searchCandidates_eq_of_endpoints (i := idealInterval plan.rank choice)
         (j := publishedInterval primeCount plan.rank choice) work draws rfl rfl]
     have choice_eq : (sampledSchedule plan system cursor).choice = choice := by
       simp only [sampledSchedule, prime]

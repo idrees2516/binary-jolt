@@ -1,5 +1,5 @@
 import BinaryJoltQed.Constraints.Run.Defs.Records
-import BinaryJoltQed.Piop.Ports.Write
+import BinaryJoltQed.Piop.PortRam.Write
 
 /-!
 # Configured whole runs: the epoch-1 record update

@@ -137,19 +137,22 @@ theorem flatMap_dyadicExponents_eq_range (n : ℕ) :
       (List.range (2 ^ j)).map (dyadicStart n j + ·)) = List.range n :=
   dyadic_ranges n
 
-/-- The local records of a tile do not depend on its global offset. -/
-private def tileRecords (tile : SharedTile) : List (MOpcode × ℕ) :=
+/-- The local records `(opcode, index)` that a tile covers, in increasing order of index. They do
+not depend on the tile's global offset. -/
+def tileRecords (tile : SharedTile) : List (MOpcode × ℕ) :=
   (List.range (2 ^ tile.logSize)).map fun i => (tile.opcode, tile.localStart + i)
 
 /-- Assigning global offsets leaves the sequence of local records unchanged. -/
-private theorem place_records (tiles : List SharedTile) (start : ℕ) :
+theorem place_records (tiles : List SharedTile) (start : ℕ) :
     (placeTiles start tiles).flatMap tileRecords = tiles.flatMap tileRecords := by
   induction tiles generalizing start with
   | nil => rfl
   | cons tile rest ih => rw [placeTiles, List.flatMap_cons, ih, List.flatMap_cons]; rfl
 
-/-- Sorting the dyadic tiles permutes the concatenated live opcode ranges. -/
-private theorem records_perm (counts : MOpcode → ℕ) :
+/-- **The canonical tiles cover each live record once.** Sorting the dyadic tiles by height
+permutes the concatenated live opcode ranges, so the tiles of the M layout list every pair of an
+opcode and a live local index exactly once. -/
+theorem records_perm (counts : MOpcode → ℕ) :
     ((canonicalTiles counts).flatMap tileRecords).Perm
       (MOpcode.all.flatMap fun op => (List.range (counts op)).map (Prod.mk op)) := by
   unfold canonicalTiles

@@ -32,7 +32,6 @@ open Interactive Interaction OracleComp
 open MvPolynomial (MLE eval)
 open BinaryJoltQed.Protocol
 open BinaryJoltQed.Protocol.EvalContext (mleAt)
-open BinaryJoltQed.Verifier (Admitted)
 open BinaryJoltQed.Verifier.Transcript (F128)
 open scoped ENNReal Matrix
 
@@ -40,8 +39,9 @@ open scoped ENNReal Matrix
 
 /-- **Summing selected states commutes with reading the bit and cycle parts.** The sum over the
 words `k` and cycles `j` of `eq(r, j)` times a selector times the state read at `p` is the
-selected state `∑_k selector[k, j] state[k, i, j]` read at `(p, r)`. -/
-private theorem read_sum {m n : ℕ} (p : Fin 6 → F128) (r : Fin n → F128)
+selected state `∑_k selector[k, j] state[k, i, j]` read at `(p, r)`. The register and RAM members
+of `memory.read`, with or without port families, sum to their claims through this identity. -/
+theorem read_sum {m n : ℕ} (p : Fin 6 → F128) (r : Fin n → F128)
     (selector : Fin m → Fin (2 ^ n) → F128) (state : Fin m → Fin 64 → Fin (2 ^ n) → F128) :
     ∑ k, ∑ j, eq r (bits j) * selector k j * mleAt p (fun i => state k i j) =
       twoPartValue p r (fun i j => ∑ k, selector k j * state k i j) := by
@@ -54,7 +54,7 @@ private theorem read_sum {m n : ℕ} (p : Fin 6 → F128) (r : Fin n → F128)
 
 /-- **Three selectors of one state combine before the reading**: the weights do not depend on
 the word, bit or cycle. -/
-private theorem combined_reads {n : ℕ} (p : Fin 6 → F128) (r : Fin n → F128)
+theorem combined_reads {n : ℕ} (p : Fin 6 → F128) (r : Fin n → F128)
     (weights : Fin 3 → F128) (first second third : Fin 32 → Fin (2 ^ n) → F128)
     (state : Fin 32 → Fin 64 → Fin (2 ^ n) → F128) :
     twoPartValue p r (fun i j => ∑ k,
@@ -75,61 +75,61 @@ private theorem twoPartValue_combo {m n : ℕ} (x : Fin m → F128) (y : Fin n �
 
 section Members
 
-variable {admitted : Admitted} (x : WithValue (ReadInput admitted) (ReadDraws admitted))
-  (bits : BitTable admitted)
+variable {mem : MemoryView} (x : WithValue (ReadInput mem) (ReadDraws mem))
+  (bits : mem.BitTable) (rows : Tables.PublicRows mem.logKRam mem.logKBytecode)
 
 /-! ## The members' sums -/
 
 /-- **The registers member's sum** is `γ₀ Rs1(p, r₃) + γ₁ Rs2(p, r₃) + γ₂ RdPre(p, r₃)`. -/
 private theorem cubeSum_registers :
-    Hosted.cubeSum (ReadMember.summand x bits .registers) =
+    Hosted.cubeSum (ReadMember.summand x bits rows .registers) =
       x.value.γ 0 * twoPartValue x.claims.p x.claims.r₃
-          (Tables.rs1 admitted.widths (fieldTable bits) admitted.pub) +
+          (Tables.rs1 mem.widths (bitsField bits) rows) +
         x.value.γ 1 * twoPartValue x.claims.p x.claims.r₃
-          (Tables.rs2 admitted.widths (fieldTable bits) admitted.pub) +
+          (Tables.rs2 mem.widths (bitsField bits) rows) +
         x.value.γ 2 * twoPartValue x.claims.p x.claims.r₃
-          (Tables.rdPre admitted.widths (fieldTable bits) admitted.pub) := by
-  let table := fieldTable bits
+          (Tables.rdPre mem.widths (bitsField bits) rows) := by
+  let table := bitsField bits
   refine (cubeSum_prod_MLE _).trans ((sum_twoPart fun k j =>
-    ∏ i, registersFactors bits x.claims.p x.claims.r₃ x.value.γ i k j).trans ?_)
+    ∏ i, mem.registersFactors bits x.claims.p x.claims.r₃ x.value.γ i k j rows).trans ?_)
   simp only [Fin.prod_univ_three]
   exact (read_sum x.claims.p x.claims.r₃ (fun k j =>
-      x.value.γ 0 * Tables.rs1Ra admitted.widths table admitted.pub k j +
-        x.value.γ 1 * Tables.rs2Ra admitted.widths table admitted.pub k j +
-        x.value.γ 2 * Tables.rdWa admitted.widths table admitted.pub k j)
-      (Tables.regVal admitted.widths table admitted.pub)).trans
+      x.value.γ 0 * Tables.rs1Ra mem.widths table rows k j +
+        x.value.γ 1 * Tables.rs2Ra mem.widths table rows k j +
+        x.value.γ 2 * Tables.rdWa mem.widths table rows k j)
+      (Tables.regVal mem.widths table rows)).trans
     (combined_reads x.claims.p x.claims.r₃ x.value.γ
-      (Tables.rs1Ra admitted.widths table admitted.pub)
-      (Tables.rs2Ra admitted.widths table admitted.pub)
-      (Tables.rdWa admitted.widths table admitted.pub)
-      (Tables.regVal admitted.widths table admitted.pub))
+      (Tables.rs1Ra mem.widths table rows)
+      (Tables.rs2Ra mem.widths table rows)
+      (Tables.rdWa mem.widths table rows)
+      (Tables.regVal mem.widths table rows))
 
 /-- **The RAM member's sum** is `RamRead(p, r₃) + γ_p P(p, r₃)`: the protected state is the RAM
 state plus `γ_p C[k] Store[j] Inc[i, j]`. -/
 private theorem cubeSum_ram :
-    Hosted.cubeSum (ReadMember.summand x bits .ram) =
+    Hosted.cubeSum (ReadMember.summand x bits rows .ram) =
       twoPartValue x.claims.p x.claims.r₃
-          (Tables.ramRead admitted.widths (fieldTable bits) admitted.pub) +
-        x.value.γp * twoPartValue x.claims.p x.claims.r₃ (protectedResidual bits) := by
-  let table := fieldTable bits
+          (Tables.ramRead mem.widths (bitsField bits) rows) +
+        x.value.γp * twoPartValue x.claims.p x.claims.r₃ (mem.protectedResidual bits · · rows) := by
+  let table := bitsField bits
   refine (cubeSum_prod_MLE _).trans ((sum_twoPart fun k j =>
-    ∏ i, ramFactors bits x.claims.p x.claims.r₃ x.value.γp i k j).trans ?_)
+    ∏ i, mem.ramFactors bits x.claims.p x.claims.r₃ x.value.γp rows i k j).trans ?_)
   simp only [Fin.prod_univ_three]
-  refine (read_sum x.claims.p x.claims.r₃ (fun k j => Tables.ramRa admitted.widths table k j)
-    (Tables.protectedRamVal admitted.widths table admitted.pub admitted.protectedWords
+  refine (read_sum x.claims.p x.claims.r₃ (fun k j => Tables.ramRa mem.widths table k j)
+    (Tables.protectedRamVal mem.widths table rows mem.protectedWords
       x.value.γp)).trans ?_
-  simp only [twoPartValue, Tables.protectedRamVal, Tables.ramRead, protectedResidual, mul_add,
-    Finset.sum_add_distrib, Finset.sum_mul, Finset.mul_sum]
+  simp only [twoPartValue, Tables.protectedRamVal, Tables.ramRead, MemoryView.protectedResidual,
+    mul_add, Finset.sum_add_distrib, Finset.sum_mul, Finset.mul_sum]
   refine congrArg₂ (· + ·) rfl ?_
   exact Finset.sum_congr rfl fun i _ => Finset.sum_congr rfl fun j _ =>
     Finset.sum_congr rfl fun k _ => by ring
 
 /-- **The output check's sum** is `∑_k eq(τ, k) IoMask(k) (RamFinal(k, p) + ValIo(k, p))`. -/
 private theorem cubeSum_output :
-    Hosted.cubeSum (ReadMember.summand x bits .output) =
-      mleAt x.value.τ (outputResidual bits x.claims.p) := by
+    Hosted.cubeSum (ReadMember.summand x bits rows .output) =
+      mleAt x.value.τ (mem.outputResidual bits x.claims.p · rows) := by
   refine (cubeSum_prod_MLE _).trans ((sum_onePart fun k =>
-    ∏ i, outputFactors bits x.claims.p x.value.τ i k).trans ?_)
+    ∏ i, mem.outputFactors bits x.claims.p x.value.τ rows i k).trans ?_)
   simp only [Fin.prod_univ_three]
   exact Finset.sum_congr rfl fun k _ => mul_assoc _ _ _
 
@@ -137,46 +137,47 @@ private theorem cubeSum_output :
 
 /-- **The registers member at a point** `u` of its window whose register part is `A` and whose
 cycle part is `R`: `eq(r₃, R) (γ₀ Rs1Ra(A, R) + γ₁ Rs2Ra(A, R) + γ₂ RdWa(A, R)) RegVal(A, p, R)`. -/
-private theorem eval_registers (u : Fin (5 + admitted.logT) → F128) (A : Fin 5 → F128)
-    (R : Fin admitted.logT → F128) (low : ∀ i, u (Fin.castAdd admitted.logT i) = A i)
+private theorem eval_registers (u : Fin (5 + mem.logT) → F128) (A : Fin 5 → F128)
+    (R : Fin mem.logT → F128) (low : ∀ i, u (Fin.castAdd mem.logT i) = A i)
     (high : ∀ i, u (Fin.natAdd 5 i) = R i) :
-    eval u (∏ i, MLE (twoPart (registersFactors bits x.claims.p x.claims.r₃ x.value.γ i))) =
+    eval u (∏ i, MLE (twoPart
+        (mem.registersFactors bits x.claims.p x.claims.r₃ x.value.γ i · · rows))) =
       eq x.claims.r₃ R *
         (x.value.γ 0 * twoPartValue A R
-            (Tables.rs1Ra admitted.widths (fieldTable bits) admitted.pub) +
+            (Tables.rs1Ra mem.widths (bitsField bits) rows) +
           x.value.γ 1 * twoPartValue A R
-            (Tables.rs2Ra admitted.widths (fieldTable bits) admitted.pub) +
+            (Tables.rs2Ra mem.widths (bitsField bits) rows) +
           x.value.γ 2 * twoPartValue A R
-            (Tables.rdWa admitted.widths (fieldTable bits) admitted.pub)) *
+            (Tables.rdWa mem.widths (bitsField bits) rows)) *
         threePartValue A x.claims.p R
-          (Tables.regVal admitted.widths (fieldTable bits) admitted.pub) := by
-  let table := fieldTable bits
-  have point (i) : eval u (MLE (twoPart (registersFactors bits x.claims.p x.claims.r₃
-      x.value.γ i))) =
-        twoPartValue A R (registersFactors bits x.claims.p x.claims.r₃ x.value.γ i) :=
+          (Tables.regVal mem.widths (bitsField bits) rows) := by
+  let table := bitsField bits
+  have point (i) : eval u (MLE (twoPart (mem.registersFactors bits x.claims.p x.claims.r₃
+      x.value.γ i · · rows))) =
+        twoPartValue A R (mem.registersFactors bits x.claims.p x.claims.r₃ x.value.γ i · · rows) :=
     (eval_MLE_twoPart _ u).trans
       (congrArg₂ (fun a b => twoPartValue a b _) (funext low) (funext high))
   rw [eval_prod_MLE]
   simp only [Fin.prod_univ_three, point]
   exact congrArg₂ (· * ·) (congrArg₂ (· * ·)
     ((twoPartValue_const_left A R fun j => eq x.claims.r₃ (Protocol.bits j)).trans (mleAt_eq R _))
-    (twoPartValue_combo A R _ _ _ (Tables.rs1Ra admitted.widths table admitted.pub)
-      (Tables.rs2Ra admitted.widths table admitted.pub)
-      (Tables.rdWa admitted.widths table admitted.pub)))
-    (twoPartValue_mleAt A x.claims.p R (Tables.regVal admitted.widths table admitted.pub))
+    (twoPartValue_combo A R _ _ _ (Tables.rs1Ra mem.widths table rows)
+      (Tables.rs2Ra mem.widths table rows)
+      (Tables.rdWa mem.widths table rows)))
+    (twoPartValue_mleAt A x.claims.p R (Tables.regVal mem.widths table rows))
 
 /-- **The RAM member at a point** `u` with address part `A` and cycle part `R`:
 `eq(r₃, R) RamRa(A, R) RamVal_{γ_p}(A, p, R)`. -/
-private theorem eval_ram (u : Fin (admitted.logKRam + admitted.logT) → F128) :
-    eval u (∏ i, MLE (twoPart (ramFactors bits x.claims.p x.claims.r₃ x.value.γp i))) =
-      eq x.claims.r₃ (fun i => u (Fin.natAdd admitted.logKRam i)) *
-        twoPartValue (fun i => u (Fin.castAdd admitted.logT i))
-          (fun i => u (Fin.natAdd admitted.logKRam i))
-          (Tables.ramRa admitted.widths (fieldTable bits)) *
-        threePartValue (fun i => u (Fin.castAdd admitted.logT i)) x.claims.p
-          (fun i => u (Fin.natAdd admitted.logKRam i))
-          (Tables.protectedRamVal admitted.widths (fieldTable bits) admitted.pub
-            admitted.protectedWords x.value.γp) := by
+private theorem eval_ram (u : Fin (mem.logKRam + mem.logT) → F128) :
+    eval u (∏ i, MLE (twoPart (mem.ramFactors bits x.claims.p x.claims.r₃ x.value.γp rows i))) =
+      eq x.claims.r₃ (fun i => u (Fin.natAdd mem.logKRam i)) *
+        twoPartValue (fun i => u (Fin.castAdd mem.logT i))
+          (fun i => u (Fin.natAdd mem.logKRam i))
+          (Tables.ramRa mem.widths (bitsField bits)) *
+        threePartValue (fun i => u (Fin.castAdd mem.logT i)) x.claims.p
+          (fun i => u (Fin.natAdd mem.logKRam i))
+          (Tables.protectedRamVal mem.widths (bitsField bits) rows
+            mem.protectedWords x.value.γp) := by
   rw [eval_prod_MLE]
   simp only [Fin.prod_univ_three, eval_MLE_twoPart]
   exact congrArg₂ (· * ·) (congrArg₂ (· * ·)
@@ -186,12 +187,12 @@ private theorem eval_ram (u : Fin (admitted.logKRam + admitted.logT) → F128) :
 
 /-- **The output check at a point** `u` of the address rounds:
 `eq(τ, u) IoMask(u) (RamFinal(u, p) + ValIo(u, p))`. -/
-private theorem eval_output (u : Fin admitted.logKRam → F128) :
-    eval u (∏ i, MLE (onePart (outputFactors bits x.claims.p x.value.τ i))) =
-      eq x.value.τ u * mleAt u (Tables.ioMask admitted.widths admitted.pub) *
+private theorem eval_output (u : Fin mem.logKRam → F128) :
+    eval u (∏ i, MLE (onePart (mem.outputFactors bits x.claims.p x.value.τ rows i))) =
+      eq x.value.τ u * mleAt u (Tables.ioMask mem.widths rows) *
         (twoPartValue u x.claims.p
-            (Tables.ramFinal admitted.widths (fieldTable bits) admitted.pub) +
-          twoPartValue u x.claims.p (Tables.valIo admitted.widths admitted.pub)) := by
+            (Tables.ramFinal mem.widths (bitsField bits) rows) +
+          twoPartValue u x.claims.p (Tables.valIo mem.widths rows)) := by
   rw [eval_prod_MLE]
   simp only [Fin.prod_univ_three, eval_MLE_onePart]
   exact congrArg₂ (· * ·) (congrArg₂ (· * ·) (mleAt_eq u x.value.τ) rfl)
@@ -203,50 +204,51 @@ end Members
 
 section Batch
 
-variable (admitted : Admitted) {O : OracleBundle} (bitsOf : O.Data → BitTable admitted)
+variable (mem : MemoryView) {O : OracleBundle} (bitsOf : O.Data → mem.BitTable)
+  (rows : Tables.PublicRows mem.logKRam mem.logKBytecode := mem.pub)
 
 /-- The honest values give each member its value at the batch point as its term. -/
-private theorem term_honest (x : WithValue (ReadInput admitted) (ReadDraws admitted)) (d : O.Data)
-    (r : Fin (admitted.logKRam + admitted.logT) → F128) (m : ReadMember) :
-    let B := readBatch admitted bitsOf
+private theorem term_honest (x : WithValue (ReadInput mem) (ReadDraws mem)) (d : O.Data)
+    (r : Fin (mem.logKRam + mem.logT) → F128) (m : ReadMember) :
+    let B := readBatch mem bitsOf rows
     B.term x (B.points x r) (B.honestSent x (B.points x r) d) m = B.memberValue x d r m := by
   intro B
   cases m with
   | registers =>
-    have five : 5 ≤ admitted.logKRam := admitted.dims.ram.1
-    exact (eval_registers x (bitsOf d) ((ReadMember.window admitted .registers).point r)
-      (registerPoint fun i => r (Fin.castAdd admitted.logT i))
-      (fun i => r (Fin.natAdd admitted.logKRam i)) (fun i => congrArg r (Fin.ext rfl))
+    have five : 5 ≤ mem.logKRam := mem.ramFive
+    exact (eval_registers x (bitsOf d) rows ((ReadMember.window mem .registers).point r)
+      (mem.registerPoint fun i => r (Fin.castAdd mem.logT i))
+      (fun i => r (Fin.natAdd mem.logKRam i)) (fun i => congrArg r (Fin.ext rfl))
       (fun i => congrArg r (Fin.ext
-        (show admitted.logKRam - 5 + (5 + i.val) = admitted.logKRam + i.val by omega)))).symm
-  | ram => exact (eval_ram x (bitsOf d) ((ReadMember.window admitted .ram).point r)).symm
+        (show mem.logKRam - 5 + (5 + i.val) = mem.logKRam + i.val by omega)))).symm
+  | ram => exact (eval_ram x (bitsOf d) rows ((ReadMember.window mem .ram).point r)).symm
   | output =>
-    have point : (ReadMember.window admitted .output).point r =
-        fun i => r (Fin.castAdd admitted.logT i) :=
+    have point : (ReadMember.window mem .output).point r =
+        fun i => r (Fin.castAdd mem.logT i) :=
       funext fun i => congrArg r (Fin.ext (Nat.zero_add _))
-    refine Eq.trans ?_ (congrArg (fun u => eval u (ReadMember.summand x (bitsOf d) .output))
+    refine Eq.trans ?_ (congrArg (fun u => eval u (ReadMember.summand x (bitsOf d) rows .output))
       point).symm
-    exact (eval_output x (bitsOf d) _).symm
+    exact (eval_output x (bitsOf d) rows _).symm
 
 /-- **The members of `readBatch` satisfy `MemberFacts`.** No member defers, and true output
 claims say that the sent values are the true openings. Each member is the product of three
 multilinear extensions, so it has degree at most three in each variable. Its sum over its
 window's cube is the claim after the draws (`cubeSum_registers`, `cubeSum_ram`,
 `cubeSum_output`), and at the batch point it is its term at the true openings. -/
-theorem readBatch_memberFacts : (readBatch admitted bitsOf).MemberFacts :=
+theorem readBatch_memberFacts : (readBatch mem bitsOf rows).MemberFacts :=
   .ofHonest _ rfl
     (fun x d => ⟨fun pre m => by
         cases m
-        exacts [pre.registers.trans (cubeSum_registers x (bitsOf d)).symm,
-          pre.ram.trans (cubeSum_ram x (bitsOf d)).symm,
-          pre.output.symm.trans (cubeSum_output x (bitsOf d)).symm],
-      fun h => ⟨(h .registers).trans (cubeSum_registers x (bitsOf d)),
-        (h .ram).trans (cubeSum_ram x (bitsOf d)),
-        ((h .output).trans (cubeSum_output x (bitsOf d))).symm⟩⟩)
+        exacts [pre.registers.trans (cubeSum_registers x (bitsOf d) rows).symm,
+          pre.ram.trans (cubeSum_ram x (bitsOf d) rows).symm,
+          pre.output.symm.trans (cubeSum_output x (bitsOf d) rows).symm],
+      fun h => ⟨(h .registers).trans (cubeSum_registers x (bitsOf d) rows),
+        (h .ram).trans (cubeSum_ram x (bitsOf d) rows),
+        ((h .output).trans (cubeSum_output x (bitsOf d) rows)).symm⟩⟩)
     (fun _ _ _ _ _ _ => Iff.rfl)
     (fun _ _ m k => by
       cases m <;> exact (degreeOf_prod_MLE_le _ k).trans (Fintype.card_fin 3).le)
-    (term_honest admitted bitsOf)
+    (term_honest mem bitsOf rows)
 
 end Batch
 
@@ -254,43 +256,44 @@ end Batch
 
 section Block
 
-variable {O : OracleBundle} (admitted : Admitted) (bitsOf : O.Data → BitTable admitted)
+variable {O : OracleBundle} (mem : MemoryView) (bitsOf : O.Data → mem.BitTable)
+  (rows : Tables.PublicRows mem.logKRam mem.logKBytecode := mem.pub)
 
 /-- One bad register, RAM or output claim makes the claims after the draws true with probability
 at most `a / |F|`: the registers claim through `γ` with probability at most `1 / |F|`, the RAM
 claim through `γ_p` with probability at most `1 / |F|`, and the output claims through `τ` with
 probability at most `a / |F|`. -/
-private theorem readDraw_bound (x : ReadInput admitted) (bits : BitTable admitted)
-    (bad : ¬ InputHolds x bits) :
-    Pr{let drawn ← $ᵗ (ReadDraws admitted)}[
-      ReadSumsHold admitted ⟨x, drawn⟩ bits] ≤
-        (admitted.logKRam : ℝ≥0∞) / Fintype.card F128 := by
+private theorem readDraw_bound (x : ReadInput mem) (bits : mem.BitTable)
+    (bad : ¬ InputHolds x bits rows) :
+    Pr{let drawn ← $ᵗ (ReadDraws mem)}[
+      ReadSumsHold mem ⟨x, drawn⟩ bits rows] ≤
+        (mem.logKRam : ℝ≥0∞) / Fintype.card F128 := by
   have small : (Fintype.card F128 : ℝ≥0∞)⁻¹ ≤
-      (admitted.logKRam : ℝ≥0∞) / Fintype.card F128 := by
-    have : 1 ≤ admitted.logKRam := le_trans (by decide) admitted.dims.ram.1
+      (mem.logKRam : ℝ≥0∞) / Fintype.card F128 := by
+    have : 1 ≤ mem.logKRam := le_trans (by decide) mem.ramFive
     rw [← one_div]
     exact ENNReal.div_le_div_right (by exact_mod_cast this) _
   rw [← SampleableType.prEvent_uniformSample_equiv (ReadDraws.equiv _)]
   let reads : Fin 3 → F128 := ![x.rs1Value, x.rs2Value, x.rdPreValue]
   let values : Fin 3 → F128 := ![
-    twoPartValue x.p x.r₃ (Tables.rs1 admitted.widths (fieldTable bits) admitted.pub),
-    twoPartValue x.p x.r₃ (Tables.rs2 admitted.widths (fieldTable bits) admitted.pub),
-    twoPartValue x.p x.r₃ (Tables.rdPre admitted.widths (fieldTable bits) admitted.pub)]
+    twoPartValue x.p x.r₃ (Tables.rs1 mem.widths (bitsField bits) rows),
+    twoPartValue x.p x.r₃ (Tables.rs2 mem.widths (bitsField bits) rows),
+    twoPartValue x.p x.r₃ (Tables.rdPre mem.widths (bitsField bits) rows)]
   by_cases registers : reads = values
   · by_cases ram : x.ramReadValue = twoPartValue x.p x.r₃
-        (Tables.ramRead admitted.widths (fieldTable bits) admitted.pub) ∧
-      twoPartValue x.p x.r₃ (protectedResidual bits) = 0
-    · have outputs : ¬ ∀ k, outputResidual bits x.p k = 0 :=
+        (Tables.ramRead mem.widths (bitsField bits) rows) ∧
+      twoPartValue x.p x.r₃ (mem.protectedResidual bits · · rows) = 0
+    · have outputs : ¬ ∀ k, mem.outputResidual bits x.p k rows = 0 :=
         fun outputs => bad ⟨congrFun registers 0, congrFun registers 1, congrFun registers 2,
           ram.1, ram.2, outputs⟩
       refine (prEvent_mono _ _ _ fun y h =>
-        (h.output : mleAt y.1 (outputResidual bits x.p) = 0)).trans ?_
+        (h.output : mleAt y.1 (mem.outputResidual bits x.p · rows) = 0)).trans ?_
       rw [SampleableType.prEvent_uniformSample_fst
-        (fun τ => mleAt τ (outputResidual bits x.p) = 0)]
+        (fun τ => mleAt τ (mem.outputResidual bits x.p · rows) = 0)]
       exact prob_mleAt_eq_zero_le _ outputs
     · let gap := fun γp : F128 => twoPartValue x.p x.r₃
-        (Tables.ramRead admitted.widths (fieldTable bits) admitted.pub) +
-          γp * twoPartValue x.p x.r₃ (protectedResidual bits) -
+        (Tables.ramRead mem.widths (bitsField bits) rows) +
+          γp * twoPartValue x.p x.r₃ (mem.protectedResidual bits · · rows) -
         x.ramReadValue
       have nonzero : ¬ ∀ γp, gap γp = 0 := fun zero => ram
         ⟨(sub_eq_zero.mp (by simpa [gap] using zero 0)).symm, by
@@ -310,7 +313,7 @@ private theorem readDraw_bound (x : ReadInput admitted) (bits : BitTable admitte
 claims after the draws at every draw, and from false input claims the draw makes them true with
 probability at most `a / |F|` (`prob_dot_eq`, `prob_affine_zero`, `prob_mleAt_eq_zero_le`). The
 mirror claim does not depend on the draw. -/
-theorem readDraw_cert : (readDraw admitted bitsOf).Cert := by
+theorem readDraw_cert : (readDraw mem bitsOf rows).Cert := by
   refine drawStage_cert (fun x d drawn ⟨h, mirror⟩ => ⟨⟨?_, ?_, ?_⟩, mirror⟩) fun x d bad => ?_
   · exact congrArg₂ (· + ·) (congrArg₂ (· + ·) (congrArg (_ * ·) h.rs1)
       (congrArg (_ * ·) h.rs2)) (congrArg (_ * ·) h.rdPre)
@@ -318,18 +321,18 @@ theorem readDraw_cert : (readDraw admitted bitsOf).Cert := by
       (congrArg (_ + ·) (mul_eq_zero_of_right _ h.protectedWrites).symm)
   · exact (congrArg (mleAt drawn.τ) (funext h.outputs)).trans (mleAt_const drawn.τ 0)
   exact prob_le_of_not_imp bad (fun _ h => h.2) fun h =>
-    (prEvent_mono _ _ _ fun _ h => h.1).trans (readDraw_bound admitted x (bitsOf d) h)
+    (prEvent_mono _ _ _ fun _ h => h.1).trans (readDraw_bound mem rows x (bitsOf d) h)
 
 /-- **`memory.read` is certified**, with the error of `memoryReadStage_errBound`: from true input
 claims every honest run accepts with the true openings and mirror residuals that vanish at the batch
 point, and from false input claims an accepting run ends with true output claims only through a bad
 draw of `(τ, γ, γ_p)` or a bad challenge of the batch. The input and output claims are those of
 `memoryReadStage_pre` and `memoryReadStage_post`. -/
-theorem memoryReadStage_cert : (memoryReadStage admitted bitsOf).Cert :=
-  Stage.Cert.seq (input := id) (readDraw_cert admitted bitsOf)
-    ((readBatch admitted bitsOf).stageWithSide_cert
-      (readBatch_memberFacts admitted bitsOf) _) fun y d =>
-    and_congr Iff.rfl (ramMirrorPoly_eq_zero_iff admitted y.claims.r₃ (bitsOf d)).symm
+theorem memoryReadStage_cert : (memoryReadStage mem bitsOf rows).Cert :=
+  Stage.Cert.seq (input := id) (readDraw_cert mem bitsOf rows)
+    ((readBatch mem bitsOf rows).stageWithSide_cert
+      (readBatch_memberFacts mem bitsOf rows) _) fun y d =>
+    and_congr Iff.rfl (ramMirrorPoly_eq_zero_iff mem y.claims.r₃ (bitsOf d)).symm
 
 end Block
 

@@ -15,7 +15,7 @@ the opening of the trace commitment (`TraceOracle`).
 
 The public shape selects one of two blocks (`columnOpeningStage`), as Rust selects it from the
 presence of the deferred member
-(`crates/binary-jolt-verifier/src/verifier/openings.rs::finish_stages`, lines 130-154).
+(`crates/binary-jolt-verifier/src/verifier/openings.rs::finish_stages`, lines 145-169).
 
 **Without a deferred family** the verifier folds the sheets of `C`, draws the column point and
 checks the resulting trace claim against the oracle of the packed rows (`BitsClaimOracle`). The
@@ -130,9 +130,9 @@ The two oracles stand for the opening of the trace commitment. The compiler that
 by the WHIR commitment and its opening proof is outside this model. In particular:
 
 * Without a deferred family, the model runs every draw Rust makes up to the trace claim: the
-  sheet challenges `π` and `ρ_col` (`crates/binary-jolt-verifier/src/verifier/openings.rs:156-169`).
+  sheet challenges `π` and `ρ_col` (`crates/binary-jolt-verifier/src/verifier/openings.rs:155-168`).
   The WHIR opening then checks the 128 partials against the committed table at a row point of
-  `log_rows` coordinates (`openings.rs:229-255`), where `log_rows = log T + log P_C` when a
+  `log_rows` coordinates (`openings.rs:169-197`), where `log_rows = log T + log P_C` when a
   family is present and `log T + log P_T` otherwise
   (`crates/binary-jolt-verifier/src/verifier/commitments.rs:28-32`). `BitsClaimOracle` answers
   the partials of the packed trace rows at the `log T + log P_T` coordinates of the fold
@@ -172,14 +172,14 @@ by the WHIR commitment and its opening proof is outside this model. In particula
   (`columns.rs:283-285`) and a cycle point or column vector of the wrong length
   (`columns.rs:286-290`). Here the types fix the lengths.
 * Rust's `open` stage (`crates/binary-jolt-verifier/src/verifier/openings.rs::open`,
-  lines 230-328) also puts the static faces of `memory.bytecode` and of the memory image into the
-  same opening request (line 251, `request` at lines 345-375), and then runs the auxiliary
-  opening (lines 275-298) and the advice opening (lines 299-325). This stage models only the
+  lines 250-324) also puts the static faces of `memory.bytecode` and of the memory image into the
+  same opening request (line 250, `request` at lines 344-357), and then runs the auxiliary
+  opening (lines 274-297) and the advice opening (lines 298-324). This stage models only the
   trace columns.
 
 ## References
 
-* `crates/binary-jolt-verifier/src/verifier/openings.rs::finish_stages` (lines 130-154).
+* `crates/binary-jolt-verifier/src/verifier/openings.rs::finish_stages` (lines 145-169).
 * `crates/binary-jolt-verifier/src/stages/reduce/cycles/columns.rs::verify_stream`
   (lines 271-323).
 -/
@@ -225,7 +225,7 @@ extension of the committed cells, first in the cycle variables and then in the c
 The bundle may hold other oracles, so the query selects the trace table. The oracle stands for
 the opening of the trace commitment; the WHIR opening that replaces it is outside the model.
 The opening with a deferred family queries it; the direct opening queries `BitsClaimOracle`.
-`crates/binary-jolt-verifier/src/verifier/openings.rs::open` (lines 217-224) -/
+`crates/binary-jolt-verifier/src/verifier/openings.rs::open` (lines 261-268) -/
 structure ColumnOracle where
   /-- The query at a column point and a cycle point. -/
   query : (Fin (openingRounds view) → F128) → (Fin L.logT → F128) → O.Query
@@ -375,8 +375,8 @@ check of the trace claim against the oracle of the packed trace rows.
    `s_i`.
 
 Input claims: `SheetFoldHolds view s`. Output claims: none. Its error is `(s + 1) / |F|`.
-`crates/binary-jolt-verifier/src/verifier/openings.rs:156-169` (steps 1 and 2) and
-`openings.rs:229-255` (step 3) -/
+`crates/binary-jolt-verifier/src/verifier/openings.rs:155-168` (steps 1 and 2) and
+`openings.rs:169-197` (step 3) -/
 def bitsOpeningStage (oracle : BitsClaimOracle view) :
     Stage O (SheetFoldState L view.logTraceSheets) Unit :=
   (bitsFoldStage view).seq (bitsClaimCheck view oracle) id
@@ -402,12 +402,18 @@ theorem bitsOpening_eq_script (oracle : BitsClaimOracle view) :
 /-- **The opening without a deferred family.**
 
 1. The verifier checks that no family endpoint is present.
-2. It folds the sheets of `C` with `π`, draws `ρ_col` and checks the trace claim against the
-   oracle of the packed trace rows (`bitsOpeningStage`).
+2. For `j = 0, …, s - 1`, with `s = log P_T`, it draws the sheet challenge `π_j` and halves the
+   column values `C` that `reduce.cycles` sent, down to the 256 columns `c` of one packed row at
+   the row point `r₆ ‖ rev π`.
+3. It draws the column point `ρ_col = (ρ_0, …, ρ_7)` and checks, against the oracle of the packed
+   trace rows at the row point and `ρ_7`, that the 128 partials are
+   `c_i + ρ_7 (c_i + c_{128+i})`.
 
-Its error is `(s + 1) / |F|`, one `1 / |F|` per draw (`directOpeningStage_errBound`).
-`crates/binary-jolt-verifier/src/verifier/openings.rs::finish_stages`, lines 155-168, and
-`open`, lines 262-269 (`verify_trace_stream`) -/
+Steps 2 and 3 are `bitsOpeningStage`. Input claims: the output claims of `reduce.cycles`
+(`CycleOutputClaims`). Output claims: none. Its error is `(s + 1) / |F|`, one `1 / |F|` per draw
+(`directOpeningStage_errBound`).
+`crates/binary-jolt-verifier/src/verifier/openings.rs::finish_stages`, lines 155-169, and
+`open`, lines 242-270 -/
 def directOpeningStage (oracle : BitsClaimOracle view) : Stage O (CycleOutput view shape) Unit :=
   (endpointAbsent view shape).seq (bitsOpeningStage view oracle) id
 
@@ -602,9 +608,21 @@ theorem deferredOpening_eq_bind (oracle : ColumnOracle view) (x : CycleOutput vi
   rfl
 
 /-- **`open.columns`**, from the output claims of `reduce.cycles` (`CycleOutputClaims`) to
-nothing pending: the opening with a deferred family when the family member defers, and the
-direct opening otherwise. The public shape selects the case, so the prover cannot choose it.
-`crates/binary-jolt-verifier/src/verifier/openings.rs::finish_stages` (lines 130-154) -/
+nothing pending. The public shape selects one of two openings (`familyDeferred`), so the prover
+cannot choose it.
+
+* **The family does not defer** (`directOpeningStage`; the plain RV64I shape has no family): the
+  verifier checks that no family endpoint is present, draws the sheet
+  challenges `π_0, …, π_{s-1}` and halves the column values `C` of `reduce.cycles` down to the
+  256 columns `c` of one packed row at `r₆ ‖ rev π`, draws `ρ_col = (ρ_0, …, ρ_7)`, and checks
+  against the oracle of the packed trace rows that the partials are
+  `c_i + ρ_7 (c_i + c_{128+i})`. It queries only `oracle.bits`.
+* **A deferred family** (`deferredOpeningStage`): the verifier checks that the family endpoint
+  is present, draws `δ` and the scale `α`, runs the column Sum-check from `α (ρ + ∑_y δ_y C_y)`
+  to the point `q` and the value `v'`, receives `a`, checks `v' = α · Ψ̃(q) · a`, and checks
+  `A_{r₆}(q) = a` against the oracle of the committed table. It queries only `oracle.columns`.
+
+`crates/binary-jolt-verifier/src/verifier/openings.rs::finish_stages` (lines 145-169) -/
 def columnOpeningStage (oracle : TraceOracle view) : Stage O (CycleOutput view shape) Unit :=
   if familyDeferred view shape then deferredOpeningStage view shape oracle.columns
   else directOpeningStage view shape oracle.bits

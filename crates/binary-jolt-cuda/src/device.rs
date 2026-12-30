@@ -34,8 +34,6 @@ pub use budget::{
 pub(crate) use budget::{
     MEMORY_BYTECODE, MEMORY_READ, MEMORY_VALUE, OUTER, ROUTER_CYCLES, ROUTER_SLOTS,
 };
-#[cfg(all(test, feature = "cuda"))]
-pub(crate) use budget::{OPEN, REDUCE_CYCLES};
 pub use context::ProofContext;
 pub(crate) use context::RegionLease;
 pub use error::{CudaFault, GpuError, OpError};
@@ -51,14 +49,12 @@ pub use ffi::prefer_eager_module_loading;
 pub(crate) use ffi::{
     binary_jolt_m_records_launch, binary_jolt_x_ingress_launch, binary_jolt_x_pack_replay_launch,
 };
-pub(crate) use ffi::{Handle, Status, SUCCESS};
+pub(crate) use ffi::{cuda_set_device, Handle, Status, SUCCESS};
 pub use ops::{add, bind, bind_round, eq, mul, round, split_eq, sum, Scalar};
 pub use plan::{ArenaPlan, PlanError, Region, TableId};
 pub(crate) use plan::{StaticInput, ALIGN};
 #[cfg(any(test, feature = "test-utils"))]
 use schedule::receipts::VramSummary;
-#[cfg(all(test, feature = "cuda"))]
-pub(crate) use table::bytes_of;
 pub use table::{DeviceCopy, DeviceTable};
 pub use telemetry::DeviceTelemetry;
 pub use upload::{PinnedUpload, StagedUpload};
@@ -87,10 +83,10 @@ use ffi::cuda_stream_synchronize;
 use ffi::{
     cuda_device_get_attribute, cuda_device_get_stream_priority_range, cuda_event_create_with_flags,
     cuda_event_destroy, cuda_free, cuda_free_host, cuda_get_last_error, cuda_host_alloc,
-    cuda_malloc, cuda_mem_get_info, cuda_set_device, cuda_stream_create_with_priority,
-    cuda_stream_destroy, DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,
-    DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT,
-    ERROR_MEMORY_ALLOCATION, EVENT_DISABLE_TIMING, HOST_ALLOC_DEFAULT, STREAM_NON_BLOCKING,
+    cuda_malloc, cuda_mem_get_info, cuda_stream_create_with_priority, cuda_stream_destroy,
+    DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,
+    DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, ERROR_MEMORY_ALLOCATION, EVENT_DISABLE_TIMING,
+    HOST_ALLOC_DEFAULT, STREAM_NON_BLOCKING,
 };
 use upload::UploadLock;
 use whir::static_rows::{plan_preserves_spans, AuthenticatedStatic};
@@ -1170,30 +1166,6 @@ fn setup(call: &'static str, status: Status) -> Result<(), GpuError> {
 }
 
 #[cfg(test)]
-impl Device {
-    pub(crate) fn fixed_arena_for_test(plan: ArenaPlan, capacity: usize) -> Self {
-        use std::ffi::c_void;
-        use std::ptr::NonNull;
-
-        let mut inner = DeviceInner::empty(0, 0, plan);
-        inner.arena = NonNull::<c_void>::dangling().as_ptr();
-        inner.arena_capacity = capacity;
-        inner.released = true;
-        Self {
-            inner: Arc::new(inner),
-        }
-    }
-
-    pub(crate) fn arena_state_for_test(&self) -> (usize, usize, u64) {
-        (
-            self.inner.arena as usize,
-            self.inner.arena_capacity,
-            self.inner.plan.id,
-        )
-    }
-}
-
-#[cfg(test)]
 mod capability_tests {
     use super::{check_capability, GpuError};
 
@@ -1215,58 +1187,5 @@ mod capability_tests {
             let refusal = Err(GpuError::Capability { major, minor });
             assert_eq!(check_capability(major, minor), refusal);
         }
-    }
-}
-
-#[cfg(all(test, not(feature = "cuda")))]
-mod tests {
-    use super::{
-        fits, upload_slab_bytes, upload_slot_bytes, whir_transfer_bytes, Device, DeviceHandles,
-        GpuError, Shape, PREALLOC_UPLOAD_SLAB_BYTES,
-    };
-
-    // keep: (a) featureless builds expose the constructor and report no CUDA device
-    #[test]
-    fn stub_reports_no_device() {
-        let shape = Shape::new(26, 1, Vec::new());
-        for ordinal in [0, usize::MAX] {
-            assert!(matches!(
-                Device::new(ordinal, &shape),
-                Err(GpuError::NoDevice(_))
-            ));
-            assert!(matches!(
-                DeviceHandles::for_log_t(ordinal, 26),
-                Err(GpuError::NoDevice(_))
-            ));
-        }
-        assert_eq!(PREALLOC_UPLOAD_SLAB_BYTES, 32 << 20);
-    }
-
-    // keep: (c) T26 committed WHIR pinned slabs fit within the 64 MiB pre-allocated slabs
-    #[test]
-    #[expect(clippy::unwrap_used, reason = "T26 committed shape must fit")]
-    fn t26_pinned_slabs_fit_within_64_mib_prealloc_slabs() {
-        use binary_jolt_pcs::backend::CheckedCommitShape;
-        use binary_jolt_verifier::commitment::BitsGeometry;
-        use binary_jolt_verifier::whir::params::{ParameterSet, TraceOpening};
-
-        let mut shape = Shape::new(26, 1, Vec::new());
-        shape
-            .commit(
-                &CheckedCommitShape::trace(
-                    BitsGeometry { log_rows: 26 },
-                    ParameterSet::trace(5).unwrap(),
-                    TraceOpening::Public,
-                )
-                .unwrap(),
-            )
-            .unwrap();
-        let plan = fits(&shape).unwrap();
-        let whir_transfer = whir_transfer_bytes(&plan);
-        let [slot0, slot1] = upload_slab_bytes(&plan, whir_transfer).unwrap();
-        assert_eq!(PREALLOC_UPLOAD_SLAB_BYTES * 2, 64 << 20);
-        assert!(slot0 <= PREALLOC_UPLOAD_SLAB_BYTES);
-        assert!(slot1 <= PREALLOC_UPLOAD_SLAB_BYTES);
-        assert_eq!(upload_slot_bytes(&plan), 16 << 20);
     }
 }

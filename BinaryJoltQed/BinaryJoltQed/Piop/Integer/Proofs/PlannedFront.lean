@@ -22,31 +22,6 @@ namespace BinaryJoltQed.Piop.Integer
 open Interactive Interaction OracleComp
 open scoped ENNReal
 
-section Composition
-
-open Choreo PFunctor FreeM
-
-variable {Mid Out : OracleBundle} {Q R B C : Type} {t : OracleProtocolSpec}
-
-/-- The uniform sampler of a composition uses the two component samplers in sequence. -/
-private theorem sound_bind_uniform {In : OracleBundle} {A P : Type}
-    {p : OracleProtocolSpec} [HasUniformChallenges p] [HasUniformChallenges t]
-    (s : A → Choreo .oracle (.base In) Mid P Q B p)
-    (tail : B → Choreo .oracle (.base Mid) Out Q R C t)
-    {input : Set (A × In.Data)} {mid : Set (B × Mid.Data)} {out : Set (C × Out.Data)}
-    {firstError : ChallengeNode oracleRoles p → ℝ≥0∞}
-    {lastError : ChallengeNode oracleRoles t → ℝ≥0∞}
-    (first : (oracleVerifier s).rbrSoundnessUsing input mid ⟨uniformDraw p⟩ firstError)
-    (last : (oracleVerifier tail).rbrSoundnessUsing mid out ⟨uniformDraw t⟩ lastError) :
-    (oracleVerifier fun a => (s a).bind tail).rbrSoundnessUsing input out
-      ⟨uniformDraw (p.append fun _ => t)⟩
-      (combineDraw (m := fun _ => ℝ≥0∞) oracleRoles p (fun _ => t)
-        firstError fun _ => lastError) := by
-  rw [uniformDraw_append]
-  exact rbrSoundnessUsing_bind s tail first last
-
-end Composition
-
 /-- The planner's rank gives the exact modulus threshold of the scheduled exponent levels. -/
 private theorem planned_admits_source (hFits : PrimeScheduleModulusFits)
     {stage : IntegerStage} {schedule : PrimeSchedule}

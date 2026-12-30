@@ -91,9 +91,9 @@ private theorem outside_pointer (p : Records.RecordPlacement) (sheets : p.Witnes
     have member := List.mem_of_getElem? (List.getElem?_zip_eq_some.mp hi).1
     exact False.elim (outside (span_rank p member (cell := cell) bounds))
 
-namespace LivePlan
+namespace Configured.LivePlan
 
-variable {shape : Spec.Shape} {inst : Spec.Instance shape} (live : LivePlan inst)
+variable {shape : Spec.Shape} {inst : Spec.Instance shape} (live : Configured.LivePlan inst)
   {read : bundle.Data → Witness shape} {view : BridgeView bundle}
   (matched : live.Matches read view) (data : bundle.Data)
 
@@ -264,6 +264,25 @@ theorem registered_reads {plan : CyclePlan view} {claims : MEndpoints}
   cases plan.source i <;> simp only [CycleSource.reads, CycleSource.sourceId, SourceId.reads,
     List.ofFn_eq_map]
 
-end LivePlan
+end Configured.LivePlan
+
+section Mask
+
+variable {shape : Spec.Shape} {inst : Spec.Instance shape} {live : LivePlan inst}
+  {read : bundle.Data → Witness shape} {view : BridgeView bundle}
+
+/-- A mask-3 plan and its configured reading impose the same conditions on a bridge view. -/
+theorem LivePlan.Matches.configured (matched : live.Matches read view) :
+    (Configured.LivePlan.ofMask live).Matches read view :=
+  ⟨matched.native, matched.load, matched.store, matched.records, matched.commitment,
+    matched.sources, matched.digits, matched.sheets, matched.rectangles, matched.cells⟩
+
+/-- The converse of `LivePlan.Matches.configured`. -/
+theorem LivePlan.Matches.ofConfigured
+    (matched : (Configured.LivePlan.ofMask live).Matches read view) : live.Matches read view :=
+  ⟨matched.native, matched.load, matched.store, matched.records, matched.commitment,
+    matched.sources, matched.digits, matched.sheets, matched.rectangles, matched.cells⟩
+
+end Mask
 
 end BinaryJoltQed.Piop.Composition

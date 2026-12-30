@@ -38,8 +38,9 @@ three parts as `threePartValue`. On the cube of `m + n` variables the two-part t
 * `mleAt_lt`, `mleAt_ite_lt`: the comparison tables read at a point.
 * `mleAt_append_slice`, `mleAt_append_mul`, `mleAt_append_mul₃`: a table on slices of its index,
   read at a concatenated point, is read slice by slice; `Tables.slice_slice` composes slices.
-* `cubeSum_add`, `cubeSum_list_sum`, `degreeOf_list_sum_le`: the sum over the cube is additive,
-  and a sum of polynomials has at most their largest degree.
+* `cubeSum_add`, `Hosted.cubeSum_C_mul`, `cubeSum_list_sum`, `degreeOf_list_sum_le`: the sum over
+  the cube is additive and commutes with a constant factor, and a sum of polynomials has at most
+  their largest degree.
 * `prob_mleAt_eq_zero_le`, `prob_dot_eq`, `prob_affine_zero`: a nonzero table vanishes at a
   uniform point with probability at most `n / |F|`, and a uniform combination hides a difference,
   or a nonzero affine function vanishes, with probability at most `1 / |F|`.
@@ -311,6 +312,11 @@ theorem mleAt_ite_lt (a : Fin (2 ^ n)) (x : Fin n → F128) :
 theorem cubeSum_add (f g : MvPolynomial (Fin n) F128) :
     Hosted.cubeSum (f + g) = Hosted.cubeSum f + Hosted.cubeSum g := by
   simp only [Hosted.cubeSum, map_add, Finset.sum_add_distrib]
+
+/-- The sum over the cube commutes with a constant factor. -/
+theorem _root_.BinaryJoltQed.Piop.Hosted.cubeSum_C_mul (a : F128) (p : MvPolynomial (Fin n) F128) :
+    Hosted.cubeSum (C a * p) = a * Hosted.cubeSum p := by
+  simp only [Hosted.cubeSum, map_mul, eval_C, Finset.mul_sum]
 
 /-- **The sum over the cube of a sum of polynomials** is the sum of their sums, as a member whose
 polynomial is a sum of products states its claim. -/

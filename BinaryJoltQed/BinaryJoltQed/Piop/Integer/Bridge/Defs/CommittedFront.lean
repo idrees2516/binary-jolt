@@ -1,4 +1,5 @@
 import BinaryJoltQed.Piop.Integer.Bridge.Defs.Endpoints
+import BinaryJoltQed.Piop.Integer.Defs.Endpoints
 import BinaryJoltQed.Piop.Integer.Defs.Placement
 import BinaryJoltQed.Piop.Integer.Defs.Routing
 

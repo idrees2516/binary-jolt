@@ -64,11 +64,6 @@ impl AuxiliaryWhir {
         &self.source == source
     }
 
-    #[cfg(test)]
-    pub(super) fn row_slot(&self) -> TableId<[u64; 4]> {
-        self.rows
-    }
-
     /// Acquires the slot for a producer. The row lease excludes reuse until
     /// the last row handle or oracle is dropped, independently of the trace.
     pub fn reserve(&self, ctx: &ProofContext) -> Result<AuxiliaryRows, FoldedWhirError> {

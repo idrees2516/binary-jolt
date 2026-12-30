@@ -16,31 +16,6 @@ variable {n q : ℕ} (s : ExponentSchedule n) (p : Fin n → ZMod q) (t : ℕ �
 
 open ExponentSchedule
 
-/-- Split a product of tensor factors at the row boundary. -/
-private theorem split_tensor (f : ℕ → ZMod q × ZMod q) (r c i j : ℕ) (hi : i < 2 ^ r) :
-    factorProduct f 0 (r+c) (i + 2 ^ r * j) =
-      factorProduct f 0 r i * factorProduct f r c j := by
-  unfold factorProduct
-  rw [Finset.prod_range_add, Nat.add_comm i]
-  congr 1
-  · refine Finset.prod_congr rfl fun k hk => ?_
-    simp [Nat.testBit_two_pow_mul_add _ hi, Finset.mem_range.mp hk]
-  · refine Finset.prod_congr rfl fun k _ => ?_
-    simp [Nat.testBit_two_pow_mul_add _ hi]
-
-/-- Group a Boolean tensor evaluation by its high index. -/
-private theorem group_tensor (f : ℕ → ZMod q × ZMod q) (r c : ℕ) (bits : ℕ → Bool) :
-    (∑ i ∈ Finset.range (2 ^ (r+c)), factorProduct f 0 (r+c) i *
-        if bits i then 1 else 0) =
-      ∑ j : Fin (2 ^ c), factorProduct f r c j *
-        ∑ i ∈ Finset.range (2 ^ r), if bits (i + 2 ^ r * j.val) then factorProduct f 0 r i else 0 := by
-  rw [pow_add, sum_blocks, ← Fin.sum_univ_eq_sum_range]
-  refine Finset.sum_congr rfl fun j _ => ?_
-  rw [Finset.mul_sum]
-  refine Finset.sum_congr rfl fun i hi => ?_
-  rw [split_tensor _ _ _ _ _ (Finset.mem_range.mp hi)]
-  split <;> simp [mul_comm]
-
 variable (b : ℕ → ℕ → Bool) (v : Fin (2 ^ s.columnLog s.terminal) → Word)
 
 /-- The modular value obtained by weighting the words of one level. -/
@@ -53,7 +28,7 @@ theorem successor_value (l : ℕ) (hl : l < s.nonterminalCount) :
   have hd : s.logBits (l+1) = partialRowLog + s.columnLog l := by
     rw [Nat.add_comm partialRowLog]; rfl
   unfold levelValue wordValue
-  rw [hd, group_tensor]
+  rw [hd, tensor_columns]
   refine Finset.sum_congr rfl fun j _ => ?_
   congr 1
   · unfold columnCoefficient factorProduct
@@ -76,7 +51,7 @@ theorem exact_value (hq : 0 < q) (l : ℕ) (hl : l ≤ s.nonterminalCount)
   let : NeZero q := ⟨hq.ne'⟩
   have hd : s.logBits l = s.logRows l + s.columnLog l := Nat.add_sub_of_le (s.logRows_le l hl) |>.symm
   unfold levelValue wordValue
-  rw [hd, group_tensor]
+  rw [hd, tensor_columns]
   refine Finset.sum_congr rfl fun j _ => ?_
   rw [he _ j.isLt]
   unfold partialSum columnCoefficient rowCoefficient

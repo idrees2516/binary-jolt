@@ -16,8 +16,8 @@ namespace BinaryJoltQed.Piop.Composition
 open Integer Integer.Records Spec
 open Integer.Records.Admission
 open private shared_tiles from BinaryJoltQed.Piop.Integer.Records.Proofs.Admission.Plan
-open private tileRecords rank_lookup records_length from
-  BinaryJoltQed.Piop.Integer.Records.Proofs.Bridge
+open private rank_lookup records_length from BinaryJoltQed.Piop.Integer.Records.Proofs.Bridge
+open BinaryJoltQed.Piop.Integer.Records.LayoutProof (tileRecords)
 
 /-- An entry of a filtered range has as many earlier retained indices as its position. -/
 private theorem filtered_range_index {n rank i : ℕ} {keep : ℕ → Bool}
@@ -39,7 +39,7 @@ private theorem filtered_range_index {n rank i : ℕ} {keep : ℕ → Bool}
   obtain ⟨_, right⟩ := List.getElem?_eq_some_iff.mp entry
   exact (List.nodup_range.filter keep).getElem_inj_iff.mp (left.trans right.symm)
 
-variable {shape : Spec.Shape} {inst : Instance shape} (live : LivePlan inst)
+variable {shape : Spec.Shape} {inst : Instance shape} (live : Configured.LivePlan inst)
 
 /-- Both counts are the same header projection, including classes with no active records. -/
 private theorem counts_eq :
@@ -47,7 +47,7 @@ private theorem counts_eq :
   funext fun op => (live.valid.census op).symm
 
 /-- The 32-bit scan visits exactly the nonzero dyadic tiles used by the writer. -/
-private theorem tiles_eq :
+theorem Configured.tiles_eq :
     recordTiles live.front.stage.plan.layout.counts =
       canonicalTiles live.front.packing.placement.counts := by
   rw [← counts_eq live]
@@ -70,13 +70,13 @@ private theorem records_eq :
   rfl
 
 /-- The arithmetic and placement readers agree at every rank, including padding. -/
-theorem LivePlan.rank_record_eq (rank : ℕ) :
+theorem Configured.LivePlan.rank_record_eq (rank : ℕ) :
     live.front.stage.plan.rankRecord rank = live.front.packing.placement.atRank rank := by
   unfold ConfiguredLayout.rankRecord RecordPlacement.atRank
-  rw [tiles_eq live]
+  rw [Configured.tiles_eq live]
 
 /-- Every reserved record is wide exactly when the placement reserves no narrow records. -/
-theorem LivePlan.shared_width :
+theorem Configured.LivePlan.shared_width :
     live.physical.sharedWidth = 2 ^ live.integer.adviceWidth := by
   let p := live.front.packing.placement
   have selected := selectedLayout inst
@@ -93,7 +93,7 @@ theorem LivePlan.shared_width :
   split <;> rfl
 
 /-- Every active opcode is at least as wide as the shared width. -/
-theorem LivePlan.width_le (op : MOpcode) (index : ℕ)
+theorem Configured.LivePlan.width_le (op : MOpcode) (index : ℕ)
     (active : index < live.front.packing.placement.counts op) :
     live.physical.sharedWidth ≤ op.width := by
   let p := live.front.packing.placement
@@ -137,7 +137,7 @@ private theorem upper_indices (width : live.physical.sharedWidth = 32) :
   cases op <;> rfl
 
 /-- The upper-word rank counts precisely the wide records preceding this shared rank. -/
-theorem LivePlan.upper_slot (op : MOpcode) (index : ℕ)
+theorem Configured.LivePlan.upper_slot (op : MOpcode) (index : ℕ)
     (active : index < live.front.packing.placement.counts op) (wide : op.width = 64)
     (mixed : live.front.packing.placement.mixed) :
     let p := live.front.packing.placement
@@ -150,7 +150,8 @@ theorem LivePlan.upper_slot (op : MOpcode) (index : ℕ)
   exact filtered_range_index entry
 
 /-- The interleaving predicate compares the same two rounded capacities as the allocator. -/
-theorem LivePlan.in_word : live.physical.inWord = live.front.packing.placement.interleaved := by
+theorem Configured.LivePlan.in_word :
+    live.physical.inWord = live.front.packing.placement.interleaved := by
   let p := live.front.packing.placement
   change (p.interleaved && decide (live.physical.sharedWidth = 32 ∧ 0 < p.wideCount ∧
     Nat.clog 2 p.wideCount = Nat.clog 2 (MOpcode.all.map p.capacity).sum)) = p.interleaved

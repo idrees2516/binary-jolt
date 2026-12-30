@@ -111,3 +111,63 @@ fn fields_and_ragged_scans_match_scalar() {
     check!(avx512, wide());
     check!(gfni, wide() && is_x86_feature_detected!("gfni"));
 }
+
+// keep: (c) Wide AVX-512 weighted_pair_evals factors multiply to the weighted scalar node products.
+#[test]
+fn weighted_pair_evals_matches_scalar() {
+    let mut seed = 0x243f_6a88_85a3_08d3_1319_8a2e_0370_7344_u128;
+    let mut next = || {
+        seed ^= seed << 23;
+        seed ^= seed >> 17;
+        seed ^= seed << 26;
+        F128::from_raw(seed)
+    };
+    let check_ref = |w: F128, low: Row, high: Row, ep_one: bool, got: [Row; 2]| {
+        let mut expected = [ZERO; 4];
+        for (i, slot) in expected.iter_mut().enumerate() {
+            let mut prod = w;
+            for lane in 0..4 {
+                let d = low[lane] + high[lane];
+                let val = match i {
+                    0 => {
+                        if ep_one {
+                            high[lane]
+                        } else {
+                            low[lane]
+                        }
+                    }
+                    1 => d,
+                    2 => low[lane] + d.mul_x(),
+                    _ => low[lane] + d.mul_x() + d,
+                };
+                prod *= val;
+            }
+            *slot = prod;
+        }
+        assert_eq!(
+            std::array::from_fn::<_, 4, _>(|i| got[0][i] * got[1][i]),
+            expected
+        );
+    };
+    for _ in 0..32 {
+        let (w, low, high) = (
+            next(),
+            std::array::from_fn(|_| next()),
+            std::array::from_fn(|_| next()),
+        );
+        for ep_one in [false, true] {
+            if wide() {
+                // SAFETY: `wide()` verifies avx512f/bw/vl and vpclmulqdq.
+                check_ref(w, low, high, ep_one, unsafe {
+                    avx512::weighted_pair_evals(w, low, high, ep_one)
+                });
+                if is_x86_feature_detected!("gfni") {
+                    // SAFETY: `wide()` and `gfni` verify the full gfni feature set.
+                    check_ref(w, low, high, ep_one, unsafe {
+                        gfni::weighted_pair_evals(w, low, high, ep_one)
+                    });
+                }
+            }
+        }
+    }
+}

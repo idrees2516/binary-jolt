@@ -19,7 +19,7 @@ impl CudaSession<'_> {
         events: &RamPortEvents,
         channels: (&mut T, ShardDraws<'_, impl VectorChallenges<T>>),
     ) -> Result<(KeccakNativeProof, RoutedClaims), KeccakProverError> {
-        #[cfg(any(feature = "cuda", all(test, feature = "test-utils")))]
+        #[cfg(feature = "cuda")]
         {
             use super::bitz::shared::Kernels;
             use binary_jolt_prover::stages::link::keccak::port_link;
@@ -35,7 +35,7 @@ impl CudaSession<'_> {
             }
             Ok(proof)
         }
-        #[cfg(not(any(feature = "cuda", all(test, feature = "test-utils"))))]
+        #[cfg(not(feature = "cuda"))]
         {
             let _ = (partitions, events, channels);
             self.invalidate_strict_bigint();

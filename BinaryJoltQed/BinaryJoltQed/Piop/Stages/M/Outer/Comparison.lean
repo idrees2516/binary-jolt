@@ -8,20 +8,20 @@ import BinaryJoltQed.Piop.Stages.Scope
 Before the batch of `spartan.outer` on RV64IM, the verifier visits every reserved M class in
 opcode order and draws the challenges of its sparse checks
 (`crates/binary-jolt-verifier/src/bitz/sparse.rs:703-825`, `SparsePrologue::draw_in`):
-* for a division class, a record point $\tau \in \mathbb{F}^m$, a bit point
-  $\xi \in \mathbb{F}^6$ and two weights $\alpha, \beta$ (lines 738-768); the comparison check is
+* for a division class, a record point `τ ∈ 𝔽^m`, a bit point
+  `ξ ∈ 𝔽^6` and two weights `α, β` (lines 739-769); the comparison check is
   then a hosted member with input claim zero;
-* for a W class, $\tau \in \mathbb{F}^m$ and $\xi \in \mathbb{F}^6$ (lines 802-814); the
+* for a W class, `τ ∈ 𝔽^m` and `ξ ∈ 𝔽^6` (lines 804-816); the
   sign-extension check is a linear claim of value zero on the destination bits (`RdOut`), which
   no member hosts (`crates/binary-jolt-verifier/src/bitz/sparse/endpoints.rs:246-266`).
-Here $m$ is the logarithm of the class capacity. All these draws, the decoder coefficients and the
-auxiliary coefficients are drawn in one phase with one loss, the largest of $m + 7$ per
-comparison, $m + 6$ per sign extension and, when the block has decoder pieces or an auxiliary
-draw, $1$ (`crates/binary-jolt-verifier/src/bitz/sparse.rs:386-438`,
+Here `m` is the logarithm of the class capacity. All these draws, the decoder coefficients and the
+auxiliary coefficients are drawn in one phase with one loss, the largest of `m + 7` per
+comparison, `m + 6` per sign extension and, when the block has decoder pieces or an auxiliary
+draw, `1` (`crates/binary-jolt-verifier/src/bitz/sparse.rs:386-438`,
 `SparseGeometry::new`). Here each check is its own draw stage with its own error, in the order of
 Rust's draws within a block.
 
-The comparison member has $12 + m$ variables, bits, then positions, then records, with degrees
+The comparison member has `12 + m` variables, bits, then positions, then records, with degrees
 3, 2 and 5 (`crates/binary-jolt-verifier/src/bitz/sparse.rs:90-101`, `EndpointValues::degrees`),
 and the prover sends 7 endpoint values for an unsigned target and 8 for a signed one (lines
 53-60). `comparisonGroup` is this member as a hosted group, which `hostExtend` merges into the
@@ -32,6 +32,17 @@ native batch.
 * `ComparisonBlock`, `SignExtBlock`: the public shape and the records of one block.
 * `comparisonDrawStage`, `signExtDrawStage`: the draws.
 * `ComparisonBlock.comparisonGroup`: the comparison member as a hosted group.
+* `ComparisonBlock.Draws`, `ComparisonBlock.Passes`, `ComparisonBlock.ClaimHolds`: the draws
+  `τ, ξ, α, β`, the claim before them (every slot passes the comparison) and the claim at them.
+* `ComparisonBlock.honestEndpoints`, `ComparisonBlock.Output`: the honest endpoint values at a
+  member point, and the member's output claims.
+* `SignExtBlock.Draws`, `SignExtBlock.Extended`: the draws `τ, ξ`, and the claim before them
+  (every destination word is sign-extended).
+
+## Main statements
+
+* `ComparisonBlock.summand_bounded`: the comparison member's summand is a polynomial with the
+  degrees of `comparisonDegree`.
 -/
 
 noncomputable section
@@ -50,7 +61,7 @@ position variables and 5 for the record variables.
 def comparisonDegree (n : ℕ) (j : Fin (12 + n)) : ℕ :=
   if j.val < 6 then 3 else if j.val < 12 then 2 else 5
 
-/-- **A division block**: its opcode and comparison, the logarithm $m$ of its capacity, its live
+/-- **A division block**: its opcode and comparison, the logarithm `m` of its capacity, its live
 count and its records, read from the committed data. The structure accepts any records; the
 intended instance, `Integer.Records.SparseSources.records`, pads past the live count with the
 public dummy record, and that padding is a requirement of the instance, not of this structure.
@@ -63,7 +74,7 @@ structure ComparisonBlock (O : OracleBundle) where
   comparison : Comparison
   /-- The class of the opcode has this comparison. -/
   present : opcode.integerClass.comparison = some comparison
-  /-- The logarithm $m$ of the class capacity. -/
+  /-- The logarithm `m` of the class capacity. -/
   logCapacity : ℕ
   /-- The number of live records. -/
   live : ℕ
@@ -74,20 +85,20 @@ namespace ComparisonBlock
 
 variable {O : OracleBundle} (block : ComparisonBlock O)
 
-/-- **The draws of a comparison**: $\tau$, then $\xi$, then $\alpha$, then $\beta$, $m + 8$
+/-- **The draws of a comparison**: `τ`, then `ξ`, then `α`, then `β`, `m + 8`
 values in Rust's order (`crates/binary-jolt-verifier/src/bitz/sparse.rs:743-761`). -/
 abbrev Draws : Type := Fin (block.logCapacity + 8) → F128
 
-/-- The record point $\tau$, the first $m$ draws. -/
+/-- The record point `τ`, the first `m` draws. -/
 def tau (c : block.Draws) : Fin block.logCapacity → F128 := fun j => c ⟨j, by omega⟩
 
-/-- The bit point $\xi$, the next six draws. -/
+/-- The bit point `ξ`, the next six draws. -/
 def xi (c : block.Draws) : Fin 6 → F128 := fun j => c ⟨block.logCapacity + j, by omega⟩
 
-/-- The body weight $\alpha$. -/
+/-- The body weight `α`. -/
 def alpha (c : block.Draws) : F128 := c ⟨block.logCapacity + 6, by omega⟩
 
-/-- The output weight $\beta$. -/
+/-- The output weight `β`. -/
 def beta (c : block.Draws) : F128 := c ⟨block.logCapacity + 7, by omega⟩
 
 /-- **The comparison member** of the block on the data `d` at the draws `c`
@@ -129,7 +140,7 @@ theorem summand_bounded (d : O.Data) (c : block.Draws) :
       (block.member d c).summand :=
   Integer.Records.SparseProof.comparison_bound _ _ _ _ _ _ _ _
 
-/-- **The summand as a polynomial** in the $12 + m$ member variables. -/
+/-- **The summand as a polynomial** in the `12 + m` member variables. -/
 def summandPoly (d : O.Data) (c : block.Draws) :
     MvPolynomial (Fin (12 + block.logCapacity)) F128 :=
   Classical.choose (block.summand_bounded d c)
@@ -141,7 +152,7 @@ structure Output (block : ComparisonBlock O) where
   /-- The endpoint values the prover sends. -/
   endpoints : Fin block.endpointCount → F128
 
-/-- **The comparison member as a hosted group** of one member on $12 + m$ rounds, from the
+/-- **The comparison member as a hosted group** of one member on `12 + m` rounds, from the
 draws to the member point and its endpoint values. Its input claim is zero, its degrees are
 those of `comparisonDegree`, it does not defer, and its output claim is that the endpoint
 values are the source values at the member point.
@@ -165,7 +176,7 @@ def comparisonGroup : HostedGroup O block.Draws block.Output where
 
 end ComparisonBlock
 
-/-- **A W block**: its opcode, the sign bit $s$ of its class, the logarithm $m$ of its capacity
+/-- **A W block**: its opcode, the sign bit `s` of its class, the logarithm `m` of its capacity
 and its records, read from the committed data.
 `crates/binary-jolt-verifier/src/bitz/sparse.rs:804-816` -/
 structure SignExtBlock (O : OracleBundle) where
@@ -177,7 +188,7 @@ structure SignExtBlock (O : OracleBundle) where
   present : opcode.integerClass.signExtension = some signBit
   /-- The sign bit lies in the 64-bit word. -/
   signBit_lt : signBit < 64
-  /-- The logarithm $m$ of the class capacity. -/
+  /-- The logarithm `m` of the class capacity. -/
   logCapacity : ℕ
   /-- The records of the block, by local index. -/
   records : O.Data → ℕ → MRecord
@@ -186,13 +197,13 @@ namespace SignExtBlock
 
 variable {O : OracleBundle} (block : SignExtBlock O)
 
-/-- **The draws of a sign extension**: $\tau$, then $\xi$, $m + 6$ values in Rust's order. -/
+/-- **The draws of a sign extension**: `τ`, then `ξ`, `m + 6` values in Rust's order. -/
 abbrev Draws : Type := Fin (block.logCapacity + 6) → F128
 
-/-- The record point $\tau$, the first $m$ draws. -/
+/-- The record point `τ`, the first `m` draws. -/
 def tau (c : block.Draws) : Fin block.logCapacity → F128 := fun j => c ⟨j, by omega⟩
 
-/-- The bit point $\xi$, the last six draws. -/
+/-- The bit point `ξ`, the last six draws. -/
 def xi (c : block.Draws) : Fin 6 → F128 := fun j => c ⟨block.logCapacity + j, by omega⟩
 
 /-- **The sign-extension claim** at the draws: the value of Rust's zero `PrimitiveEndpoint` on
@@ -209,22 +220,22 @@ end SignExtBlock
 
 variable {O : OracleBundle} {In : Type}
 
-/-- **The comparison draw** of a division block. The verifier draws $\tau, \xi, \alpha, \beta$.
+/-- **The comparison draw** of a division block. The verifier draws `τ, ξ, α, β`.
 From records that pass the comparison and true carried claims, the comparison claim holds at
-every draw; from a failing record it holds with probability at most $(m + 7)/q$.
+every draw; from a failing record it holds with probability at most `(m + 7)/|F|`.
 `crates/binary-jolt-verifier/src/bitz/sparse.rs:739-769`,
-`crates/binary-jolt-verifier/src/bitz/sparse.rs:400` (loss $m + 7$) -/
+`crates/binary-jolt-verifier/src/bitz/sparse.rs:400` (loss `m + 7`) -/
 def comparisonDrawStage (block : ComparisonBlock O) (Carry : In → O.Data → Prop) :
     Stage O In (WithValue In block.Draws) :=
   drawStage block.Draws (fun x d => block.Passes d ∧ Carry x d)
     (fun y d => block.ClaimHolds d y.value ∧ Carry y.claims d)
     (((block.logCapacity + 7 : ℕ) : ℝ≥0∞) / (Fintype.card F128 : ℝ≥0∞))
 
-/-- **The sign-extension draw** of a W block. The verifier draws $\tau, \xi$; the zero claim on
+/-- **The sign-extension draw** of a W block. The verifier draws `τ, ξ`; the zero claim on
 `RdOut` holds at every draw when every destination word is sign-extended, and otherwise with
-probability at most $(m + 6)/q$.
+probability at most `(m + 6)/|F|`.
 `crates/binary-jolt-verifier/src/bitz/sparse.rs:804-816`,
-`crates/binary-jolt-verifier/src/bitz/sparse.rs:423` (loss $m + 6$) -/
+`crates/binary-jolt-verifier/src/bitz/sparse.rs:423` (loss `m + 6`) -/
 def signExtDrawStage (block : SignExtBlock O) (Carry : In → O.Data → Prop) :
     Stage O In (WithValue In block.Draws) :=
   drawStage block.Draws (fun x d => block.Extended d ∧ Carry x d)

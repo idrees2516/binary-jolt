@@ -78,18 +78,6 @@ theorem HonestProverInput.padded (input : HonestProverInput inst sheets) :
   rw [windowEq] at padded
   exact padded bound protectedRows sail
 
-/-- The selected logical layout reads the exact sheets supplied by the honest prover. -/
-theorem LivePlan.honestPlacement (live : LivePlan inst)
-    (input : HonestProverInput inst sheets) :
-    ∃ execution : Integer.HonestPlacement (live.layout live.valid),
-      execution.witness = sheets := by
-  obtain ⟨valid, counts, capacities, state, premises, _⟩ := input.padded
-  obtain ⟨table, straddles, integer, encoding, placed⟩ := input.table.encoding
-  exact ⟨⟨inst.source, machineWindow inst, state, table, straddles, integer,
-    valid, premises.windowFlag, premises.runs, encoding, Integer.Records.selected_lawful inst,
-    (witnessGeometry_lawful shape inst).1,
-    fun op => (counts op).trans (congrFun live.valid.population op), capacities⟩, placed.symm⟩
-
 /-- The writer truncates each opcode's advice before writing any bit above its width. -/
 private theorem upper_advice_bit (inst : Instance shape) (straddles : List StraddleRecord)
     (integer : List MRecord) {op : MOp} {rank index bit : ℕ}

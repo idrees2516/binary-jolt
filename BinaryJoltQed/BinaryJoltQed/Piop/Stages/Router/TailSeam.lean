@@ -41,6 +41,11 @@ them reads those outputs.
 
 * `routerCyclesFeedsTail_tailInputOf`: the tail input carries the output of `router.cycles`.
 * `posDigitPoint_eq_slice`: the digit point of `Pos_δ` is `x_{6+3δ : 9+3δ}`.
+* `positionChunk_untested`, `exists_mirrorIndex_positionChunk`, `eq_positionChunk_of_not_lt`:
+  `Pos_δ` is untested, in every mirror set, and the only chunk past the bytecode and RAM chunks.
+* `mirrorSum_oneBit`, `mirrorSum_positionChunk_iff`: the mirror identity of a one-bit chunk holds
+  on every bit table, and that of `Pos_δ` at any cycle input is its batched residual at
+  `(r₃, x_{6+3δ : 9+3δ})`. They hold for any row table, so the configured rows use them too.
 * `finalRowValid_of_finalRowHalts`: the claimed halt implies that the final row is valid.
 * `routerCyclesDeferred_post_iff_tailPre`: the output claims of `router.cycles` with its deferred
   claims, and the claimed halt, are the claims before the tail.
@@ -131,8 +136,9 @@ theorem routerCyclesFeedsTail_tailInputOf (mirror : MirrorSet admitted.widths)
 
 /-! ## The position chunks -/
 
-/-- The position chunk `Pos_δ` sits after the bytecode and RAM chunks. -/
-private theorem positionChunk_val (δ : Fin 2) :
+/-- **The position chunk `Pos_δ` sits after the bytecode and RAM chunks**: its index is the
+number of bytecode and RAM chunks plus `δ`. -/
+theorem positionChunk_val (δ : Fin 2) :
     (positionChunk admitted.widths δ).val =
       admitted.widths.bytecode.length + admitted.widths.ram.length + δ.val := by
   simp only [positionChunk, Layout.bytecodeChunks, Layout.ramChunks, List.length_map,
@@ -148,8 +154,9 @@ private theorem getD_append_append_add {α : Type} {A B C : List α} {a b : ℕ}
     List.getElem?_append_right (by rw [List.length_append]; omega), List.length_append,
     Nat.add_sub_cancel_left]
 
-/-- The digit point of `Pos_δ` in a cycle record is its slice of `x_s`. -/
-private theorem digitPoint_positionChunk (record : CycleRecord admitted) (δ : Fin 2) :
+/-- **The digit point of `Pos_δ` in any cycle record is its slice `x_{6+3δ : 9+3δ}` of the slot
+point** of the record. -/
+theorem digitPoint_positionChunk (record : CycleRecord admitted) (δ : Fin 2) :
     digitPoint record (positionChunk admitted.widths δ) =
       slice (pointOf record.x) (6 + 3 * δ.val) _ := by
   have len (u : Array F128) (ws : List ℕ) (o : ℕ) :
@@ -187,8 +194,9 @@ theorem posDigitPoint_eq_slice (mirror : MirrorSet admitted.widths)
   (digitPoint_positionChunk _ δ).trans
     (congrArg (fun u => slice u (6 + 3 * δ.val) _) (pointOf_ofFn y.x))
 
-/-- `Pos_δ` is neither a tested RAM chunk nor a tested bytecode chunk. -/
-private theorem positionChunk_untested (δ : Fin 2) :
+/-- **`Pos_δ` is neither a tested RAM chunk nor a tested bytecode chunk**: neither memory stage
+tests its mirror identity. -/
+theorem positionChunk_untested (δ : Fin 2) :
     positionChunk admitted.widths δ ∉ ramMirrorChunks admitted ∧
       positionChunk admitted.widths δ ∉ bytecodeMirrorChunks admitted := by
   have val := positionChunk_val (admitted := admitted) δ
@@ -201,8 +209,9 @@ private theorem positionChunk_untested (δ : Fin 2) :
       of_decide_eq_true (List.mem_filter.mp h).2
     exact absurd bc (by omega)
 
-/-- `Pos_δ` is a chunk of every mirror set, since it has three digit bits. -/
-private theorem exists_mirrorIndex_positionChunk (mirror : MirrorSet admitted.widths)
+/-- **`Pos_δ` is a chunk of every mirror set**, since it has three digit bits and a mirror set
+leaves out only chunks of one digit bit. -/
+theorem exists_mirrorIndex_positionChunk (mirror : MirrorSet admitted.widths)
     (δ : Fin 2) : ∃ k, mirrorIndex mirror k = positionChunk admitted.widths δ := by
   have mem : positionChunk admitted.widths δ ∈ mirror.chunks := by
     by_contra out
@@ -213,8 +222,8 @@ private theorem exists_mirrorIndex_positionChunk (mirror : MirrorSet admitted.wi
     simpa only [mirrorIndex, Finset.range_orderEmbOfFin, Finset.mem_coe] using mem
   exact range
 
-/-- A chunk past the bytecode and RAM chunks is a position chunk. -/
-private theorem eq_positionChunk_of_not_lt
+/-- **A chunk past the bytecode and RAM chunks is a position chunk.** -/
+theorem eq_positionChunk_of_not_lt
     (c : Fin (Layout.constraintChunks admitted.widths).length)
     (hc : ¬c.val < admitted.widths.bytecode.length + admitted.widths.ram.length) :
     ∃ δ, c = positionChunk admitted.widths δ := by
@@ -247,7 +256,7 @@ private theorem restoredEntry_one_mul (bits : BitTable admitted) (col : ℕ → 
 /-- **The mirror identity of a one-bit chunk holds on a bit table**: the identity states
 `∑_j eq(r₃, j) E₁(j) (1 + E₁(j)) = 0` (`sum_mul_oneBit`), and each stored bit `E₁(j)` is `0`
 or `1`. -/
-private theorem mirrorSum_oneBit {shape : CycleBatchShape admitted}
+theorem mirrorSum_oneBit {shape : CycleBatchShape admitted}
     (agree : TableAgrees view bitsOf)
     (c : CycleInput view shape) (d : O.Data) (k : Fin shape.mirror.chunks.card)
     (hw : digitWidth admitted.widths (mirrorIndex shape.mirror k) = 1) :
@@ -264,29 +273,28 @@ private theorem mirrorSum_oneBit {shape : CycleBatchShape admitted}
 
 variable (bitsOf)
 
-/-- **The mirror identity of `Pos_δ` at the tail input is `PosMirrorAtCycle` at `δ`**: its digit
-point is `x_{6+3δ : 9+3δ}` (`posDigitPoint_eq_slice`), so the identity is the vanishing of the
-batched residual of `Pos_δ` at `(r₃, x_{6+3δ : 9+3δ})` (`mirrorSum_eq_iff`). -/
-private theorem mirrorSum_positionChunk_iff (agree : TableAgrees view bitsOf)
-    (mirror : MirrorSet admitted.widths) (y : RouterCyclesOutput admitted)
-    (r : ReadStageOutput admitted) (z : ValueOutput admitted) (b : BytecodeOutput admitted)
-    (d : O.Data) (k : Fin mirror.chunks.card) (δ : Fin 2)
-    (hk : mirrorIndex mirror k = positionChunk admitted.widths δ) :
-    let c := cycleInputOf (tailInputOf (view := view) mirror y) r z b
-    (mirrorSum view (plainRv64iShape mirror) c d k =
-        ∏ p, digitPoint c.base (mirrorIndex mirror k) p *
-          (1 + digitPoint c.base (mirrorIndex mirror k) p)) ↔
-      eval (Sum.elim y.r₃ (slice y.x (6 + 3 * δ.val) _))
+/-- **The mirror identity of `Pos_δ` is the vanishing of its batched residual at
+`(r₃, x_{6+3δ : 9+3δ})`**, at any cycle input `c` whose slot point is `x` and whose cycle point is
+`r₃`: its digit point is that slice of `x` (`digitPoint_positionChunk`), so the identity is the
+vanishing of the batched residual of `Pos_δ` there (`mirrorSum_eq_iff`). At the tail input this
+is `PosMirrorAtCycle` at `δ`. -/
+theorem mirrorSum_positionChunk_iff (agree : TableAgrees view bitsOf)
+    {shape : CycleBatchShape admitted} (c : CycleInput view shape) {x : Fin 17 → F128}
+    {r₃ : Fin admitted.logT → F128} (hx : pointOf c.base.x = x) (hr : pointOf c.base.r₃ = r₃)
+    (d : O.Data) (k : Fin shape.mirror.chunks.card) (δ : Fin 2)
+    (hk : mirrorIndex shape.mirror k = positionChunk admitted.widths δ) :
+    (mirrorSum view shape c d k =
+        ∏ p, digitPoint c.base (mirrorIndex shape.mirror k) p *
+          (1 + digitPoint c.base (mirrorIndex shape.mirror k) p)) ↔
+      eval (Sum.elim r₃ (slice x (6 + 3 * δ.val) _))
         (OneHotMirror.batchedResidual (mirrorFamily admitted.widths (fieldTable (bitsOf d))
           (positionChunk admitted.widths δ))) = 0 := by
-  intro c
-  refine (mirrorSum_eq_iff view (plainRv64iShape mirror) c d k).trans ?_
-  have hr : pointOf c.base.r₃ = y.r₃ := pointOf_ofFn y.r₃
-  have hd : digitPoint c.base (positionChunk admitted.widths δ) = slice y.x (6 + 3 * δ.val) _ :=
-    posDigitPoint_eq_slice mirror y r z b δ
-  change eval (Sum.elim (pointOf c.base.r₃) (digitPoint c.base (mirrorIndex mirror k)))
+  refine (mirrorSum_eq_iff view shape c d k).trans ?_
+  have hd : digitPoint c.base (positionChunk admitted.widths δ) = slice x (6 + 3 * δ.val) _ :=
+    (digitPoint_positionChunk _ δ).trans (congrArg (fun u => slice u (6 + 3 * δ.val) _) hx)
+  change eval (Sum.elim (pointOf c.base.r₃) (digitPoint c.base (mirrorIndex shape.mirror k)))
     (OneHotMirror.batchedResidual (mirrorFamily admitted.widths (tableBits view d)
-      (mirrorIndex mirror k))) = 0 ↔ _
+      (mirrorIndex shape.mirror k))) = 0 ↔ _
   rw [hk, hr, agree d, hd]
 
 /-! ## The seam -/
@@ -386,7 +394,8 @@ theorem routerCyclesDeferred_post_iff_tailPre (agree : TableAgrees view bitsOf)
           admitted.widths.bytecode.length + admitted.widths.ram.length
       · exact mirrorSum_oneBit agree _ d k (digitWidth_eq_one_of_untested _ hc h₁ h₂)
       · obtain ⟨δ, hδ⟩ := eq_positionChunk_of_not_lt _ hc
-        exact (mirrorSum_positionChunk_iff bitsOf agree mirror y r z b d k δ hδ).2 (pos δ)
+        exact (mirrorSum_positionChunk_iff bitsOf agree _ (px r z b) (pr r z b) d k δ hδ).2
+          (pos δ)
   · rintro ⟨⟨⟨rs1, rs2, rdPre, ramRead, prot, outputs⟩, ram⟩, bytecode, bc, halts, cycles⟩
     let r : ReadStageOutput admitted := ⟨⟨0, 0, 0, 0, ⟨0, 0, 0, 0, 0, 0, 0⟩⟩, 0⟩
     let z : ValueOutput admitted := ⟨0, 0, 0, ⟨0, 0, 0, 0⟩⟩
@@ -403,7 +412,7 @@ theorem routerCyclesDeferred_post_iff_tailPre (agree : TableAgrees view bitsOf)
       ⟨ram, bc⟩, prot, fun δ => ?_⟩, entry, outputs⟩, halts⟩
     obtain ⟨k, hk⟩ := exists_mirrorIndex_positionChunk mirror δ
     obtain ⟨n₁, n₂⟩ := positionChunk_untested (admitted := admitted) δ
-    exact (mirrorSum_positionChunk_iff bitsOf agree mirror y r z b d k δ hk).1
+    exact (mirrorSum_positionChunk_iff bitsOf agree _ (px r z b) (pr r z b) d k δ hk).1
       (mirrorClaims k (hk ▸ n₁) (hk ▸ n₂))
 
 end BinaryJoltQed.Piop.Stages

@@ -708,5 +708,5 @@ pub fn replay_family(
     })
 }
 
-#[cfg(test)]
-pub(in crate::device::schedule) mod tests;
+#[cfg(all(test, feature = "cuda"))]
+mod tests;

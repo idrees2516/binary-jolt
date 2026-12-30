@@ -47,6 +47,12 @@ pub(super) fn weighted_pair_evals(
     high: [F128; 4],
     endpoint: Endpoint,
 ) -> [[F128; 4]; 2] {
+    #[cfg(all(target_arch = "x86_64", not(feature = "binary-mul-count")))]
+    if let Some(factors) =
+        simd::weighted_pair_evals(weight, low, high, matches!(endpoint, Endpoint::One))
+    {
+        return factors;
+    }
     [
         product_evals(&low, &simd::xor(low, high), endpoint),
         [weight; 4],

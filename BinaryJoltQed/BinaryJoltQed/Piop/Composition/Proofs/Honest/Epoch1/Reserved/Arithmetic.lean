@@ -70,7 +70,8 @@ private theorem joint_passes {B : OracleBundle} {front : CommittedFront}
 /-- **The honest arithmetic members pass the joint outer batch.** For every outer draw, the
 joint batch accepts the honest messages and keeps the oracle data.
 
-The proof follows `LivePlan.outer_complete` in `Composition/Proofs/Honest/LiveOuter.lean`.
+The proof follows `Configured.LivePlan.outer_complete` in
+`Composition/Proofs/Honest/LiveOuter.lean`.
 The member claims come from the private epoch-5 lemma `sparse_claims` there. The native part
 is the routed lane check of `OuterSupport.batch_support`, now with members. `host_complete`
 then gives acceptance.

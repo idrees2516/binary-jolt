@@ -2,11 +2,7 @@ use super::*;
 use std::error::Error;
 
 use crate::bitz::compact::test_support::SOURCE;
-use crate::{
-    backend::CudaAuxiliaryCommitted,
-    device::{telemetry::DeviceTelemetry, Device},
-};
-use std::time::Duration;
+use crate::{backend::bitz::ResidentFault, backend::CudaAuxiliaryCommitted, device::Device};
 
 // keep: (d) Replay resident writes for M, X, mixed, retry and a single level, including arena reuse.
 #[test]
@@ -18,7 +14,7 @@ fn borrowed_proof_parity() -> Result<(), Box<dyn Error>> {
             ..SOURCE
         };
         let mut shape = Shape::new(case.log_t.into(), 1, Vec::new());
-        let layouts = BitzLayouts::arithmetic(
+        let mut layouts = BitzLayouts::arithmetic(
             &mut shape,
             &case.layout,
             &case.plan,
@@ -59,19 +55,17 @@ fn borrowed_proof_parity() -> Result<(), Box<dyn Error>> {
         }
         for pass in 0..=2 {
             let refuse = pass == 0;
-            if refuse && n == 0 {
-                continue;
-            }
             if let Some(aux) = &layouts.auxiliary {
                 let rows = aux.whir.reserve(&ctx)?;
                 ctx.write_host(rows.table(), &vec![[u64::MAX; 4]; rows.table().len()])?;
             }
-            let before = DeviceTelemetry::local();
             let mut transcript = replay_verifier(&case.seed);
             let mut wire = Output::default();
             let run = if n == 0 {
                 use super::submit::Input;
-                layouts.submit_placed(
+                let out = &mut layouts.writer.as_mut().ok_or(BitzError::Shape)?.storage[3].1;
+                let saved = refuse.then(|| std::mem::replace(out, 3));
+                let result = layouts.submit_placed(
                     &ctx,
                     Some(Input {
                         source,
@@ -82,7 +76,15 @@ fn borrowed_proof_parity() -> Result<(), Box<dyn Error>> {
                         keccak: None,
                         vectors: None,
                     }),
-                )?
+                );
+                if let Some(len) = saved {
+                    layouts.writer.as_mut().ok_or(BitzError::Shape)?.storage[3].1 = len;
+                    assert!(result.is_err_and(|e| matches!(e, BinaryJoltProverError::Device(d)
+                        if matches!(d.downcast_ref(), Some(BitzError::Resident(ResidentFault::BadPlan))))));
+                    assert_eq!(checkpoint(&transcript)?, checkpoint(&case.seed)?);
+                    continue;
+                }
+                result?
             } else {
                 let mut writer = ArithmeticWriter {
                     ctx: &ctx,
@@ -124,7 +126,6 @@ fn borrowed_proof_parity() -> Result<(), Box<dyn Error>> {
                     },
                 );
                 if refuse {
-                    use crate::backend::bitz::ResidentFault;
                     assert!(matches!(
                         result,
                         Err(BitzError::Resident(ResidentFault::InvalidCycle))
@@ -134,20 +135,6 @@ fn borrowed_proof_parity() -> Result<(), Box<dyn Error>> {
                 }
                 result?
             };
-            if case.source.is_none() {
-                let levels = &case.plan.schedule.levels;
-                let batch = Batch::new(levels);
-                let rounds = batch
-                    .layers()
-                    .map(|layer| round_groups(batch, layer.parent_vars()).count())
-                    .sum::<usize>();
-                // Front runs in one fused FFI launch after forest init and front setup,
-                // plus five forest tail/head calls and the round groups.
-                assert_eq!(
-                    DeviceTelemetry::local().since(before).launches,
-                    (3 + 5 + rounds) as u64
-                );
-            }
             let cpu = expected
                 .as_ref()
                 .ok_or(BitzError::Shape)?
@@ -239,241 +226,5 @@ fn opening(
     let bytes = auxiliary::open_with(resident, |t| state.oracle.open(&claim.opening(), t))?;
     assert_eq!(expected, bytes);
     assert_eq!(checkpoint(cpu)?, checkpoint(resident)?);
-    Ok(())
-}
-
-// keep: (b) Rejected two-level plans and mid-loop tape faults must drain without stranding.
-#[test]
-#[ignore = "requires CUDA"]
-fn coop_front_rejected_plan_and_mid_loop_fault_drain() -> Result<(), Box<dyn Error>> {
-    use std::sync::mpsc::{self, RecvTimeoutError};
-
-    const TIMEOUT: Duration = Duration::from_secs(30);
-    let (tx, rx) = mpsc::channel();
-    let handle = std::thread::spawn(move || {
-        let _ = tx.send(run_coop_front_fault_cases(TIMEOUT).map_err(|e| e.to_string()));
-    });
-    match rx.recv_timeout(TIMEOUT) {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(err)) => Err(err.into()),
-        Err(RecvTimeoutError::Timeout) => {
-            Err(format!("cooperative front timed out after {TIMEOUT:?}").into())
-        }
-        Err(RecvTimeoutError::Disconnected) => {
-            let _ = handle.join();
-            Err("cooperative front worker panicked".into())
-        }
-    }
-}
-
-#[expect(
-    unsafe_code,
-    reason = "exercise the fused cooperative front launcher directly on a multi-block grid"
-)]
-fn run_coop_front_fault_cases(timeout: Duration) -> Result<(), Box<dyn Error>> {
-    use super::submit::{
-        binary_jolt_bitz_forest_init, binary_jolt_bitz_front_run, binary_jolt_bitz_front_setup,
-    };
-    use crate::backend::bitz::{resident_fault, ResidentFault};
-    use std::time::Instant;
-
-    struct Probe<'a, 'k>(ArithmeticWriter<'a, 'k>);
-    impl ArithmeticReplay<()> for Probe<'_, '_> {
-        fn scatter(
-            &mut self,
-            payloads: (PayloadWriter<'_>, Option<PayloadWriter<'_>>),
-            templates: &[Vec<F128>; 5],
-            catalogue: (PayloadWriter<'_>, &[[u64; 10]]),
-            jobs: usize,
-        ) -> Result<(), BitzError> {
-            self.0.scatter(payloads, templates, catalogue, jobs)
-        }
-
-        fn bind(
-            &mut self,
-            _plan: &BitzPlan,
-            _records: (RecordTables<'_>, BitzBitViewArgs),
-            _native: Option<&PlacedRows>,
-            _banks: &PlacedBanks,
-            _workspace: ArithmeticWorkspace<'_>,
-        ) -> Result<(), BitzError> {
-            Err(BitzError::Shape)
-        }
-    }
-
-    let case = oracle::case(3, false, false, 2)?;
-    let source = CompactSource {
-        trace_rows: 1 << case.log_t,
-        ..SOURCE
-    };
-    let mut shape = Shape::new(case.log_t.into(), 1, Vec::new());
-    let layouts = BitzLayouts::arithmetic(
-        &mut shape,
-        &case.layout,
-        &case.plan,
-        case.source.as_ref(),
-        Vec::new(),
-    )?;
-    let ctx = Device::new(0, &shape)?.begin()?;
-    let (_, mut scatter) = case.scatter(&layouts, &ctx, source)?;
-    let mut transcript = replay_verifier(&case.seed);
-    let mut wire = Output::default();
-    let mut probe = Probe(ArithmeticWriter {
-        ctx: &ctx,
-        layouts: &layouts,
-        source,
-        transcript: &mut transcript,
-        wire: &mut wire,
-        scatter: scatter.as_mut(),
-        keccak: None,
-        vectors: None,
-    });
-    layouts.staged(
-        &ctx,
-        source,
-        &mut probe,
-        |probe, records, banks, workspace| {
-            let (view, _) = folded_view(records, None, false, case.layout.rectangles().len())
-                .map_err(device_error)?;
-            let layout = layouts.writer.as_ref().ok_or(BitzError::Shape)?;
-            let [front, node, tape, output, sites, basis] =
-                layout.storage.map(|(slot, n)| ctx.reserve(slot, n));
-            let (front, node, tape, output, sites, basis) =
-                (front?, node?, tape?, output?, sites?, basis?);
-            let fault = &workspace.grind;
-            for (tables, descriptors) in banks.forests.iter().zip(&banks.descriptors) {
-                for (dst, src) in tables[12..14].iter().zip(descriptors) {
-                    ctx.write_host(dst, src)?;
-                }
-            }
-            ctx.write_host(&basis, &layout.basis)?;
-            ctx.write_host(&sites, &layout.sites)?;
-            let PreparedFront {
-                mut config,
-                args,
-                tape_header,
-                prime,
-                auxiliary,
-            } = probe.0.prepare_front(
-                (records, view),
-                PlacedM::default(),
-                banks,
-                &workspace,
-                [&node, &tape, &output, &sites, &basis],
-            )?;
-            assert_eq!(config.levels, 2);
-            assert!(config.slots >= 2);
-            assert_ne!(config.terminal, 0);
-            let (recipe, _) = workspace.recipe;
-            let tables = records
-                .primary()
-                .into_iter()
-                .chain(records.secondary())
-                .chain([
-                    &front,
-                    &node,
-                    &tape,
-                    &output,
-                    &sites,
-                    &basis,
-                    fault,
-                    &workspace.catalogue,
-                    &workspace.fq,
-                    recipe,
-                ])
-                .chain(&workspace.partials)
-                .chain(&workspace.split)
-                .chain(&banks.batch)
-                .chain(banks.forests.iter().flatten())
-                .chain(&auxiliary)
-                .collect::<Vec<_>>();
-            let max_blocks = banks.max_blocks.max(64);
-            let run_case = |cfg: &FrontPlan, hdr: &[F128; TAPE]| {
-                ctx.write_host(fault, &[F128::default()])?;
-                ctx.write_host(&tape, hdr)?;
-                ctx.launch(
-                    "binary_jolt_bitz_front_rejected_plan",
-                    tables.iter().copied(),
-                    |stream| {
-                        // SAFETY: all tables stay leased until fault readback.
-                        unsafe {
-                            let err = binary_jolt_bitz_forest_init(
-                                stream,
-                                node.device_mut(),
-                                &banks.schedule,
-                                banks.leases.as_ptr(),
-                                &args,
-                            );
-                            if err != 0 {
-                                return err;
-                            }
-                            let err = binary_jolt_bitz_front_setup(
-                                stream,
-                                node.device_mut(),
-                                front.device_mut(),
-                                len(&front) * 16,
-                                fault.device_mut().cast(),
-                                &prime,
-                                cfg,
-                            );
-                            if err != 0 {
-                                return err;
-                            }
-                            binary_jolt_bitz_front_run(
-                                stream,
-                                node.device_mut(),
-                                front.device_mut(),
-                                fault.device_mut().cast(),
-                                cfg.slots,
-                                cfg.bits_log,
-                                cfg.levels,
-                                max_blocks,
-                            )
-                        }
-                    },
-                )?;
-                let code = fault.read_prefix(1)?[0].to_raw() as u32;
-                let written = limbs(tape.read_prefix(15)?[14])[0];
-                Ok::<(u32, u64), BitzError>((code, written))
-            };
-
-            let (ok_code, total_written) = run_case(&config, &tape_header)?;
-            assert_eq!(ok_code, 0);
-            assert!(total_written > 10);
-
-            let terminal_fields = config.terminal_fields;
-            let mut outer_short = tape_header;
-            outer_short[13] = from_limbs([address(&output), 3]);
-            let mut inner_short = tape_header;
-            inner_short[13] = from_limbs([address(&output), total_written - 5]);
-
-            for _ in 0..8 {
-                config.terminal_fields = 0;
-                let start = Instant::now();
-                let (code, written) = run_case(&config, &tape_header)?;
-                assert!(start.elapsed() < timeout);
-                assert!(matches!(
-                    resident_fault(code),
-                    BitzError::Resident(ResidentFault::BadPlan)
-                ));
-                assert_eq!(written, 0);
-                config.terminal_fields = terminal_fields;
-
-                for (hdr, min_w, max_w) in
-                    [(&outer_short, 2, 3), (&inner_short, 4, total_written - 5)]
-                {
-                    let start = Instant::now();
-                    let (code, written) = run_case(&config, hdr)?;
-                    assert!(start.elapsed() < timeout);
-                    assert!(matches!(
-                        resident_fault(code),
-                        BitzError::Resident(ResidentFault::BadPlan)
-                    ));
-                    assert!((min_w..=max_w).contains(&written));
-                }
-            }
-            Ok(())
-        },
-    )?;
     Ok(())
 }

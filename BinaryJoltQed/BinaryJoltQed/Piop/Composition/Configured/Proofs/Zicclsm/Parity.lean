@@ -1,3 +1,4 @@
+import BinaryJoltQed.Constraints.Run.Proofs.Crossing
 import BinaryJoltQed.Piop.Composition.Configured.Proofs.Zicclsm.Empty
 import BinaryJoltQed.Piop.Composition.Configured.Proofs.Zicclsm.Link.Live
 
@@ -14,7 +15,6 @@ namespace BinaryJoltQed.Piop.Composition.Configured
 open Spec Protocol Verifier.Transcript MachineProof Constraints.Run Machine.Run
 open BinaryJoltQed.Rv64i hiding ofBool
 open BinaryJoltQed.Protocol.Tables (ofBool)
-open private validSelection from BinaryJoltQed.Piop.Composition.Proofs.Machine.Entries
 
 variable {shape : Shape} {inst : Instance shape} {sheets : Witness shape}
 
@@ -47,42 +47,6 @@ theorem selectedByLanes
     j ⟨_, bound⟩ read (lanes 1 j)
   obtain ⟨i, bc, _, lower, stored⟩ := (selectedRows inst).2.lists _ hv
   exact ⟨_, i, bc, rfl, lower, stored⟩
-
-/-- Bit four of the packed lane equation is the crossing control column. -/
-theorem packedCrossing {T : ℕ} (Z : Fin 448 → Fin T → F128) (j : Fin T)
-    (bits : ∀ c, Tables.IsBit (Z c j))
-    (zero : Tables.laneResidual Encoding.theta Z 4 j = 0) :
-    Z ⟨crossingColumn, by decide⟩ j = 0 := by
-  let fourth := fun x : F128 => x.toBitVec.getLsbD 4
-  have low (x : F128) (hx : Tables.IsBit x) : fourth x = false := by
-    rcases hx with rfl | rfl <;> decide
-  have coeff (k : Fin 5) (x : F128) (hx : Tables.IsBit x) :
-      fourth (Encoding.theta ^ k.val * x) = (decide (k.val = 4) && decide (x = 1)) := by
-    rw [← Encoding.ofBitVec_theta_pow]
-    rcases hx with rfl | rfl
-    · simp [low 0 (Or.inl rfl)]
-    · rw [mul_one]
-      fin_cases k <;> decide
-  have prod : Tables.IsBit (Z 68 j * Z 132 j) := by
-    rcases bits 68 with h | h <;> simp [h, Tables.IsBit]
-    exact bits 132
-  change Z 68 j * (Z 132 j + Encoding.theta ^ 4 * 0 * Z 12 j) +
-    (Z 196 j + Encoding.theta * Z 260 j + Encoding.theta ^ 2 * Z 324 j +
-      Encoding.theta ^ 3 * Z 388 j + Encoding.theta ^ 4 * Z 4 j) = 0 at zero
-  rw [mul_zero, zero_mul, add_zero] at zero
-  have component := congrArg fourth zero
-  have add (x y : F128) : fourth (x + y) = (fourth x ^^ fourth y) := by
-    simp [fourth, BF128Ghash.toBitVec_add]
-  have weighted (k : ℕ) (hk : k < 5) (c : Fin 448) :
-      fourth (Encoding.theta ^ k * Z c j) = (decide (k = 4) && decide (Z c j = 1)) :=
-    coeff ⟨k, hk⟩ _ (bits c)
-  have linear := weighted 1 (by decide) 260
-  rw [pow_one] at linear
-  rcases bits 4 with h | h
-  · exact h
-  · simp only [add, low _ prod, low _ (bits 196), linear, low 0 (Or.inl rfl)] at component
-    rw [weighted 2 (by decide), weighted 3 (by decide), weighted 4 (by decide)] at component
-    simp [h] at component
 
 /-- The base residuals give parity independently of record agreement or load occupancy. -/
 theorem checksOfCrossing (facts : CrossingFacts inst sheets)

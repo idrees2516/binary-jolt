@@ -1,4 +1,6 @@
-import BinaryJoltQed.Piop.Composition.Configured.Proofs.Base.PackingRows
+import BinaryJoltQed.Piop.Composition.Configured.Defs.Families
+import BinaryJoltQed.Piop.Composition.Proofs.Honest.Packed
+import BinaryJoltQed.Piop.Composition.Proofs.Honest.Widths
 import BinaryJoltQed.Piop.Composition.Configured.Proofs.Zicclsm.Placement
 
 /-!
@@ -15,7 +17,8 @@ open Integer Integer.Records Spec Protocol
 open private rank_lookup record_rank from
   BinaryJoltQed.Piop.Integer.Records.Proofs.Bridge
 open private records_eq pointer_blocks from
-  BinaryJoltQed.Piop.Composition.Configured.Proofs.Base.PackingRows
+  BinaryJoltQed.Piop.Composition.Proofs.Honest.Widths
+  BinaryJoltQed.Piop.Composition.Proofs.Honest.Digits
 
 variable {shape : Spec.Shape} {inst : Instance shape} (live : LivePlan inst)
   (w : Witness shape)

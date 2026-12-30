@@ -1,5 +1,8 @@
+import BinaryJoltQed.Piop.Stages.Configured.Cycle.GatherCert
 import BinaryJoltQed.Piop.Stages.M.Bridge.RegisterCert
 import BinaryJoltQed.Piop.Stages.M.Bridge.SlotsCert
+import BinaryJoltQed.Piop.Stages.Beside
+import BinaryJoltQed.Piop.Stages.MapOut
 
 /-!
 # M registration, then `router.slots` in prefix mode
@@ -28,6 +31,8 @@ keeps them beside this one.
 
 * `RegisterView.GathersSum`: each gather polynomial sums to its gather's weighted claim.
 * `bridgeGather`: the bridge's prefix gather polynomials at the registered gather weights.
+* `RegisterView.fixedClaims`: the endpoint claims at the view's own weights.
+* `registerOuterStage`: registration with the outer claims beside it.
 * `registerThenSlots`: registration, then the prefix `router.slots`.
 
 ## Main statements
@@ -35,6 +40,8 @@ keeps them beside this one.
 * `RegisterView.gatherSumHolds_iff_holds`: the two forms of the summed gather claim agree.
 * `rv64imSlotsGathers_holds`: true registered gathers give the summed claim of the prefix stage.
 * `gathersSum_bridgeGather`: the bridge's gather polynomials sum to their weighted claims.
+* `registerOuterStage_eq_bind`: the script of registration beside the outer claims, by `rfl`.
+* `registerOuterStage_cert`: registration beside the outer claims is certified.
 * `registerThenSlots_cert`, `registerThenSlots_errBound`: on a bridge view, the sequence is
   certified with error $m/q + 1/q + 36/q$.
 -/
@@ -73,11 +80,8 @@ theorem RegisterView.gatherSumHolds_iff_holds
       virtualClaim (gatherWeight view.registration view.live g.membershipPoint g.coefficients j)
         (view.virtualSource j d)) :
     view.GatherSumHolds g d ↔ (rv64imSlotsGathers gather gather_le).Holds g d := by
-  have total : Hosted.cubeSum (∑ j, gather g j d) = ∑ j, Hosted.cubeSum (gather g j d) := by
-    simp only [Hosted.cubeSum, map_sum]
-    exact Finset.sum_comm
   change _ = _ ↔ ∑ j, g.gatherValues j = Hosted.cubeSum (∑ j, gather g j d)
-  rw [total]
+  rw [cubeSum_fintype_sum]
   simp only [sums]
 
 /-- **True registered gathers give the summed claim of the prefix stage**: when each gather
@@ -123,19 +127,99 @@ theorem gathersSum_bridgeGather (bridge : BridgeView O) :
   fun g d j => Integer.Bridge.cubeSum_prefixGatherSummand bridge _ j d
     (Integer.Bridge.gatherWeight_onLive bridge g.membershipPoint g.coefficients j)
 
+/-- **The endpoint claims at the view's own weights**, with the values `values`.
+`registerThenSlots` takes endpoint values only (`RegisterInput`), so it registers these claims,
+whose weights are the view's (`Registration.endpointWeight`). Composing it after an outer stage
+that hands registration claims with their own weights is future work. -/
+def RegisterView.fixedClaims (values : Fin view.endpointCount → F128) :
+    Fin view.endpointCount → RegisteredClaim :=
+  fun i => ⟨(view.registration.endpoint i).weight, values i⟩
+
+/-- The claims at the view's own weights are true exactly when the values are true endpoint
+values. -/
+theorem RegisterView.claimsTrue_fixedClaims (values : Fin view.endpointCount → F128)
+    (d : O.Data) : view.ClaimsTrue (view.fixedClaims values) d ↔ view.EndpointsHold values d :=
+  Iff.rfl
+
+/-- At the view's own weights, the summed gather claim is the view's. -/
+theorem RegisterView.gatherSumHolds_fixedClaims (values : Fin view.endpointCount → F128)
+    (g : CoverageOutput view.logRecords view.sourceCount view.endpointCount) (d : O.Data) :
+    (view.withClaims (view.fixedClaims values)).GatherSumHolds g d ↔ view.GatherSumHolds g d :=
+  Iff.rfl
+
+/-- **M registration on a bridge view, with the outer claims of `spartan.outer` beside it.** On
+the input `x`, the endpoint values `x.endpoints` and the outer claims `x.arithmetic`, the verifier
+runs registration (`registerIntegerStage`) at the view's own weights
+(`RegisterView.fixedClaims`): it sends nothing, draws the membership point `τ` and the gather
+coefficients `c`, and checks nothing. It outputs the outer claims `(ρ₁, r₁, az, bz, cz)` of `x`
+beside `τ`, `c` and one gather value per source, the input of the prefix `router.slots`
+(`registerOuterStage_eq_bind`; `eval_registerOuterStage` computes the output).
+
+Input claims: true endpoint values (`RegisterView.EndpointsHold`), class membership on the live
+records (`RegisterView.MembershipHolds`) and outer values equal to `N.trueValues` at `(ρ₁, r₁)`.
+Output claims: the input claims of the prefix `router.slots`, which ask for the same outer values
+and the summed gather claim. Error: that of registration, `m/q + 1/q`
+(`registerIntegerStage_errBound`). The definition adds the claim on the outer values to the claims
+of registration (`Stage.besideKept`, which keeps its script) and reshapes its output
+(`Stage.mapOut`). -/
+def registerOuterStage (bridge : BridgeView O) (N : SlotsNative O logT) :
+    Stage O (RegisterInput bridge.registration.endpointCount (SlotsPrefixInput logT Unit))
+      (SlotsPrefixInput logT
+        (CoverageOutput bridge.logRecords bridge.sourceCount bridge.registration.endpointCount)) :=
+  ((registerIntegerStage (.ofBridge bridge)
+      fun x : RegisterInput _ (SlotsPrefixInput logT Unit) =>
+        (RegisterView.ofBridge bridge).fixedClaims x.endpoints).besideKept id Registered.input
+      fun x d => x.arithmetic.values = N.trueValues d x.arithmetic.ρ₁ x.arithmetic.r₁).mapOut
+    (fun z => ⟨z.input.arithmetic.ρ₁, z.input.arithmetic.r₁, z.input.arithmetic.values,
+      z.coverage⟩)
+    (fun x d => (RegisterView.ofBridge bridge).EndpointsHold x.endpoints d ∧
+      (RegisterView.ofBridge bridge).MembershipHolds d ∧
+      x.arithmetic.values = N.trueValues d x.arithmetic.ρ₁ x.arithmetic.r₁)
+    (prefixRouterSlotsStage N
+      (rv64imSlotsGathers (bridgeGather bridge) (bridgeGather_le bridge))).Pre
+
+/-- **The script of M registration beside the outer claims**: registration, then its output
+reshaped into the input of the prefix `router.slots`. -/
+theorem registerOuterStage_eq_bind (bridge : BridgeView O) (N : SlotsNative O logT)
+    (x : RegisterInput bridge.registration.endpointCount (SlotsPrefixInput logT Unit)) :
+    (registerOuterStage bridge N).script x =
+      ((registerIntegerStage (.ofBridge bridge)
+          fun x : RegisterInput _ (SlotsPrefixInput logT Unit) =>
+            (RegisterView.ofBridge bridge).fixedClaims x.endpoints).script x).bind fun z =>
+        outputLine (⟨z.input.arithmetic.ρ₁, z.input.arithmetic.r₁, z.input.arithmetic.values,
+          z.coverage⟩ : SlotsPrefixInput logT
+            (CoverageOutput bridge.logRecords bridge.sourceCount
+              bridge.registration.endpointCount)) :=
+  rfl
+
 /-- **M registration, then `router.slots` in prefix mode**, on a bridge view: registration reads
-the endpoint values and the outer claims of `spartan.outer` (its arithmetic claims, true when the
-outer values are the true lane values `N.trueValues`); the prefix stage reads the outer claims
-and the registered gathers, whose summed claim is the cube sum of the bridge's gather
-polynomials (`bridgeGather`). -/
+the endpoint values and the outer claims of `spartan.outer` (`registerOuterStage`); the prefix
+stage reads the outer claims and the registered gathers, whose summed claim is the cube sum of
+the bridge's gather polynomials (`bridgeGather`). -/
 def registerThenSlots (bridge : BridgeView O) (N : SlotsNative O logT) :
     Stage O (RegisterInput bridge.registration.endpointCount (SlotsPrefixInput logT Unit))
       (SlotsPrefixOutput logT
         (CoverageOutput bridge.logRecords bridge.sourceCount bridge.registration.endpointCount)
         Unit) :=
-  (registerIntegerStage (.ofBridge bridge) fun a d => a.values = N.trueValues d a.ρ₁ a.r₁).seq
+  (registerOuterStage bridge N).seq
     (prefixRouterSlotsStage N (rv64imSlotsGathers (bridgeGather bridge) (bridgeGather_le bridge)))
-    fun z => ⟨z.arithmetic.ρ₁, z.arithmetic.r₁, z.arithmetic.values, z.coverage⟩
+    id
+
+/-- **Registration beside the outer claims is certified** with the error of registration: the
+outer claims pass through it (`registerIntegerStage_keeps`), and its summed gather claim is the
+prefix stage's gather claim for the bridge's gather polynomials. -/
+theorem registerOuterStage_cert (bridge : BridgeView O) (N : SlotsNative O logT) :
+    (registerOuterStage bridge N).Cert :=
+  ((registerIntegerStage_cert _ _).besideKept (registerIntegerStage_keeps _ _) _).mapOut
+    (fun _ _ => ⟨fun h => ⟨⟨h.1, h.2.1⟩, h.2.2⟩, fun h => ⟨h.1.1, h.1.2, h.2⟩⟩)
+    fun z d => (and_congr ((RegisterView.ofBridge bridge).gatherSumHolds_fixedClaims
+      z.input.endpoints z.coverage d) Iff.rfl).trans (by
+        change _ ↔ z.input.arithmetic.values =
+            N.trueValues d z.input.arithmetic.ρ₁ z.input.arithmetic.r₁ ∧
+          (rv64imSlotsGathers (bridgeGather bridge) (bridgeGather_le bridge)).Holds z.coverage d
+        rw [(RegisterView.ofBridge bridge).gatherSumHolds_iff_holds _ (bridgeGather_le bridge)
+          z.coverage d (gathersSum_bridgeGather bridge z.coverage d)]
+        exact and_comm)
 
 /-- **M registration, then `router.slots` in prefix mode, is certified** on a bridge view under
 the route algebra of the native data (`SlotsNative.Facts`). From true endpoints, class membership
@@ -144,15 +228,7 @@ false input claims an accepting run ends with true output claims only through a 
 one of the two stages. -/
 theorem registerThenSlots_cert (bridge : BridgeView O) (N : SlotsNative O logT) (h : N.Facts) :
     (registerThenSlots bridge N).Cert :=
-  Stage.Cert.seq (registerIntegerStage_cert _ _) (prefixRouterSlotsStage_cert N h _)
-    fun z d => by
-      change (RegisterView.ofBridge bridge).GatherSumHolds z.coverage d ∧
-          z.arithmetic.values = N.trueValues d z.arithmetic.ρ₁ z.arithmetic.r₁ ↔
-        z.arithmetic.values = N.trueValues d z.arithmetic.ρ₁ z.arithmetic.r₁ ∧
-          (rv64imSlotsGathers (bridgeGather bridge) (bridgeGather_le bridge)).Holds z.coverage d
-      rw [(RegisterView.ofBridge bridge).gatherSumHolds_iff_holds _ (bridgeGather_le bridge)
-        z.coverage d (gathersSum_bridgeGather bridge z.coverage d)]
-      exact and_comm
+  (registerOuterStage_cert bridge N).seq (prefixRouterSlotsStage_cert N h _) fun _ _ => Iff.rfl
 
 /-- **The error of M registration, then `router.slots` in prefix mode**, is the sum of the two:
 $m/q + 1/q$ for registration and $36/q$ for the prefix stage. -/

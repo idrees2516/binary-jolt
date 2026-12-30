@@ -182,6 +182,7 @@ fn row_json(row: &Row) -> Json {
             carry,
             mode,
             sheets,
+            keccak,
         } => {
             fields.extend([
                 ("t", int(t)),
@@ -189,8 +190,10 @@ fn row_json(row: &Row) -> Json {
                 ("mode", Json::Str(mode.name().into())),
                 ("set_id", int(ZK_TRACE_SET)),
             ]);
-            // A one-sheet row omits its sheets, so its record keeps its earlier form.
+            // A one-sheet row omits its sheets and a row without Keccak pads its flag, so its
+            // record keeps its earlier form.
             fields.extend((sheets > 0).then(|| ("sheets", int(sheets))));
+            fields.extend(keccak.then_some(("keccak", Json::Bool(true))));
         }
     }
     Json::Object(fields)
@@ -398,6 +401,11 @@ pub(crate) fn parse_row(
                 sheets: match value.get("sheets") {
                     None => 0,
                     Some(_) => small(value, "sheets")?,
+                },
+                keccak: match value.get("keccak") {
+                    None => false,
+                    Some(Value::Bool(true)) => true,
+                    Some(_) => return Err(bad("keccak is not true")),
                 },
             }
         }

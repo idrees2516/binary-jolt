@@ -116,18 +116,19 @@ pub fn zk_schedule(root: &Path, mode: Mode) -> Result<Generated, CatalogueError>
     let &[(rate, shrink)] = pairs.as_slice() else {
         return Err(generator(owner, "private rows with different rates"));
     };
-    let mut lists: BTreeMap<(CarryMode, u32), (Vec<String>, Vec<String>)> = BTreeMap::new();
+    let mut lists: BTreeMap<_, (Vec<String>, Vec<String>)> = BTreeMap::new();
     for (row, _) in certified.rows() {
         let RowId::Private {
             t,
             carry,
             mode,
             sheets,
+            keccak,
         } = row.id
         else {
             return Err(generator(owner, format!("{} is not a private row", row.id)));
         };
-        let (rows, sites) = lists.entry((mode, sheets)).or_default();
+        let (rows, sites) = lists.entry((mode, sheets, keccak)).or_default();
         rows.push(format!(
             "    ZkTraceRow {{ log_T: {t}, mu: {}, carry: {}, levels: {}, closing_g: &{:?} }},\n",
             row.mu(),
@@ -156,16 +157,23 @@ pub fn zk_schedule(root: &Path, mode: Mode) -> Result<Generated, CatalogueError>
          /// The set's starting rate exponent and its domain shrink at each transition.\n\
          const ZK_RATES: (u32, u32) = ({rate}, {shrink});\n",
     );
-    for (carry, sheets) in [0, PRICED_LOG_SHEETS]
-        .map(|s| CarryMode::ALL.map(|c| (c, s)))
-        .concat()
-    {
-        let (rows, sites) = lists.remove(&(carry, sheets)).unwrap_or_default();
+    let keys =
+        [false, true].map(|k| [0, PRICED_LOG_SHEETS].map(|s| CarryMode::ALL.map(|c| (c, s, k))));
+    let mut table = String::new();
+    for (carry, sheets, keccak) in keys.concat().concat() {
+        let (rows, sites) = lists.remove(&(carry, sheets, keccak)).unwrap_or_default();
         let (mut name, mut upper) = (carry.name().to_owned(), carry.name().to_uppercase());
         if sheets > 0 {
             name = format!("{name} 2^{sheets}-sheet");
             upper.push_str("_SHEETED");
         }
+        if keccak {
+            name.push_str(" Keccak");
+            upper.push_str("_KECCAK");
+        }
+        let key = format!("(CarryMode::{carry:?}, {}, {keccak})", sheets > 0);
+        writeln!(table, "    ({key}, ZK_{upper}_ROWS, ZK_{upper}_SITES),")
+            .map_err(|error| generator(owner, error))?;
         write!(
             text,
             "\n/// The set's {name} private trace rows.\n\
@@ -181,6 +189,15 @@ pub fn zk_schedule(root: &Path, mode: Mode) -> Result<Generated, CatalogueError>
     if !lists.is_empty() {
         return Err(generator(owner, "private rows of unpriced sheets"));
     }
+    write!(
+        text,
+        "\n/// Each schedule by its carry mode, whether it is on more than one sheet and whether it\n\
+         /// carries the Keccak pads.\n\
+         type ZkKey = (CarryMode, bool, bool);\n\n\
+         /// Every private trace schedule with its key.\n\
+         const ZK_SCHEDULES: &[(ZkKey, &[ZkTraceRow], &[ZkSite])] = &[\n{table}];\n",
+    )
+    .map_err(|error| generator(owner, error))?;
     let mut generated = source(root, mode, ZK_SCHEDULE, text)?;
     generated.assets.extend(written.assets);
     Ok(generated)

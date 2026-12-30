@@ -8,7 +8,7 @@ After the trace opening the verifier opens the auxiliary payload on its own WHIR
 `crates/binary-jolt-verifier/src/bitz/auxiliary/mod.rs::open_stream`, lines 273-286). The opening
 proves the claim that the auxiliary member of `spartan.outer` left (`AuxOpeningClaim`): at the
 member's point `q`, the 128 partials `P_b` are `Ã(b, q_7, …, q_{n-1})`. With a one-level exponent
-schedule there is no pending claim and Rust opens nothing (`openings.rs:276`); the stage is then
+schedule there is no pending claim and Rust opens nothing (`openings.rs:203`); the stage is then
 empty.
 
 As for the trace commitment (`Openings.lean`), an ideal oracle stands for the opening: the
@@ -23,14 +23,15 @@ of the front's committed data, `ctx.front.extended`, and the access is `OracleMa
 * `AuxClaimOracle`: the access to the committed payload inside the committed data.
 * `auxQueryPoint`: the query point of partial `b`.
 * `AuxOpeningHolds`: the pending claim holds of the committed payload.
-* `auxOpeningStage`, `auxOpeningOStage`: the check of the partials against the oracle, empty with
-  one level.
+* `auxOpeningStage`, `auxOpeningOStage`: the check of the partials against the oracle, skipped
+  in the script with one level.
 * `Rv64imContext.auxOpeningOStage`: the stage on the front's committed data.
 
 ## Main statements
 
 * `auxPartial_eq_answer`: an honest partial is the oracle's answer at its query point.
-* `eval_auxOpeningScript`: the verifier's one check.
+* `eval_auxOpeningScript`, `eval_auxOpening`: the verifier's one check, made with two levels or
+  more.
 * `auxOpeningStage_cert`, `auxOpeningOStage_cert`: the opening is certified with error zero.
 * `auxOpeningHolds_iff_post`: the opening's input claim is the output claim of the auxiliary
   member.
@@ -126,21 +127,19 @@ def auxOpeningCheck (aux : AuxClaimOracle levels O) (h : levels.nonterminalCount
   err _ := 0
   errBound := 0
 
-/-- **No opening**: with one level there is no pending claim, and the verifier does nothing. -/
-def auxSkipOpening (aux : AuxClaimOracle levels O) : Stage O (AuxOpeningClaim levels) Unit where
+/-- **The auxiliary opening**: with two levels or more the verifier checks the partials against
+the payload oracle (`auxOpeningScript`); with one level there is no pending claim and it does
+nothing. The choice is made in the script, so the stage has one transcript, the empty one, at
+every schedule. Input claims: `AuxOpeningHolds`. Output claims: none.
+`crates/binary-jolt-verifier/src/verifier/openings.rs:276-298` -/
+def auxOpeningStage (aux : AuxClaimOracle levels O) : Stage O (AuxOpeningClaim levels) Unit where
   spec := OracleProtocolSpec.done
-  script _ := outputLine ()
+  script := if h : levels.nonterminalCount = 0 then fun _ => outputLine ()
+    else auxOpeningScript levels aux h
   Pre := AuxOpeningHolds levels aux
   Post _ _ := True
   err _ := 0
   errBound := 0
-
-/-- **The auxiliary opening**: the check of the partials against the payload oracle with two
-levels or more, and the empty stage with one.
-`crates/binary-jolt-verifier/src/verifier/openings.rs:276-298` -/
-def auxOpeningStage (aux : AuxClaimOracle levels O) : Stage O (AuxOpeningClaim levels) Unit :=
-  if h : levels.nonterminalCount = 0 then auxSkipOpening levels aux
-  else auxOpeningCheck levels aux h
 
 /-- **The auxiliary opening as an oracle stage**: it commits nothing and keeps the data. -/
 abbrev auxOpeningOStage (aux : AuxClaimOracle levels O) :
@@ -156,6 +155,22 @@ theorem eval_auxOpeningScript (aux : AuxClaimOracle levels O) (h : levels.nonter
         decide (∀ b, auxPartial levels (aux.f d) c.point b = c.partials ⟨(), h⟩ b)⟩], (), d) := by
   rw [auxOpeningScript, Choreo.eval, eval_auxOpeningComp]
   rfl
+
+/-- **The verifier of the auxiliary opening.** With two levels or more it checks that every
+honest partial at the auxiliary point, as the payload oracle answers it, is the claimed one:
+`P_b = Ã(b, q_7, …, q_{n-1})` for all `b`. With one level there is no pending claim and it checks
+nothing. It keeps the committed data.
+`crates/binary-jolt-verifier/src/verifier/openings.rs:276-298` -/
+theorem eval_auxOpening (aux : AuxClaimOracle levels O) (c : AuxOpeningClaim levels)
+    (d : O.Data) :
+    ((auxOpeningStage levels aux).script c).eval d ⟨⟩ =
+      (if h : levels.nonterminalCount = 0 then [] else [⟨"auxiliary opening",
+        decide (∀ b, auxPartial levels (aux.f d) c.point b = c.partials ⟨(), h⟩ b)⟩], (), d) := by
+  by_cases h : levels.nonterminalCount = 0
+  · simp only [auxOpeningStage, dite_eq_left h]
+    rfl
+  · simp only [auxOpeningStage, dite_eq_right h]
+    exact eval_auxOpeningScript levels aux h c d
 
 /-- **The check of the auxiliary opening is certified**: true partials pass it, since the oracle
 answers the honest partials, and a passed check makes the partials true. It draws nothing. -/

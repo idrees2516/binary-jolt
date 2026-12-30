@@ -1,5 +1,6 @@
 import BinaryJoltQed.Piop.Composition.Configured.Proofs.Integer.PrimePrice.Nodes
 import BinaryJoltQed.Piop.Composition.Configured.Proofs.Zicclsm.Flow
+import BinaryJoltQed.Piop.Integer.Proofs.Sampler.Endpoints
 import BinaryJoltQed.Piop.Integer.Proofs.Single
 import BinaryJoltQed.Piop.Integer.Records.Proofs.Security
 
@@ -63,43 +64,6 @@ theorem published_multiple (h : PublishedPrimeCountBound) (s : IntegerStage)
         (idealBitzFrontProtocolSpec (idealInterval rank choice) s.plan.system)
         (idealBitzFrontRoundError (publishedInterval h rank choice) s.plan.system)) :=
   idealStage_round_by_round_sound s (publishedInterval h rank choice)
-
-/-- The candidate search reads the interval only through its low end and its number of odd
-offsets. -/
-private theorem search_eq {i j : SamplingInterval} (work : SamplerWork) (draws : RawDraws)
-    (low : i.low = j.low) (high : i.high = j.high) (n : ℕ) :
-    searchCandidates i work draws n = searchCandidates j work draws n := by
-  induction n with
-  | zero => rfl
-  | succ n ih =>
-    simp only [searchCandidates, SamplingInterval.oddCount, low, high, ih]
-
-/-- With Rust's sampler, equal endpoints give the same sampled prime and the same front: the
-sampler reads only the endpoints of the interval, never its prime-count floor. Thus
-`idealInterval` and `publishedInterval` give the same front.
-`crates/binary-jolt-verifier/src/bitz/prime/sampler.rs::sample` -/
-theorem endpoints_sampled (s : IntegerStage) {i j : SamplingInterval} (work : SamplerWork)
-    (low : i.low = j.low) (high : i.high = j.high) :
-    drawPrime i work = drawPrime j work ∧
-    s.modularPrefix (.sampled i work) = s.modularPrefix (.sampled j work) := by
-  have draw : drawPrime i work = drawPrime j work := by
-    funext draws
-    simp only [drawPrime, runSampler, search_eq work draws low high]
-  have sampled : sampledPrime i work = sampledPrime j work := by
-    funext draws
-    simp only [sampledPrime, draw]
-  have choose (bundle : OracleBundle) :
-      choosePrimeOn bundle (.sampled i work) = choosePrimeOn bundle (.sampled j work) := by
-    rw [choosePrimeOn.eq_2, choosePrimeOn.eq_2, draw, sampled]
-  have front (system : IntegerSystem) (bundle : OracleBundle) (bits : bundle.Data → system.Bits) :
-      bitzFrontOn system bundle bits (.sampled i work) =
-        bitzFrontOn system bundle bits (.sampled j work) := by
-    delta bitzFrontOn
-    rw [choose]
-    rfl
-  refine ⟨draw, ?_⟩
-  rw [IntegerStage.modularPrefix, IntegerStage.modularPrefix, front]
-  rfl
 
 /-- `endpoints_sampled` at the two intervals of a rank and choice. -/
 private theorem published_prefix (h : PublishedPrimeCountBound) (s : IntegerStage)

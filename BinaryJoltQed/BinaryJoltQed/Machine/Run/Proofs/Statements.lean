@@ -64,13 +64,14 @@ theorem honestPremises_of_sailRun : HonestPremisesOfSailRun := by
 /-- Configured extraction soundness for mask 3. -/
 theorem configured_extract_sound : ConfiguredExtractSound := by
   intro F _ _ _ cfg mask logT widths bits records pub low routes panic prog ha hf sound
-  exact extract_trace (w := windowOf cfg (logKRam widths) low ha hf) mask rfl sound
+  exact extract_trace (w := windowOf cfg (logKRam widths) low ha hf) (lines_of_three mask) rfl
+    sound
 
 /-- Protection makes the configured extracted run keep the protected words. -/
 theorem configured_runKeeps_of_protection : ConfiguredRunKeepsOfProtection := by
   intro F _ _ _ cfg mask logT widths bits records pub low routes panic prog ha hf ws sound protect
   let w := windowOf cfg (logKRam widths) low ha hf
-  have trace := (extract_trace (w := w) mask rfl sound).1
+  have trace := (extract_trace (w := w) (lines_of_three mask) rfl sound).1
   exact extract_keeps trace sound protect.keep
 
 /-- Configured completeness for mask 3. -/
@@ -90,15 +91,15 @@ theorem configured_honest_complete : ConfiguredHonestComplete := by
 theorem configured_storesRefine_of_protection : ConfiguredStoresRefineOfProtection := by
   intro F _ _ _ cfg mask logT widths bits records pub low routes panic prog ha hf ws image sound protect
   let w := windowOf cfg (logKRam widths) low ha hf
-  have trace := (extract_trace (w := w) mask rfl sound).1
+  have trace := (extract_trace (w := w) (lines_of_three mask) rfl sound).1
   exact stores_refine trace (covers_code (w := w) protect.rows protect.code)
     (extract_keeps trace sound protect.keep)
 
-/-- The Sail lift of configured soundness for mask 3. -/
+/-- The Sail lift of configured soundness for every configuration with the Zicclsm lines. -/
 theorem configured_sail_extract_sound : ConfiguredSailExtractSound := by
-  intro F _ _ _ cfg mask logT widths bits records pub low routes panic prog ha hf ws image s₀
+  intro F _ _ _ cfg lines logT widths bits records pub low routes panic prog ha hf ws image s₀
     sound protect w σ rep
-  obtain ⟨trace, last⟩ := extract_trace (w := w) mask rfl sound
+  obtain ⟨trace, last⟩ := extract_trace (w := w) lines rfl sound
   exact lift_trace trace (Nat.two_pow_pos _) last (covers_code (w := w) protect.rows protect.code)
     (extract_keeps trace sound protect.keep) rep
 

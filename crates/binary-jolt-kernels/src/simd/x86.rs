@@ -84,6 +84,27 @@ entry!(marginals<const N: usize>(buckets: &[F128]) -> [F128; N], buckets.len());
 entry!(dot(a: &[F128], b: &[F128]) -> F128, a.len());
 entry!(delta_sums<const N: usize>(values: &[F128], weights: [&[F128]; N]) -> [F128; N], values.len()/2);
 
+#[inline(always)]
+pub(crate) fn weighted_pair_evals(
+    weight: F128,
+    low: Row,
+    high: Row,
+    endpoint_one: bool,
+) -> Option<[Row; 2]> {
+    // SAFETY: each branch checks the complete target-feature set of its backend.
+    unsafe {
+        if wide() {
+            if is_x86_feature_detected!("gfni") {
+                Some(gfni::weighted_pair_evals(weight, low, high, endpoint_one))
+            } else {
+                Some(avx512::weighted_pair_evals(weight, low, high, endpoint_one))
+            }
+        } else {
+            None
+        }
+    }
+}
+
 #[inline]
 pub(crate) fn pair_sums<const ONE: bool>(a: &[F128], b: &[F128]) -> Option<[F128; 3]> {
     dispatch!(a.len() / 2, pair_sums::<ONE>(a, b))
@@ -210,6 +231,26 @@ macro_rules! narrow_backend {
     };
 }
 
+/// Multiplies each 128-bit lane by `x^SHL`; `SHR` is `64 - SHL`. One fold of the
+/// carry suffices while `SHL <= 57`, so that `carry * 0x87` fits in one word.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+#[inline]
+fn mul_x_pow_256<const SHL: i32, const SHR: i32>(v: __m256i) -> __m256i {
+    const { assert!(SHL + SHR == 64 && SHL <= 57) };
+    let carries = _mm256_srli_epi64::<SHR>(v);
+    let wrap = _mm256_srli_si256::<8>(carries);
+    let taps = _mm256_ternarylogic_epi64::<0x96>(
+        _mm256_xor_si256(wrap, _mm256_slli_epi64::<1>(wrap)),
+        _mm256_slli_epi64::<2>(wrap),
+        _mm256_slli_epi64::<7>(wrap),
+    );
+    _mm256_ternarylogic_epi64::<0x96>(
+        _mm256_slli_epi64::<SHL>(v),
+        _mm256_slli_si256::<8>(carries),
+        taps,
+    )
+}
+
 macro_rules! wide_backend {
     ($module:ident, $features:literal, $reduce:ident) => {
         mod $module {
@@ -221,6 +262,92 @@ macro_rules! wide_backend {
                 _mm512_slli_epi64 as shl, _mm512_srli_epi64 as shr, _mm512_xor_si512 as add,
             };
             kernels::implement!($features, __m512i, 4, $reduce);
+
+            /// Returns rows `a` and `b` with `a[i] * b[i]` equal to `weight` times node `i` of the
+            /// product tree's `product_evals(low, low + high, endpoint)`. Over the four lanes,
+            /// node 0 multiplies the endpoint values (`high` if `endpoint_one`, else `low`),
+            /// node 1 the slopes, and nodes 2 and 3 the values at `x` and `x + 1`. Multiplying
+            /// `weight` into lane 0 first takes two 4-wide products; scaling the unweighted
+            /// result takes three.
+            #[inline]
+            #[target_feature(enable = $features)]
+            pub(super) fn weighted_pair_evals(
+                weight: F128,
+                low: Row,
+                high: Row,
+                endpoint_one: bool,
+            ) -> [Row; 2] {
+                let low_v = pack(low);
+                let high_v = pack(high);
+                let low_lo = _mm512_castsi512_si256(low_v);
+                let low_hi = _mm512_extracti64x4_epi64::<1>(low_v);
+                let high_lo = _mm512_castsi512_si256(high_v);
+                let high_hi = _mm512_extracti64x4_epi64::<1>(high_v);
+
+                // SAFETY: F128 is transparent over u128, which has the size of one 128-bit register.
+                let w_128 = unsafe { transmute::<F128, __m128i>(weight) };
+                let w_256 = _mm256_broadcastsi128_si256(w_128);
+                let l0_h0 = _mm256_permute2x128_si256::<0x20>(low_lo, high_lo);
+                let l1_h1 = _mm256_permute2x128_si256::<0x31>(low_lo, high_lo);
+                let l2_h2 = _mm256_permute2x128_si256::<0x20>(low_hi, high_hi);
+                let l3_h3 = _mm256_permute2x128_si256::<0x31>(low_hi, high_hi);
+
+                let a1 = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(w_256), l2_h2);
+                let b1 = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(l0_h0), l3_h3);
+                let r1 = product(a1, b1);
+
+                let wl0_wh0 = _mm512_castsi512_si256(r1);
+                let wd0 = _mm_xor_si128(
+                    _mm256_castsi256_si128(wl0_wh0),
+                    _mm256_extracti128_si256::<1>(wl0_wh0),
+                );
+                let d2 = _mm_xor_si128(
+                    _mm256_castsi256_si128(l2_h2),
+                    _mm256_extracti128_si256::<1>(l2_h2),
+                );
+                let d1 = _mm_xor_si128(
+                    _mm256_castsi256_si128(l1_h1),
+                    _mm256_extracti128_si256::<1>(l1_h1),
+                );
+                let d3 = _mm_xor_si128(
+                    _mm256_castsi256_si128(l3_h3),
+                    _mm256_extracti128_si256::<1>(l3_h3),
+                );
+                let a2 = _mm512_inserti64x4::<1>(
+                    _mm512_castsi256_si512(wl0_wh0),
+                    _mm256_set_m128i(d2, wd0),
+                );
+                let b2 = _mm512_inserti64x4::<1>(
+                    _mm512_castsi256_si512(l1_h1),
+                    _mm256_set_m128i(d3, d1),
+                );
+                let r2 = product(a2, b2);
+
+                let w_01 = _mm512_castsi512_si256(r2);
+                let q_01 = _mm512_extracti64x4_epi64::<1>(r1);
+                let p2_wq = _mm512_extracti64x4_epi64::<1>(r2);
+
+                let p00_wq = _mm256_permute2x128_si256::<0x20>(w_01, q_01);
+                let p11_wq = _mm256_permute2x128_si256::<0x31>(w_01, q_01);
+                let delta_wq = _mm256_xor_si256(p00_wq, p11_wq);
+                let p1_wq = _mm256_xor_si256(delta_wq, p2_wq);
+                let at_wq = if endpoint_one { p11_wq } else { p00_wq };
+                let two_wq = _mm256_ternarylogic_epi64::<0x96>(
+                    p00_wq,
+                    mul_x_pow_256::<1, 63>(p1_wq),
+                    mul_x_pow_256::<2, 62>(p2_wq),
+                );
+                let three_wq = _mm256_xor_si256(two_wq, delta_wq);
+
+                let lo_w = _mm256_permute2x128_si256::<0x20>(at_wq, p2_wq);
+                let lo_q = _mm256_permute2x128_si256::<0x31>(at_wq, p2_wq);
+                let hi_w = _mm256_permute2x128_si256::<0x20>(two_wq, three_wq);
+                let hi_q = _mm256_permute2x128_si256::<0x31>(two_wq, three_wq);
+                [
+                    unpack(_mm512_inserti64x4::<1>(_mm512_castsi256_si512(lo_w), hi_w)),
+                    unpack(_mm512_inserti64x4::<1>(_mm512_castsi256_si512(lo_q), hi_q)),
+                ]
+            }
         }
     };
 }

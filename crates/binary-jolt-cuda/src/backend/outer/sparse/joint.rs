@@ -1082,6 +1082,3 @@ fn matrix(degree: usize) -> Result<&'static Matrix, Failure> {
             result
         }))
 }
-
-#[cfg(all(test, feature = "test-utils", feature = "cuda"))]
-mod tests;

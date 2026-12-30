@@ -1,5 +1,6 @@
 import BinaryJoltQed.Piop.Integer.Records.Proofs.DrawTests
-import BinaryJoltQed.Piop.Integer.Records.Proofs.Sparse
+import BinaryJoltQed.Piop.Integer.Records.Proofs.Sparse.Claims
+import BinaryJoltQed.Piop.Integer.Records.Proofs.Sparse.Comparison
 
 /-!
 # Comparison and sign-extension checks as polynomials in the verifier's draws
@@ -73,7 +74,7 @@ theorem comparison_test {op : MOpcode} {c : Comparison} (hc : op.integerClass.co
         (drawRange x (start + m) 6) (drawAt x (start + m + 6)) (drawAt x (start + m + 7)) live)) := by
   refine Test.eq ((comparison_degree op r start m live).mono degree) (Low.const 0)
     (fun _ => Iff.rfl) ?_
-  rw [comparisonMember_claim_iff op c hc]
+  rw [SparseProof.comparison_test op c hc]
   constructor
   · exact fun h x => h _ _ _ _
   · intro h tau xi a b
@@ -96,7 +97,7 @@ theorem sign_test {bit : ℕ} (small : bit < 64) (fit : start + m + 6 ≤ n)
     apply Low.sum
     intro j
     exact (vertex_degree _ _).scale _
-  · rw [signExtensionClaim_iff bit small]
+  · rw [SparseProof.sign_test bit small]
     constructor
     · exact fun h x => h _ _
     · intro h tau xi

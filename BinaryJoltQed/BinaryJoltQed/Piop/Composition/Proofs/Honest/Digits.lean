@@ -17,7 +17,7 @@ open private covered_span from BinaryJoltQed.Piop.Integer.Records.Proofs.Witness
 open private flattened_entry from BinaryJoltQed.Piop.Composition.Proofs.Honest.Indicators
 open private rankLocation from BinaryJoltQed.Spec.Proofs.Integer
 
-variable {shape : Spec.Shape} {inst : Instance shape} (live : LivePlan inst)
+variable {shape : Spec.Shape} {inst : Instance shape} (live : Configured.LivePlan inst)
 
 /-- A reserved layout keeps the word format and the pointer count of the advice layout. -/
 private theorem reserved_format (capacities : Fin Verifier.mClassCount → ℕ) (interleave : Bool)
@@ -41,7 +41,7 @@ private theorem physical_rectangles (inst : Instance shape) (layout : PhysicalLa
   rfl
 
 /-- The selected suffix fixes the shared stride, padded ranks and optional upper segment. -/
-theorem LivePlan.integer_dimensions :
+theorem Configured.LivePlan.integer_dimensions :
     let p := live.front.packing.placement
     (live.integer.adviceWidth + if live.integer.inWord then 1 else 0) = p.wordLogStride ∧
       live.integer.ranks = p.ranks ∧ live.integer.inWord = p.interleaved ∧
@@ -156,7 +156,7 @@ private theorem pointer_blocks :
   rfl
 
 /-- An indicator reads its assigned column even when the rank is padding. -/
-theorem LivePlan.pointer_bit (table : Fin (2 ^ shape.logT) → Fin 256 → Bool)
+theorem Configured.LivePlan.pointer_bit (table : Fin (2 ^ shape.logT) → Fin 256 → Bool)
     (straddles : List StraddleRecord) (integer : List Constraints.Run.MRecord)
     (rank : ℕ) (inside : rank < live.front.packing.placement.ranks) :
     let p := live.front.packing.placement
@@ -188,7 +188,7 @@ theorem LivePlan.pointer_bit (table : Fin (2 ^ shape.logT) → Fin 256 → Bool)
       (by rw [List.length_range]; exact member) hit
 
 /-- Each live rank points to its original execution cycle in the packed reader. -/
-theorem LivePlan.points_to (table : Fin (2 ^ shape.logT) → Fin 256 → Bool)
+theorem Configured.LivePlan.points_to (table : Fin (2 ^ shape.logT) → Fin 256 → Bool)
     (straddles : List StraddleRecord) (integer : List Constraints.Run.MRecord)
     {op : MOpcode} {rank index : ℕ} {record : Constraints.Run.MRecord}
     (entry : inst.integerRanks[rank]? = some (op, index))

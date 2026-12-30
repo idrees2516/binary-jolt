@@ -157,15 +157,6 @@ def portOutput (geometry : Geometry) (draws : Draws geometry)
         (List.ofFn fun i => List.ofFn (out.2.2.2.1 i)) index.val
     else 0
 
-private theorem point_roundtrip {n m : ℕ} (p : Fin n → F128) :
-    Hosted.tailPoint m (Hosted.pointOfChallenges (List.ofFn p).length (List.ofFn p)) =
-      Hosted.tailPoint m p := by
-  rw [List.length_ofFn]
-  suffices Hosted.pointOfChallenges n (List.ofFn p) = p by rw [this]
-  funext i
-  unfold Hosted.pointOfChallenges
-  rw [List.getD_eq_getElem _ _ (by simp), List.getElem_ofFn]
-
 /-- The packet uses the exact point at which the host asks LinkWeights for the fields. -/
 theorem portOutput_point (geometry : Geometry) (draws : Draws geometry)
     (preceding : List (HostedClaim O))
@@ -173,7 +164,7 @@ theorem portOutput_point (geometry : Geometry) (draws : Draws geometry)
     (family : StraddleFamily) :
     (portOutput (shape := shape) geometry draws preceding out).point family =
       Hosted.tailPoint (geometry.recordBits family + 1) out.1 :=
-  point_roundtrip out.1
+  tailPoint_roundtrip out.1
 
 /-- Even without ports the existing native and record members still run. -/
 abbrev portProtocolSpec (geometry : Geometry) (nativeShape : Hosted.NativeShape)
@@ -235,13 +226,6 @@ theorem portWindow_le (geometry : Geometry) (preceding : List (HostedClaim O))
   window_bound (shape := shape) (List.mem_iff_getElem?.mpr
     ⟨_, firstMember_shape geometry preceding family occupied⟩)
 
-private theorem block_size {shapes : List Hosted.MemberShape}
-    (values : (i : Fin shapes.length) → Fin (shapes.get i).outputCount → F128)
-    {j : ℕ} {s : Hosted.MemberShape} (h : shapes[j]? = some s) :
-    ((List.ofFn fun i => List.ofFn (values i)).getD j []).length = s.outputCount := by
-  obtain ⟨hj, rfl⟩ := List.getElem?_eq_some_iff.mp h
-  simp [List.getD_eq_getElem?_getD, hj]
-
 /-- The entire field vector is the block on the wire, with no truncation or padding. -/
 theorem portOutput_fields (geometry : Geometry) (draws : Draws geometry)
     (preceding : List (HostedClaim O))
@@ -250,7 +234,7 @@ theorem portOutput_fields (geometry : Geometry) (draws : Draws geometry)
     List.ofFn ((portOutput (shape := shape) geometry draws preceding out).fields family) =
       (List.ofFn fun i => List.ofFn (out.2.2.2.1 i)).getD
         (firstMember geometry preceding.length family) [] := by
-  have len := block_size out.2.2.2.1 (firstMember_shape geometry preceding family occupied)
+  have len := ofFn_block_length out.2.2.2.1 (firstMember_shape geometry preceding family occupied)
   change _ = (fieldPlan geometry family).length at len
   simp only [portOutput, occupied, ↓reduceIte, blockField]
   exact (show ∀ (xs : List F128) (n : ℕ), xs.length = n →

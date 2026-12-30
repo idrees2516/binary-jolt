@@ -14,7 +14,6 @@ namespace BinaryJoltQed.Piop.Composition
 open Interactive Integer Integer.Records Integer.Bridge Hosted Verifier.Transcript
 open private MachineProofs.nativeRecord MachineProofs.native_record MachineProofs.native_record_eq
   from BinaryJoltQed.Piop.Integer.Bridge.Proofs.CommittedFront
-open private tiles_eq from BinaryJoltQed.Piop.Composition.Proofs.Honest.Widths
 
 variable {shape : Spec.Shape} {inst : Spec.Instance shape} (live : LivePlan inst)
   {bundle : OracleBundle} {view : BridgeView bundle} {read : bundle.Data → Witness shape}
@@ -22,7 +21,8 @@ variable {shape : Spec.Shape} {inst : Spec.Instance shape} (live : LivePlan inst
 /-- The live tile lookup in the registered view is the arithmetic layout's rank lookup. -/
 private theorem bridge_tiles (matched : live.Matches read view) :
     view.registration.placement.tiles = recordTiles live.front.stage.plan.layout.counts := by
-  rw [view.registration.placement.admitted.2.2.2, matched.commitment.counts, tiles_eq live]
+  rw [view.registration.placement.admitted.2.2.2, matched.commitment.counts]
+  exact (Configured.tiles_eq (Configured.LivePlan.ofMask live)).symm
 
 /-- The arithmetic record at a live rank uses the same operands and flags as its virtual reads. -/
 private theorem live_record (matched : live.Matches read view) (data : bundle.Data)
@@ -41,8 +41,10 @@ private theorem live_record (matched : live.Matches read view) (data : bundle.Da
   have lookup : view.registration.placement.recordAt rank = some (op, i) := by
     rw [Bridge.RecordPlacement.recordAt, bridge_tiles live matched]
     exact found
-  obtain ⟨bridge, selected⟩ := live.bridge_holds matched data input
-  have hot := live.pointer_hot matched data input
+  obtain ⟨bridge, selected⟩ : live.front.stage.plan.BridgeHolds (read data) view data ∧
+      BytecodeSelected view data :=
+    (Configured.LivePlan.ofMask live).bridge_holds matched.configured data input
+  have hot := (Configured.LivePlan.ofMask live).pointer_hot matched.configured data input
   have positions := ((input.nativeChecks live.mask matched.native (view.trace data)
     (matched.commitment.trace data)).equations 0).position
   obtain ⟨code, index, record, placed, _, decoded, _, bound, points⟩ := bridge.pointers rank active
@@ -83,8 +85,10 @@ theorem LivePlan.coverage_input (matched : live.Matches read view) (data : bundl
       (order.registeredView.registration.endpointValues, data) ∈
         coverageInputLanguage order.registeredView := by
   intro stage claims order reported
-  have registered := live.registered_matches matched order
-  have bridge := (live.bridge_holds registered data input).1
+  have registered := LivePlan.Matches.ofConfigured
+    ((Configured.LivePlan.ofMask live).registered_matches matched.configured order)
+  have bridge : live.front.stage.plan.BridgeHolds (read data) order.registeredView data :=
+    ((Configured.LivePlan.ofMask live).bridge_holds registered.configured data input).1
   refine (coverage_input_of_endpoints view plan stage.plan claims order data
     (stage.plan.recordsOf (read data)) (bridge_tiles live matched) bridge.live ?_).mpr
     ⟨bridge.membership, fun claim mem => reported _ (List.mem_append_left _ mem)⟩

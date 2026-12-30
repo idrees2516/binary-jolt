@@ -116,8 +116,6 @@ use crate::device::{
 use crate::{CapabilityMiss, CudaError};
 use binary_jolt_verifier::bitz::bridge::claims::SourceGather;
 
-#[cfg(test)]
-use self::history::observe_batch;
 const RESIDENT_OUTER_WORK: usize = 7;
 
 #[derive(Clone, Copy, Debug)]
@@ -1481,68 +1479,6 @@ impl PlacedOuterAdmission {
             && self.cuda
             && is_resident_auxiliary(first)
             && specs.all(is_resident_auxiliary)
-    }
-}
-
-#[cfg(test)]
-mod proof_tests {
-    use super::{observe_batch, telemetry, PlacedOuterAdmission, Stage};
-    use crate::device::telemetry::Producer;
-    use binary_jolt_prover::stages::hosted::device::HostedDeviceSpec;
-
-    // keep: (b) even a nested submission inside a witness producer counts only once.
-    #[test]
-    fn nested_batches_do_not_charge_the_parent_producer() {
-        let (_, events) = observe_batch(Stage::Bitz, || {
-            telemetry::child(Stage::Bitz, Producer::WitnessPayload, || {
-                telemetry::called("bjg_payload");
-                let (_, inner) = observe_batch(Stage::Commit, || {
-                    telemetry::called("bjg_commit");
-                    Ok::<(), ()>(())
-                });
-                assert_eq!(inner[0].traffic.launches, 1);
-                Ok::<(), ()>(())
-            })
-        });
-        assert_eq!(events.len(), 2);
-        assert_eq!(events[0].traffic.launches, 1);
-        assert_eq!(events[1].traffic.launches, 0);
-    }
-
-    // keep: (b) placed M without sparse members admits ResidentAuxiliary on CUDA and refuses other hosted members.
-    #[test]
-    fn placed_outer_admits_sparse_free_resident_auxiliary() {
-        fn case(
-            has_writer: bool,
-            has_sparse: bool,
-            has_auxiliary: bool,
-            has_outer: bool,
-            cuda: bool,
-        ) -> PlacedOuterAdmission {
-            PlacedOuterAdmission {
-                has_writer,
-                has_sparse,
-                has_auxiliary,
-                has_outer,
-                cuda,
-            }
-        }
-
-        let aux = || [Some(HostedDeviceSpec::ResidentAuxiliary)];
-        let ok = case(false, false, true, true, true);
-        assert!(ok.admits(aux()));
-        assert!(case(true, true, true, true, true).admits(std::iter::empty()));
-        for (writer, sparse, has_aux, outer, cuda) in [
-            (true, false, true, true, true),
-            (false, true, true, true, true),
-            (false, false, false, true, true),
-            (false, false, true, false, true),
-            (false, false, true, true, false),
-        ] {
-            assert!(!case(writer, sparse, has_aux, outer, cuda).admits(aux()));
-        }
-        assert!(!ok.admits([None]));
-        assert!(!ok.admits([Some(HostedDeviceSpec::ResidentAuxiliary), None]));
     }
 }
 

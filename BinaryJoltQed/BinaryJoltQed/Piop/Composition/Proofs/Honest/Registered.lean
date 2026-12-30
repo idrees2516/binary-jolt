@@ -97,8 +97,9 @@ theorem LivePlan.registered_prefix (live : LivePlan inst) {read : bundle.Data �
   have agree := gather_openings live view matched placement coverage record reads ordered
   refine Batches.complete_step fun preparation hd => ?_
   obtain ⟨accepted, kept, prepared⟩ :=
-    prepare_shared_honest host certificate () _ data agree valid (live.pointer_hot matched data honest)
-      (live.parity matched data honest) preparation hd
+    prepare_shared_honest host certificate () _ data agree valid
+      ((Configured.LivePlan.ofMask live).pointer_hot matched.configured data honest)
+      ((Configured.LivePlan.ofMask live).parity matched.configured data honest) preparation hd
   refine ⟨accepted, ?_⟩
   rw [kept]
   exact afterPreparation coverage record linked point _ targets prepared

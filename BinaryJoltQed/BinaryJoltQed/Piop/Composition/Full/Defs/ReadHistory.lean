@@ -1,6 +1,6 @@
 import Batteries.Data.BitVec.Lemmas
 import BinaryJoltQed.Piop.Memory.Read.Defs.PortTables
-import BinaryJoltQed.Piop.Ports.Defs.Memory
+import BinaryJoltQed.Piop.PortRam.Memory
 import BinaryJoltQed.Spec.Full.Epoch1.Frame
 
 /-!

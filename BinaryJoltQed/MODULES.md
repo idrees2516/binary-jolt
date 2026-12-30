@@ -401,8 +401,6 @@ If no schedule fits the budget, it tries a shared block of slots.
 | [`Piop/Composition/Configured/Proofs/Base/Extraction.lean`](BinaryJoltQed/Piop/Composition/Configured/Proofs/Base/Extraction.lean) | Base steps and replay for the configured machine | hand-written |
 | [`Piop/Composition/Configured/Proofs/Base/Links.lean`](BinaryJoltQed/Piop/Composition/Configured/Proofs/Base/Links.lean) | Checking the five router claims and the crossing records at the same cycle point | hand-written |
 | [`Piop/Composition/Configured/Proofs/Base/Native.lean`](BinaryJoltQed/Piop/Composition/Configured/Proofs/Base/Native.lean) | Native checks and port projections for the configured batches | hand-written |
-| [`Piop/Composition/Configured/Proofs/Base/Packing.lean`](BinaryJoltQed/Piop/Composition/Configured/Proofs/Base/Packing.lean) | Honest integer claims for a configured plan | hand-written |
-| [`Piop/Composition/Configured/Proofs/Base/PackingRows.lean`](BinaryJoltQed/Piop/Composition/Configured/Proofs/Base/PackingRows.lean) | Reading the configured integer placement | hand-written |
 | [`Piop/Composition/Configured/Proofs/Base/Products.lean`](BinaryJoltQed/Piop/Composition/Configured/Proofs/Base/Products.lean) | Native products at the configured Memory width | hand-written |
 | [`Piop/Composition/Configured/Proofs/Base/Residuals.lean`](BinaryJoltQed/Piop/Composition/Configured/Proofs/Base/Residuals.lean) | Base checks through the shared router draws | hand-written |
 | [`Piop/Composition/Configured/Proofs/Base/Router.lean`](BinaryJoltQed/Piop/Composition/Configured/Proofs/Base/Router.lean) | The cycle host with a live gather | hand-written |
@@ -1398,8 +1396,10 @@ If no schedule fits the budget, it tries a shared block of slots.
 | [`Piop/Integer/Bridge/Proofs/Bridge/Erasure.lean`](BinaryJoltQed/Piop/Integer/Bridge/Proofs/Bridge/Erasure.lean) | Erasing empty challenges in coverage registration | hand-written |
 | [`Piop/Integer/Bridge/Proofs/Bridge/Host.lean`](BinaryJoltQed/Piop/Integer/Bridge/Proofs/Bridge/Host.lean) | The joint bytecode batch and its late port draws | hand-written |
 | [`Piop/Integer/Bridge/Proofs/Bridge/Machine.lean`](BinaryJoltQed/Piop/Integer/Bridge/Proofs/Bridge/Machine.lean) | From the integer placement to the configured machine | hand-written |
+| [`Piop/Integer/Bridge/Proofs/Bridge/Position.lean`](BinaryJoltQed/Piop/Integer/Bridge/Proofs/Bridge/Position.lean) | The position words of the bridge at the word-bit point | hand-written |
 | [`Piop/Integer/Bridge/Proofs/Bridge/Replay.lean`](BinaryJoltQed/Piop/Integer/Bridge/Proofs/Bridge/Replay.lean) | Replay of the configured bridge | hand-written |
 | [`Piop/Integer/Bridge/Proofs/Certificate.lean`](BinaryJoltQed/Piop/Integer/Bridge/Proofs/Certificate.lean) | The M table's pointer certificate | hand-written |
+| [`Piop/Integer/Bridge/Proofs/CertificateLinear.lean`](BinaryJoltQed/Piop/Integer/Bridge/Proofs/CertificateLinear.lean) | The M certificate residual is linear in the mirror coefficients | hand-written |
 | [`Piop/Integer/Bridge/Proofs/CommittedFront.lean`](BinaryJoltQed/Piop/Integer/Bridge/Proofs/CommittedFront.lean) | The logical vector of the committed arithmetic front | hand-written |
 | [`Piop/Integer/Bridge/Proofs/Configured.lean`](BinaryJoltQed/Piop/Integer/Bridge/Proofs/Configured.lean) | Proofs for the bridge on the configured trace | hand-written |
 | [`Piop/Integer/Bridge/Proofs/Coverage.lean`](BinaryJoltQed/Piop/Integer/Bridge/Proofs/Coverage.lean) | The discrepancies of coverage registration | hand-written |
@@ -1407,6 +1407,7 @@ If no schedule fits the budget, it tries a shared block of slots.
 | [`Piop/Integer/Bridge/Proofs/CycleResidual.lean`](BinaryJoltQed/Piop/Integer/Bridge/Proofs/CycleResidual.lean) | Carrying the pointer and parity identities through the cycle challenges | hand-written |
 | [`Piop/Integer/Bridge/Proofs/DecodedPointer.lean`](BinaryJoltQed/Piop/Integer/Bridge/Proofs/DecodedPointer.lean) | The cycle that a one-hot pointer names | hand-written |
 | [`Piop/Integer/Bridge/Proofs/Discrepancy.lean`](BinaryJoltQed/Piop/Integer/Bridge/Proofs/Discrepancy.lean) | Discrepancies in the joint record and read challenge | hand-written |
+| [`Piop/Integer/Bridge/Proofs/GatherSum.lean`](BinaryJoltQed/Piop/Integer/Bridge/Proofs/GatherSum.lean) | The cube sum of the cycle gather polynomial | hand-written |
 | [`Piop/Integer/Bridge/Proofs/Hosted/Batch.lean`](BinaryJoltQed/Piop/Integer/Bridge/Proofs/Hosted/Batch.lean) | Hosting the members of the selected arithmetic plan | hand-written |
 | [`Piop/Integer/Bridge/Proofs/Hosted/Members.lean`](BinaryJoltQed/Piop/Integer/Bridge/Proofs/Hosted/Members.lean) | Matching the reports of a sparse block | hand-written |
 | [`Piop/Integer/Bridge/Proofs/Hosted/Registration.lean`](BinaryJoltQed/Piop/Integer/Bridge/Proofs/Hosted/Registration.lean) | Registering the actual output of the hosted sparse checks | hand-written |
@@ -1415,12 +1416,15 @@ If no schedule fits the budget, it tries a shared block of slots.
 | [`Piop/Integer/Bridge/Proofs/PointerRelation.lean`](BinaryJoltQed/Piop/Integer/Bridge/Proofs/PointerRelation.lean) | The affine pointer certificate characterizes one-hot pointers | hand-written |
 | [`Piop/Integer/Bridge/Proofs/PointerSoundness.lean`](BinaryJoltQed/Piop/Integer/Bridge/Proofs/PointerSoundness.lean) | Soundness of the affine pointer certificate at one cycle point | hand-written |
 | [`Piop/Integer/Bridge/Proofs/Record.lean`](BinaryJoltQed/Piop/Integer/Bridge/Proofs/Record.lean) | Evaluation and degree of the record member | hand-written |
+| [`Piop/Integer/Bridge/Proofs/RecordIdentities.lean`](BinaryJoltQed/Piop/Integer/Bridge/Proofs/RecordIdentities.lean) | The pointer identities of the M certificate | hand-written |
+| [`Piop/Integer/Bridge/Proofs/RecordPolynomials.lean`](BinaryJoltQed/Piop/Integer/Bridge/Proofs/RecordPolynomials.lean) | Polynomials of the record member | hand-written |
 | [`Piop/Integer/Bridge/Proofs/RegisteredFront.lean`](BinaryJoltQed/Piop/Integer/Bridge/Proofs/RegisteredFront.lean) | Registering the claims of a committed front | hand-written |
 | [`Piop/Integer/Bridge/Proofs/SlotTransfer.lean`](BinaryJoltQed/Piop/Integer/Bridge/Proofs/SlotTransfer.lean) | Transport of the configured slot verifier to the full oracle bundle | hand-written |
 | [`Piop/Integer/Bridge/Proofs/SoundnessTree.lean`](BinaryJoltQed/Piop/Integer/Bridge/Proofs/SoundnessTree.lean) | Recovering a soundness tree from a state function | hand-written |
 | [`Piop/Integer/Bridge/Proofs/Statements.lean`](BinaryJoltQed/Piop/Integer/Bridge/Proofs/Statements.lean) | Proofs of the statements about the BitZ bridge | hand-written |
 | [`Piop/Integer/Bridge/Proofs/Statements/Coverage.lean`](BinaryJoltQed/Piop/Integer/Bridge/Proofs/Statements/Coverage.lean) | Statements about the epoch-1 output of coverage registration | hand-written |
 | [`Piop/Integer/Bridge/Proofs/Statements/Join.lean`](BinaryJoltQed/Piop/Integer/Bridge/Proofs/Statements/Join.lean) | Statements about M's part of the epoch-1 cycle join | hand-written |
+| [`Piop/Integer/Bridge/Proofs/VertexReads.lean`](BinaryJoltQed/Piop/Integer/Bridge/Proofs/VertexReads.lean) | The record member at a record vertex | hand-written |
 | [`Piop/Integer/Bridge/ReplayStatements.lean`](BinaryJoltQed/Piop/Integer/Bridge/ReplayStatements.lean) | Agreement of the bridge verifier and its interactive protocols | hand-written |
 | [`Piop/Integer/Bridge/Statements.lean`](BinaryJoltQed/Piop/Integer/Bridge/Statements.lean) | Statements about the BitZ bridge | hand-written |
 | [`Piop/Integer/ConfiguredStatements.lean`](BinaryJoltQed/Piop/Integer/ConfiguredStatements.lean) | The configured integer argument and the machine | hand-written |
@@ -1429,9 +1433,11 @@ If no schedule fits the budget, it tries a shared block of slots.
 | [`Piop/Integer/Defs/Bigint/Layout.lean`](BinaryJoltQed/Piop/Integer/Defs/Bigint/Layout.lean) | The per-class layout of the Xbigint plan | hand-written |
 | [`Piop/Integer/Defs/Carriers.lean`](BinaryJoltQed/Piop/Integer/Defs/Carriers.lean) | Fixed-width carriers of residues modulo the sampled prime | hand-written |
 | [`Piop/Integer/Defs/Catalogue.lean`](BinaryJoltQed/Piop/Integer/Defs/Catalogue.lean) | The class catalogue of the integer argument | hand-written |
+| [`Piop/Integer/Defs/CellRead.lean`](BinaryJoltQed/Piop/Integer/Defs/CellRead.lean) | Weights that read addressed cells | hand-written |
 | [`Piop/Integer/Defs/Composition.lean`](BinaryJoltQed/Piop/Integer/Defs/Composition.lean) | The prime-field prefix inside the verifier’s stages | hand-written |
 | [`Piop/Integer/Defs/Configured.lean`](BinaryJoltQed/Piop/Integer/Defs/Configured.lean) | The M equations on a configured witness | hand-written |
 | [`Piop/Integer/Defs/Cycle.lean`](BinaryJoltQed/Piop/Integer/Defs/Cycle.lean) | The cycle gather with the router's native values | hand-written |
+| [`Piop/Integer/Defs/DecoderEntries.lean`](BinaryJoltQed/Piop/Integer/Defs/DecoderEntries.lean) | The decoder pieces of the front's split | hand-written |
 | [`Piop/Integer/Defs/Endpoints.lean`](BinaryJoltQed/Piop/Integer/Defs/Endpoints.lean) | Registering the M endpoints after the outer Sum-check | hand-written |
 | [`Piop/Integer/Defs/Execution.lean`](BinaryJoltQed/Piop/Integer/Defs/Execution.lean) | Replay at the executable integer stages | hand-written |
 | [`Piop/Integer/Defs/HostedReplay.lean`](BinaryJoltQed/Piop/Integer/Defs/HostedReplay.lean) | Replay of the batches that host integer checks | hand-written |
@@ -1453,6 +1459,7 @@ If no schedule fits the budget, it tries a shared block of slots.
 | [`Piop/Integer/Defs/SampledArithmetic.lean`](BinaryJoltQed/Piop/Integer/Defs/SampledArithmetic.lean) | The prime source of a plan with Rust's sampler | hand-written |
 | [`Piop/Integer/Defs/SharedCycle.lean`](BinaryJoltQed/Piop/Integer/Defs/SharedCycle.lean) | The pointer and coverage checks at the router's cycle point | hand-written |
 | [`Piop/Integer/Defs/Single.lean`](BinaryJoltQed/Piop/Integer/Defs/Single.lean) | The one-level front without an auxiliary oracle | hand-written |
+| [`Piop/Integer/Defs/SparseBatch.lean`](BinaryJoltQed/Piop/Integer/Defs/SparseBatch.lean) | The routing of the front's claims into the sparse checks | hand-written |
 | [`Piop/Integer/Defs/Stage.lean`](BinaryJoltQed/Piop/Integer/Defs/Stage.lean) | The integer front on the configured witness | hand-written |
 | [`Piop/Integer/Defs/StageReplay.lean`](BinaryJoltQed/Piop/Integer/Defs/StageReplay.lean) | Replay of the arithmetic front through the pending claims | hand-written |
 | [`Piop/Integer/Defs/Version.lean`](BinaryJoltQed/Piop/Integer/Defs/Version.lean) | The two versions of the integer argument | hand-written |
@@ -1570,6 +1577,7 @@ If no schedule fits the budget, it tries a shared block of slots.
 | [`Piop/Integer/Proofs/Configured/Weights.lean`](BinaryJoltQed/Piop/Integer/Proofs/Configured/Weights.lean) | Weights of configured M records | hand-written |
 | [`Piop/Integer/Proofs/Credit.lean`](BinaryJoltQed/Piop/Integer/Proofs/Credit.lean) | Accounting for the sampler's permutation charges | hand-written |
 | [`Piop/Integer/Proofs/Cycle.lean`](BinaryJoltQed/Piop/Integer/Proofs/Cycle.lean) | Proofs of the cycle gather statements | hand-written |
+| [`Piop/Integer/Proofs/DecoderPairs.lean`](BinaryJoltQed/Piop/Integer/Proofs/DecoderPairs.lean) | The front's decoder claims and its decoder pieces | hand-written |
 | [`Piop/Integer/Proofs/Endpoint/Batch.lean`](BinaryJoltQed/Piop/Integer/Proofs/Endpoint/Batch.lean) | Matching the registered block list to the sparse batch | hand-written |
 | [`Piop/Integer/Proofs/Endpoint/Front.lean`](BinaryJoltQed/Piop/Integer/Proofs/Endpoint/Front.lean) | Primitive evaluations at the front of the registered list | hand-written |
 | [`Piop/Integer/Proofs/Endpoint/Members.lean`](BinaryJoltQed/Piop/Integer/Proofs/Endpoint/Members.lean) | Hosted member reports in wire order | hand-written |
@@ -1605,6 +1613,7 @@ If no schedule fits the budget, it tries a shared block of slots.
 | [`Piop/Integer/Proofs/Risk.lean`](BinaryJoltQed/Piop/Integer/Proofs/Risk.lean) | Exponential bounds for the remaining sampler work | hand-written |
 | [`Piop/Integer/Proofs/Sampler.lean`](BinaryJoltQed/Piop/Integer/Proofs/Sampler.lean) | Proofs of the prime sampler and number-theory statements | hand-written |
 | [`Piop/Integer/Proofs/Sampler/Bounds.lean`](BinaryJoltQed/Piop/Integer/Proofs/Sampler/Bounds.lean) | Conditional upper bounds for the sampler | hand-written |
+| [`Piop/Integer/Proofs/Sampler/Endpoints.lean`](BinaryJoltQed/Piop/Integer/Proofs/Sampler/Endpoints.lean) | Rust's prime sampler reads only the endpoints of its interval | hand-written |
 | [`Piop/Integer/Proofs/Sampler/Estimates.lean`](BinaryJoltQed/Piop/Integer/Proofs/Sampler/Estimates.lean) | Sampler event estimates | hand-written |
 | [`Piop/Integer/Proofs/Sampler/Prefix.lean`](BinaryJoltQed/Piop/Integer/Proofs/Sampler/Prefix.lean) | The prime sampler depends only on the draws it reads | hand-written |
 | [`Piop/Integer/Proofs/Sampler/Run.lean`](BinaryJoltQed/Piop/Integer/Proofs/Sampler/Run.lean) | Pathwise guarantees for the sampler | hand-written |
@@ -1612,6 +1621,7 @@ If no schedule fits the budget, it tries a shared block of slots.
 | [`Piop/Integer/Proofs/SearchWork.lean`](BinaryJoltQed/Piop/Integer/Proofs/SearchWork.lean) | Work failure for the published prime sampler | hand-written |
 | [`Piop/Integer/Proofs/Security.lean`](BinaryJoltQed/Piop/Integer/Proofs/Security.lean) | Proofs of the security statements of the integer front | hand-written |
 | [`Piop/Integer/Proofs/SelectedCovers.lean`](BinaryJoltQed/Piop/Integer/Proofs/SelectedCovers.lean) | The room a selected plan leaves for the prime sampler | hand-written |
+| [`Piop/Integer/Proofs/SelectedFront.lean`](BinaryJoltQed/Piop/Integer/Proofs/SelectedFront.lean) | The integer front at a selected plan, with no premise on its reservation | hand-written |
 | [`Piop/Integer/Proofs/Shared/Cycle.lean`](BinaryJoltQed/Piop/Integer/Proofs/Shared/Cycle.lean) | Proofs for coverage and pointer validity at the shared cycle draws | hand-written |
 | [`Piop/Integer/Proofs/Shared/Digits.lean`](BinaryJoltQed/Piop/Integer/Proofs/Shared/Digits.lean) | Coordinate restrictions and the mirror identity for pointer digits | hand-written |
 | [`Piop/Integer/Proofs/Shared/Draws.lean`](BinaryJoltQed/Piop/Integer/Proofs/Shared/Draws.lean) | Residual tests along the challenge path of a host batch | hand-written |
@@ -1834,6 +1844,9 @@ If no schedule fits the budget, it tries a shared block of slots.
 | [`Piop/Keccak/Proofs/Terminal.lean`](BinaryJoltQed/Piop/Keccak/Proofs/Terminal.lean) | The terminal claim of a Keccak GKR layer | hand-written |
 | [`Piop/Keccak/Stages/Certificates.lean`](BinaryJoltQed/Piop/Keccak/Stages/Certificates.lean) | The Xkeccak verifier stages in Rust's order, and their certificates | hand-written |
 | [`Piop/Keccak/Stages/GroupFlagsChain.lean`](BinaryJoltQed/Piop/Keccak/Stages/GroupFlagsChain.lean) | The Keccak group-flags check, composed from the record point to the bytecode reduction | hand-written |
+| [`Piop/KeyLink/Agreement.lean`](BinaryJoltQed/Piop/KeyLink/Agreement.lean) | Rankwise agreement and coverage parity of the key link | hand-written |
+| [`Piop/KeyLink/Bounds.lean`](BinaryJoltQed/Piop/KeyLink/Bounds.lean) | The straddle key link against random draws | hand-written |
+| [`Piop/KeyLink/Defs.lean`](BinaryJoltQed/Piop/KeyLink/Defs.lean) | The epoch-1 straddle key link, shared form | hand-written |
 | [`Piop/Ledger/Defs.lean`](BinaryJoltQed/Piop/Ledger/Defs.lean) | The protocol soundness ledger | hand-written |
 | [`Piop/Ledger/Defs/Epoch1/Coverage.lean`](BinaryJoltQed/Piop/Ledger/Defs/Epoch1/Coverage.lean) | Rust's BitZ coverage rows and the schedule | hand-written |
 | [`Piop/Ledger/Defs/Epoch1/Events.lean`](BinaryJoltQed/Piop/Ledger/Defs/Epoch1/Events.lean) | Events of the epoch-1 transcript | hand-written |
@@ -1988,11 +2001,11 @@ If no schedule fits the budget, it tries a shared block of slots.
 | [`Piop/Openings/Proofs/Security.lean`](BinaryJoltQed/Piop/Openings/Proofs/Security.lean) | Security of the ideal, configured and auxiliary openings | hand-written |
 | [`Piop/Openings/Proofs/SheetFold.lean`](BinaryJoltQed/Piop/Openings/Proofs/SheetFold.lean) | Direct openings at the reversed sheet point | hand-written |
 | [`Piop/Openings/Statements.lean`](BinaryJoltQed/Piop/Openings/Statements.lean) | Statements about the ideal opening | hand-written |
-| [`Piop/Ports/Defs/Id.lean`](BinaryJoltQed/Piop/Ports/Defs/Id.lean) | The RAM port families | hand-written |
+| [`Piop/PortRam/History.lean`](BinaryJoltQed/Piop/PortRam/History.lean) | The RAM history from authenticated increments | hand-written |
+| [`Piop/PortRam/Memory.lean`](BinaryJoltQed/Piop/PortRam/Memory.lean) | The memory identities of port records | hand-written |
+| [`Piop/PortRam/Records.lean`](BinaryJoltQed/Piop/PortRam/Records.lean) | Port records | hand-written |
+| [`Piop/PortRam/Write.lean`](BinaryJoltQed/Piop/PortRam/Write.lean) | Epoch-1 port records and their writes | hand-written |
 | [`Piop/Ports/Defs/KeccakStep.lean`](BinaryJoltQed/Piop/Ports/Defs/KeccakStep.lean) | A Keccak port record of one permutation call | hand-written |
-| [`Piop/Ports/Defs/Memory.lean`](BinaryJoltQed/Piop/Ports/Defs/Memory.lean) | The memory identities of port records | hand-written |
-| [`Piop/Ports/Defs/Records.lean`](BinaryJoltQed/Piop/Ports/Defs/Records.lean) | Port records | hand-written |
-| [`Piop/Ports/History.lean`](BinaryJoltQed/Piop/Ports/History.lean) | The RAM history from authenticated increments | hand-written |
 | [`Piop/Ports/Proofs/History.lean`](BinaryJoltQed/Piop/Ports/Proofs/History.lean) | The RAM history: strict-prefix identities | hand-written |
 | [`Piop/Ports/Proofs/Id.lean`](BinaryJoltQed/Piop/Ports/Proofs/Id.lean) | Facts about the port families | hand-written |
 | [`Piop/Ports/Proofs/KeccakStep.lean`](BinaryJoltQed/Piop/Ports/Proofs/KeccakStep.lean) | A matching Keccak record fixes the RAM write of its call | hand-written |
@@ -2035,7 +2048,6 @@ If no schedule fits the budget, it tries a shared block of slots.
 | [`Piop/Ports/Proofs/VirtualRead.lean`](BinaryJoltQed/Piop/Ports/Proofs/VirtualRead.lean) | Virtual port reads: one read and one increment sum | hand-written |
 | [`Piop/Ports/Proofs/Write.lean`](BinaryJoltQed/Piop/Ports/Proofs/Write.lean) | Epoch-1 port records: the committed increments | hand-written |
 | [`Piop/Ports/VirtualRead.lean`](BinaryJoltQed/Piop/Ports/VirtualRead.lean) | Virtual port reads | hand-written |
-| [`Piop/Ports/Write.lean`](BinaryJoltQed/Piop/Ports/Write.lean) | Epoch-1 port records and their writes | hand-written |
 | [`Piop/Reduce/Cycles/Defs/Family.lean`](BinaryJoltQed/Piop/Reduce/Cycles/Defs/Family.lean) | The joint family member of the final cycle reduction | hand-written |
 | [`Piop/Reduce/Cycles/Defs/Interface.lean`](BinaryJoltQed/Piop/Reduce/Cycles/Defs/Interface.lean) | The interface of the final cycle reduction | hand-written |
 | [`Piop/Reduce/Cycles/Defs/Languages.lean`](BinaryJoltQed/Piop/Reduce/Cycles/Defs/Languages.lean) | The input and output languages of the final cycle reduction | hand-written |
@@ -2306,6 +2318,13 @@ If no schedule fits the budget, it tries a shared block of slots.
 | [`Piop/Stages/Beside.lean`](BinaryJoltQed/Piop/Stages/Beside.lean) | A stage under a claim about the committed data | hand-written |
 | [`Piop/Stages/ColFold.lean`](BinaryJoltQed/Piop/Stages/ColFold.lean) | The column point of the direct opening and its trace claim | hand-written |
 | [`Piop/Stages/ColFoldCert.lean`](BinaryJoltQed/Piop/Stages/ColFoldCert.lean) | The column point and the direct opening up to its trace claim are certified | hand-written |
+| [`Piop/Stages/Configured/Bytecode.lean`](BinaryJoltQed/Piop/Stages/Configured/Bytecode.lean) | `memory.bytecode` on configured rows | hand-written |
+| [`Piop/Stages/Configured/BytecodeCert.lean`](BinaryJoltQed/Piop/Stages/Configured/BytecodeCert.lean) | `memory.bytecode` on configured rows is certified | hand-written |
+| [`Piop/Stages/Configured/Cycle/Gather.lean`](BinaryJoltQed/Piop/Stages/Configured/Cycle/Gather.lean) | The gather member of `router.cycles` | hand-written |
+| [`Piop/Stages/Configured/Cycle/GatherCert.lean`](BinaryJoltQed/Piop/Stages/Configured/Cycle/GatherCert.lean) | The gather member of `router.cycles` is certified | hand-written |
+| [`Piop/Stages/Configured/Cycle/Routers.lean`](BinaryJoltQed/Piop/Stages/Configured/Cycle/Routers.lean) | The five cycle routers of `router.cycles`, for any native configuration | hand-written |
+| [`Piop/Stages/Configured/Slots.lean`](BinaryJoltQed/Piop/Stages/Configured/Slots.lean) | `router.slots` in prefix mode | hand-written |
+| [`Piop/Stages/Configured/SlotsCert.lean`](BinaryJoltQed/Piop/Stages/Configured/SlotsCert.lean) | The certificate of `router.slots` in prefix mode | hand-written |
 | [`Piop/Stages/Cycles/Defs.lean`](BinaryJoltQed/Piop/Stages/Cycles/Defs.lean) | The records of `reduce.cycles` | hand-written |
 | [`Piop/Stages/Cycles/Mirror.lean`](BinaryJoltQed/Piop/Stages/Cycles/Mirror.lean) | The mirror identities of `reduce.cycles` | hand-written |
 | [`Piop/Stages/Cycles/Reduce.lean`](BinaryJoltQed/Piop/Stages/Cycles/Reduce.lean) | The final cycle reduction `reduce.cycles` as a draw and a batch | hand-written |
@@ -2317,6 +2336,7 @@ If no schedule fits the budget, it tries a shared block of slots.
 | [`Piop/Stages/Examples/DrawThenSumcheck.lean`](BinaryJoltQed/Piop/Stages/Examples/DrawThenSumcheck.lean) | Example: a draw, then a Sum-check | hand-written |
 | [`Piop/Stages/Examples/EvalThenEval.lean`](BinaryJoltQed/Piop/Stages/Examples/EvalThenEval.lean) | Example: two batches of Sum-checks, the second on the evaluation claims of the first | hand-written |
 | [`Piop/Stages/Examples/LongHostedGroup.lean`](BinaryJoltQed/Piop/Stages/Examples/LongHostedGroup.lean) | Example: a batch hosting a longer group with a member of no variables | hand-written |
+| [`Piop/Stages/Examples/OracleBlock.lean`](BinaryJoltQed/Piop/Stages/Examples/OracleBlock.lean) | Example: a flat block of two oracle stages and a stage | hand-written |
 | [`Piop/Stages/Examples/PrefixBatchExits.lean`](BinaryJoltQed/Piop/Stages/Examples/PrefixBatchExits.lean) | Example: prefix batches with an exit of one field and of two fields | hand-written |
 | [`Piop/Stages/Examples/SumcheckThenCycles.lean`](BinaryJoltQed/Piop/Stages/Examples/SumcheckThenCycles.lean) | Example: a Sum-check, then the final cycle reduction | hand-written |
 | [`Piop/Stages/Examples/TwoHostedGroups.lean`](BinaryJoltQed/Piop/Stages/Examples/TwoHostedGroups.lean) | Example: a deferred hosted member, a side family of a group, and two groups in turn | hand-written |
@@ -2324,25 +2344,58 @@ If no schedule fits the budget, it tries a shared block of slots.
 | [`Piop/Stages/HostedBatchCert.lean`](BinaryJoltQed/Piop/Stages/HostedBatchCert.lean) | A batch extended by hosted members is certified | hand-written |
 | [`Piop/Stages/Keeps.lean`](BinaryJoltQed/Piop/Stages/Keeps.lean) | The points that draws, batches and sequences pass on | hand-written |
 | [`Piop/Stages/Layout.lean`](BinaryJoltQed/Piop/Stages/Layout.lean) | The layout numbers of the trace stages | hand-written |
+| [`Piop/Stages/M/Bridge/Coverage.lean`](BinaryJoltQed/Piop/Stages/M/Bridge/Coverage.lean) | The M checks after `router.cycles` | hand-written |
+| [`Piop/Stages/M/Bridge/Coverage/Absent.lean`](BinaryJoltQed/Piop/Stages/M/Bridge/Coverage/Absent.lean) | The checks after `router.cycles` with no M coverage | hand-written |
+| [`Piop/Stages/M/Bridge/Coverage/Bridge.lean`](BinaryJoltQed/Piop/Stages/M/Bridge/Coverage/Bridge.lean) | The M checks after `router.cycles` on the bridge | hand-written |
+| [`Piop/Stages/M/Bridge/Coverage/Empty.lean`](BinaryJoltQed/Piop/Stages/M/Bridge/Coverage/Empty.lean) | The M checks after `router.cycles` for an unreserved M table | hand-written |
+| [`Piop/Stages/M/Bridge/Coverage/Record.lean`](BinaryJoltQed/Piop/Stages/M/Bridge/Coverage/Record.lean) | From the M checks after `router.cycles` to the M record reduction | hand-written |
+| [`Piop/Stages/M/Bridge/Coverage/RecordPointer.lean`](BinaryJoltQed/Piop/Stages/M/Bridge/Coverage/RecordPointer.lean) | The pointer tensor claims of the M record reduction | hand-written |
+| [`Piop/Stages/M/Bridge/Coverage/Reserved.lean`](BinaryJoltQed/Piop/Stages/M/Bridge/Coverage/Reserved.lean) | A reserved M table with no live record | hand-written |
+| [`Piop/Stages/M/Bridge/CoverageCert.lean`](BinaryJoltQed/Piop/Stages/M/Bridge/CoverageCert.lean) | The certificates of the M checks after `router.cycles` | hand-written |
+| [`Piop/Stages/M/Bridge/Cycles.lean`](BinaryJoltQed/Piop/Stages/M/Bridge/Cycles.lean) | `router.cycles` for RV64IM with registered M gathers | hand-written |
+| [`Piop/Stages/M/Bridge/CyclesCert.lean`](BinaryJoltQed/Piop/Stages/M/Bridge/CyclesCert.lean) | Certificate of `router.cycles` for RV64IM with registered M gathers | hand-written |
 | [`Piop/Stages/M/Bridge/Register.lean`](BinaryJoltQed/Piop/Stages/M/Bridge/Register.lean) | M registration after Spartan's outer stage | hand-written |
 | [`Piop/Stages/M/Bridge/RegisterCert.lean`](BinaryJoltQed/Piop/Stages/M/Bridge/RegisterCert.lean) | The certificates of M registration | hand-written |
 | [`Piop/Stages/M/Bridge/Seam.lean`](BinaryJoltQed/Piop/Stages/M/Bridge/Seam.lean) | M registration, then `router.slots` in prefix mode | hand-written |
-| [`Piop/Stages/M/Bridge/Slots.lean`](BinaryJoltQed/Piop/Stages/M/Bridge/Slots.lean) | `router.slots` in prefix mode | hand-written |
-| [`Piop/Stages/M/Bridge/SlotsCert.lean`](BinaryJoltQed/Piop/Stages/M/Bridge/SlotsCert.lean) | The certificate of `router.slots` in prefix mode | hand-written |
+| [`Piop/Stages/M/Bridge/SeamEval.lean`](BinaryJoltQed/Piop/Stages/M/Bridge/SeamEval.lean) | The verifier's checks of M registration, then `router.slots` in prefix mode | hand-written |
+| [`Piop/Stages/M/Bridge/Slots.lean`](BinaryJoltQed/Piop/Stages/M/Bridge/Slots.lean) | `router.slots` in prefix mode for RV64IM | hand-written |
+| [`Piop/Stages/M/Bridge/SlotsCert.lean`](BinaryJoltQed/Piop/Stages/M/Bridge/SlotsCert.lean) | The certificate of `router.slots` in prefix mode for RV64IM | hand-written |
 | [`Piop/Stages/M/Front/Cert.lean`](BinaryJoltQed/Piop/Stages/M/Front/Cert.lean) | The certificate of the RV64IM integer front | hand-written |
 | [`Piop/Stages/M/Front/Context.lean`](BinaryJoltQed/Piop/Stages/M/Front/Context.lean) | The public context of the RV64IM integer front | hand-written |
 | [`Piop/Stages/M/Front/ErrorBound.lean`](BinaryJoltQed/Piop/Stages/M/Front/ErrorBound.lean) | The soundness error of the exponent checks in closed form | hand-written |
 | [`Piop/Stages/M/Front/Exponent.lean`](BinaryJoltQed/Piop/Stages/M/Front/Exponent.lean) | The auxiliary commitment and the exponent checks of the RV64IM integer front | hand-written |
+| [`Piop/Stages/M/Front/Ideal.lean`](BinaryJoltQed/Piop/Stages/M/Front/Ideal.lean) | The integer front at the ideal interval runs the published one | hand-written |
 | [`Piop/Stages/M/Front/Prefix.lean`](BinaryJoltQed/Piop/Stages/M/Front/Prefix.lean) | The prime-field prefix of the RV64IM integer front | hand-written |
-| [`Piop/Stages/M/Front/Script.lean`](BinaryJoltQed/Piop/Stages/M/Front/Script.lean) | The RV64IM integer front with the script of the integer development | hand-written |
+| [`Piop/Stages/M/Front/Published.lean`](BinaryJoltQed/Piop/Stages/M/Front/Published.lean) | The RV64IM integer front at the planner's prime source | hand-written |
+| [`Piop/Stages/M/Front/Script.lean`](BinaryJoltQed/Piop/Stages/M/Front/Script.lean) | What the verifier computes in the RV64IM integer front | hand-written |
+| [`Piop/Stages/M/Front/Selected.lean`](BinaryJoltQed/Piop/Stages/M/Front/Selected.lean) | The RV64IM integer front at a plan the planner selected | hand-written |
 | [`Piop/Stages/M/Outer/AuxHost.lean`](BinaryJoltQed/Piop/Stages/M/Outer/AuxHost.lean) | The auxiliary member of `spartan.outer` | hand-written |
 | [`Piop/Stages/M/Outer/AuxOpening.lean`](BinaryJoltQed/Piop/Stages/M/Outer/AuxOpening.lean) | The auxiliary opening | hand-written |
+| [`Piop/Stages/M/Outer/Batch.lean`](BinaryJoltQed/Piop/Stages/M/Outer/Batch.lean) | The hosted batch of `spartan.outer` on RV64IM | hand-written |
+| [`Piop/Stages/M/Outer/Blocks.lean`](BinaryJoltQed/Piop/Stages/M/Outer/Blocks.lean) | The sparse blocks of the RV64IM front and the hosted `spartan.outer` | hand-written |
+| [`Piop/Stages/M/Outer/Cert.lean`](BinaryJoltQed/Piop/Stages/M/Outer/Cert.lean) | The certificate of the hosted `spartan.outer` of RV64IM | hand-written |
 | [`Piop/Stages/M/Outer/Comparison.lean`](BinaryJoltQed/Piop/Stages/M/Outer/Comparison.lean) | Sparse comparison and sign-extension draws of `spartan.outer` | hand-written |
 | [`Piop/Stages/M/Outer/ComparisonCert.lean`](BinaryJoltQed/Piop/Stages/M/Outer/ComparisonCert.lean) | Certificates of the sparse comparison and sign-extension draws | hand-written |
 | [`Piop/Stages/M/Outer/Decoder.lean`](BinaryJoltQed/Piop/Stages/M/Outer/Decoder.lean) | The sparse decoder member of `spartan.outer` | hand-written |
 | [`Piop/Stages/M/Outer/DecoderCert.lean`](BinaryJoltQed/Piop/Stages/M/Outer/DecoderCert.lean) | The certificates of the sparse decoder member | hand-written |
+| [`Piop/Stages/M/Outer/Draws.lean`](BinaryJoltQed/Piop/Stages/M/Outer/Draws.lean) | The draws of the sparse prologue of `spartan.outer` | hand-written |
+| [`Piop/Stages/M/Outer/Handoff.lean`](BinaryJoltQed/Piop/Stages/M/Outer/Handoff.lean) | The decoder handoff from the integer front to `spartan.outer` | hand-written |
+| [`Piop/Stages/M/Outer/Hosted.lean`](BinaryJoltQed/Piop/Stages/M/Outer/Hosted.lean) | The hosted `spartan.outer` of RV64IM, after its draws | hand-written |
+| [`Piop/Stages/M/Outer/HostedRv64im.lean`](BinaryJoltQed/Piop/Stages/M/Outer/HostedRv64im.lean) | The hosted `spartan.outer` of RV64IM after its draws, and the old composite | hand-written |
+| [`Piop/Stages/M/Outer/Prologue.lean`](BinaryJoltQed/Piop/Stages/M/Outer/Prologue.lean) | The prologue of `spartan.outer` as draws in sequence | hand-written |
+| [`Piop/Stages/M/Outer/Script.lean`](BinaryJoltQed/Piop/Stages/M/Outer/Script.lean) | `spartan.outer` of RV64IM as one block | hand-written |
+| [`Piop/Stages/M/Outer/Sparse.lean`](BinaryJoltQed/Piop/Stages/M/Outer/Sparse.lean) | The sparse prologue of `spartan.outer` as a list of draws | hand-written |
+| [`Piop/Stages/M/Script.lean`](BinaryJoltQed/Piop/Stages/M/Script.lean) | The RV64IM verifier from the integer front to the M checks, as one block | hand-written |
 | [`Piop/Stages/M/Tail/BytecodeCert.lean`](BinaryJoltQed/Piop/Stages/M/Tail/BytecodeCert.lean) | The configured `memory.bytecode` is certified | hand-written |
 | [`Piop/Stages/M/Tail/BytecodeDefs.lean`](BinaryJoltQed/Piop/Stages/M/Tail/BytecodeDefs.lean) | The configured bytecode stage `memory.bytecode` | hand-written |
+| [`Piop/Stages/M/Tail/Checks.lean`](BinaryJoltQed/Piop/Stages/M/Tail/Checks.lean) | The verifier's checks on the RV64IM tail | hand-written |
+| [`Piop/Stages/M/Tail/PointerFamily.lean`](BinaryJoltQed/Piop/Stages/M/Tail/PointerFamily.lean) | The tensor claims of `reduce.cycles` under RV64IM | hand-written |
+| [`Piop/Stages/M/Tail/RecordReduction.lean`](BinaryJoltQed/Piop/Stages/M/Tail/RecordReduction.lean) | The M record reduction hosted in `memory.bytecode` | hand-written |
+| [`Piop/Stages/M/Tail/RecordReductionCert.lean`](BinaryJoltQed/Piop/Stages/M/Tail/RecordReductionCert.lean) | `memory.bytecode` with the M record reduction is certified | hand-written |
+| [`Piop/Stages/M/Tail/Tail.lean`](BinaryJoltQed/Piop/Stages/M/Tail/Tail.lean) | The RV64IM tail | hand-written |
+| [`Piop/Stages/M/Tail/TailCert.lean`](BinaryJoltQed/Piop/Stages/M/Tail/TailCert.lean) | The certificate of the RV64IM tail | hand-written |
+| [`Piop/Stages/M/Tail/TailClaims.lean`](BinaryJoltQed/Piop/Stages/M/Tail/TailClaims.lean) | The claims that the stages of the RV64IM tail pass to each other | hand-written |
+| [`Piop/Stages/MapOut.lean`](BinaryJoltQed/Piop/Stages/MapOut.lean) | A stage whose output claims are rewritten | hand-written |
 | [`Piop/Stages/Memory/Block.lean`](BinaryJoltQed/Piop/Stages/Memory/Block.lean) | The block `memory.read` then `memory.value` | hand-written |
 | [`Piop/Stages/Memory/BlockCommitted.lean`](BinaryJoltQed/Piop/Stages/Memory/BlockCommitted.lean) | The block `memory.read`, `memory.image`, `memory.value` of a committed program | hand-written |
 | [`Piop/Stages/Memory/Bytecode.lean`](BinaryJoltQed/Piop/Stages/Memory/Bytecode.lean) | The bytecode stage `memory.bytecode`: a halt check, a draw and a batch | hand-written |
@@ -2360,12 +2413,20 @@ If no schedule fits the budget, it tries a shared block of slots.
 | [`Piop/Stages/Memory/ReadCert.lean`](BinaryJoltQed/Piop/Stages/Memory/ReadCert.lean) | `memory.read` is certified | hand-written |
 | [`Piop/Stages/Memory/Value.lean`](BinaryJoltQed/Piop/Stages/Memory/Value.lean) | The value evaluation `memory.value` as a draw and a batch | hand-written |
 | [`Piop/Stages/Memory/ValueCert.lean`](BinaryJoltQed/Piop/Stages/Memory/ValueCert.lean) | `memory.value` is certified | hand-written |
+| [`Piop/Stages/Memory/View.lean`](BinaryJoltQed/Piop/Stages/Memory/View.lean) | The memory view of an admitted instance | hand-written |
 | [`Piop/Stages/Openings.lean`](BinaryJoltQed/Piop/Stages/Openings.lean) | The column opening `open.columns` | hand-written |
 | [`Piop/Stages/OpeningsCert.lean`](BinaryJoltQed/Piop/Stages/OpeningsCert.lean) | `open.columns` is certified | hand-written |
+| [`Piop/Stages/Oracle/Scope.lean`](BinaryJoltQed/Piop/Stages/Oracle/Scope.lean) | The scope of a block of oracle stages | hand-written |
 | [`Piop/Stages/OracleStage.lean`](BinaryJoltQed/Piop/Stages/OracleStage.lean) | Stages that commit an oracle and may fail an honest run | hand-written |
 | [`Piop/Stages/OracleStageSeq.lean`](BinaryJoltQed/Piop/Stages/OracleStageSeq.lean) | Oracle stages in sequence | hand-written |
+| [`Piop/Stages/Ports/BaseMirror.lean`](BinaryJoltQed/Piop/Stages/Ports/BaseMirror.lean) | Address claims of `memory.read` with ports at the drawn `a_ram` | hand-written |
+| [`Piop/Stages/Ports/IndexedHooks.lean`](BinaryJoltQed/Piop/Stages/Ports/IndexedHooks.lean) | Port hooks indexed by the port input and the bit point | hand-written |
 | [`Piop/Stages/Ports/Memory.lean`](BinaryJoltQed/Piop/Stages/Ports/Memory.lean) | The port tables that the RAM checks read | hand-written |
+| [`Piop/Stages/Ports/Read.lean`](BinaryJoltQed/Piop/Stages/Ports/Read.lean) | `memory.read` with port families | hand-written |
+| [`Piop/Stages/Ports/ReadCert.lean`](BinaryJoltQed/Piop/Stages/Ports/ReadCert.lean) | `memory.read` with port families is certified | hand-written |
 | [`Piop/Stages/Ports/Records.lean`](BinaryJoltQed/Piop/Stages/Ports/Records.lean) | Committed port records and their RAM writes | hand-written |
+| [`Piop/Stages/Ports/Value.lean`](BinaryJoltQed/Piop/Stages/Ports/Value.lean) | `memory.value` with port writes | hand-written |
+| [`Piop/Stages/Ports/ValueCert.lean`](BinaryJoltQed/Piop/Stages/Ports/ValueCert.lean) | `memory.value` with port writes is certified | hand-written |
 | [`Piop/Stages/PrefixBatch.lean`](BinaryJoltQed/Piop/Stages/PrefixBatch.lean) | The prefix-mode batch: gathers that leave the batch at a sent exit | hand-written |
 | [`Piop/Stages/PrefixBatchCert.lean`](BinaryJoltQed/Piop/Stages/PrefixBatchCert.lean) | The prefix-mode batch is certified | hand-written |
 | [`Piop/Stages/Router/BytecodeSeam.lean`](BinaryJoltQed/Piop/Stages/Router/BytecodeSeam.lean) | The terms of `memory.bytecode` that no stage of the tail leaves | hand-written |
@@ -2381,8 +2442,10 @@ If no schedule fits the budget, it tries a shared block of slots.
 | [`Piop/Stages/Router/TailSeam.lean`](BinaryJoltQed/Piop/Stages/Router/TailSeam.lean) | The exact seam from `router.cycles` to the RV64I tail | hand-written |
 | [`Piop/Stages/Router/ToCycles.lean`](BinaryJoltQed/Piop/Stages/Router/ToCycles.lean) | From the output claims of `router.slots` to the input claims of `router.cycles` | hand-written |
 | [`Piop/Stages/Router/ToTail.lean`](BinaryJoltQed/Piop/Stages/Router/ToTail.lean) | From the output claims of `router.cycles` to the input claims of the tail | hand-written |
-| [`Piop/Stages/Rv64i/Cert.lean`](BinaryJoltQed/Piop/Stages/Rv64i/Cert.lean) | The certificate of the plain RV64I PIOP | hand-written |
-| [`Piop/Stages/Rv64i/CommittedCert.lean`](BinaryJoltQed/Piop/Stages/Rv64i/CommittedCert.lean) | The certificate of the committed RV64I PIOP | hand-written |
+| [`Piop/Stages/Rv64i/Cert.lean`](BinaryJoltQed/Piop/Stages/Rv64i/Cert.lean) | The plain RV64I PIOP as one block | hand-written |
+| [`Piop/Stages/Rv64i/Checks.lean`](BinaryJoltQed/Piop/Stages/Rv64i/Checks.lean) | The verifier's checks of the plain RV64I PIOP as formulas | hand-written |
+| [`Piop/Stages/Rv64i/CommittedCert.lean`](BinaryJoltQed/Piop/Stages/Rv64i/CommittedCert.lean) | The committed RV64I PIOP as one block | hand-written |
+| [`Piop/Stages/Rv64i/CommittedChecks.lean`](BinaryJoltQed/Piop/Stages/Rv64i/CommittedChecks.lean) | The verifier's checks of the committed RV64I PIOP as formulas | hand-written |
 | [`Piop/Stages/Rv64i/SailCert.lean`](BinaryJoltQed/Piop/Stages/Rv64i/SailCert.lean) | From the input claims of the plain RV64I PIOP to the ideal trace | hand-written |
 | [`Piop/Stages/Sail/Admit.lean`](BinaryJoltQed/Piop/Stages/Sail/Admit.lean) | Verifier admission of a plain RV64I public instance | hand-written |
 | [`Piop/Stages/Sail/BaseStart.lean`](BinaryJoltQed/Piop/Stages/Sail/BaseStart.lean) | The Sail start state and the protection of the code at an admitted base | hand-written |
@@ -2396,10 +2459,13 @@ If no schedule fits the budget, it tries a shared block of slots.
 | [`Piop/Stages/Sail/Registration.lean`](BinaryJoltQed/Piop/Stages/Sail/Registration.lean) | The key reader's, the header's and the registration checks of committed RV64I admission | hand-written |
 | [`Piop/Stages/Sail/Widths.lean`](BinaryJoltQed/Piop/Stages/Sail/Widths.lean) | Chunk widths of a plain RV64I instance | hand-written |
 | [`Piop/Stages/Scope.lean`](BinaryJoltQed/Piop/Stages/Scope.lean) | The scope of a block, and the one-draw and one-send stages | hand-written |
+| [`Piop/Stages/ScopeBlock.lean`](BinaryJoltQed/Piop/Stages/ScopeBlock.lean) | The data and the checks along a block of stages | hand-written |
 | [`Piop/Stages/Seq.lean`](BinaryJoltQed/Piop/Stages/Seq.lean) | Two stages in sequence | hand-written |
 | [`Piop/Stages/SheetFold.lean`](BinaryJoltQed/Piop/Stages/SheetFold.lean) | The sheet fold of the direct opening | hand-written |
 | [`Piop/Stages/SheetFoldCert.lean`](BinaryJoltQed/Piop/Stages/SheetFoldCert.lean) | The sheet fold is certified | hand-written |
 | [`Piop/Stages/SoundAt.lean`](BinaryJoltQed/Piop/Stages/SoundAt.lean) | Soundness at one input | hand-written |
+| [`Piop/Stages/Spartan/Lane.lean`](BinaryJoltQed/Piop/Stages/Spartan/Lane.lean) | `spartan.outer` over a lane witness | hand-written |
+| [`Piop/Stages/Spartan/LaneCert.lean`](BinaryJoltQed/Piop/Stages/Spartan/LaneCert.lean) | The certificate of `spartan.outer` over a lane witness | hand-written |
 | [`Piop/Stages/Spartan/Outer.lean`](BinaryJoltQed/Piop/Stages/Spartan/Outer.lean) | Spartan's outer Sum-check `spartan.outer` as a draw and a batch | hand-written |
 | [`Piop/Stages/Spartan/OuterCert.lean`](BinaryJoltQed/Piop/Stages/Spartan/OuterCert.lean) | The certificate of `spartan.outer` | hand-written |
 | [`Piop/Stages/Stage.lean`](BinaryJoltQed/Piop/Stages/Stage.lean) | Stages of claims and their certificates | hand-written |
@@ -2415,10 +2481,48 @@ If no schedule fits the budget, it tries a shared block of slots.
 | [`Piop/Stages/Tail/CommittedClaims.lean`](BinaryJoltQed/Piop/Stages/Tail/CommittedClaims.lean) | The claims that the stages of the committed RV64I tail pass to `reduce.cycles` | hand-written |
 | [`Piop/Stages/TailCert.lean`](BinaryJoltQed/Piop/Stages/TailCert.lean) | The certificate of the RV64I tail | hand-written |
 | [`Piop/Stages/TailClaims.lean`](BinaryJoltQed/Piop/Stages/TailClaims.lean) | The claims that the stages of the RV64I tail pass to each other | hand-written |
+| [`Piop/Stages/TwoPartSum.lean`](BinaryJoltQed/Piop/Stages/TwoPartSum.lean) | A cycle sum of products read at a field point | hand-written |
 | [`Piop/Stages/Window.lean`](BinaryJoltQed/Piop/Stages/Window.lean) | The window of a member in a batch of Sum-checks | hand-written |
+| [`Piop/Stages/Zicclsm/Admitted.lean`](BinaryJoltQed/Piop/Stages/Zicclsm/Admitted.lean) | The admitted Zicclsm instance and its input claims | hand-written |
+| [`Piop/Stages/Zicclsm/AdmittedHonest.lean`](BinaryJoltQed/Piop/Stages/Zicclsm/AdmittedHonest.lean) | The honest straddle rows of the admitted instance | hand-written |
+| [`Piop/Stages/Zicclsm/Encoding.lean`](BinaryJoltQed/Piop/Stages/Zicclsm/Encoding.lean) | Masks 0 and 2 on the same rows | hand-written |
+| [`Piop/Stages/Zicclsm/FieldTables.lean`](BinaryJoltQed/Piop/Stages/Zicclsm/FieldTables.lean) | The field tables of the straddle value bind | hand-written |
+| [`Piop/Stages/Zicclsm/FreeRects.lean`](BinaryJoltQed/Piop/Stages/Zicclsm/FreeRects.lean) | The free space of the segment allocator | hand-written |
+| [`Piop/Stages/Zicclsm/Front.lean`](BinaryJoltQed/Piop/Stages/Zicclsm/Front.lean) | The front of the `RV64I_Zicclsm` verifier: `spartan.outer`, the value bind, `router.slots` | hand-written |
+| [`Piop/Stages/Zicclsm/FrontCells.lean`](BinaryJoltQed/Piop/Stages/Zicclsm/FrontCells.lean) | The cells of the value bind's field tables, and the front at them | hand-written |
+| [`Piop/Stages/Zicclsm/Gathers.lean`](BinaryJoltQed/Piop/Stages/Zicclsm/Gathers.lean) | The straddle gathers of `router.slots` from the value bind's tables | hand-written |
 | [`Piop/Stages/Zicclsm/KeyLink.lean`](BinaryJoltQed/Piop/Stages/Zicclsm/KeyLink.lean) | The epoch-1 straddle key link | hand-written |
 | [`Piop/Stages/Zicclsm/KeyLinkBound.lean`](BinaryJoltQed/Piop/Stages/Zicclsm/KeyLinkBound.lean) | The straddle key link against random draws | hand-written |
+| [`Piop/Stages/Zicclsm/LaneQuiet.lean`](BinaryJoltQed/Piop/Stages/Zicclsm/LaneQuiet.lean) | Straddling cycles change no RAM natively | hand-written |
+| [`Piop/Stages/Zicclsm/LaneRows.lean`](BinaryJoltQed/Piop/Stages/Zicclsm/LaneRows.lean) | The mask-2 lane relation from the vanishing lane residual | hand-written |
 | [`Piop/Stages/Zicclsm/Occupancy.lean`](BinaryJoltQed/Piop/Stages/Zicclsm/Occupancy.lean) | Straddle occupancy of a Zicclsm proof | hand-written |
+| [`Piop/Stages/Zicclsm/Outer.lean`](BinaryJoltQed/Piop/Stages/Zicclsm/Outer.lean) | `spartan.outer` for `RV64I_Zicclsm` | hand-written |
+| [`Piop/Stages/Zicclsm/OuterCert.lean`](BinaryJoltQed/Piop/Stages/Zicclsm/OuterCert.lean) | The certificate of `spartan.outer` for `RV64I_Zicclsm` | hand-written |
+| [`Piop/Stages/Zicclsm/Placement.lean`](BinaryJoltQed/Piop/Stages/Zicclsm/Placement.lean) | The segment allocator | hand-written |
+| [`Piop/Stages/Zicclsm/RouteAlgebra.lean`](BinaryJoltQed/Piop/Stages/Zicclsm/RouteAlgebra.lean) | The route algebra of `router.slots` for any slot geometry and routes | hand-written |
+| [`Piop/Stages/Zicclsm/RoutedColumns.lean`](BinaryJoltQed/Piop/Stages/Zicclsm/RoutedColumns.lean) | The mask-2 routing identity at each cycle | hand-written |
+| [`Piop/Stages/Zicclsm/RouterSlots.lean`](BinaryJoltQed/Piop/Stages/Zicclsm/RouterSlots.lean) | `router.slots` for `RV64I_Zicclsm` | hand-written |
+| [`Piop/Stages/Zicclsm/RouterSlotsCert.lean`](BinaryJoltQed/Piop/Stages/Zicclsm/RouterSlotsCert.lean) | The certificate of `router.slots` for `RV64I_Zicclsm` | hand-written |
+| [`Piop/Stages/Zicclsm/Rows.lean`](BinaryJoltQed/Piop/Stages/Zicclsm/Rows.lean) | The decoded rows of the straddle tables | hand-written |
+| [`Piop/Stages/Zicclsm/RowsHonest.lean`](BinaryJoltQed/Piop/Stages/Zicclsm/RowsHonest.lean) | Decoding inverts the honest straddle writer | hand-written |
+| [`Piop/Stages/Zicclsm/Sail/Aligned.lean`](BinaryJoltQed/Piop/Stages/Zicclsm/Sail/Aligned.lean) | Record capacity of a Sail run on the extracted states | hand-written |
+| [`Piop/Stages/Zicclsm/Sail/Capacity.lean`](BinaryJoltQed/Piop/Stages/Zicclsm/Sail/Capacity.lean) | The capacity inputs of a mask-2 proof | hand-written |
+| [`Piop/Stages/Zicclsm/Sail/CensusCount.lean`](BinaryJoltQed/Piop/Stages/Zicclsm/Sail/CensusCount.lean) | Counting the steps of a crossing class against its public tile | hand-written |
+| [`Piop/Stages/Zicclsm/Sail/Constraints.lean`](BinaryJoltQed/Piop/Stages/Zicclsm/Sail/Constraints.lean) | The whole-run constraint entries of a mask-2 proof | hand-written |
+| [`Piop/Stages/Zicclsm/Sail/Counts.lean`](BinaryJoltQed/Piop/Stages/Zicclsm/Sail/Counts.lean) | The record counts of the input claims are those of the rebuilt records | hand-written |
+| [`Piop/Stages/Zicclsm/Sail/CrossingRows.lean`](BinaryJoltQed/Piop/Stages/Zicclsm/Sail/CrossingRows.lean) | The crossing steps of a mask-2 Sail run are crossing rows of the trace | hand-written |
+| [`Piop/Stages/Zicclsm/Sail/Deltas.lean`](BinaryJoltQed/Piop/Stages/Zicclsm/Sail/Deltas.lean) | The committed increments from the value identity | hand-written |
+| [`Piop/Stages/Zicclsm/Sail/Entries.lean`](BinaryJoltQed/Piop/Stages/Zicclsm/Sail/Entries.lean) | The Zicclsm input claims on the reconstructed straddle records | hand-written |
+| [`Piop/Stages/Zicclsm/Sail/Equations.lean`](BinaryJoltQed/Piop/Stages/Zicclsm/Sail/Equations.lean) | The straddle obligations of the rebuilt records | hand-written |
+| [`Piop/Stages/Zicclsm/Sail/FitsCapacity.lean`](BinaryJoltQed/Piop/Stages/Zicclsm/Sail/FitsCapacity.lean) | A mask-2 Sail run fits every record capacity | hand-written |
+| [`Piop/Stages/Zicclsm/Sail/Reconstruct.lean`](BinaryJoltQed/Piop/Stages/Zicclsm/Sail/Reconstruct.lean) | The crossing scan and the reconstructed straddle records | hand-written |
+| [`Piop/Stages/Zicclsm/Sail/Replay.lean`](BinaryJoltQed/Piop/Stages/Zicclsm/Sail/Replay.lean) | The Sail replay of the mask-2 rows | hand-written |
+| [`Piop/Stages/Zicclsm/Sail/Represented.lean`](BinaryJoltQed/Piop/Stages/Zicclsm/Sail/Represented.lean) | The Sail run of the configured extraction carries the extracted states | hand-written |
+| [`Piop/Stages/Zicclsm/SlotsChecks.lean`](BinaryJoltQed/Piop/Stages/Zicclsm/SlotsChecks.lean) | The verifier's checks of `router.slots` for `RV64I_Zicclsm` | hand-written |
+| [`Piop/Stages/Zicclsm/SlotsRoute.lean`](BinaryJoltQed/Piop/Stages/Zicclsm/SlotsRoute.lean) | The route algebra of `router.slots` for `RV64I_Zicclsm` | hand-written |
+| [`Piop/Stages/Zicclsm/StraddleQuiet.lean`](BinaryJoltQed/Piop/Stages/Zicclsm/StraddleQuiet.lean) | The overlap and the write cycles of the straddle ports on the cube | hand-written |
+| [`Piop/Stages/Zicclsm/ValueBind.lean`](BinaryJoltQed/Piop/Stages/Zicclsm/ValueBind.lean) | The straddle value bind | hand-written |
+| [`Piop/Stages/Zicclsm/ValueBindCert.lean`](BinaryJoltQed/Piop/Stages/Zicclsm/ValueBindCert.lean) | The straddle value bind is certified | hand-written |
 | [`Piop/Straddle/BitMap.lean`](BinaryJoltQed/Piop/Straddle/BitMap.lean) | Bit maps of crossing loads and stores | hand-written |
 | [`Piop/Straddle/Defs/Columns.lean`](BinaryJoltQed/Piop/Straddle/Defs/Columns.lean) | Tables, oracles and opening values of the Zicclsm port protocols | hand-written |
 | [`Piop/Straddle/Defs/Executable.lean`](BinaryJoltQed/Piop/Straddle/Defs/Executable.lean) | The Rust verifier's final formulas for the Zicclsm port protocols | hand-written |
@@ -2433,6 +2537,7 @@ If no schedule fits the budget, it tries a shared block of slots.
 | [`Piop/Straddle/Projection.lean`](BinaryJoltQed/Piop/Straddle/Projection.lean) | The committed projection of crossing records | hand-written |
 | [`Piop/Straddle/Proofs/BitMap.lean`](BinaryJoltQed/Piop/Straddle/Proofs/BitMap.lean) | The transpose of the crossing bit maps | hand-written |
 | [`Piop/Straddle/Proofs/Equations.lean`](BinaryJoltQed/Piop/Straddle/Proofs/Equations.lean) | The bit equations of crossing records | hand-written |
+| [`Piop/Straddle/Proofs/Family.lean`](BinaryJoltQed/Piop/Straddle/Proofs/Family.lean) | The flag catalogue of a family | hand-written |
 | [`Piop/Straddle/Proofs/KeyLink.lean`](BinaryJoltQed/Piop/Straddle/Proofs/KeyLink.lean) | Full agreement of a crossing table with the trace | hand-written |
 | [`Piop/Straddle/Proofs/KeyLink/Agreement.lean`](BinaryJoltQed/Piop/Straddle/Proofs/KeyLink/Agreement.lean) | The pair link | hand-written |
 | [`Piop/Straddle/Proofs/KeyLink/Coverage.lean`](BinaryJoltQed/Piop/Straddle/Proofs/KeyLink/Coverage.lean) | Class coverage | hand-written |
@@ -2441,9 +2546,11 @@ If no schedule fits the budget, it tries a shared block of slots.
 | [`Piop/Straddle/Proofs/KeyLink/Terms.lean`](BinaryJoltQed/Piop/Straddle/Proofs/KeyLink/Terms.lean) | The key terms as epoch-5 link terms | hand-written |
 | [`Piop/Straddle/Proofs/KeyLink/Tiles.lean`](BinaryJoltQed/Piop/Straddle/Proofs/KeyLink/Tiles.lean) | The record side of the key link by tiles | hand-written |
 | [`Piop/Straddle/Proofs/Link.lean`](BinaryJoltQed/Piop/Straddle/Proofs/Link.lean) | Proofs about the link draws, the straddle link and the hosted link members | hand-written |
+| [`Piop/Straddle/Proofs/LoadResidual.lean`](BinaryJoltQed/Piop/Straddle/Proofs/LoadResidual.lean) | The load residual on the bits it reads | hand-written |
 | [`Piop/Straddle/Proofs/Projection.lean`](BinaryJoltQed/Piop/Straddle/Proofs/Projection.lean) | Facts about the committed projection of crossing records | hand-written |
 | [`Piop/Straddle/Proofs/Protection.lean`](BinaryJoltQed/Piop/Straddle/Proofs/Protection.lean) | Proofs about the protection phase | hand-written |
 | [`Piop/Straddle/Proofs/Read.lean`](BinaryJoltQed/Piop/Straddle/Proofs/Read.lean) | Proofs about the comparisons and the port-aware read check | hand-written |
+| [`Piop/Straddle/Proofs/StoreResidual.lean`](BinaryJoltQed/Piop/Straddle/Proofs/StoreResidual.lean) | The store residual on the bits it reads | hand-written |
 | [`Piop/Straddle/Proofs/Value.lean`](BinaryJoltQed/Piop/Straddle/Proofs/Value.lean) | The port-aware RAM value check | hand-written |
 | [`Piop/Straddle/Proofs/ValueCheck.lean`](BinaryJoltQed/Piop/Straddle/Proofs/ValueCheck.lean) | Soundness of the crossing value check | hand-written |
 | [`Piop/Straddle/Proofs/ValueCheck/Identity.lean`](BinaryJoltQed/Piop/Straddle/Proofs/ValueCheck/Identity.lean) | The value identity and the coefficient step | hand-written |
@@ -2657,7 +2764,11 @@ If no schedule fits the budget, it tries a shared block of slots.
 | [`Constraints/Run/Defs/Tables/Epoch1.lean`](BinaryJoltQed/Constraints/Run/Defs/Tables/Epoch1.lean) | Configured whole runs: the epoch-1 RAM history and entries | hand-written |
 | [`Constraints/Run/Proofs/Basic.lean`](BinaryJoltQed/Constraints/Run/Proofs/Basic.lean) | Record agreement and parity | hand-written |
 | [`Constraints/Run/Proofs/Columns.lean`](BinaryJoltQed/Constraints/Run/Proofs/Columns.lean) | Lane columns and the crossing bit | hand-written |
+| [`Constraints/Run/Proofs/ControlRow.lean`](BinaryJoltQed/Constraints/Run/Proofs/ControlRow.lean) | A vanishing control row clears its control column | hand-written |
 | [`Constraints/Run/Proofs/Counts.lean`](BinaryJoltQed/Constraints/Run/Proofs/Counts.lean) | Used and spare columns | hand-written |
+| [`Constraints/Run/Proofs/Crossing.lean`](BinaryJoltQed/Constraints/Run/Proofs/Crossing.lean) | The packed lane equation clears the crossing control bit | hand-written |
+| [`Constraints/Run/Proofs/ExtractedRegisters.lean`](BinaryJoltQed/Constraints/Run/Proofs/ExtractedRegisters.lean) | The registers of an extracted cycle | hand-written |
+| [`Constraints/Run/Proofs/Fetch.lean`](BinaryJoltQed/Constraints/Run/Proofs/Fetch.lean) | The fetch and the PC of an extracted cycle | hand-written |
 | [`Constraints/Run/Proofs/Memory.lean`](BinaryJoltQed/Constraints/Run/Proofs/Memory.lean) | The two passes of the memory router | hand-written |
 | [`Constraints/Run/Proofs/MemoryBlock.lean`](BinaryJoltQed/Constraints/Run/Proofs/MemoryBlock.lean) | Memory forms and their wires | hand-written |
 | [`Constraints/Run/Proofs/MemorySelect.lean`](BinaryJoltQed/Constraints/Run/Proofs/MemorySelect.lean) | Selection of a memory access | hand-written |
@@ -2670,11 +2781,14 @@ If no schedule fits the budget, it tries a shared block of slots.
 | [`Constraints/Run/Proofs/Router.lean`](BinaryJoltQed/Constraints/Run/Proofs/Router.lean) | Sparse evaluation of the lane routers | hand-written |
 | [`Constraints/Run/Proofs/Routes.lean`](BinaryJoltQed/Constraints/Run/Proofs/Routes.lean) | Routed columns over a field of characteristic two | hand-written |
 | [`Constraints/Run/Proofs/Scan.lean`](BinaryJoltQed/Constraints/Run/Proofs/Scan.lean) | Prefixes of the RAM scan | hand-written |
+| [`Constraints/Run/Proofs/Selection.lean`](BinaryJoltQed/Constraints/Run/Proofs/Selection.lean) | The vanishing lane residual selects a valid public row | hand-written |
 | [`Constraints/Run/Proofs/Statements.lean`](BinaryJoltQed/Constraints/Run/Proofs/Statements.lean) | Configured whole runs: the proofs of the statements | hand-written |
 | [`Constraints/Run/Proofs/Statements/Epoch1.lean`](BinaryJoltQed/Constraints/Run/Proofs/Statements/Epoch1.lean) | Reconstruction and permutation of epoch-1 crossing rows | hand-written |
 | [`Constraints/Run/Proofs/Static.lean`](BinaryJoltQed/Constraints/Run/Proofs/Static.lean) | Shift, comparison and branch outputs | hand-written |
+| [`Constraints/Run/Proofs/Stored.lean`](BinaryJoltQed/Constraints/Run/Proofs/Stored.lean) | The vanishing lane residual fetches a stored row | hand-written |
 | [`Constraints/Run/Proofs/Variant.lean`](BinaryJoltQed/Constraints/Run/Proofs/Variant.lean) | The selected variant and the crossing correction | hand-written |
 | [`Constraints/Run/Proofs/VariantBlock.lean`](BinaryJoltQed/Constraints/Run/Proofs/VariantBlock.lean) | Bounds on variant entries | hand-written |
+| [`Constraints/Run/Proofs/ZeroRegister.lean`](BinaryJoltQed/Constraints/Run/Proofs/ZeroRegister.lean) | Register `x0` stays zero under the Zicclsm lines | hand-written |
 | [`Constraints/Run/Statements.lean`](BinaryJoltQed/Constraints/Run/Statements.lean) | Configured whole runs: the statements | hand-written |
 | [`Constraints/Run/Statements/Epoch1.lean`](BinaryJoltQed/Constraints/Run/Statements/Epoch1.lean) | Epoch-1 constraint equations on crossing rows | hand-written |
 | [`InstructionSet/Clause.lean`](BinaryJoltQed/InstructionSet/Clause.lean) | Retiring through an execute clause | hand-written |

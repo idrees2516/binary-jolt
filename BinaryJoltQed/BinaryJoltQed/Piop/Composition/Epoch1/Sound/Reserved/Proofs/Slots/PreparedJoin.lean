@@ -15,8 +15,6 @@ namespace BinaryJoltQed.Piop.Composition.Epoch1.ReservedExtraction
 open Interactive Interaction Verifier.Transcript
 open Integer (multilinearAt)
 open Integer.Bridge CrossingRegistration CrossingRegistration.IntegerHost
-open private Integer.Bridge.gather_on_live Integer.Bridge.endpoint_live
-  Integer.Bridge.pushed_at_point from BinaryJoltQed.Piop.Integer.Bridge.Proofs.Configured
 open private Integer.Bridge.mProducts from BinaryJoltQed.Piop.Integer.Bridge.Proofs.Statements.Join
 
 variable {B : OracleBundle} {v : BridgeView B} {p : Placement (committedTable v)}
@@ -32,9 +30,9 @@ theorem prepared_push (m : MJoin v) (c : PointerCertificateView v)
       multilinearAt (m.toJoinHost.cyclePoint after.output)
         (atBitPoint (m.toJoinHost.bitPoint after.output) (pushedWeightTable v (m.weights source) d)) := by
   intro source
-  exact (prep.1 source).trans (Integer.Bridge.pushed_at_point v c d (m.weights source) _ _
-    (Integer.Bridge.gather_on_live v m.coverage.membershipPoint m.coverage.coefficients
-      (Integer.Bridge.endpoint_live v) source)).symm
+  exact (prep.1 source).trans (multilinearAt_pushedWeightTable v c d (m.weights source) _ _
+    ((Integer.Bridge.pointer_residual_degrees v c d).1 _)
+    (gatherWeight_onLive v m.coverage.membershipPoint m.coverage.coefficients source)).symm
 
 /-- Two record input projections determine the entire initial block of the join.
 Any crossing values after that block are irrelevant to this equality. -/
@@ -96,8 +94,8 @@ theorem prepared_join (m : MJoin v) (s : IntegerSource m p)
     unfold values Router.Cycles.Join.Registered.honestOutputs Router.Cycles.Join.Registered.joinProviders
     erw [integer, List.flatMap_cons]
     exact (mRecordInput_honest v m.weights m.coverage.gatherValues m.pointer _ d bits x _ _
-      agree).mpr ⟨rfl, rfl, parity, hot, Integer.Bridge.gather_on_live v m.coverage.membershipPoint
-        m.coverage.coefficients (Integer.Bridge.endpoint_live v)⟩
+      agree).mpr ⟨rfl, rfl, parity, hot,
+        gatherWeight_onLive v m.coverage.membershipPoint m.coverage.coefficients⟩
   rw [width]
   refine take_record (v := v) _ _ ?_ (fun j =>
     (prepared_push m c after d prep j).trans (honest.1 j).symm)

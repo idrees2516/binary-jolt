@@ -1,6 +1,6 @@
 import BinaryJoltQed.Piop.Integer.Bridge.Defs.PointerRelation
 import BinaryJoltQed.Piop.Integer.Bridge.Proofs.Cube
-import BinaryJoltQed.Piop.Integer.Bridge.Statements
+import BinaryJoltQed.Protocol.Tables.OneHotMirror
 import ArkLib.Data.MvPolynomial.Interpolation
 
 /-!

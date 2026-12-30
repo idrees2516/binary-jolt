@@ -92,8 +92,10 @@ theorem inputLevelValue_eq : InputLevelValueEq := by
 
 open ExponentSchedule
 
-/-- A flattened sum can be grouped by its high index. -/
-private theorem sum_blocks {R : Type} [AddCommMonoid R] (f : ℕ → R) (m n : ℕ) :
+/-- **A flattened table summed by blocks.** A sum over the $m n$ entries of a table flattened
+row by row equals the sum over the $n$ blocks of the sums over the $m$ entries of each block, the
+entry $i$ of block $j$ having index $i + m j$. -/
+theorem ExponentModel.sum_blocks {R : Type} [AddCommMonoid R] (f : ℕ → R) (m n : ℕ) :
     ∑ i ∈ Finset.range (m * n), f i =
       ∑ j ∈ Finset.range n, ∑ i ∈ Finset.range m, f (i + m * j) := by
   induction n with
@@ -102,8 +104,10 @@ private theorem sum_blocks {R : Type} [AddCommMonoid R] (f : ℕ → R) (m n : �
     rw [Nat.mul_succ, Finset.sum_range_add, ih, Finset.sum_range_succ]
     simp only [Nat.add_comm (m * n)]
 
-/-- Splitting the factors at the low coordinates gives one row and one column weight. -/
-private theorem factor_split {R : Type} [CommRing R] (f : ℕ → R × R) (r c i j : ℕ)
+/-- Splitting the factors at the low coordinates gives one row and one column weight: the
+tensor weight of index $i + 2^r j$ over $r + c$ coordinates is the weight of $i$ over the low $r$
+coordinates times the weight of $j$ over the high $c$. -/
+theorem ExponentModel.factor_split {R : Type} [CommRing R] (f : ℕ → R × R) (r c i j : ℕ)
     (hi : i < 2 ^ r) :
     factorProduct f 0 (r + c) (i + 2 ^ r * j) =
       factorProduct f 0 r i * factorProduct f r c j := by
@@ -115,18 +119,20 @@ private theorem factor_split {R : Type} [CommRing R] (f : ℕ → R × R) (r c i
   · refine Finset.prod_congr rfl fun k _ => ?_
     simp [Nat.testBit_two_pow_mul_add _ hi]
 
-/-- Reindex a tensor evaluation by columns, with the row sum inside. -/
-private theorem tensor_columns {R : Type} [CommRing R] (f : ℕ → R × R) (r c : ℕ)
+/-- Reindex a tensor evaluation by columns, with the row sum inside. A Boolean table on
+$2^{r+c}$ entries, weighted by the tensor factors, is the sum over the $2^c$ columns of the column
+weight times the weighted sum of that column's $2^r$ entries. -/
+theorem ExponentModel.tensor_columns {R : Type} [CommRing R] (f : ℕ → R × R) (r c : ℕ)
     (t : ℕ → Bool) :
     (∑ i ∈ Finset.range (2 ^ (r + c)), factorProduct f 0 (r + c) i *
         if t i then 1 else 0) =
       ∑ j : Fin (2 ^ c), factorProduct f r c j *
         ∑ i ∈ Finset.range (2 ^ r), if t (i + 2 ^ r * j.val) then factorProduct f 0 r i else 0 := by
-  rw [pow_add, sum_blocks, ← Fin.sum_univ_eq_sum_range]
+  rw [pow_add, ExponentModel.sum_blocks, ← Fin.sum_univ_eq_sum_range]
   refine Finset.sum_congr rfl fun j _ => ?_
   rw [Finset.mul_sum]
   refine Finset.sum_congr rfl fun i hi => ?_
-  rw [factor_split _ _ _ _ _ (Finset.mem_range.mp hi)]
+  rw [ExponentModel.factor_split _ _ _ _ _ (Finset.mem_range.mp hi)]
   split <;> simp [mul_comm]
 
 /-- With canonical residues, the inner row sum is the reduction of the integer partial. -/
@@ -138,7 +144,7 @@ private theorem level_columns {n q : ℕ} (s : ExponentSchedule n) (p : Fin n �
   have hd : s.logBits l = s.logRows l + s.columnLog l :=
     (Nat.add_sub_of_le (s.logRows_le l hl)).symm
   unfold levelValue
-  rw [hd, tensor_columns]
+  rw [hd, ExponentModel.tensor_columns]
   refine Finset.sum_congr rfl fun j _ => ?_
   unfold partialSum columnCoefficient rowCoefficient
   simp only [Nat.cast_sum, apply_ite Nat.cast, ZMod.natCast_zmod_val, Nat.cast_zero]
@@ -168,7 +174,7 @@ theorem nextLevelValue_eq : NextLevelValueEq := by
   have hd : s.logBits (l + 1) = partialRowLog + s.columnLog l := by
     rw [Nat.add_comm partialRowLog]; rfl
   unfold levelValue
-  rw [hd, tensor_columns]
+  rw [hd, ExponentModel.tensor_columns]
   refine Finset.sum_congr rfl fun j _ => ?_
   congr 1
   · unfold columnCoefficient factorProduct

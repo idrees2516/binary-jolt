@@ -69,6 +69,7 @@ for a memory polynomial `M`.
   claim and the polynomials of the head and of the tail.
 * `PrefixBatch.script`, `PrefixBatch.stage`: the batch as a script and as a stage;
   `PrefixBatch.afterHead` and `PrefixBatch.afterTail` are its parts after each Sum-check.
+* `PrefixBatch.transcript`: the transcript of a run.
 * `PrefixBatchSpec.rbrError`, `PrefixBatchSpec.errBound`: the error of each challenge and their
   sum.
 
@@ -80,6 +81,9 @@ for a memory polynomial `M`.
   `PrefixBatch.degreeOf_tailSum_le`: fixing variables does not raise the degree in the others.
 * `PrefixBatch.stage_errBound`: the error of the stage is
   `(1 + ∑_j max(degNat j, degGath j) + ∑_k degNat (e + k)) / |F|`.
+* `PrefixBatch.eval_prefixBatch`: on a full transcript, the verifier's checks are the round checks
+  of the head and of the tail and then the terminal check `v' = β t_N`, and its output claims
+  carry the residual `v_head − c_native`.
 
 `PrefixBatchCert.lean` proves that the stage is certified (`PrefixBatch.stage_cert`) and adds a
 side family (`PrefixBatch.Side`, `PrefixBatch.stageWithSide_cert`).
@@ -463,6 +467,48 @@ theorem stage_errBound :
   simp only [stage, PrefixBatchSpec.errBound, headDeg, tailDeg, ENNReal.coe_div q]
   push_cast [div_eq_mul_inv]
   rw [← Finset.sum_mul, ← Finset.sum_mul, add_mul, add_mul, one_mul, add_assoc]
+
+
+/-- **The transcript of a prefix batch**: the coefficients `c = (β, α)`, the transcript of the
+head rounds, the exit message `ex`, the transcript of the tail rounds and the sent values. -/
+def transcript (c : Fin 2 → F128) (head : OracleTranscript B.headSpec) (ex : B.SentExit)
+    (tail : OracleTranscript B.tailSpec) (sent : B.SentOut) : OracleTranscript B.spec :=
+  ⟨c, Generic.Transcript.append _ (fun _ => _) head
+    ⟨ex, Generic.Transcript.append _ (fun _ => _) tail ⟨sent, ⟨⟩⟩⟩⟩
+
+/-- **The verifier's checks**, in transcript order. On the coefficients `c = (β, α)`, the head
+rounds, the exit message `ex`, the tail rounds and the sent values, let `r_h` and `v_head` be the
+point and the final value of the head rounds decoded from the combined claim `β v_N + α v_G`, and
+`r_t` and `v'` those of the tail rounds decoded from `c_native`, the native claim of `ex`. The
+verifier makes the round checks of the head, then those of the tail, then the terminal check
+`v' = β t_N` at the batch point `r = (r_h, r_t)`. It outputs the output claims at `r` with the
+residual `v_head − c_native`, and keeps the committed data. The exit message adds no check: the
+verifier never checks the gathers' part of `v_head`, which leaves the batch in the residual. Rust
+reads the exit between the head and the tail rounds with no check and sets the residual to the
+head's final value plus `c_native`
+(`crates/binary-jolt-verifier/src/sumcheck/stream.rs:96-123`). -/
+theorem eval_prefixBatch (x : In) (d : O.Data) (c : Fin 2 → F128)
+    (head : OracleTranscript B.headSpec) (ex : B.SentExit) (tail : OracleTranscript B.tailSpec)
+    (sent : B.SentOut) :
+    (B.stage.script x).eval d (B.transcript c head ex tail sent) =
+      let hr := decodeRounds (Finset.univ.sup B.headDeg) (degreeLeft B.headDeg) B.exit
+        (B.combinedClaim x c) head
+      let rh := Sumcheck.sumcheckChallenges F128 (Finset.univ.sup B.headDeg) B.exit hr
+      let vHead := Sumcheck.sumcheckTarget F128 (Finset.univ.sup B.headDeg) B.exit
+        (B.combinedClaim x c) hr
+      let tr := decodeRounds (Finset.univ.sup B.tailDeg) (degreeLeft B.tailDeg) B.tail
+        (B.nativeClaim ex) tail
+      let rt := Sumcheck.sumcheckChallenges F128 (Finset.univ.sup B.tailDeg) B.tail tr
+      let v' := Sumcheck.sumcheckTarget F128 (Finset.univ.sup B.tailDeg) B.tail
+        (B.nativeClaim ex) tr
+      (roundChecks (Finset.univ.sup B.headDeg) B.exit (B.combinedClaim x c) hr ++
+          (roundChecks (Finset.univ.sup B.tailDeg) B.tail (B.nativeClaim ex) tr ++
+            [⟨"terminal", decide (v' = c 0 * B.natTerm x (Fin.append rh rt) sent)⟩]),
+        B.makeOutput x (Fin.append rh rt) (c 0) (c 1) ex sent (vHead - B.nativeClaim ex), d) := by
+  erw [Choreo.eval.eq_6, Choreo.eval_bind, eval_sumcheckWithSchedule]
+  dsimp -zeta only
+  erw [Choreo.eval.eq_3, Choreo.eval_bind, eval_sumcheckWithSchedule]
+  rfl
 
 end PrefixBatch
 

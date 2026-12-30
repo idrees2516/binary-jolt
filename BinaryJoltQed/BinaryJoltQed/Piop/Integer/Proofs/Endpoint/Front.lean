@@ -1,4 +1,5 @@
 import BinaryJoltQed.Piop.Integer.EndpointStatements
+import BinaryJoltQed.Piop.Integer.Proofs.DecoderPairs
 import BinaryJoltQed.Piop.Integer.Proofs.Stage
 
 /-!
@@ -49,39 +50,6 @@ private theorem readBound (op : MOpcode) (column : List (RecordSource × ℕ))
 variable (plan : ConfiguredLayout) (weight : Fin (2 ^ plan.system.logBits) → F128)
     (entry : MOpcode × RecordSource)
 
-/-- The live-read functional distributes over a sum of bit tables. -/
-private noncomputable def readSum :
-    (ℕ → ℕ → ℕ → F128) →+ F128 where
-  toFun := sourceSum plan weight entry
-  map_zero' := by
-    unfold sourceSum
-    apply Finset.sum_eq_zero
-    intro slot _
-    split <;> simp
-  map_add' x y := by
-    unfold sourceSum
-    rw [← Finset.sum_add_distrib]
-    refine Finset.sum_congr rfl fun slot _ => ?_
-    cases plan.layout.slotRecord slot with
-    | none => simp
-    | some pair =>
-      obtain ⟨op, index⟩ := pair
-      simp only [Pi.add_apply, ite_add_zero, List.sum_map_add, mul_add]
-
-/-- A coefficient can be multiplied into every read before summing. -/
-private theorem readSum_mul (read : ℕ → ℕ → ℕ → F128) (v : F128) :
-    sourceSum plan weight entry read * v =
-      readSum plan weight entry (fun s i b => read s i b * v) := by
-  change _ = sourceSum plan weight entry (fun s i b => read s i b * v)
-  unfold sourceSum
-  rw [Finset.sum_mul]
-  refine Finset.sum_congr rfl fun slot _ => ?_
-  cases plan.layout.slotRecord slot with
-  | none => simp
-  | some pair =>
-    obtain ⟨op, index⟩ := pair
-    simp only [ite_mul, zero_mul, ← List.sum_map_mul_right, mul_assoc]
-
 -- CHECK: crates/binary-jolt-verifier/src/bitz/leaves/source.rs::LeafSource::reads
 -- identifies each bit read by the native router or the advice commitment.
 /-- Move the record and word sums inside the live-read functional. Only the
@@ -96,7 +64,7 @@ theorem primitiveReadSum (records : MOpcode → ℕ → MRecord)
         read (records entry.1 index) bit) =
     sourceSum plan weight entry (fun _ i b =>
       bitValue (entry.2.read (records entry.1 i) entry.1.width b)) := by
-  simp only [readSum_mul, ← map_sum]
+  simp only [Decoders.sourceSum_mul, ← map_sum]
   change sourceSum _ _ _ _ = _
   unfold sourceSum
   refine Finset.sum_congr rfl fun slot _ => ?_

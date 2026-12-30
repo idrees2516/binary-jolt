@@ -28,7 +28,6 @@ open private rankOrder countBound from BinaryJoltQed.Spec.Proofs.Straddle.Epoch1
 open private catalogue from BinaryJoltQed.Spec.Proofs.Ranks
 open private classRepresentative from BinaryJoltQed.Spec.Proofs.RunHeader
 open private classOf from BinaryJoltQed.Spec.Proofs.Counts
-open private replayFetch replayPc from BinaryJoltQed.Piop.Ports.Proofs.Run.ReplayStep
 open private MachineProofs.advice_iff from BinaryJoltQed.Piop.Integer.Bridge.Proofs.Bridge.Machine
 open private immediate_of_mode from BinaryJoltQed.Piop.Composition.Configured.Proofs.Integer
 open private integerRecord_iff_eval from BinaryJoltQed.Piop.Integer.Proofs.Configured.Trace
@@ -133,7 +132,7 @@ private theorem sailAdvice (inst : Instance shape)
   cases embedded_unique embed ed
   have hot := hot_of_embed B inst.admitted.widths embed chunks
   obtain ⟨instr, fetch, lower, _⟩ :=
-    (replayFetch (w := machineWindow inst) valid hot lanes cycle).2
+    (replayFetch valid hot lanes cycle).2
   have embedded : bits = fun j c => ofBool (B j c) := funext fun j => funext (embed j)
   have first : Protocol.EntryPc inst.admitted.widths (boolTable B) (publicRows inst) := by
     have mapped : bits = mapTable bitHom (boolTable B) :=

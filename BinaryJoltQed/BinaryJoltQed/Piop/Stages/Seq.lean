@@ -41,6 +41,8 @@ is `Stage.Cert.seq`.
   and its output claims are the second stage's.
 * `Stage.Cert.seq`: the sequence of two certified stages is certified when the first stage's
   output claims hold exactly when the second stage's input claims do.
+* `Stage.Cert.seq_with_pre`: the same when the second stage's input claims give the first stage's
+  output claims, and follow from them together with the first stage's input claims.
 * `eval_runThenRun`: the checks of two certified stages whose block outputs a function of both
   outputs.
 * `eval_fourRuns`: the checks of a block of four stages, each on the output of the one before.
@@ -130,6 +132,35 @@ theorem Stage.Cert.seq {s₁ : Stage O In Mid} {s₂ : Stage O Mid' Out} {input 
     refine c₁.bindScope (frame := True) (fun h => h.1) fun y => ?_
     exact (SoundAt.bind_of_accepts (c₂.soundAt (input y) d) fun _ _ => soundAt_output id).weaken
       (fun h => ⟨(link y d).mpr h, trivial⟩) fun _ _ h => h
+  · exact c₁.sum_errThen_le c₂.sum_errThenOutput_le
+
+/-- **Two certified stages in sequence are certified when the second stage tests the extra part of
+its input claims itself.** The link of `Stage.Cert.seq` is split in two. Forward: true input claims
+of the first stage and its true output claims give the second stage's input claims; completeness
+uses only this. Backward: the second stage's input claims give the first stage's output claims;
+soundness uses only this, so the errors are those of `Stage.Cert.seq`. The second stage's input
+claims may thus claim more than the first stage outputs, provided that the extra part follows from
+the block's input claims and the second stage tests it: an accepting run of the second stage from
+claims whose extra part is false ends with true output claims only through a bad challenge of its
+own. In Rust no stage before `memory.read` tests the claim that the straddle increments of a cycle
+do not overlap its native write; `memory.read` tests it as the coefficient of `γ_p · γ_mem` in its
+RAM read equation (`crates/binary-jolt-verifier/src/claims/ram/read_checking.rs:72-90`). -/
+theorem Stage.Cert.seq_with_pre {s₁ : Stage O In Mid} {s₂ : Stage O Mid' Out} {input : Mid → Mid'}
+    (c₁ : s₁.Cert) (c₂ : s₂.Cert)
+    (forward : ∀ x y d, s₁.Pre x d → s₁.Post y d → s₂.Pre (input y) d)
+    (backward : ∀ y d, s₂.Pre (input y) d → s₁.Post y d) :
+    (s₁.seq s₂ input).Cert := by
+  refine Stage.Cert.of_inputs ?_ ?_ ?_ ?_
+  · exact fun x d => eval_bind_keeps (c₁.keeps x d) fun _ =>
+      eval_bind_keeps (c₂.keeps _ d) fun _ _ => rfl
+  · intro x d pre
+    refine c₁.bindComplete pre fun y post => ?_
+    exact CompleteAt.bind (c₂.completeAt (forward x y d pre post)) fun _ _ reduced =>
+      completeAt_output reduced
+  · intro x d
+    refine c₁.bindScope (frame := True) (fun h => h.1) fun y => ?_
+    exact (SoundAt.bind_of_accepts (c₂.soundAt (input y) d) fun _ _ => soundAt_output id).weaken
+      (fun h => ⟨backward y d h, trivial⟩) fun _ _ h => h
   · exact c₁.sum_errThen_le c₂.sum_errThenOutput_le
 
 /-- **The checks of two `run` lines and an `output` line**: on the transcripts `tr₁` of `s₁` and

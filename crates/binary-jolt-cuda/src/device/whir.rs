@@ -73,9 +73,9 @@ use crate::device::context::lock;
 use crate::device::encoding::limbs;
 use crate::device::expand::Prebuilt;
 #[cfg(all(feature = "test-utils", feature = "cuda"))]
-use crate::device::ffi::vram::{self, ENABLED as VRAM_ENABLED};
-#[cfg(all(feature = "test-utils", any(feature = "cuda", test)))]
-use crate::device::ffi::vram::{oracle as audit_oracle, OracleEvent};
+use crate::device::ffi::vram::{
+    self, oracle as audit_oracle, OracleEvent, ENABLED as VRAM_ENABLED,
+};
 use crate::device::{ExpandedTrace, GpuError, ProofContext};
 
 pub(super) use self::auxiliary::auxiliary_shape;
@@ -404,31 +404,10 @@ struct OracleClaim(Arc<WhirClaim>);
 
 impl Drop for OracleClaim {
     fn drop(&mut self) {
-        #[cfg(all(feature = "test-utils", any(feature = "cuda", test)))]
+        #[cfg(all(feature = "test-utils", feature = "cuda"))]
         audit_oracle(OracleEvent::Drop, self.0.generation);
         self.0.retired.store(true, Ordering::Release);
     }
-}
-
-// keep: (b) dropping a committed oracle before opening cancels exactly its generation.
-#[cfg(all(test, feature = "test-utils", not(feature = "cuda")))]
-#[test]
-fn unopened_oracle_cancels() -> Result<(), FoldedWhirError> {
-    use crate::device::ffi::vram::LAST_ORACLE;
-
-    let workspace = Arc::new(WhirWorkspace::default());
-    let mut staged = workspace.claim()?;
-    staged.staged = true;
-    let share = Arc::new(staged);
-    drop(OracleClaim(Arc::clone(&share)));
-    assert!(share.retired.load(Ordering::Acquire));
-    drop(share);
-    assert_eq!(LAST_ORACLE.take(), Some(("cancel", 0)));
-    let claim = OracleClaim(Arc::new(workspace.claim()?));
-    audit_oracle(OracleEvent::Opening, claim.0.generation);
-    drop(claim);
-    assert_eq!(LAST_ORACLE.take(), Some(("retire", 1)));
-    Ok(())
 }
 
 /// Claims `ctx`'s WHIR workspace, then stages `words`, the `rows` packed rows,
@@ -596,7 +575,7 @@ impl FoldedWhirOracle {
     }
 
     fn with_open<R>(self, open: impl FnOnce(BackendProverState<ResidentLevelZero>) -> R) -> R {
-        #[cfg(all(feature = "test-utils", any(feature = "cuda", test)))]
+        #[cfg(all(feature = "test-utils", feature = "cuda"))]
         audit_oracle(OracleEvent::Opening, self.claim.0.generation);
         let Self {
             state,

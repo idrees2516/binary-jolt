@@ -9,9 +9,11 @@ use crate::bitz::piop::{IntegerPads, RESIDUAL_SLOTS};
 use crate::bitz::plan::{BitzVersion, IntegerClass, NONTERMINAL_R_MIN};
 use crate::commitment::StaticGeometry;
 use crate::grinding::GrindBits;
+use crate::stages::link::binary::descriptor::KeccakRecordShape;
 use crate::stages::memory::records;
 use binary_jolt_arith::family::capacity::RecordType;
 use binary_jolt_arith::layout::{chunk_counts, MAX_LOG_K_BYTECODE, MAX_LOG_K_RAM};
+use binary_jolt_keccak::Shape;
 
 /// What each level's lanes hold besides their messages, and on which domain.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -535,7 +537,7 @@ pub fn classes_allowance(log_T: u32) -> Option<u64> {
 /// `log_K_bytecode ≥ 1` rounds, and [`ACTIVITY_PADS`] (`specs/zk-whir.md`, "Ordinary layout").
 pub fn crossing_pads(log_T: u32) -> Option<u64> {
     let t = u64::from(log_T);
-    let host = u64::try_from(records::pads(usize::try_from(log_T).ok()?)?).ok()?;
+    let host = u64::try_from(records::pads(usize::try_from(log_T).ok()?, 0)?).ok()?;
     let r = u64::from(classes_allowance(log_T)?.ilog2()) + 1;
     let digits = t.div_ceil(4) + u64::try_from(MAX_LOG_K_RAM.div_ceil(4)).ok()?;
     let stages = 13 * t.div_ceil(4) + 146 + t + digits * r + 2 * (r - 1);
@@ -545,6 +547,27 @@ pub fn crossing_pads(log_T: u32) -> Option<u64> {
 /// The pads that the straddle family hosts add when they read the records host's private
 /// activity in place of their public tiles, with both straddle kinds present.
 pub const ACTIVITY_PADS: u64 = 11;
+
+/// The most pads that the Keccak classes of a private front at `log_T` add to the
+/// [`crossing_pads`] (`specs/zk-whir.md`, "Ordinary layout"): the records host's flag lanes,
+/// the GKR proof of a batch of at most [`classes_allowance`] permutations, at least
+/// `Shape::MIN_LOG_INSTANCES`, and `1100 + 16 log_T` for the other Keccak stages of both
+/// partitions (the bytecode batch, output lanes, splits and router sends, with their slots
+/// and residual cells, and a second committed sheet's `open.columns`). That last term bounds
+/// the counted plans of public fronts up to `log_T = 28` and bytecode exponent 24, with Keccak
+/// classes alone or beside every crossing class and full Zbc and Xgf128 classes, by at least
+/// 130 cells.
+pub fn keccak_pads(log_T: u32) -> Option<u64> {
+    let t = usize::try_from(log_T).ok()?;
+    let flags = records::pads(t, records::flag_width(true))? - records::pads(t, 0)?;
+    let instances = usize::try_from(classes_allowance(log_T)?.ilog2()).ok()?;
+    let shape = Shape::new(
+        instances.max(Shape::MIN_LOG_INSTANCES),
+        KeccakRecordShape::GKR_DEPTH,
+    );
+    let gkr = u64::try_from(flags + shape.ok()?.proof_len()).ok()?;
+    gkr.checked_add(1100 + 16 * u64::from(log_T))
+}
 
 /// The first bit of the Classes range in the shape stream of a public Single:
 /// after the endpoint `f, h` of `64 + n_bc` bits and the halt-stall column `p`
@@ -637,13 +660,19 @@ pub fn bitz_pad_bits(log_T: u32) -> Option<u64> {
 
 /// [`private_carry`] at the [`single_shape_bits`] of a public RV64I trace with bytecode
 /// exponent [`PRICED_BYTECODE_EXPONENT`], and on a BitZ row the [`bitz_pad_bits`] after
-/// them, plus the committed and advice cells of `mode`.
-pub fn private_trace_carry(log_T: u32, mode: CarryMode) -> Option<u64> {
+/// them, plus the committed and advice cells of `mode` and, on a row of a configuration with
+/// Xkeccak, the [`keccak_pads`].
+pub fn private_trace_carry(log_T: u32, mode: CarryMode, keccak: bool) -> Option<u64> {
     let mut shape_bits = single_shape_bits(log_T, PRICED_BYTECODE_EXPONENT)?;
     if matches!(mode, CarryMode::BitzPublic | CarryMode::BitzCommitted) {
         shape_bits = shape_bits.checked_add(bitz_pad_bits(log_T)?)?;
     }
     let carry = private_carry(log_T, shape_bits)?;
+    let carry = if keccak {
+        carry.checked_add(keccak_pads(log_T)?)?
+    } else {
+        carry
+    };
     let (d_bc, _) = chunk_counts(MAX_LOG_K_BYTECODE, MAX_LOG_K_RAM)?;
     let committed = committed_pads(StaticGeometry::MAX_LOG_IMAGE_WORDS, d_bc)?;
     match mode {

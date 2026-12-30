@@ -9,8 +9,8 @@ separate upper segment. The slot then selects one of its dyadic rectangles.
 
 namespace BinaryJoltQed.Piop.Integer.Records
 
-open private tileRecords records_perm mem_records placed_index from
-  BinaryJoltQed.Piop.Integer.Records.Proofs.Bridge
+open private mem_records placed_index from BinaryJoltQed.Piop.Integer.Records.Proofs.Bridge
+open BinaryJoltQed.Piop.Integer.Records.LayoutProof (tileRecords records_perm)
 
 /-- The list for the upper segment discards the narrow records from the shared order. -/
 private def wideRecords (tiles : List SharedTile) : List (MOpcode × ℕ) :=

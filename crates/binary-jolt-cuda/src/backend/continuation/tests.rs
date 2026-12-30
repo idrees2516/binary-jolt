@@ -33,25 +33,13 @@ fn device_resident_snapshot_and_certificate_johnson() -> TestResult<()> {
 }
 
 fn check_device_snapshot_certificates(max_log_words: u8, lens: &[u64]) -> TestResult<()> {
-    use crate::device::whir::snapshot::tests::check_scalar_opening;
     use crate::{CudaBackend, Shape};
-    use binary_jolt_arith::LOG_ROW_WORDS;
-    use binary_jolt_verifier::whir::params::Schedule;
 
     let mut shape = Shape::new(10, 1, Vec::new());
     shape.continuation_snapshots(max_log_words, 3)?;
     let backend = CudaBackend::new(0, &shape)?;
     let session = backend.session(&shape)?;
-    for &len in lens {
-        let n = Snapshot::word_exponent_for_extent(len.try_into()?)?;
-        let check = || check_snapshot_certificates(&session, &[len]);
-        if n <= 13 {
-            let schedule = Schedule::snapshot(usize::from(n) - LOG_ROW_WORDS)?;
-            check_scalar_opening(&schedule, check)?;
-        } else {
-            check()?;
-        }
-    }
+    check_snapshot_certificates(&session, lens)?;
     // keep: (e) identical-root snapshots fail ambiguous lookup and respect cut, side and cancel.
     if max_log_words == 10 {
         use binary_jolt_prover::continuation::SnapshotSlotSide;

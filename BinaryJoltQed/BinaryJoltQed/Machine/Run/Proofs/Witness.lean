@@ -85,8 +85,11 @@ theorem crossing_spec (lines : cfg.ZicclsmLines)
       simpa using congrArg (fun x => base.ramReadValue ^^^ x) update
     | _ => contradiction
 
-/-- A kind selected by a row has exactly the load/store polarity of that row. -/
-private theorem record_family (lines : cfg.ZicclsmLines) {r : StraddleRecord}
+/-- **A straddle record agreeing with a cycle has the cycle's load/store family**: under the
+Zicclsm load and store lines, a record that agrees with the fetched row `bc` is a store record
+exactly when `bc` stores. The record's access kind is the row's, and the Zicclsm lines map each
+load variant to a load kind and each store variant to a store kind. -/
+theorem straddleRecord_family_of_agrees (lines : cfg.ZicclsmLines) {r : StraddleRecord}
     (agree : r.Agrees cfg σ bc base parts) :
     r.family = if stores bc then .store else .load := by
   have kind := agree.kind
@@ -203,7 +206,8 @@ private theorem witness_row (lines : cfg.ZicclsmLines) (encode : IntegerEncoder)
         have mem : r ∈ recordsAt records j.val := by simp [e]
         have agree := check.agrees r mem
         have tag : r.cycle = j.val := by simpa using (List.mem_filter.mp mem).2
-        exact ⟨[r], by simp [tag], r, by simp [recordsAt, tag], record_family lines agree, agree⟩
+        exact ⟨[r], by simp [tag], r, by simp [recordsAt, tag],
+          straddleRecord_family_of_agrees lines agree, agree⟩
     · rw [ite_eq_right crossing]
       exact ⟨[], by simp, rfl⟩
   obtain ⟨rs, tags, record⟩ := straddle

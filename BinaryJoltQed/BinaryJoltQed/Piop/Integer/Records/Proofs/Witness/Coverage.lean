@@ -12,8 +12,9 @@ namespace BinaryJoltQed.Piop.Integer.Records
 open Interactive
 open BF128Ghash (toBitVec_add toBitVec_ofBitVec toBitVec_zero)
 
-open private tileRecords records_perm records_nodup mem_records rank_none rank_record record_rank
-  from BinaryJoltQed.Piop.Integer.Records.Proofs.Bridge
+open private records_nodup mem_records rank_none rank_record record_rank from
+  BinaryJoltQed.Piop.Integer.Records.Proofs.Bridge
+open BinaryJoltQed.Piop.Integer.Records.LayoutProof (tileRecords records_perm)
 
 /-- A sum of vectors with a zero coefficient at a given bit has zero there too. -/
 private theorem sum_zero_bit {α : Type} (s : Finset α) (f : α → SparseField) (i : ℕ)

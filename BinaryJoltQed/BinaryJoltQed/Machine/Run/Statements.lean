@@ -4,7 +4,9 @@ import BinaryJoltQed.Machine.Run.Defs
 /-!
 # Whole runs of a configured proof: the statements
 
-Two groups of statements, for the configuration of mask 3 (RV64I with M and Zicclsm).
+Two groups of statements. The Sail lift of soundness (`ConfiguredSailExtractSound`) holds for every
+configuration with the Zicclsm lines (`Configuration.ZicclsmLines`: masks 2, 3, 6 and 7); the other
+whole-run statements are for the configuration of mask 3 (RV64I with M and Zicclsm).
 
 From Sail to the machine: one machine step that keeps the code words is one successfully
 retiring Sail step (`SailStepOfExec`); a successfully retiring Sail step lands at the PC of the
@@ -246,7 +248,9 @@ def ConfiguredStoresRefineOfProtection : Prop :=
           (Constraints.Run.windowOf cfg _ lowestAddress haligned hfits)
           (Constraints.Run.extract cfg widths bits records pub 0)
 
-/-- **The Sail lift of configured soundness for mask 3.** Under the configured premises of
+/-- **The Sail lift of configured soundness under the Zicclsm lines.** For every configuration
+with misaligned accesses and the ordinary jump rules (`Configuration.ZicclsmLines`, masks 2, 3, 6
+and 7, so mask 2 `RV64I_Zicclsm` as well as mask 3), under the configured premises of
 soundness and of protection, for every Sail state `s₀` that represents the configured extracted
 initial state, there are a first halt `n` of the extracted trace and Sail states `s 0 = s₀` to
 `s n` that form an admissible Sail run (`AdmissibleSailRun`): each step retires successfully,
@@ -256,7 +260,7 @@ outputs. Each `s m` represents extracted state `m`, and the extracted states bef
 halt. This is `Run.SailExtractSoundProtected` for the configured extractor and window, with the
 Sail states returned. -/
 def ConfiguredSailExtractSound : Prop :=
-  ∀ (F : Type) [Field F] [CharP F 2] [DecidableEq F] (cfg : Configuration), cfg.mask = 3 →
+  ∀ (F : Type) [Field F] [CharP F 2] [DecidableEq F] (cfg : Configuration), cfg.ZicclsmLines →
     ∀ (logT : ℕ) (widths : ChunkWidths) (bits : Fin (2 ^ logT) → Fin 256 → F)
       (records : List StraddleRecord)
       (pub : PublicRows (logKRam widths) (logKBytecode widths)) (lowestAddress : Word)

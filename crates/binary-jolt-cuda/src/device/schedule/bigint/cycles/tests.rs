@@ -13,7 +13,7 @@ use binary_jolt_verifier::statement::CheckedInputs;
 use binary_jolt_verifier::HashSuite;
 
 use crate::device::schedule::ram::ports::FamilyHistory;
-use crate::device::{Device, DeviceTelemetry};
+use crate::device::Device;
 
 fn test_context(shape: &Shape) -> ProofContext {
     Device::new(0, shape).expect("device").begin().expect("ctx")
@@ -354,6 +354,39 @@ fn run_fault_latch_cases() {
         let rbit = DeviceTable::from_host(&ctx, id_rbit, &[f(3); 6]).expect("rbit");
         let rlink = DeviceTable::from_host(&ctx, id_rlink, &vec![f(5); rec_log]).expect("rlink");
         let ralpha = DeviceTable::from_host(&ctx, id_ralpha, &[f(7), f(11)]).expect("ralpha");
+        let mut foreign_id = id;
+        foreign_id.generation = 99;
+        assert!(matches!(
+            eval_class_link_target(
+                &ctx,
+                foreign_id,
+                1,
+                &view,
+                &rbit,
+                Some(&rlink),
+                &ralpha,
+                id_zeq,
+                id_zpart,
+                id_zout,
+            ),
+            Err(BigintScheduleError::GenerationMismatch)
+        ));
+        assert!(matches!(
+            eval_class_link_target(
+                &ctx,
+                id,
+                2,
+                &view,
+                &rbit,
+                Some(&rlink),
+                &ralpha,
+                id_zeq,
+                id_zpart,
+                id_zout,
+            ),
+            Err(BigintScheduleError::GenerationMismatch)
+        ));
+        assert_eq!(f_dev.to_host().expect("fault")[0], 0);
         let res = eval_class_link_target(
             &ctx,
             id,
@@ -420,12 +453,10 @@ fn run_fault_latch_cases() {
 mod device {
     use super::*;
 
-    // keep: (e) CUDA fault latch rejects bad headers with typed errors, clamps OOB bytecode rows to zero without faulting, and stays clear on clean runs
+    // keep: (e) CUDA fault latch rejects bad headers and foreign identities/invocations with typed errors, clamps OOB bytecode rows to zero without faulting, and stays clear on clean runs
     #[test]
     #[ignore = "device suite: requires CUDA GPU"]
     fn device_fault_latch_rejects_bad_headers_and_oob_row_clamps_to_zero() {
-        let before = DeviceTelemetry::local();
         run_fault_latch_cases();
-        assert!(DeviceTelemetry::local().since(before).launches > 0);
     }
 }

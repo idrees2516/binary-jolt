@@ -1,18 +1,18 @@
-import BinaryJoltQed.Piop.Integer.Records.Proofs.Sparse.Claims
-import BinaryJoltQed.Piop.Integer.Records.Proofs.Sparse.Comparison
+import BinaryJoltQed.Piop.Integer.Records.Proofs.RecordTests
 import BinaryJoltQed.Piop.Stages.M.Outer.Comparison
 import BinaryJoltQed.Piop.Stages.BatchCert
-import VCVio.OracleComp.Constructions.SampleableType.SchwartzZippel
 
 /-!
 # Certificates of the sparse comparison and sign-extension draws
 
-A failing record makes the comparison claim, as a function of the draws $\tau, \xi, \alpha, \beta$,
-a nonzero polynomial: multilinear in $\tau$ and $\xi$ and linear in $(\alpha, \beta)$, of total
-degree at most $m + 7$. A destination word that is not sign-extended makes the sign-extension
-claim a nonzero multilinear polynomial in $\tau, \xi$, of total degree at most $m + 6$. The
+A failing record makes the comparison claim, as a function of the draws `τ, ξ, α, β`,
+a nonzero polynomial: multilinear in `τ` and `ξ` and linear in `(α, β)`, of total
+degree at most `m + 7`. A destination word that is not sign-extended makes the sign-extension
+claim a nonzero multilinear polynomial in `τ, ξ`, of total degree at most `m + 6`. The
 Schwartz–Zippel lemma bounds the draws at which they vanish. These are Rust's losses
-(`crates/binary-jolt-verifier/src/bitz/sparse.rs:400` and line 423).
+(`crates/binary-jolt-verifier/src/bitz/sparse.rs:400` and line 423). A block's draws are the
+records layer's draws of one block at offset zero, so both bounds are the records layer's tests
+`Integer.Records.DrawProof.comparison_test` and `Integer.Records.DrawProof.sign_test`.
 
 ## Main statements
 
@@ -28,238 +28,110 @@ namespace BinaryJoltQed.Piop.Stages.M
 
 open Interactive OracleComp MvPolynomial
 open Verifier.Transcript (F128)
-open Integer.Records (MemberClaimHolds comparisonMember pointEq subPoint boolField)
+open Integer.Records (MemberClaimHolds comparisonMember drawAt drawRange)
+open Integer.Records.DrawProof (Test)
 open Integer.Records.SparseProof (host_cube comparison_terminal)
 open scoped ENNReal BigOperators
 
-/-- **Schwartz–Zippel for a function of the draws.** A function of a uniform draw that a nonzero
-polynomial of total degree at most `d` computes vanishes with probability at most `d / q`. -/
-theorem prob_eq_zero_le_of_totalDegree {n d : ℕ} (f : (Fin n → F128) → F128)
-    (p : MvPolynomial (Fin n) F128) (value : ∀ x, eval x p = f x) (degree : p.totalDegree ≤ d)
-    (nonzero : ¬ ∀ x, f x = 0) :
-    Pr{let x ← $ᵗ (Fin n → F128)}[f x = 0] ≤ (d : ℝ≥0∞) / Fintype.card F128 := by
-  have hp : p ≠ 0 := fun h => nonzero fun x => by rw [← value, h, map_zero]
-  simpa only [value] using prEvent_eval_eq_zero_univ_le_div (F := F128) p hp degree
-
-section Weights
-
-variable {m n : ℕ} (vars : Fin m → Fin n)
-
-/-- The equality weight $\mathrm{eq}(x|_{vars}, y)$ as a polynomial in `x`, one affine factor
-$(1 - y_j) + x_j (2 y_j - 1)$ per coordinate. -/
-def eqPoly (y : Fin m → F128) : MvPolynomial (Fin n) F128 :=
-  ∏ j, (C (1 - y j) + X (vars j) * C (2 * y j - 1))
-
-theorem eval_eqPoly (y : Fin m → F128) (x : Fin n → F128) :
-    eval x (eqPoly vars y) = pointEq (fun j => x (vars j)) y := by
-  simp only [eqPoly, pointEq, map_prod, map_add, map_mul, eval_C, eval_X]
-  exact Finset.prod_congr rfl fun j _ => by ring
-
-/-- The Boolean weight $\mathrm{eq}(x|_{vars}, i)$ of an index as a polynomial in `x`. -/
-def cubeWeightPoly (i : ℕ) : MvPolynomial (Fin n) F128 :=
-  ∏ k : Fin m, if i.testBit k then X (vars k) else 1 - X (vars k)
-
-theorem eval_cubeWeightPoly (i : ℕ) (x : Fin n → F128) :
-    eval x (cubeWeightPoly vars i) = Integer.cubeWeight (fun k => x (vars k)) i := by
-  simp only [cubeWeightPoly, Integer.cubeWeight, map_prod, apply_ite (eval x), map_sub, map_one,
-    eval_X]
-
-private theorem totalDegree_X_le (i : Fin n) :
-    (X i : MvPolynomial (Fin n) F128).totalDegree ≤ 1 :=
-  (totalDegree_X i).le
-
-private theorem totalDegree_prod_le_card {f : Fin m → MvPolynomial (Fin n) F128}
-    (h : ∀ j, (f j).totalDegree ≤ 1) : (∏ j, f j).totalDegree ≤ m :=
-  (totalDegree_finsetProd _ _).trans
-    ((Finset.sum_le_sum fun j _ => h j).trans (by simp))
-
-theorem totalDegree_eqPoly (y : Fin m → F128) : (eqPoly vars y).totalDegree ≤ m :=
-  totalDegree_prod_le_card fun j => (totalDegree_add _ _).trans (max_le
-    ((totalDegree_C _).le.trans (Nat.zero_le _))
-    ((totalDegree_mul _ _).trans
-      (Nat.add_le_add (totalDegree_X_le (vars j)) (totalDegree_C _).le)))
-
-theorem totalDegree_cubeWeightPoly (i : ℕ) : (cubeWeightPoly vars i).totalDegree ≤ m := by
-  unfold cubeWeightPoly
-  exact totalDegree_prod_le_card fun k => by
-    split_ifs
-    · exact totalDegree_X_le _
-    · exact (totalDegree_sub _ _).trans (max_le (totalDegree_one.le.trans (Nat.zero_le _))
-      (totalDegree_X_le _))
-
-end Weights
+/-- **A record test bounds a carried draw.** When the input claims or the carried claims are
+false, the uniform draws make the tested claim and the carried claims true with probability at
+most the test's degree over the field size (Schwartz–Zippel). -/
+private theorem carried_le {n d : ℕ} {P C : Prop} {Q : (Fin n → F128) → Prop}
+    (test : Test d P Q) (bad : ¬ (P ∧ C)) :
+    Pr{let x ← $ᵗ (Fin n → F128)}[Q x ∧ C] ≤ (d : ℝ≥0∞) / Fintype.card F128 := by
+  by_cases carry : C
+  · obtain ⟨p, nonzero, degree, root⟩ := test.2 fun pass => bad ⟨pass, carry⟩
+    exact (prEvent_mono _ _ _ fun x h => root x h.1).trans
+      (prEvent_eval_eq_zero_univ_le_div (F := F128) p nonzero degree)
+  · exact (prEvent_mono _ _ (fun _ => False) fun _ h => carry h.2).trans (by simp)
 
 namespace ComparisonBlock
 
 variable {O : OracleBundle} (block : ComparisonBlock O)
 
-/-- The summand of a comparison at a point is $\mathrm{eq}(\tau, i)
-(\alpha \, \mathrm{eq}(\xi, b) \, a \, b' + \beta \, e \, y)$, with $a, b', e, y$ independent of the
-draws. -/
-private theorem summand_shape (op : Integer.Records.MOpcode) (n : ℕ)
-    (r : ℕ → Integer.Records.MRecord) (live : ℕ) (point : Fin (12 + n) → F128) :
-    ∃ a b e y : F128, ∀ tau xi (alpha beta : F128),
-      (comparisonMember op n r tau xi alpha beta live).summand point =
-        pointEq tau (subPoint point 12 n) *
-          (alpha * pointEq xi (subPoint point 0 6) * a * b + beta * e * y) :=
-  ⟨_, _, _, _, fun _ _ _ _ => rfl⟩
+/-- The block's member is the records layer's comparison member read from the draws at offset
+zero. -/
+private theorem member_eq (d : O.Data) (c : block.Draws) :
+    block.member d c = comparisonMember block.opcode block.logCapacity (block.records d)
+      (drawRange c 0 block.logCapacity) (drawRange c (0 + block.logCapacity) 6)
+      (drawAt c (0 + block.logCapacity + 6)) (drawAt c (0 + block.logCapacity + 7)) block.live := by
+  have hτ : block.tau c = drawRange c 0 block.logCapacity := funext fun j => by
+    simp [tau, drawRange, drawAt, show j.val < block.logCapacity + 8 by omega]
+  have hξ : block.xi c = drawRange c (0 + block.logCapacity) 6 := funext fun j => by
+    simp [xi, drawRange, drawAt, show j.val < 8 by omega]
+  have hα : block.alpha c = drawAt c (0 + block.logCapacity + 6) := by simp [alpha, drawAt]
+  have hβ : block.beta c = drawAt c (0 + block.logCapacity + 7) := by simp [beta, drawAt]
+  rw [member, hτ, hξ, hα, hβ]
 
-/-- The coordinate of $\tau_j$ among the draws. -/
-def tauVar (j : Fin block.logCapacity) : Fin (block.logCapacity + 8) := ⟨j, by omega⟩
-
-/-- The coordinate of $\xi_j$ among the draws. -/
-def xiVar (j : Fin 6) : Fin (block.logCapacity + 8) := ⟨block.logCapacity + j, by omega⟩
-
-/-- The comparison claim on fixed data is a polynomial in the draws of total degree at most
-$m + 7$. -/
-private theorem claim_poly (d : O.Data) :
-    ∃ p : MvPolynomial (Fin (block.logCapacity + 8)) F128,
-      p.totalDegree ≤ block.logCapacity + 7 ∧
-        ∀ c, eval c p = Integer.Records.cubeSum (block.member d c).summand := by
-  choose a b e y h using fun x : Fin (2 ^ (12 + block.logCapacity)) =>
-    summand_shape block.opcode block.logCapacity (block.records d) block.live
-      fun j => boolField (x.val.testBit j)
-  let pt := fun x : Fin (2 ^ (12 + block.logCapacity)) => fun j : Fin (12 + block.logCapacity) =>
-    boolField (x.val.testBit j)
-  refine ⟨∑ x, eqPoly block.tauVar (subPoint (pt x) 12 block.logCapacity) *
-      (X ⟨block.logCapacity + 6, by omega⟩ * eqPoly block.xiVar (subPoint (pt x) 0 6) *
-          C (a x) * C (b x) + X ⟨block.logCapacity + 7, by omega⟩ * C (e x) * C (y x)),
-    totalDegree_finsetSum_le fun x _ => ?_, fun c => ?_⟩
-  · have hτ := totalDegree_eqPoly block.tauVar (subPoint (pt x) 12 block.logCapacity)
-    have hξ := totalDegree_eqPoly block.xiVar (subPoint (pt x) 0 6)
-    have hα := totalDegree_X_le (n := block.logCapacity + 8) ⟨block.logCapacity + 6, by omega⟩
-    have hβ := totalDegree_X_le (n := block.logCapacity + 8) ⟨block.logCapacity + 7, by omega⟩
-    refine (totalDegree_mul _ _).trans (Nat.add_le_add hτ ((totalDegree_add _ _).trans
-      (max_le ?_ ?_)))
-    · refine (totalDegree_mul _ _).trans ((Nat.add_le_add ((totalDegree_mul _ _).trans
-        (Nat.add_le_add ((totalDegree_mul _ _).trans (Nat.add_le_add hα hξ))
-          (totalDegree_C _).le))
-          (totalDegree_C _).le).trans (by omega))
-    · exact (totalDegree_mul _ _).trans ((Nat.add_le_add ((totalDegree_mul _ _).trans
-        (Nat.add_le_add hβ (totalDegree_C _).le)) (totalDegree_C _).le).trans (by omega))
-  · simp only [map_sum, map_mul, map_add, eval_X, eval_C, eval_eqPoly]
-    exact Finset.sum_congr rfl fun x _ => (h x _ _ _ _).symm
-
-/-- Draws with given $\tau, \xi, \alpha, \beta$. -/
-def drawsOf (τ : Fin block.logCapacity → F128) (ξ : Fin 6 → F128) (α β : F128) :
-    block.Draws :=
-  fun j => if h : j.val < block.logCapacity then τ ⟨j, h⟩
-    else if h' : j.val < block.logCapacity + 6 then ξ ⟨j - block.logCapacity, by omega⟩
-    else if j.val = block.logCapacity + 6 then α else β
-
-private theorem member_drawsOf (d : O.Data) (τ ξ) (α β : F128) :
-    block.member d (block.drawsOf τ ξ α β) =
-      comparisonMember block.opcode block.logCapacity (block.records d) τ ξ α β block.live := by
-  have hτ : block.tau (block.drawsOf τ ξ α β) = τ := funext fun j => by
-    simp only [tau, drawsOf, dite_eq_left j.isLt]
-  have hξ : block.xi (block.drawsOf τ ξ α β) = ξ := funext fun j => by
-    simp only [xi, drawsOf,
-      dite_eq_right (show ¬ block.logCapacity + j.val < block.logCapacity by omega),
-      dite_eq_left (show block.logCapacity + j.val < block.logCapacity + 6 by omega)]
-    exact congrArg ξ (Fin.ext (Nat.add_sub_cancel_left ..))
-  have hα : block.alpha (block.drawsOf τ ξ α β) = α := by
-    simp only [alpha, drawsOf,
-      dite_eq_right (show ¬ block.logCapacity + 6 < block.logCapacity by omega),
-      dite_eq_right (show ¬ block.logCapacity + 6 < block.logCapacity + 6 by omega), ↓reduceIte]
-  have hβ : block.beta (block.drawsOf τ ξ α β) = β := by
-    simp only [beta, drawsOf,
-      dite_eq_right (show ¬ block.logCapacity + 7 < block.logCapacity by omega),
-      dite_eq_right (show ¬ block.logCapacity + 7 < block.logCapacity + 6 by omega),
-      ite_eq_right (show block.logCapacity + 7 ≠ block.logCapacity + 6 by omega)]
-  simp only [member, hτ, hξ, hα, hβ]
+/-- **The comparison claim is the records layer's comparison test** of one block at offset zero:
+records that pass give the claim at every draw, and a failing record fixes a nonzero polynomial
+of total degree at most `m + 7` that vanishes wherever the claim holds. -/
+theorem claim_test (d : O.Data) :
+    Test (block.logCapacity + 7) (block.Passes d) (block.ClaimHolds d) :=
+  (Integer.Records.DrawProof.comparison_test (n := block.logCapacity + 8) (start := 0)
+    block.present (by omega) le_rfl (block.records d) block.live).congr Iff.rfl
+    fun c => by rw [ClaimHolds, member_eq]
 
 end ComparisonBlock
 
 variable {O : OracleBundle} {In : Type}
 
-/-- **The comparison draw is certified** with error $(m + 7)/q$. From records that pass the
+/-- **The comparison draw is certified** with error `(m + 7)/|F|`. From records that pass the
 comparison, the claim holds at every draw. From a failing record it holds at a uniform draw with
-probability at most $(m + 7)/q$; false carried claims stay false. -/
+probability at most `(m + 7)/|F|`; false carried claims stay false. -/
 theorem comparisonDrawStage_cert (block : ComparisonBlock O) (Carry : In → O.Data → Prop) :
     (comparisonDrawStage block Carry).Cert := by
-  have iff := Integer.Records.SparseProof.comparison_test block.opcode block.comparison
-    block.present block.logCapacity
-  refine drawStage_cert (fun x d c pre => ⟨(iff _).mp pre.1 _ _ _ _, pre.2⟩) fun x d bad => ?_
-  by_cases carry : Carry x d
-  · obtain ⟨p, degree, value⟩ := block.claim_poly d
-    have nonzero : ¬ ∀ c, Integer.Records.cubeSum (block.member d c).summand = 0 :=
-      fun zero => bad ⟨(iff _).mpr fun τ ξ α β => by
-        have h := zero (block.drawsOf τ ξ α β)
-        rw [block.member_drawsOf] at h
-        exact h, carry⟩
-    exact (prEvent_mono _ _ _ fun c h => h.1).trans
-      (prob_eq_zero_le_of_totalDegree _ p value degree nonzero)
-  · exact (prEvent_mono _ _ (fun _ => False) fun _ h => carry h.2).trans (by simp)
+  refine drawStage_cert (fun _ d c pre => ?_) fun x d bad => ?_
+  · exact ⟨(block.claim_test d).1 pre.1 c, pre.2⟩
+  · exact carried_le (Q := block.ClaimHolds d) (C := Carry x d) (block.claim_test d) bad
 
 namespace SignExtBlock
 
 variable (block : SignExtBlock O)
 
-/-- The sign-extension claim on fixed data is a polynomial in the draws of total degree at most
-$m + 6$. -/
-private theorem claim_poly (d : O.Data) :
-    ∃ p : MvPolynomial (Fin (block.logCapacity + 6)) F128,
-      p.totalDegree ≤ block.logCapacity + 6 ∧ ∀ c, eval c p = block.claim d c := by
-  let tauVar : Fin block.logCapacity → Fin (block.logCapacity + 6) := fun j => ⟨j, by omega⟩
-  let xiVar : Fin 6 → Fin (block.logCapacity + 6) := fun j =>
-    ⟨block.logCapacity + j, by omega⟩
-  refine ⟨∑ i : Fin (2 ^ block.logCapacity), cubeWeightPoly tauVar i *
-      ∑ b ∈ (Finset.range 64).filter (block.signBit < ·), cubeWeightPoly xiVar b *
-        C (boolField ((block.records d i).rd.getLsbD b) +
-          boolField ((block.records d i).rd.getLsbD block.signBit)),
-    totalDegree_finsetSum_le fun i _ => ?_, fun c => ?_⟩
-  · refine (totalDegree_mul _ _).trans (Nat.add_le_add (totalDegree_cubeWeightPoly _ _)
-      (totalDegree_finsetSum_le fun b _ => ?_))
-    exact (totalDegree_mul _ _).trans ((Nat.add_le_add (totalDegree_cubeWeightPoly _ _)
-      (totalDegree_C _).le).trans (by omega))
-  · simp only [map_sum, map_mul, eval_C, eval_cubeWeightPoly]
-    rfl
+/-- The block's claim is the records layer's sign-extension claim read from the draws at offset
+zero. -/
+private theorem claim_eq (d : O.Data) (c : block.Draws) :
+    block.claim d c = Integer.Records.signExtensionClaim block.signBit block.logCapacity
+      (block.records d) (drawRange c 0 block.logCapacity)
+      (drawRange c (0 + block.logCapacity) 6) := by
+  have hτ : block.tau c = drawRange c 0 block.logCapacity := funext fun j => by
+    simp [tau, drawRange, drawAt, show j.val < block.logCapacity + 6 by omega]
+  have hξ : block.xi c = drawRange c (0 + block.logCapacity) 6 := funext fun j => by
+    simp [xi, drawRange, drawAt]
+  rw [claim, hτ, hξ]
 
-/-- Draws with given $\tau, \xi$. -/
-def drawsOf (τ : Fin block.logCapacity → F128) (ξ : Fin 6 → F128) : block.Draws :=
-  fun j => if h : j.val < block.logCapacity then τ ⟨j, h⟩
-    else ξ ⟨j - block.logCapacity, by omega⟩
-
-private theorem claim_drawsOf (d : O.Data) (τ ξ) :
-    block.claim d (block.drawsOf τ ξ) =
-      Integer.Records.signExtensionClaim block.signBit block.logCapacity (block.records d)
-        τ ξ := by
-  have hτ : block.tau (block.drawsOf τ ξ) = τ := funext fun j => by
-    simp only [tau, drawsOf, dite_eq_left j.isLt]
-  have hξ : block.xi (block.drawsOf τ ξ) = ξ := funext fun j => by
-    simp only [xi, drawsOf,
-      dite_eq_right (show ¬ block.logCapacity + j.val < block.logCapacity by omega)]
-    exact congrArg ξ (Fin.ext (Nat.add_sub_cancel_left ..))
-  simp only [claim, hτ, hξ]
+/-- **The sign-extension claim is the records layer's sign-extension test** of one block at
+offset zero, with total degree at most `m + 6`. -/
+theorem claim_test (d : O.Data) :
+    Test (block.logCapacity + 6) (block.Extended d) (fun c => block.claim d c = 0) :=
+  (Integer.Records.DrawProof.sign_test (n := block.logCapacity + 6) (start := 0)
+    block.signBit_lt (by omega) le_rfl (block.records d)).congr Iff.rfl
+    fun c => by rw [claim_eq]
 
 end SignExtBlock
 
-/-- **The sign-extension draw is certified** with error $(m + 6)/q$. When every destination word
+/-- **The sign-extension draw is certified** with error `(m + 6)/|F|`. When every destination word
 is sign-extended, the zero claim on `RdOut` holds at every draw. Otherwise it holds at a uniform
-draw with probability at most $(m + 6)/q$; false carried claims stay false. -/
+draw with probability at most `(m + 6)/|F|`; false carried claims stay false. -/
 theorem signExtDrawStage_cert (block : SignExtBlock O) (Carry : In → O.Data → Prop) :
     (signExtDrawStage block Carry).Cert := by
-  have iff := Integer.Records.SparseProof.sign_test block.signBit block.signBit_lt
-    block.logCapacity
-  refine drawStage_cert (fun x d c pre => ⟨(iff _).mp pre.1 _ _, pre.2⟩) fun x d bad => ?_
-  by_cases carry : Carry x d
-  · obtain ⟨p, degree, value⟩ := block.claim_poly d
-    have nonzero : ¬ ∀ c, block.claim d c = 0 := fun zero => bad ⟨(iff _).mpr fun τ ξ => by
-      rw [← block.claim_drawsOf]
-      exact zero _, carry⟩
-    exact (prEvent_mono _ _ _ fun c h => h.1).trans
-      (prob_eq_zero_le_of_totalDegree _ p value degree nonzero)
-  · exact (prEvent_mono _ _ (fun _ => False) fun _ h => carry h.2).trans (by simp)
+  refine drawStage_cert (fun _ d c pre => ?_) fun x d bad => ?_
+  · exact ⟨(block.claim_test d).1 pre.1 c, pre.2⟩
+  · exact carried_le (Q := fun c => block.claim d c = 0) (C := Carry x d) (block.claim_test d) bad
 
 namespace ComparisonBlock
 
 variable (block : ComparisonBlock O)
 
+/-- **The comparison polynomial evaluates to the member's summand** at every point `x`. -/
 theorem eval_summandPoly (d : O.Data) (c : block.Draws)
     (x : Fin (12 + block.logCapacity) → F128) :
     eval x (block.summandPoly d c) = (block.member d c).summand x :=
   (Classical.choose_spec (block.summand_bounded d c)).2 x
 
+/-- **The comparison polynomial has the comparison degrees** in every variable `k`: 3, 2 and 5 in
+the bit, position and record variables (`comparisonDegree`). -/
 theorem degreeOf_summandPoly (d : O.Data) (c : block.Draws) (k : Fin (12 + block.logCapacity)) :
     (block.summandPoly d c).degreeOf k ≤ comparisonDegree block.logCapacity k :=
   (Classical.choose_spec (block.summand_bounded d c)).1 k
@@ -284,8 +156,8 @@ theorem comparisonMemberFacts : block.comparisonGroup.MemberFacts := by
       (block.xi c) (block.alpha c) (block.beta c) block.live r).trans
         (block.eval_summandPoly d c r).symm
 
-/-- **The prover sends 7 or 8 endpoint values**: $L, R, R_k, D_0, D_1, K, z$, and the divisor
-sign $s_B$ for a signed target.
+/-- **The prover sends 7 or 8 endpoint values**: `L, R, R_k, D_0, D_1, K, z`, and the divisor
+sign `s_B` for a signed target.
 `crates/binary-jolt-verifier/src/bitz/sparse.rs:53-60` (`EndpointValues`) -/
 theorem endpointCount_cases : block.endpointCount = 7 ∨ block.endpointCount = 8 := by
   unfold endpointCount

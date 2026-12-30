@@ -73,18 +73,6 @@ pub(crate) struct MemoryLayouts {
 }
 
 impl MemoryLayouts {
-    #[cfg(test)]
-    pub(crate) fn has_pair_reads(&self) -> bool {
-        self.read.as_ref().is_some_and(ReadLayout::has_pair_reads)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn has_pair_writes(&self) -> bool {
-        self.value
-            .as_ref()
-            .is_some_and(ValueLayout::has_pair_writes)
-    }
-
     pub(crate) fn declared_read(&self) -> bool {
         self.read.is_some()
     }
@@ -377,22 +365,6 @@ impl CudaSession<'_> {
     /// strict device route.
     pub fn memory_fallbacks(&self) -> MemoryWork {
         MemoryWork::default()
-    }
-
-    /// The telemetry each memory batch's override added so far.
-    #[cfg(any(test, feature = "test-utils"))]
-    pub fn memory_telemetry(&self) -> MemoryTelemetry {
-        let [read, image, value, bytecode] = *self
-            .memory
-            .telemetry
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        MemoryTelemetry {
-            read,
-            image,
-            value,
-            bytecode,
-        }
     }
 
     /// Runs `body`, adds its telemetry delta to memory batch `index`, and

@@ -1,4 +1,4 @@
-import BinaryJoltQed.Piop.Ports.Write
+import BinaryJoltQed.Piop.PortRam.Write
 import Mathlib.Algebra.CharP.Two
 
 /-!

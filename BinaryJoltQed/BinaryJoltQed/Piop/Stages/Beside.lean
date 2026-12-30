@@ -38,6 +38,8 @@ unchanged (`Stage.Keeps`) by the same argument (`Stage.besideKept`, `Stage.Cert.
 * `Stage.Cert.seq_assuming`: two certified stages in sequence are certified under a claim `Inv`
   about the committed data when the first stage's output claims and `Inv` give the second stage's
   input claims, and the second stage's input claims give back both.
+* `Stage.Cert.seq_assuming_with_pre`: the same when the forward direction also uses the first
+  stage's input claims.
 -/
 
 noncomputable section
@@ -95,6 +97,23 @@ theorem Stage.Cert.seq_assuming {s₁ : Stage O In Mid} {s₂ : Stage O Mid' Out
     (backward : ∀ y d, s₂.Pre (input y) d → s₁.Post y d ∧ Inv d) :
     ((s₁.seq s₂ input).assuming Inv).Cert :=
   (c₁.beside Inv).seq (input := input) c₂ fun y d => ⟨fun h => forward y d h.1 h.2, backward y d⟩
+
+/-- **Two certified stages in sequence under a claim about the committed data are certified when
+the second stage tests the extra part of its input claims itself.** As `Stage.Cert.seq_assuming`,
+except that the forward direction may also use the first stage's input claims
+(`Stage.Cert.seq_with_pre`). Soundness uses only the backward direction, so the errors are
+unchanged: the extra part of the second stage's input claims, which neither the first stage's
+output claims nor `Inv` give, is a claim that the second stage tests itself. In Rust
+`memory.read` tests that the straddle increments of a cycle do not overlap its native write, as the
+coefficient of `γ_p · γ_mem` in its RAM read equation
+(`crates/binary-jolt-verifier/src/claims/ram/read_checking.rs:72-90`). -/
+theorem Stage.Cert.seq_assuming_with_pre {s₁ : Stage O In Mid} {s₂ : Stage O Mid' Out}
+    {input : Mid → Mid'} {Inv : O.Data → Prop} (c₁ : s₁.Cert) (c₂ : s₂.Cert)
+    (forward : ∀ x y d, s₁.Pre x d → Inv d → s₁.Post y d → s₂.Pre (input y) d)
+    (backward : ∀ y d, s₂.Pre (input y) d → s₁.Post y d ∧ Inv d) :
+    ((s₁.seq s₂ input).assuming Inv).Cert :=
+  (c₁.beside Inv).seq_with_pre (input := input) c₂
+    (fun x y d pre post => forward x y d pre.1 pre.2 post.1) backward
 
 /-- **A stage beside a claim about a kept part of its claims and the committed data**: the stage
 `s`, with the claim `Inv (f x) d` added to its input claims and `Inv (g y) d` added to its output

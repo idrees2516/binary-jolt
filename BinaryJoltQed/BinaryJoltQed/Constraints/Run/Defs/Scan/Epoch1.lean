@@ -1,6 +1,6 @@
 import BinaryJoltQed.Constraints.Run.Defs.Records.Epoch1
 import BinaryJoltQed.Constraints.Run.Defs.Scan
-import BinaryJoltQed.Piop.Ports.History
+import BinaryJoltQed.Piop.PortRam.History
 
 /-!
 # Configured whole runs: the epoch-1 scan from committed increments

@@ -204,12 +204,11 @@ theorem cycles_of_slots (load advice store : Bool) (phase : Option Cycles.LinkPh
 variable {shape : Spec.Shape} {inst : Spec.Instance shape}
 
 open Integer (multilinearAt)
-open private equality_weight from BinaryJoltQed.Piop.Integer.Bridge.Proofs.Configured
 
 /-- The bridge and the native router use the same little-endian interpolation weights. -/
 private theorem bridge_mle {n : ℕ} (point : Fin n → F128) (table : Fin (2 ^ n) → F128) :
     multilinearAt point table = mleAt point table := by
-  simp only [mleAt, multilinearAt, equality_weight]
+  simp only [mleAt, multilinearAt, Integer.Bridge.eq_bits_cubeWeight]
 
 open private initial_table from BinaryJoltQed.Piop.Integer.Bridge.Proofs.Bridge.Adapter
 open private extend_add extend_scale extend_indicator extend_word extend_sum extend_pair from

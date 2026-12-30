@@ -23,10 +23,6 @@ open Integer.Bridge (JoinHost)
 open Memory.Read.Epoch1 (readShare)
 open Memory.Read (PortReadsDisjoint readFieldTable)
 open BinaryJoltQed.Records.PublicTiles (cubeWeight)
-open private Straddle.key_at_rank Straddle.pair_fields from
-  BinaryJoltQed.Piop.Straddle.Proofs.KeyLink.Agreement
-open private Straddle.decode_kind from
-  BinaryJoltQed.Piop.Straddle.Proofs.Link
 open private Memory.Bytecode.selected_variant from
   BinaryJoltQed.Piop.Memory.Bytecode.Proofs.Configured
 open private CrossingRegistration.reader_mem from
@@ -100,7 +96,7 @@ private theorem code (stmt : host.Statement) (d : o.bundle.Data)
     refine Finset.sum_congr rfl fun k _ => ?_
     simp only [ext, dite_eq_left k.isLt]
     rfl
-  have identity := Straddle.key_at_rank (T := t.records) (g := i) fits hi link
+  have identity := KeyLink.keyLinkAt_rankPoint (T := t.records) (g := i) fits hi link
   change (if (t.row i).cycle < 2 ^ a.logT then
     Straddle.KeyCoefficients.combine ⟨1, 0⟩ (ext col (t.row i).cycle) (ext addr (t.row i).cycle)
     else 0) = Straddle.KeyCoefficients.combine ⟨1, 0⟩ (t.recordCode i) (t.recordAddress b i) at identity
@@ -130,7 +126,7 @@ private theorem clear (n : Memory.Bytecode.NativeConfiguration a) (bits : BitTab
       have picked := Memory.Bytecode.selected_variant n k hv one
       rw [Memory.Bytecode.straddleRowTable, picked, Memory.Bytecode.straddleTag,
         Option.bind_some] at tag
-      have access := Straddle.decode_kind (Straddle.pair_fields mem).1
+      have access := KeyLink.decode_kindCode (KeyLink.pair_kind_offset mem).1
         ((variant.lineFor n.configuration).access.bind (·.kind)) tag
       have loads : ∀ r ∈ Straddle.Family.load.pairs, r.kind.isStore = false := by decide
       have idle := loads pair mem

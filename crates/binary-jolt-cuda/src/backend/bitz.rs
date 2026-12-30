@@ -9,7 +9,7 @@ mod partials;
 mod piop;
 pub(super) use piop::resident_fault;
 pub use piop::ResidentFault;
-#[cfg(any(feature = "cuda", all(test, feature = "test-utils")))]
+#[cfg(feature = "cuda")]
 pub(super) mod shared;
 mod strict;
 #[cfg_attr(

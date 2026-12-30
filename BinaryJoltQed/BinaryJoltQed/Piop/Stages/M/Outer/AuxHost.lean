@@ -40,7 +40,8 @@ proved here.
 * `AuxClaims`, `AuxClaimsHold`: the claims on the auxiliary tables and their truth.
 * `auxWeight`, `auxBit`, `auxCombined`, `auxTrueSum`: the combined weight `W`, the payload bits,
   the combined claim and its true value.
-* `auxDrawStage`: the draw of `γ`, empty with one level.
+* `auxDrawStage`, `auxDrawTranscript`: the draw of `γ`, empty with one level, and its
+  transcript.
 * `auxRounds`, `AuxMember`, `auxPartial`, `AuxOpeningClaim`: the member's rounds, the member (none
   with one level), the honest partials and the claim passed to the opening.
 * `auxHostGroup`: the member as a hosted group.
@@ -48,6 +49,7 @@ proved here.
 
 ## Main statements
 
+* `eval_auxDraw`: the verifier of the draw outputs the drawn `γ` and checks nothing.
 * `auxDrawStage_cert`, `auxDrawStage_errBound`: the draw is certified with error `1 / |F|`, and
   `0` with one level.
 * `cubeSum_auxSummand`: the member's polynomial sums to the true combined claim.
@@ -200,6 +202,33 @@ def auxDrawStage : Stage O In (WithValue In (Fin levels.nonterminalCount → F12
   if levels.nonterminalCount = 0 then auxSkipDraw levels claims payloadOf Rest
   else drawStage (Fin levels.nonterminalCount → F128) (AuxDrawPre levels claims payloadOf Rest)
     (AuxDrawPost levels claims payloadOf Rest) (Fintype.card F128 : ℝ≥0∞)⁻¹
+
+/-- **The transcript of the draw of `γ`**: the coefficients `γ` with two levels or more, and the
+empty transcript with one level. -/
+def auxDrawTranscript (γ : Fin levels.nonterminalCount → F128) :
+    OracleTranscript (auxDrawStage levels claims payloadOf Rest).spec :=
+  match (motive := ∀ b : Decidable (levels.nonterminalCount = 0), OracleTranscript
+      (@ite _ (levels.nonterminalCount = 0) b (auxSkipDraw levels claims payloadOf Rest)
+        (drawStage (Fin levels.nonterminalCount → F128) (AuxDrawPre levels claims payloadOf Rest)
+          (AuxDrawPost levels claims payloadOf Rest) (Fintype.card F128 : ℝ≥0∞)⁻¹)).spec)
+      instDecidableEqNat levels.nonterminalCount 0 with
+  | isTrue _ => ⟨⟩
+  | isFalse _ => ⟨γ, ⟨⟩⟩
+
+/-- **The verifier of the draw of `γ`.** The verifier draws the coefficients `γ`, one per
+nonterminal level, checks nothing, and outputs the claims `x` with `γ`; the committed data does
+not change. With one level it draws nothing, and `γ` is the empty vector.
+`crates/binary-jolt-verifier/src/bitz/auxiliary/reduce.rs:217-240`,
+`crates/binary-jolt-verifier/src/verifier/commitments/stream.rs:437-449` -/
+theorem eval_auxDraw (x : In) (d : O.Data) (γ : Fin levels.nonterminalCount → F128) :
+    ((auxDrawStage levels claims payloadOf Rest).script x).eval d
+        (auxDrawTranscript levels claims payloadOf Rest γ) = ([], ⟨x, γ⟩, d) := by
+  unfold auxDrawTranscript auxDrawStage
+  cases instDecidableEqNat levels.nonterminalCount 0 with
+  | isTrue single =>
+    obtain rfl : γ = 0 := funext fun level => (Fin.cast single level).elim0
+    rfl
+  | isFalse _ => rfl
 
 /-- The empty draw is certified: with zero coefficients both sides of the combined claim are
 zero, and with no level the auxiliary claims hold. -/

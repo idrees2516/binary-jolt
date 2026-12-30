@@ -131,14 +131,15 @@ fn a_missing_repeated_or_swapped_record_refuses() {
     let sheeted = |sheets| {
         check(
             tables,
-            (CarryMode::Committed, sheets),
+            (CarryMode::Committed, sheets, false),
             ZK_SCHEDULED_SET,
             sha3,
             1 << 16,
         )
     };
-    let check =
-        |rows, sites, mode, suite| check((rows, sites), (mode, 0), ZK_SCHEDULED_SET, suite, 2);
+    let check = |rows, sites, mode, suite| {
+        check((rows, sites), (mode, 0, false), ZK_SCHEDULED_SET, suite, 2)
+    };
     for (rows, sites, suite, expected) in cases {
         assert_eq!(check(rows, sites, CarryMode::Committed, suite), expected);
     }

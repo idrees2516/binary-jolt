@@ -61,26 +61,29 @@ private theorem outer_bridge_complete {read : bundle.Data → Witness shape} (vi
     unfold tables
     rw [matched.records, matched.load]
     exact native.lanes
-  refine live.outer_complete tables view.straddleLoad data extend split prologue lanes valid ?_ ?_
+  refine (Configured.LivePlan.ofMask live).outer_complete tables view.straddleLoad data extend
+    split prologue lanes valid ?_ ?_
   · rw [unchanged]
-    exact (live.arithmetic_input honest).2
+    exact ((Configured.LivePlan.ofMask live).arithmetic_input honest).2
   intro stage members draws result slots endpoints pending
   rw [unchanged] at endpoints
   let existsOrder := live.order_exists matched split prologue result
   let order := Classical.choice existsOrder.choose_spec.2.2
   have coverage := live.coverage_input matched data honest split (stage.sparseShape split)
     draws batch (nativeShape := outerShape view.logT) result existsOrder.choose order endpoints
-  have advice := live.advice_tensors matched data split (stage.sparseShape split)
-    draws batch (nativeShape := outerShape view.logT) result endpoints
+  have advice := (Configured.LivePlan.ofMask live).advice_tensors matched.configured data split
+    (stage.sparseShape split) draws batch (nativeShape := outerShape view.logT) result endpoints
   have rectangles := port_rectangles (view := committedTable view) matched.native matched.sheets
     (live.geometry_eq matched)
   let claims := stage.endpoints (nativeShape := outerShape view.logT) split
     (stage.sparseShape split) draws batch result
   let input := slotInput (domain := ⟨view.logT⟩) (shapes := batch.shapes) result
-  exact live.registered_complete order.registeredView (live.registered_matches matched order)
+  exact live.registered_complete order.registeredView
+    (Matches.ofConfigured
+      ((Configured.LivePlan.ofMask live).registered_matches matched.configured order))
     placement rectangles ⟨certificate.ranks, certificate.ranks_eq, certificate.placed⟩
     existsOrder.choose.reads claims input (opening view result) data honest
-    (registered_reads order) coverage slots advice (opens result pending)
+    (Configured.LivePlan.registered_reads order) coverage slots advice (opens result pending)
 
 /-- The prologue prepares the same bridge on the original projection of either bundle. -/
 private theorem after_prologue_complete (read : bundle.Data → Witness shape)
@@ -101,13 +104,25 @@ private theorem after_prologue_complete (read : bundle.Data → Witness shape)
     ⟨_, rfl, live.certificate_placed read⟩ extend split prologue opening data honest unchanged valid
     (opens _ (live.bridge_matches read))
 
+/-- The mask-3 arithmetic run is the run of the same plan read as a configured plan. -/
+private theorem arithmetic_configured
+    (single : live.front.levels.nonterminalCount = 0 → (split : live.front.stage.Split) →
+      SparseOutput Unit (live.front.stage.sparseShape split).drawCount → Batches (original shape))
+    (multiple : live.front.levels.nonterminalCount ≠ 0 → (split : live.front.stage.Split) →
+      SparseOutput Unit (live.front.stage.sparseShape split).drawCount →
+        Batches live.front.stage.extended) :
+    live.arithmetic single multiple =
+      (Configured.LivePlan.ofMask live).arithmetic single multiple :=
+  rfl
+
 /-- Both exponent schedules finish with the openings authenticated by their outer report. -/
 theorem complete {sheets : Witness shape} (honest : HonestProverInput inst sheets) :
     live.batches.CompleteAt sheets := by
-  have input := (live.arithmetic_input honest).1
+  have input := ((Configured.LivePlan.ofMask live).arithmetic_input honest).1
   unfold batches
   dsimp only
-  refine live.arithmetic_complete _ _ sheets input ?_ ?_
+  rw [arithmetic_configured]
+  refine (Configured.LivePlan.ofMask live).arithmetic_complete _ _ sheets input ?_ ?_
   · intro _ split prologue valid
     refine live.after_prologue_complete (bundle := original shape) id
       (fun data => (data, fun _ => false)) split prologue _ sheets honest rfl valid ?_

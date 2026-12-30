@@ -1,4 +1,3 @@
-import Batteries.Tactic.OpenPrivate
 import BinaryJoltQed.Piop.Integer.Bridge.Proofs.Certificate
 import BinaryJoltQed.Piop.Integer.Bridge.Proofs.Record
 
@@ -14,23 +13,11 @@ noncomputable section
 namespace BinaryJoltQed.Piop.Integer.Bridge.DiscrepancyProofs
 
 open Interactive Hosted MvPolynomial Verifier.Transcript
-open private direct_read from BinaryJoltQed.Piop.Integer.Bridge.Proofs.Record
 
 variable {O : OracleBundle} (v : BridgeView O) (c : PointerCertificateView v)
   (w : Fin v.sourceCount → Fin (2 ^ v.logRecords) → Fin (2 ^ wordBits) → F128)
   (b : Fin wordBits → F128) (p : Fin v.logT → F128) (data : O.Data)
   (d : Fin (pointerDrawCount v c) → F128)
-
-/-- Off the certified language, retain the residual term of each record. -/
-private lemma vertex (i : Fin (2 ^ v.logRecords)) :
-    eval (bitVertex i) (recordSummand v c w b p d data) =
-      (recordWeightTable w b (gatherCoefficients d) i +
-        coverageCoefficient d * (if i.val < v.live then 1 else 0)) * digitProduct c data p i +
-      cubeWeight (certificatePoint d) i * pointerResidual c data p (mirrorCoefficients d) i := by
-  simp only [recordSummand, pointerResidual, PointerCertificateView.residual_eq, map_add, map_mul,
-    map_prod, map_one, map_sum, aeval_X, aeval_C, algebraMap_eq, eval_C, eval_X, Option.elim,
-    eval_tableExtension_vertex, liveMask_vertex _ v.live_le, digitProduct,
-    direct_read v c p data (mirrorCoefficients d)]
 
 /-- The actual record sums of the pushed weights. -/
 private def pushed (s : Fin v.sourceCount) : F128 :=
@@ -46,8 +33,8 @@ private lemma total :
       recordInputClaim d (pushed v c w b p data) (count v c p data) +
       multilinearAt (certificatePoint d) (pointerResidual c data p (mirrorCoefficients d)) := by
   rw [cubeSum_eq_sum, recordInputClaim]
-  simp only [vertex, recordWeightTable, add_mul, Finset.sum_add_distrib, Finset.sum_mul, pushed,
-    count, Finset.mul_sum, mul_assoc, multilinearAt]
+  simp only [eval_recordSummand_vertex, recordWeightTable, add_mul, Finset.sum_add_distrib,
+    Finset.sum_mul, pushed, count, Finset.mul_sum, mul_assoc, multilinearAt]
   rw [Finset.sum_comm]
   simp only [ite_mul, one_mul, zero_mul, mul_ite, mul_zero]
 

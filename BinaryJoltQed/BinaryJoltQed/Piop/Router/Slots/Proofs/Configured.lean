@@ -2,6 +2,7 @@ import BinaryJoltQed.Piop.Router.Slots.Proofs.Interpolation
 import BinaryJoltQed.Piop.Router.Slots.Proofs.Route.Witness
 import BinaryJoltQed.Piop.Router.Slots.Proofs.Carry
 import BinaryJoltQed.Piop.Hosted.Proofs.Statements
+import BinaryJoltQed.Piop.Integer.Bridge.Proofs.GatherSum
 import ArkLib.Interactive.Choreo.Completeness
 
 /-!
@@ -294,14 +295,6 @@ private theorem weight_polynomial {n : ℕ} (i : Fin (2 ^ n)) :
   unfold Protocol.bits
   cases i.val.testBit j.val <;> simp
 
-/-- The extension of each bridge table is multilinear. -/
-private theorem extension_degree {n : ℕ} (table : Fin (2 ^ n) → F128) (i : Fin n) :
-    (tableExtension table).degreeOf i ≤ 1 := by
-  unfold tableExtension
-  refine (degreeOf_sum_le _ _ _).trans (Finset.sup_le fun k _ => ?_)
-  rw [weight_polynomial]
-  exact (degreeOf_C_mul_le _ _ _).trans (eqPolynomial_degreeOf _ _)
-
 /-- The bridge extension takes the original table values on vertices. -/
 private theorem extension_at_vertex {n : ℕ} (table : Fin (2 ^ n) → F128) (v : Fin n → Fin 2) :
     eval ((![0, 1] : Fin 2 → F128) ∘ v) (tableExtension table) = table (finFunctionFinEquiv v) := by
@@ -342,7 +335,8 @@ private theorem gather_member_eq (view : BridgeView bundle)
     intro j
     unfold prefixGatherSummand
     refine (degreeOf_sum_le _ _ _).trans (Finset.sup_le fun t _ => ?_)
-    exact (degreeOf_mul_le _ _ _).trans (Nat.add_le_add (extension_degree _ j) (extension_degree _ j))
+    exact (degreeOf_mul_le _ _ _).trans
+      (Nat.add_le_add (degreeOf_tableExtension _ j) (degreeOf_tableExtension _ j))
   have transport (shape : Hosted.MemberShape) (h : shape = prefixGatherShape)
       (member : Hosted.HostedMember bundle prefixGatherShape) :
       let mapped : Hosted.HostedMember bundle shape := by rw [h]; exact member
@@ -432,19 +426,6 @@ theorem configured_input_iff_coverage : ConfiguredInputIffCoverage := by
   · intro h i
     exact (h (Fin.cast List.length_replicate i)).trans (sums i).symm
 
-/-- Evaluating the bit gather and then summing over sources gives the pending cycle sum. -/
-private theorem cycle_sum (view : BridgeView bundle)
-    (weights : Fin view.sourceCount → Fin (2 ^ view.logRecords) → Fin (2 ^ wordBits) → F128)
-    (pending : PendingCycleClaim view.sourceCount) (data : bundle.Data) :
-    Hosted.cubeSum (cycleGatherSummand view weights pending data) =
-      ∑ s, pending.alphas s * eval pending.bitPoint (prefixGatherSummand view weights s data) := by
-  simp only [Hosted.cubeSum, cycleGatherSummand, map_sum, map_mul, eval_C, extension_at_vertex]
-  rw [Finset.sum_comm]
-  refine Finset.sum_congr rfl fun s _ => ?_
-  simp only [prefixGatherSummand, map_sum, map_mul, extension_at_bit, Finset.mul_sum]
-  conv => rhs; rw [← Equiv.sum_comp finFunctionFinEquiv]
-  simp only [mul_assoc]
-
 /-- A nonempty prefix projects its weighted residual at the native bit point. -/
 private theorem projected_outputs (adm : Admitted) (routing : NativeRouting adm bundle)
     (shapes : List Hosted.MemberShape) (gathers : Gathers bundle shapes)
@@ -490,7 +471,7 @@ theorem configured_output_iff_cycle_claims : ConfiguredOutputIffCycleClaims := b
   | some p =>
     simp only [Option.map_some, Option.some.injEq, exists_eq_left', pendingLanguage, Set.mem_ofPred_eq]
     apply and_congr_right'
-    rw [cycle_sum, ← (finCongr lengthEq).sum_comp]
+    rw [cubeSum_cycleGatherSummand, ← (finCongr lengthEq).sum_comp]
     apply iff_of_eq
     apply congrArg (p.residual = ·)
     refine Finset.sum_congr rfl fun i _ => ?_

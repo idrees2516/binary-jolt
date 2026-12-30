@@ -128,15 +128,6 @@ impl StreamArtifacts {
         self.router_programs.push(Arc::clone(&program));
         Ok(program)
     }
-
-    #[cfg(test)]
-    pub(crate) fn counts(&self) -> (usize, usize, usize) {
-        (
-            self.openings.len(),
-            self.router_folds.len(),
-            self.router_programs.len(),
-        )
-    }
 }
 
 #[derive(Debug, Error)]

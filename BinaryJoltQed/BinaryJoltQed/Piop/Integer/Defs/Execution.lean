@@ -1,3 +1,4 @@
+import BinaryJoltQed.Piop.Integer.Defs.Endpoints
 import BinaryJoltQed.Piop.Integer.Defs.HostedReplay
 import BinaryJoltQed.Piop.Integer.Defs.Routing
 import BinaryJoltQed.Piop.Integer.Defs.Single

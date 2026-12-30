@@ -1,4 +1,9 @@
-import BinaryJoltQed.Piop.Composition.Configured.Proofs.Base.Packing
+import BinaryJoltQed.Piop.Composition.Configured.Defs.Families
+import BinaryJoltQed.Piop.Composition.Proofs.Honest.Arithmetic
+import BinaryJoltQed.Piop.Composition.Proofs.Honest.Bridge
+import BinaryJoltQed.Piop.Composition.Proofs.Honest.LiveOuter
+import BinaryJoltQed.Piop.Composition.Proofs.Honest.Tensors
+import BinaryJoltQed.Piop.Integer.Defs.CellRead
 import BinaryJoltQed.Piop.Composition.Configured.Proofs.Zicclsm.Sparse
 import BinaryJoltQed.Piop.Integer.Exponent.Proofs.Arithmetic
 
@@ -15,11 +20,12 @@ noncomputable section
 namespace BinaryJoltQed.Piop.Composition.Configured.LivePlan
 
 open Interactive Hosted Integer Integer.Records Integer.Bridge Verifier.Transcript
-open private packed_source from BinaryJoltQed.Piop.Composition.Configured.Proofs.Base.Packing
-open private counts_eq from BinaryJoltQed.Piop.Composition.Configured.Proofs.Base.PackingRows
-open private adviceSupport adviceEvaluation from BinaryJoltQed.Piop.Integer.Proofs.Physical
-open private rank_lookup placed_index place_records tileRecords records_length from
+open private packed_source from BinaryJoltQed.Piop.Composition.Proofs.Honest.Tensors
+open private counts_eq from BinaryJoltQed.Piop.Composition.Proofs.Honest.Widths
+open private adviceSupport liveAdvice from BinaryJoltQed.Piop.Integer.Proofs.Physical
+open private rank_lookup placed_index records_length from
   BinaryJoltQed.Piop.Integer.Records.Proofs.Bridge
+open Integer.Records.LayoutProof (place_records tileRecords)
 open private cell_value from BinaryJoltQed.Piop.Composition.Proofs.Honest.PhysicalCell
 
 variable {shape : Spec.Shape} {inst : Spec.Instance shape} (live : LivePlan inst)
@@ -53,6 +59,35 @@ private theorem masked_claim {layout : ConfiguredLayout} (p : MPlacement layout)
   · simp only [low, ↓reduceIte, MEndpoint.onTiles]
   · simp only [low, ↓reduceIte]
 
+/-- The physical advice claim reads each live advice bit at its cell, the identity
+`Integer.sum_addressedWeight_mul` that the stage model shares. -/
+private theorem tensorAt_adviceClaim {layout : ConfiguredLayout} (p : MPlacement layout)
+    {admitted : Verifier.Admitted} (table : Reduce.Cycles.TableView admitted bundle)
+    (d : bundle.Data) (claim : MEndpoint) :
+    tensorAt table d (p.adviceClaim table claim) =
+      ∑ rank ∈ Finset.range (MPlacement.ranks layout), ∑ bit : Fin (2 ^ wordBits),
+        if bit.val < claim.opcode.width then
+          claim.onTiles layout rank bit * cellAt table d (p.adviceCell rank bit)
+        else 0 := by
+  have pair := sum_addressedWeight_mul (Finset.range (MPlacement.ranks layout) ×ˢ Finset.univ)
+    (fun q : ℕ × Fin (2 ^ wordBits) =>
+      if q.2.val < claim.opcode.width then claim.onTiles layout q.1 q.2 else 0)
+    (fun q => p.adviceCell q.1 q.2) (table.cells d)
+  simp only [Finset.sum_product] at pair
+  unfold tensorAt
+  refine Eq.trans (Finset.sum_congr rfl fun j _ => Finset.sum_congr rfl fun z _ =>
+    congrArg (· * table.cells d j z) ?_) (pair.trans
+      (Finset.sum_congr rfl fun rank _ => Finset.sum_congr rfl fun bit _ => ?_))
+  · simp only [MPlacement.adviceClaim, addressedWeight, Finset.sum_product]
+    refine Finset.sum_congr rfl fun rank _ => Finset.sum_congr rfl fun bit _ => ?_
+    by_cases h : bit.val < claim.opcode.width
+    · rw [ite_eq_left h, ite_eq_left h]
+    · rw [ite_eq_right h, ite_eq_right h, zero_mul]
+  · by_cases h : bit.val < claim.opcode.width
+    · rw [ite_eq_left h, ite_eq_left h]
+      rfl
+    · rw [ite_eq_right h, ite_eq_right h, zero_mul]
+
 include matched in
 /-- Every advice functional evaluates to the logical sum on the projected records.
 The physical mask and the truncated word agree even for arbitrary weights.
@@ -60,10 +95,10 @@ The physical mask and the truncated word agree even for arbitrary weights.
 theorem advice_projection (claim : MEndpoint) (source : claim.source = .word .advice) :
     tensorAt (committedTable view) data (live.physical.adviceClaim (committedTable view) claim) =
       claim.evaluate live.front.stage.plan (live.front.stage.plan.recordsOf (read data)) := by
-  rw [masked_claim, adviceEvaluation (live.reads_advice matched data) (mask claim)
-    ⟨source, fun _ bit used => by
+  rw [masked_claim, tensorAt_adviceClaim, liveAdvice (live.reads_advice matched data)
+    (mask claim) source fun _ bit used => by
       by_contra high
-      exact used (ite_eq_right high)⟩]
+      exact used (ite_eq_right high)]
   simp only [MEndpoint.evaluate, mask, source]
   refine Finset.sum_congr rfl fun i hi => Finset.sum_congr rfl fun bit _ => ?_
   by_cases low : bit.val < claim.opcode.width

@@ -17,8 +17,6 @@ open Interactive Interaction OracleComp Verifier Verifier.Transcript Router.Cycl
 open Integer (multilinearAt)
 open CrossingRegistration CrossingRegistration.IntegerHost
 open CoveredCycles
-open private Integer.Bridge.gather_on_live Integer.Bridge.endpoint_live from
-  BinaryJoltQed.Piop.Integer.Bridge.Proofs.Configured
 open private CrossingRegistration.IntegerHost.noGroups from
   BinaryJoltQed.Piop.Composition.Proofs.Reduction.IntegerHost
 open private CrossingRegistration.no_classes from
@@ -95,8 +93,7 @@ private theorem trace_input (stmt : Result front π ρ cov xs) (d : B.Data)
   intro m h i y fields counts
   have output := claims m i stmt d y fields
   refine m.mInput_record _ d _ output pointers ?_ ?_ ?_ hot
-    (Integer.Bridge.gather_on_live b cov.membershipPoint cov.coefficients
-      (Integer.Bridge.endpoint_live b))
+    (Integer.Bridge.gatherWeight_onLive b cov.membershipPoint cov.coefficients)
   · have present : p.frame.placement.integer.isSome = true := congrArg Option.isSome front.selected
     have advice : h.advicePresent = true := by
       change (families p.frame).advice = true

@@ -884,30 +884,6 @@ int status() { return int(cudaGetLastError()); }
 
 using namespace bjk;
 
-extern "C" int bjk_cuda_bind(int device) { return int(cudaSetDevice(device)); }
-
-extern "C" int bjk_cuda_stream_create(uint64_t* stream) {
-  cudaStream_t s = nullptr;
-  const int result = int(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
-  *stream = reinterpret_cast<uint64_t>(s);
-  return result;
-}
-
-extern "C" int bjk_cuda_stream_destroy(uint64_t stream) {
-  return int(cudaStreamDestroy(stream_of(stream)));
-}
-
-extern "C" int bjk_cuda_malloc(uint64_t* address, uint64_t bytes) {
-  void* pointer = nullptr;
-  const int result = int(cudaMalloc(&pointer, bytes));
-  *address = reinterpret_cast<uint64_t>(pointer);
-  return result;
-}
-
-extern "C" int bjk_cuda_free(uint64_t address) {
-  return int(cudaFree(reinterpret_cast<void*>(address)));
-}
-
 extern "C" int bjk_cuda_upload(uint64_t stream, uint64_t dst, const void* src, uint64_t bytes) {
   return int(cudaMemcpyAsync(reinterpret_cast<void*>(dst), src, bytes, cudaMemcpyHostToDevice,
                              stream_of(stream)));

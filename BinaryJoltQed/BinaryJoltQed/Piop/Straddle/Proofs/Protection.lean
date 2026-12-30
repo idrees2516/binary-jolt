@@ -21,7 +21,7 @@ open BinaryJoltQed.Verifier BinaryJoltQed.Verifier.Transcript BinaryJoltQed.Veri
 
 attribute [local instance] fieldComparison lawfulFieldComparison
 
-open private draw_prefix lift_injective recordBasis recordBasis_degree
+open private draw_prefix recordBasis recordBasis_degree
   from BinaryJoltQed.Piop.Straddle.Proofs.Link
 open private mleAt_eq_eval_MLE
   from BinaryJoltQed.Protocol.Correspondence.SpartanOuter
@@ -121,7 +121,7 @@ theorem protectionZeroCheck_vanishes : ProtectionZeroCheckVanishes := by
   have hPort : portIncrement trace.storeRecords j.val k.val = 0 := by
     by_cases empty : StraddleRecord.recordsAt trace.storeRecords j.val = []
     · simp [portIncrement, empty]
-    apply lift_injective
+    apply KeyLink.lift_injective
     intro b
     rcases quiet_of_records quiet j empty with noStore | noInc
     · simpa only [PortTrace.store, noStore, Bool.false_eq_true, ite_false, mul_zero, zero_mul,
@@ -133,7 +133,7 @@ theorem protectionZeroCheck_vanishes : ProtectionZeroCheckVanishes := by
   split
   · rename_i hWrite
     obtain ⟨hRam, hStore, hWord⟩ := hWrite
-    apply lift_injective
+    apply KeyLink.lift_injective
     intro b
     have hSelected (w : Fin (2 ^ n)) : trace.ramRa w j = if k = w then 1 else 0 := by
       simp [PortTrace.ramRa, hRam, hWord, Fin.ext_iff]

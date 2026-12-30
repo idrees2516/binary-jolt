@@ -1,4 +1,5 @@
 import BinaryJoltQed.Piop.Keccak.Link.Endpoints
+import BinaryJoltQed.Piop.Keccak.Proofs.Chain
 
 /-!
 # The checked openings of a successful native tail
@@ -10,7 +11,8 @@ coordinates are the native draws, as in Rust.
 
 ## Main statements
 
-* `verifyTail_output`, `verifyTail_middle`: the output and middle openings of a successful tail.
+* `verifyTail_middle`: the middle opening of a successful tail. The output opening is
+  `Keccak.verifyTail_output`.
 * `NativeTail.output_eq`: the output opening of a native tail.
 * `checkedOutput_record`, `checkedOutput_lane`, `checkedOutput_bit`: the checked output point.
 * `checkedMiddle_low`, `checkedMiddle_top`: the middle opening's instance coordinates.
@@ -26,25 +28,6 @@ open Piop.Keccak (Params verifyTail verifyMiddle wordClaim wordTail eqAt OutputC
 section Tail
 
 variable {F : Type} [Field F] [DecidableEq F]
-
-/-- **The output opening of a successful tail.** It is the word claim at the instance point and
-the head's lane point. Its word weights the claimed lanes by the lane point.
-`crates/binary-jolt-keccak-gkr/src/verify.rs:497`, `verify_tail_inner` -/
-theorem verifyTail_output (params : Params F) {shape : Piop.Keccak.Shape}
-    (output : OutputClaim shape F) (head : HeadChallenges shape F) (committed : F)
-    (claim : Claim shape F) (messages : TailMessages shape F)
-    (challenges : TailChallenges shape F) {claims : Claims shape F}
-    (h : verifyTail params output head committed claim messages challenges = some claims) :
-    claims.output = wordClaim params.wordBasis (Fin.append output.point head.2)
-      (∑ lane : Fin 25, eqAt head.2 lane.val * output.lanes lane) := by
-  obtain ⟨middle, low, slot, rho⟩ := challenges
-  dsimp only [verifyTail] at h
-  split at h
-  · contradiction
-  · split at h
-    · cases h
-      rfl
-    · contradiction
 
 /-- **The middle opening of a successful tail.** It is a word claim at the instance point and
 some slot point.

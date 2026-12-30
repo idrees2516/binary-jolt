@@ -28,63 +28,9 @@ The statements are in `Piop/Integer/Records/Statements.lean`.
 namespace BinaryJoltQed.Piop.Integer.Records
 
 open Interactive
+open LayoutProof (tileRecords records_perm)
 
 /-! ### Live ranks -/
-
-/-- Reading the set bits from high to low enumerates consecutive intervals. -/
-private theorem dyadic_ranges (n : ℕ) :
-    (dyadicExponents n).flatMap (fun j =>
-      (List.range (2 ^ j)).map (dyadicStart n j + ·)) = List.range n := by
-  let cut := fun k : ℕ => n / 2 ^ k * 2 ^ k
-  have cover (k : ℕ) :
-      List.range (cut k) ++
-        (((List.range k).filter n.testBit).reverse.flatMap fun j =>
-          (List.range (2 ^ j)).map (dyadicStart n j + ·)) = List.range n := by
-    induction k with
-    | zero => simp [cut]
-    | succ k ih =>
-      have step : cut k = cut (k + 1) + n / 2 ^ k % 2 * 2 ^ k := by
-        unfold cut
-        rw [pow_succ, ← Nat.div_div_eq_div_mul, mul_comm (2 ^ k) 2, ← mul_assoc,
-          ← add_mul, Nat.div_add_mod' (n / 2 ^ k) 2]
-      rw [List.range_succ, List.filter_append, List.reverse_append, List.flatMap_append,
-        ← List.append_assoc]
-      by_cases h : n / 2 ^ k % 2 = 1
-      · rw [h, one_mul] at step
-        rw [step, List.range_add] at ih
-        simpa [Nat.testBit_eq_decide_div_mod_eq, h, dyadicStart, cut] using ih
-      · have hz : n / 2 ^ k % 2 = 0 := by omega
-        rw [hz, zero_mul, add_zero] at step
-        rw [step] at ih
-        simpa [Nat.testBit_eq_decide_div_mod_eq, h] using ih
-  simpa [cut, Nat.div_eq_of_lt (Nat.lt_log2_self (n := n)), dyadicExponents] using
-    cover (n.log2 + 1)
-
-/-- The local records of a tile do not depend on its global offset. -/
-private def tileRecords (tile : SharedTile) : List (MOpcode × ℕ) :=
-  (List.range (2 ^ tile.logSize)).map fun i => (tile.opcode, tile.localStart + i)
-
-/-- Assigning global offsets leaves the sequence of local records unchanged. -/
-private theorem place_records (tiles : List SharedTile) (start : ℕ) :
-    (placeTiles start tiles).flatMap tileRecords = tiles.flatMap tileRecords := by
-  induction tiles generalizing start with
-  | nil => rfl
-  | cons tile rest ih => rw [placeTiles, List.flatMap_cons, ih, List.flatMap_cons]; rfl
-
-/-- Sorting the dyadic tiles permutes the concatenated live opcode ranges. -/
-private theorem records_perm (counts : MOpcode → ℕ) :
-    ((canonicalTiles counts).flatMap tileRecords).Perm
-      (MOpcode.all.flatMap fun op => (List.range (counts op)).map (Prod.mk op)) := by
-  unfold canonicalTiles
-  rw [place_records]
-  refine (List.Perm.flatMap_right _ (List.mergeSort_perm _ _)).trans ?_
-  rw [List.flatMap_assoc]
-  apply List.Perm.flatMap (List.Perm.refl _)
-  intro op _
-  rw [List.flatMap_map]
-  exact List.Perm.of_eq (by
-    simpa [List.map_flatMap, List.map_map, Function.comp_def, tileRecords] using
-      congrArg (List.map (Prod.mk op)) (dyadic_ranges (counts op)))
 
 /-- Each opcode and live local index occurs exactly once in the packed list. -/
 private theorem records_nodup (counts : MOpcode → ℕ) :

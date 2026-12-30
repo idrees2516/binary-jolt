@@ -15,12 +15,12 @@ open private unique_target positive_wide covered_span from BinaryJoltQed.Piop.In
 open private grid_entry from BinaryJoltQed.Piop.Composition.Proofs.Honest.Port.Rows
 open private HonestPlacement.liveChecks from BinaryJoltQed.Piop.Integer.Proofs.Placement
 
-variable {shape : Spec.Shape} {inst : Instance shape} (live : LivePlan inst)
+variable {shape : Spec.Shape} {inst : Instance shape} (live : Configured.LivePlan inst)
   (table : Fin (2 ^ shape.logT) → Fin 256 → Bool)
   (straddles : List StraddleRecord) (integer : List Constraints.Run.MRecord)
 
 /-- A high bit in a separate upper word uses the rank among wide records, with no padding gaps. -/
-theorem LivePlan.upper_bit (op : MOpcode) (index cell : ℕ)
+theorem Configured.LivePlan.upper_bit (op : MOpcode) (index cell : ℕ)
     (active : index < live.front.packing.placement.counts op) (wide : op.width = 64)
     (mixed : live.front.packing.placement.mixed)
     (plain : live.front.packing.placement.interleaved = false) (hc : cell < 32) :
@@ -154,8 +154,20 @@ private theorem packed_read {op : MOpcode} {index : ℕ} {record : Constraints.R
   exact congrArg₂ (fun cycle word => Constraints.Run.CommittedMRecord.mk cycle record.op word)
     (congrArg Fin.val pointer) advice
 
+/-- The selected logical layout reads the exact sheets supplied by the honest prover. -/
+theorem Configured.LivePlan.honestPlacement {sheets : Witness shape}
+    (input : HonestProverInput inst sheets) :
+    ∃ execution : Integer.HonestPlacement (live.layout live.valid),
+      execution.witness = sheets := by
+  obtain ⟨valid, counts, capacities, state, premises, _⟩ := input.padded
+  obtain ⟨table, straddles, integer, encoding, placed⟩ := input.table.encoding
+  exact ⟨⟨inst.source, machineWindow inst, state, table, straddles, integer,
+    valid, premises.windowFlag, premises.runs, encoding, Integer.Records.selected_lawful inst,
+    (witnessGeometry_lawful shape inst).1,
+    fun op => (counts op).trans (congrFun live.valid.population op), capacities⟩, placed.symm⟩
+
 /-- Grouping the records by opcode changes only the order of their committed projections. -/
-theorem LivePlan.packed_lawful :
+theorem Configured.LivePlan.packed_lawful :
     live.front.stage.plan.geometry.Lawful (2 ^ Protocol.Tables.logKRam inst.admitted.widths) := by
   obtain ⟨admitted, lawful⟩ := selected_lawful inst
   refine ⟨admitted, ?_⟩
@@ -183,7 +195,8 @@ theorem LivePlan.packed_lawful :
     (representable.2 _ member))
 
 /-- The packed front uses the original honest witness, including the native and straddle bits. -/
-theorem LivePlan.packed_execution {sheets : Witness shape} (input : HonestProverInput inst sheets) :
+theorem Configured.LivePlan.packed_execution {sheets : Witness shape}
+    (input : HonestProverInput inst sheets) :
     ∃ execution : HonestPlacement live.front.stage.plan, execution.witness = sheets := by
   obtain ⟨execution, placed⟩ := live.honestPlacement input
   exact ⟨⟨execution.program, execution.window, execution.finalState, execution.table,
@@ -192,7 +205,8 @@ theorem LivePlan.packed_execution {sheets : Witness shape} (input : HonestProver
     execution.straddleFit⟩, placed⟩
 
 /-- The arithmetic stage accepts these sheets and the live classes pass their sparse checks. -/
-theorem LivePlan.arithmetic_input {sheets : Witness shape} (input : HonestProverInput inst sheets) :
+theorem Configured.LivePlan.arithmetic_input {sheets : Witness shape}
+    (input : HonestProverInput inst sheets) :
     ((), sheets) ∈ live.front.stage.inputLanguage ∧
     ∀ op i, i < live.front.stage.plan.layout.counts op →
       SparseChecksHold op (live.front.stage.plan.recordsOf sheets op i) := by

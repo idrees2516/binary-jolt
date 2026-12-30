@@ -1,3 +1,4 @@
+import BinaryJoltQed.Piop.Composition.Configured.Defs.Arithmetic
 import BinaryJoltQed.Piop.Composition.Proofs.Honest.Batches
 import BinaryJoltQed.Piop.Composition.Proofs.Honest.Outer
 import BinaryJoltQed.Piop.Integer.Proofs.Stage.Binding
@@ -66,7 +67,7 @@ variable {shape : Spec.Shape} {inst : Spec.Instance shape}
   {domain : TraceDomain} {oracles : MachineOracles domain}
 
 /-- The continuation receives true slot, record and optional auxiliary claims on the same data. -/
-theorem LivePlan.outer_complete (live : LivePlan inst)
+theorem Configured.LivePlan.outer_complete (live : Configured.LivePlan inst)
     (tables : MachineTables oracles) (load : Bool) (data : oracles.bundle.Data)
     (extend : oracles.bundle.Data → live.front.stage.extended.Data)
     (split : live.front.stage.Split)

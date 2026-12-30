@@ -867,6 +867,41 @@ impl TerminalOutput<'_> {
             let start = sheet * SHEET_COLUMNS + placement.column.start;
             let end = start + placement.column.len();
             if let Some(block) = weights.get_mut(start..end) {
+                // Common layouts cover exactly one dense block. Traverse them
+                // in column order without recomputing the factor index.
+                if omitted.is_empty() {
+                    match factors {
+                        [] => {
+                            for output in block {
+                                *output += scale;
+                            }
+                            return;
+                        }
+                        [values]
+                            if values.len() == block.len() && values.len().is_power_of_two() =>
+                        {
+                            for (output, &value) in block.iter_mut().zip(*values) {
+                                *output = add_product(*output, scale, value);
+                            }
+                            return;
+                        }
+                        [low, high]
+                            if low.len().is_power_of_two()
+                                && high.len().is_power_of_two()
+                                && low.len().checked_mul(high.len()) == Some(block.len()) =>
+                        {
+                            for (row, &hi) in block.chunks_exact_mut(low.len()).zip(*high) {
+                                let scaled = scale * hi;
+                                for (output, &lo) in row.iter_mut().zip(*low) {
+                                    *output = add_product(*output, scaled, lo);
+                                }
+                            }
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+
                 for (column, output) in block.iter_mut().enumerate() {
                     if !omitted.contains(&column) {
                         let mut index = column;
@@ -886,5 +921,33 @@ impl TerminalOutput<'_> {
             let value = column_dot(columns, factors, omitted, partials);
             *sum = add_product(*sum, scale * sheet_weight, value);
         }
+    }
+}
+
+#[cfg(test)]
+// keep: (c) dense column weights must match the indexed expansion
+#[test]
+fn dense_weights_match_indexed_expansion() {
+    let low = [2, 3].map(F128::from_raw);
+    let high = [5, 7].map(F128::from_raw);
+    let full = [11, 13, 17, 19].map(F128::from_raw);
+    let scale = F128::from_raw(23);
+    let placement = Placement {
+        column: 1..5,
+        sheets: 0..1,
+        selector: 0,
+    };
+    let cases: [&[&[F128]]; 3] = [&[], &[&full], &[&low, &high]];
+    for factors in cases {
+        let run = |omitted: &[usize]| {
+            let mut out = [F128::one(); 6];
+            let mut weights = TerminalOutput::Weights(&mut out);
+            let mut sum = F128::zero();
+            let mut buf = Vec::new();
+            weights.add_columns(&mut sum, &placement, 0, scale, factors, omitted, &mut buf);
+            out
+        };
+        // An omission just past the block selects the general loop and skips no column.
+        assert_eq!(run(&[]), run(&[4]));
     }
 }

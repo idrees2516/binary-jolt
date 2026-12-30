@@ -231,7 +231,11 @@ private theorem write_claim (memory : ValueSupport.Reports plan.source y d m)
   refine Eq.trans ?_ (protect (I.family .store).memory.writeClaims q.protectionWeight)
   exact congrArg₂ (· + ·) writtenEq.symm (congrArg (q.protectionWeight.getD 0 * ·) protectedEq.symm)
 
-private theorem certificates (dec : CrossingWeight.Decode plan.source d) (f : StraddleFamily)
+/-- **Decoded rows satisfy the placed certificates.** When the crossing weights of a cycle source
+decode, the decoded rows include the inactive increment condition, so every occupied straddle
+family of the placed frame carries its certificates. -/
+theorem certificates {host : JoinHost a o} (source : CycleSource host p) (d : o.bundle.Data)
+    (dec : CrossingWeight.Decode source d) (f : StraddleFamily)
     (mem : f ∈ occupiedFamilies (portGeometry p.frame)) :
     PlacedCertificates p.frame (p.bit d) f := by
   refine (placedRows_decode_iff p.frame (p.bit d) f ?_).mpr (dec f mem)
@@ -270,7 +274,7 @@ theorem of_reports (route : CrossingWeight.Route plan.source d)
   have active : (portGeometry p.frame).occupied f = true := (List.mem_filter.mp mem).2
   let G := Geometry.ofPlaced p.frame
   let q := parameters G z f
-  have cert := certificates plan d dec f mem I q
+  have cert := certificates plan.source d dec f mem I q
   cases k with
   | linkWeights =>
     exact (CrossingWeight.combined_iff_members plan.source y d m

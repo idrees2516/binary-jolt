@@ -195,18 +195,6 @@ private theorem write_claim (memory : ValueSupport.Reports source y d m)
   refine Eq.trans ?_ (IdleMembers.protect (I.family .store).memory.writeClaims q.protectionWeight)
   exact congrArg₂ (· + ·) writtenEq.symm (congrArg (q.protectionWeight.getD 0 * ·) protectedEq.symm)
 
-/-- Decoded rows include the inactive increment condition. -/
-private theorem certificates (dec : CrossingWeight.Decode source d) (f : StraddleFamily)
-    (mem : f ∈ occupiedFamilies (portGeometry p.frame)) :
-    PlacedCertificates p.frame (p.bit d) f := by
-  refine (placedRows_decode_iff p.frame (p.bit d) f ?_).mpr (dec f mem)
-  intro store g zero
-  have h := dec f mem g
-  by_cases live : vertexIndex g < (Geometry.ofPlaced p.frame).live f
-  · simp [selector, Reduce.Ports.bitValue, live] at zero
-  rw [ite_eq_right live] at h
-  exact h.2.2 store
-
 /-- The same cycle report supplies the two separate weights, native counts
 and pending table targets. The read and value reports supply the RAM endpoints.
 The late vector remains arbitrary, including a zero protection coefficient.
@@ -238,7 +226,7 @@ private theorem of_reports (route : CrossingWeight.Route source d)
   have active : (portGeometry p.frame).occupied f = true := (List.mem_filter.mp mem).2
   let G := Geometry.ofPlaced p.frame
   let q := parameters G z f
-  have cert := certificates source d dec f mem I q
+  have cert := IdleMembers.certificates source d dec f mem I q
   cases k with
   | linkWeights =>
     exact (CrossingWeight.combined_iff_members source y d m

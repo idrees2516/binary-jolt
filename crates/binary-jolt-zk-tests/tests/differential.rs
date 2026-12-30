@@ -23,6 +23,7 @@ use binary_jolt_trace as segment_replay;
 
 use bigint_fixture::{Call, MBlock};
 use binary_jolt_arith::family::capacity::{RecordType, Reservation, Reservations};
+use binary_jolt_arith::keccak::KeccakPartition;
 use binary_jolt_arith::{Addon, Bytecode, Configuration, Layout, TraceExponent};
 use binary_jolt_isa::decode_instruction;
 use binary_jolt_prover::backend::BinaryJoltBackend;
@@ -62,7 +63,7 @@ use binary_jolt_verifier::verifier::{
     replay_shape_in, replay_stages_in, ByteAdmission, Bytes, Single, VerifyRequest,
 };
 use binary_jolt_verifier::whir::lanes::{
-    classes_allowance, crossing_pads, front_pads, PACKING_FIELDS,
+    classes_allowance, crossing_pads, front_pads, keccak_pads, PACKING_FIELDS,
 };
 use binary_jolt_verifier::ClearDomain;
 use binary_jolt_zk_common::residual::DEGREE;
@@ -408,23 +409,6 @@ fn shape_plans_the_proofs_of_its_programs() {
     assert_eq!(plans[0], plans[1]);
 }
 
-// keep: (c) a native Keccak proof (RV64I with Xkeccak, one Keccak call) is
-// planned over the value domain through its wrapper, GKR, routing and Keccak
-// links and the reduction stage's join of the Keccak and Xbigint claims, to
-// the end of the stages.
-#[test]
-fn native_keccak_plan_runs_through_the_stages() {
-    let config = Configuration::RV64I.with(Addon::Xkeccak);
-    let row = bigint_fixture::descriptor_with_configuration(config).encode();
-    let admission = Admission::admit(DescriptorPolicy::experimental(), &row).unwrap();
-    let keccak = bigint_fixture::trace_configured_calls(6, &[Call::Keccak], config, &admission);
-    let fixture = (&keccak.preprocessing, &keccak.statement);
-    let backend = BinaryJoltBackend::optimized();
-    let proof = prover::prove(fixture.0, fixture.1, &keccak.witness, &backend).unwrap();
-    let plan = shape_plan(fixture, &proof);
-    assert!(plan.is_ok(), "{plan:?}");
-}
-
 /// `zk`'s program under the ZK fixture row of `suite`.
 fn under_suite(
     zk: &ProverPreprocessing<ZkDriver>,
@@ -454,7 +438,8 @@ fn under_suite(
 // guest with five one-record load classes and four-record load and store
 // classes verifies with one records host, its hand-computed Classes columns
 // and offsets equal across two traces; with three of four crossing loads its
-// prover refuses with a typed error.
+// prover refuses with a typed error. The Xkeccak guest with three Short calls
+// under capacity 4 runs the Keccak stages with a neutral rank and verifies.
 #[test]
 fn kind_8_proof_verifies_and_refuses_tampered_openings() {
     let backend = BinaryJoltBackend::optimized();
@@ -686,6 +671,13 @@ fn kind_8_proof_verifies_and_refuses_tampered_openings() {
             Err(EntryError::Verifier(BinaryJoltVerifierError::Opening(_)))
         );
         assert!(opening, "{refused:?}");
+        if configuration == Configuration::RV64I.with(Addon::Xkeccak) {
+            let admission = Admission::fixture::<ZkBits>(configuration, public);
+            let (calls, m) = ([Call::Keccak; 3], MBlock::Run(&[]));
+            let trace = bigint_fixture::trace_calls_impl::<ZkDriver>;
+            let keccak = trace(8, &calls, configuration, m, None, &admission);
+            let _ = verified(&keccak.preprocessing, &keccak.statement, &keccak.witness, 7);
+        }
         if configuration.zbc() || configuration.xgf128() || configuration.zicclsm() {
             let admission = Admission::fixture::<ZkBits>(configuration, public);
             let guest = |stored, pairs, mode| {
@@ -1005,8 +997,9 @@ fn public_front(
     (verifier.with_descriptor(digest).unwrap(), statement)
 }
 
-/// Reservations of `loads` and `stores` crossing classes of the given capacities.
-fn crossing(loads: &[u32], stores: &[u32]) -> Reservations {
+/// Reservations of `loads` and `stores` crossing classes and the Short and Sponge Keccak
+/// classes of `keccak` of the given capacities, a zero capacity reserving none.
+fn crossing(loads: &[u32], stores: &[u32], keccak: [u32; 2]) -> Reservations {
     let load = loads
         .iter()
         .zip(0..)
@@ -1015,7 +1008,11 @@ fn crossing(loads: &[u32], stores: &[u32]) -> Reservations {
         .iter()
         .zip(0..)
         .map(|(&c, i)| (RecordType::StraddleStore(i), c));
-    let mut classes: Vec<_> = load.chain(store).collect();
+    let keccak = KeccakPartition::ALL.into_iter().zip(keccak);
+    let keccak = keccak
+        .filter(|&(_, c)| c > 0)
+        .map(|(p, c)| (RecordType::Keccak(p), c));
+    let mut classes: Vec<_> = load.chain(store).chain(keccak).collect();
     classes.sort_by_key(|(ty, _)| ty.id());
     Reservations::new(
         classes
@@ -1031,7 +1028,10 @@ fn crossing(loads: &[u32], stores: &[u32]) -> Reservations {
 // class with the longest straddle table add at most the crossing
 // pads, so the scheduled level-0 carry holds them with the shape, residual and
 // bridge cells (two cycles hold too few records for these fronts at log_T 1).
-// One record more than the allowance is refused. A public program's bytecode,
+// One record more than the allowance is refused. Under Xkeccak, every crossing
+// class beside Keccak classes of a quarter of the allowance each, of half of it
+// in one class, or of one record each adds at most the crossing and Keccak pads.
+// A public program's bytecode,
 // encoded rows and halt table each hold `2^n` entries: this one-instruction
 // front peaks at 2.6 GB at `n = 24`, so the admitted 28 would need about 41 GB.
 #[test]
@@ -1044,19 +1044,23 @@ fn private_trace_carry_covers_the_front() {
             let front = |reservations| Front::new(&verifier, &statement, shape, reservations);
             let a = classes_allowance(t as u32).unwrap() as u32;
             let (loads, classes) = (RecordType::LOAD_CLASSES, RecordType::STRADDLE_CLASSES);
-            let every = |first| {
+            let every = |first, keccak| {
                 let ones = vec![1; loads - 1];
-                crossing(&[vec![first], ones].concat(), &vec![1; classes - loads])
+                crossing(
+                    &[vec![first], ones].concat(),
+                    &vec![1; classes - loads],
+                    keccak,
+                )
             };
-            let over = front(every(a - classes as u32 + 2)).err().unwrap();
+            let over = front(every(a - classes as u32 + 2, [0; 2])).err().unwrap();
             let records = (a + 1).into();
             let allowance = a.into();
             assert!(
                 matches!(over, EntryError::Classes { records: r, allowance: l } if (r, l) == (records, allowance))
             );
             let fronts = [
-                every(a - classes as u32 + 1),
-                crossing(&[a / 2 + 1], &[a / 2 - 1]),
+                every(a - classes as u32 + 1, [0; 2]),
+                crossing(&[a / 2 + 1], &[a / 2 - 1], [0; 2]),
             ];
             let none = front(Reservations::default()).unwrap();
             let pads = |front: &Front| front.plan().unwrap().layout().unwrap().num_pads;
@@ -1071,6 +1075,25 @@ fn private_trace_carry_covers_the_front() {
                 assert!(
                     pads - base <= crossing,
                     "t = {t}, n = {n_bc}: {pads} − {base} > {crossing}"
+                );
+            }
+        }
+        let (verifier, statement) = public_front(zicclsm.with(Addon::Xkeccak), n_bc, ram);
+        for t in [16, 22, 28] {
+            let shape = (TraceExponent::try_from(t).unwrap(), ram as u8);
+            let front = |reservations| Front::new(&verifier, &statement, shape, reservations);
+            let a = classes_allowance(t as u32).unwrap() as u32;
+            let pads = |front: Front| front.plan().unwrap().layout().unwrap().num_pads;
+            let base = pads(front(Reservations::default()).unwrap());
+            let priced = crossing_pads(t as u32).unwrap() + keccak_pads(t as u32).unwrap();
+            let ones = |n| vec![1; n];
+            let (loads, stores) = (RecordType::LOAD_CLASSES, RecordType::STRADDLE_CLASSES);
+            let (loads, stores) = (ones(loads), ones(stores - loads));
+            for keccak in [[a / 4, a / 4], [a / 2, 0], [1, 1]] {
+                let pads = pads(front(crossing(&loads, &stores, keccak)).unwrap());
+                assert!(
+                    pads - base <= priced as usize,
+                    "t = {t}, n = {n_bc}: {pads} − {base}"
                 );
             }
         }

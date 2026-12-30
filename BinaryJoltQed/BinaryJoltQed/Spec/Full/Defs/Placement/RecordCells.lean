@@ -1,6 +1,6 @@
 import BinaryJoltQed.Spec.Full.Defs.Placement.Epoch1
 import BinaryJoltQed.Spec.Defs.Machine
-import BinaryJoltQed.Piop.Ports.Defs.Records
+import BinaryJoltQed.Piop.PortRam.Records
 
 /-!
 # The cells of the Keccak and Xbigint records

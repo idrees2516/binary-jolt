@@ -3,6 +3,7 @@ import BinaryJoltQed.Piop.Stages.Memory.BytecodeCert
 import BinaryJoltQed.Piop.Stages.Memory.BytecodeCycles
 import BinaryJoltQed.Piop.Stages.Cycles.ReduceCert
 import BinaryJoltQed.Piop.Stages.OpeningsCert
+import BinaryJoltQed.Piop.Stages.ScopeBlock
 
 /-!
 # The RV64I tail: five stages in one block
@@ -68,8 +69,6 @@ column point otherwise, with `s = log P_T`.
 
 * `rv64iTail_eq_script`: the block is the script of the stage.
 * `rv64iTail_eq_bind`: the block is the five stage scripts bound in order.
-* `eval_stage_bind`: the checks of a `run` line followed by the rest of a block are the checks of
-  the stage, then those of the rest at the stage's output.
 * `recordMatchesBytecode_cycleRecordOf`: the cycle record carries the output of
   `memory.bytecode` when that output keeps the input it was given.
 * `eval_rv64iTail`: the verifier's checks on a full transcript, in transcript order.
@@ -376,20 +375,6 @@ def rv64iTailTranscript (trRead : OracleTranscript (memoryReadStage admitted bit
         Generic.Transcript.append _ (fun _ => _) trCycles <|
           Generic.Transcript.append _ (fun _ => _) trOpen ⟨⟩
 
-/-- **The checks of a `run` line followed by the rest of a block**: on the transcripts `tr₁` of
-the stage `s` and `tr` of the rest `k`, the checks of `s`, then those of `k` at the output of
-`s`; the rest's output and data come out. The stage keeps the committed data, so the rest runs on
-the data it was given. -/
-theorem eval_stage_bind {In Out B : Type} {q : OracleProtocolSpec} {s : Stage O In Out}
-    (cs : s.Cert) (k : Out → Choreo .oracle (.base O) O Unit Unit B q) (x : In) (d : O.Data)
-    (tr₁ : OracleTranscript s.spec) (tr : OracleTranscript q) :
-    ((s.script x).bind k).eval d (Generic.Transcript.append _ (fun _ => _) tr₁ tr) =
-      (((s.script x).eval d tr₁).1 ++ ((k ((s.script x).eval d tr₁).2.1).eval d tr).1,
-        ((k ((s.script x).eval d tr₁).2.1).eval d tr).2) := by
-  erw [Choreo.eval_bind]
-  dsimp only
-  rw [cs.keeps x d tr₁]
-
 /-- **The block is five `run` lines and the output line**, by definition. -/
 theorem rv64iTail_eq_bind (x : TailInput view shape) :
     rv64iTail admitted view shape bitsOf oracle x =
@@ -424,11 +409,11 @@ theorem eval_rv64iTail (x : TailInput view shape) (d : O.Data)
       let opening := ((columnOpeningStage view shape oracle).script cycles.2.1).eval d trOpen
       (read.1 ++ (value.1 ++ (bytecode.1 ++ (cycles.1 ++ opening.1))), (), d) := by
   rw [rv64iTail_eq_bind, rv64iTailTranscript,
-    eval_stage_bind (memoryReadStage_cert admitted bitsOf),
-    eval_stage_bind (memoryValueStage_cert admitted bitsOf),
-    eval_stage_bind (memoryBytecodeStage_cert admitted bitsOf),
-    eval_stage_bind (cycleReductionStage_cert view shape),
-    eval_stage_bind (columnOpeningStage_cert view shape oracle)]
+    Stage.Cert.eval_bind (memoryReadStage_cert admitted bitsOf),
+    Stage.Cert.eval_bind (memoryValueStage_cert admitted bitsOf),
+    Stage.Cert.eval_bind (memoryBytecodeStage_cert admitted bitsOf),
+    Stage.Cert.eval_bind (cycleReductionStage_cert view shape),
+    Stage.Cert.eval_bind (columnOpeningStage_cert view shape oracle)]
   exact Prod.ext (congrArg (_ ++ ·) (congrArg (_ ++ ·) (congrArg (_ ++ ·)
     (congrArg (_ ++ ·) (List.append_nil _))))) rfl
 

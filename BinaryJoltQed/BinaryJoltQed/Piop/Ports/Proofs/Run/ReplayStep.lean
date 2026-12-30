@@ -1,3 +1,4 @@
+import BinaryJoltQed.Constraints.Run.Proofs.Fetch
 import BinaryJoltQed.Constraints.Run.Proofs.Statements
 import BinaryJoltQed.Piop.Composition.Configured.Proofs.Integer
 import BinaryJoltQed.Piop.Ports.Proofs.Run.ExtractAgreement
@@ -24,7 +25,7 @@ open BinaryJoltQed.Run.Sound (pcAt nextPc_eq regVal_eq_regAt setWidth_ofNat_reg
 open BinaryJoltQed.Rv64i hiding ofBool
 open BinaryJoltQed.Rv64i.StraddleRecord (recordsAt)
 open BinaryJoltQed.Verifier.Transcript (F128)
-open private registerReads zeroRegister registerHistory from
+open private discardAligned from
   BinaryJoltQed.Piop.Composition.Configured.Proofs.Integer
 
 /-- When Zicclsm is disabled, even a pair of matching records is impossible. Any member
@@ -61,60 +62,6 @@ variable {logT : ℕ} {B : Fin (2 ^ logT) → Fin 256 → Bool} {widths : ChunkW
   {pub : PublicRows (logKRam widths) (logKBytecode widths)} {rows : List CrossingRow}
   {cfg : Configuration} {prog : Program} {w : Window (2 ^ logKRam widths)}
 
-/-- The same selected bytecode row gives the register selectors, instruction and store gate. -/
-private theorem replayFetch (inst : ValidInstance cfg logT widths pub w.lowestAddress prog)
-    (hot : Machine.Run.Hot widths B)
-    (lanes : ∀ j, Lane.Holds (laneWitness rows B widths pub cfg w.lowestAddress j))
-    (j : Fin (2 ^ logT)) :
-    (∃ k i row, Protocol.Layout.bytecodeIndex widths (B j) = k.val ∧
-      Configured.lower cfg w.lowestAddress (pub.pc k) i = some row ∧ StoresRow cfg pub k row) ∧
-    ∃ i, prog (pcAt widths B pub j.val) = some i ∧
-      Configured.lower cfg w.lowestAddress (pcAt widths B pub j.val) i =
-        some (laneRow cfg B widths pub j) ∧
-      Protocol.Tables.store widths (boolTable B) pub j = ofBool (stores (laneRow cfg B widths pub j)) := by
-  obtain ⟨bound, read⟩ := Protocol.bytecodeRowSelected_bytecodeIndex (R := ZMod 2) widths B j
-    (fun c hc => hot j c (by simp [constraintChunks, hc]))
-  let k : Fin (2 ^ logKBytecode widths) := ⟨_, bound⟩
-  change ∀ f, Protocol.Tables.fetch widths (boolTable B) f j = f k at read
-  have valid : pub.valid k = true := by
-    by_contra ne
-    have bad : pub.valid k = false := by simpa using ne
-    have zero : (fun q => Protocol.Tables.variant widths (boolTable B) pub q j) = fun _ => 0 := by
-      funext q
-      simp only [Protocol.Tables.variant, read, (inst.encoded.invalid k bad).1]
-      rfl
-    have none : (laneRow cfg B widths pub j).variant = Option.none := by
-      simp only [laneRow, zero, show Protocol.selected (fun _ : Fin (2 ^ 6) => (0 : ZMod 2)) =
-        Option.none by decide]
-      rfl
-    have lane := (Lane.holds_witness_iff _).mp (lanes j)
-    have rel := (Configured.laneWords_relation _ _ _ _ _ (Protocol.laneParts_pos_lt B widths j)).mp lane
-    unfold Configured.DecodedRelation at rel
-    rw [none] at rel
-    exact rel
-  obtain ⟨i, bc, hf, lower, stored⟩ := inst.lists k valid
-  refine ⟨⟨k, i, bc, rfl, lower, stored⟩, ?_⟩
-  have pc : pcAt widths B pub j.val = pub.pc k := by
-    simp only [pcAt, dite_eq_left j.isLt, Protocol.Tables.pc, read]
-    exact Protocol.wordOf_wordBit _
-  rw [pc, laneRow_of_storesRow cfg B widths pub _ k i bc j lower stored read]
-  refine ⟨i, hf, lower, ?_⟩
-  rw [Protocol.Tables.store, read, stored.store, store_digit]
-
-private theorem replayPc (cfg : Configuration) (rows : List CrossingRow)
-    (entry : Protocol.EntryPc widths (boolTable B) pub) (n : ℕ) (bound : n ≤ 2 ^ logT) :
-    (stateAt B widths pub rows cfg n).pc = pcAt widths B pub n := by
-  cases n with
-  | zero =>
-    simp only [pcAt, dite_eq_left (Nat.two_pow_pos logT)]
-    exact (wordOf_eq_of_bits entry).symm
-  | succ n =>
-    have lt : n < 2 ^ logT := bound
-    rw [stateAt, dite_eq_left lt]
-    simp only [cycleState, stepWithRecords, Run.postTotal,
-      dite_eq_left (Protocol.laneParts_ramIndex_lt B widths ⟨n, lt⟩), post_pc]
-    exact nextPc_eq widths B pub ⟨n, lt⟩
-
 /-- The register history proof applies to the reconstructed records once the live value
 equations identify the lane witness and the extractor on those records. -/
 private theorem replayRegisters {low : Word}
@@ -131,18 +78,16 @@ private theorem replayRegisters {low : Word}
   have zero (t : Fin (2 ^ logT)) (i : Fin 64) :
       Protocol.Tables.regVal widths (boolTable B) pub 0 i t = 0 := by
     rw [regVal_eq_regAt]
-    exact zeroRegister ordinary hot selected lanes i t.val t.isLt.le
+    refine regAt_zero_of_discard hot selected (Constraints.Run.laneBase (records B widths pub rows)
+      B widths pub) (fun _ => rfl) lanes (fun lower pos lane dest store => ?_) i t.val t.isLt.le
+    cases hz : cfg.zicclsm with
+    | true => exact rdWriteValue_eq_zero_of_lowered ⟨hz, ordinary⟩ lower pos lane dest store
+    | false => exact discardAligned ⟨hz, ordinary⟩ lower pos lane dest store
   by_cases hr : r = 0
   · subst r
     simp only [zero j, wordOf_zero]
     exact read_zero _
-  have same := congrFun (extract_eq_of_deltasMatch cfg widths
-    (fun t c => (ofBool (B t c) : ZMod 2)) rows pub straddling
-    (by rw [Run.Sound.boolOf_embed]; exact deltas)) j.castSucc
-  unfold extract Run.extract at same
-  rw [Run.Sound.boolOf_embed, Fin.val_castSucc] at same
-  rw [same, registerHistory (records := records B widths pub rows) (registerReads hot selected)
-    zero storeAt j.val j.isLt.le r hr]
+  rw [extracted_read (registerReads_of_fetch hot selected) zero storeAt j.val j.isLt.le r hr]
   simp only [regVal_eq_regAt]
 
 /-- The native RAM read uses the committed scan before this cycle. The successor PC is
@@ -156,11 +101,11 @@ private theorem replayObligations
     (j : Fin (2 ^ logT)) :
     Obligations prog w (stateAt B widths pub rows cfg j.val) (laneRow cfg B widths pub j)
       (laneBase rows B widths pub j) (laneParts B widths j) := by
-  have fetch := replayFetch (w := w) inst hot lanes
+  have fetch := replayFetch inst hot lanes
   have selected : Selected cfg w.lowestAddress widths B pub := fun t => (fetch t).1
   have storeAt := fun t => (fetch t).2.choose_spec.2.2
   have read := replayRegisters ordinary hot selected lanes storeAt straddling deltas j
-  obtain ⟨r₁, r₂, rd, h₁, h₂, h₃, reads⟩ := registerReads hot selected j
+  obtain ⟨r₁, r₂, rd, h₁, h₂, h₃, reads⟩ := registerReads_of_fetch hot selected j
   have regs : (laneRow cfg B widths pub j).rs1 = BitVec.ofNat 8 r₁.val ∧
       (laneRow cfg B widths pub j).rs2 = BitVec.ofNat 8 r₂.val ∧
       (laneRow cfg B widths pub j).rd = BitVec.ofNat 8 rd.val :=
@@ -216,7 +161,7 @@ private theorem replayStep
       (records B widths pub rows) j.val) :
     step prog w (stateAt B widths pub rows cfg j.val) =
       some (stateAt B widths pub rows cfg (j.val + 1)) := by
-  obtain ⟨i, hf, lower, _⟩ := (replayFetch (w := w) inst hot lanes j).2
+  obtain ⟨i, hf, lower, _⟩ := (replayFetch inst hot lanes j).2
   rw [← replayPc cfg rows entry _ j.isLt.le] at hf lower
   have ob := replayObligations (w := w) inst ordinary hot last lanes straddling deltas j
   have lane := (Lane.holds_witness_iff _).mp (lanes j)

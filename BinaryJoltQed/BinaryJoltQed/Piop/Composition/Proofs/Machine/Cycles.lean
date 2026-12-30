@@ -14,7 +14,6 @@ open Spec Rv64i Bytecode Constraints.Run
 open Rv64i.Configured StraddleRecord
 open private access_obligations from BinaryJoltQed.Cycle.Straddle.Complete
 open private cycleRelation_m_iff lower_of_base_instruction from BinaryJoltQed.Cycle.M
-open private record_family from BinaryJoltQed.Machine.Run.Proofs.Witness
 
 variable {K : ℕ} {cfg : Configuration} {prog : Program} {w : Window K}
   {σ τ : State K} {i : Instr} {bc : BytecodeRow} {base : BaseWords} {parts : SourceParts}
@@ -349,7 +348,9 @@ private theorem straddleProduced (lines : cfg.ZicclsmLines) {j : ℕ}
     obtain ⟨r, mem, ptr⟩ := recordOfOdd StraddleRecord.cycle (xs := checkedRecords) (j := j) parity
     have agree := checked.agrees r (List.mem_filter.mpr ⟨mem, beq_iff_eq.mpr ptr⟩)
     rw [crossingProduced ptr agree] at localRead
-    exact ⟨r.committed, localRead, record_family lines (committedAgrees agree), committedAgrees agree⟩
+    exact ⟨r.committed, localRead,
+      Machine.Run.straddleRecord_family_of_agrees lines (committedAgrees agree),
+      committedAgrees agree⟩
 
 /-- Clipping the clock at the first halt gives the same state throughout the padded run. -/
 private theorem clipped {start final : State K} {n : ℕ} {panic : Bool}

@@ -76,25 +76,6 @@ impl HostedCyclesCapacity {
     pub fn bucket_fields(cycles: usize, count: usize) -> usize {
         image::bucket_fields(cycles, count)
     }
-
-    /// Measures the arena requirements of a registered cycle member.
-    #[cfg(any(test, feature = "test-utils"))]
-    pub fn from_member(
-        member: NativeCyclesSpec<'_>,
-        terms: CycleTermsSpec<'_>,
-        log_t: usize,
-        bytecode: &[BytecodeRow],
-    ) -> Result<Self, ScheduleError> {
-        let program = HostedCyclesProgram::compile_with_projected(
-            member, terms, log_t, bytecode, None, None,
-        )?;
-        Ok(Self {
-            columns: program.geometry.columns,
-            input_fields: program.image.len(),
-            wire_fields: program.wire_fields(),
-            resident_wire_fields: 0,
-        })
-    }
 }
 
 #[derive(Debug)]
@@ -138,8 +119,6 @@ enum Relation {
     Link = 0,
     Straddle = 1,
     PortLink = 2,
-    #[cfg(test)]
-    Carryless = 3,
     Projected = 4,
 }
 

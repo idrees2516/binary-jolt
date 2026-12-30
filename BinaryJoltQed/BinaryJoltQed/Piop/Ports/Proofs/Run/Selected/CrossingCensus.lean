@@ -21,9 +21,9 @@ open BinaryJoltQed.Spec.Epoch1 (PlacedHeader classCount classType classType_stra
 open BinaryJoltQed.Verifier.Transcript (F128)
 open private locatedOffset from BinaryJoltQed.Spec.Proofs.Counts
 open private crossingCountOf from BinaryJoltQed.Spec.Proofs.Counts.Epoch1
-open private recordOfPair rankOfRecord countCoveredClass from
+open private recordOfPair rankOfRecord from
   BinaryJoltQed.Piop.Ports.Proofs.Run.CrossingCensus
-open private replayFetch replayObligations replayPc from
+open private replayObligations from
   BinaryJoltQed.Piop.Ports.Proofs.Run.ReplayStep
 
 /-- The checked Sail read fixes the same byte offset as the represented register.
@@ -153,7 +153,7 @@ theorem crossingCensusAtSelected (f : PlacedHeader) (sheets : f.Sheets)
       intro j hj
       obtain ⟨i, fetched, pair, _⟩ := step j (Finset.mem_filter.mp hj).2
       let t : Fin (2 ^ f.logT) := ⟨j.val, j.isLt.trans_le hn⟩
-      obtain ⟨instr, fetch, lower, _⟩ := (replayFetch (w := W) admitted hot lanes t).2
+      obtain ⟨instr, fetch, lower, _⟩ := (replayFetch admitted hot lanes t).2
       rw [← replayPc cfg rows first _ t.isLt.le] at fetch lower
       have eq : instr = i := Option.some.inj (fetch.symm.trans fetched)
       subst instr

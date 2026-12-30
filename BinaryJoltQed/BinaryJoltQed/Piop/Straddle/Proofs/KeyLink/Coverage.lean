@@ -1,3 +1,4 @@
+import BinaryJoltQed.Piop.KeyLink.Agreement
 import BinaryJoltQed.Piop.Straddle.KeyLink
 
 /-!
@@ -31,35 +32,15 @@ variable {F : Type} [Field F]
 records at each cycle odd exactly when the cycle straddles. -/
 theorem coverage_parity (two : ∀ x : F, x + x = 0) {logT : ℕ} {straddling : ℕ → Bool}
     {tables : List RecordTable} (covers : CoverageHolds F logT straddling tables) :
-    ∀ j < 2 ^ logT, (tables.map fun T => coverCount T j).sum % 2 = (straddling j).toNat := by
-  intro j hj
-  have : CharP F 2 := (CharP.charP_iff_prime_eq_zero Nat.prime_two).mpr (by
-    rw [Nat.cast_ofNat, ← one_add_one_eq_two, two])
-  have counts : (tables.map fun T => countTable T j).sum = (boolF (straddling j) : F) :=
-    add_left_cancel ((covers j hj).trans (two _).symm)
-  have bit : (boolF (straddling j) : F) = (straddling j).toNat := by
-    cases straddling j <;> simp [boolF]
-  have cast : ((tables.map fun T => coverCount T j).sum : F) = (straddling j).toNat := by
-    simpa only [Nat.cast_list_sum, List.map_map, Function.comp_def, coverCount,
-      countTable, pushWeight, RecordTable.push, Finset.sum_boole] using counts.trans bit
-  exact ((CharP.cast_eq_iff_mod_eq F 2).mp cast).trans
-    (Nat.mod_eq_of_lt (by cases straddling j <;> decide))
+    ∀ j < 2 ^ logT, (tables.map fun T => coverCount T j).sum % 2 = (straddling j).toNat :=
+  KeyLink.coverage_parity two covers
 
 /-- **Class coverage.** In characteristic two, every straddling cycle is the cycle of some live
 record of some family. -/
 theorem covered_of_straddling (two : ∀ x : F, x + x = 0) {logT : ℕ} {straddling : ℕ → Bool}
     {tables : List RecordTable} (covers : CoverageHolds F logT straddling tables) {j : ℕ}
     (hj : j < 2 ^ logT) (straddles : straddling j = true) :
-    ∃ T ∈ tables, ∃ g < T.live, T.pointer g = j := by
-  have parity := coverage_parity two covers j hj
-  by_contra missing
-  have zero : (tables.map fun T => coverCount T j).sum = 0 := by
-    apply List.sum_eq_zero
-    rw [List.forall_mem_map]
-    intro T hT
-    apply Finset.card_eq_zero.mpr
-    exact Finset.filter_eq_empty_iff.mpr fun {g} hg eq =>
-      missing ⟨T, hT, g, Finset.mem_range.mp hg, eq⟩
-  simp [zero, straddles] at parity
+    ∃ T ∈ tables, ∃ g < T.live, T.pointer g = j :=
+  KeyLink.covered_of_straddling two covers hj straddles
 
 end BinaryJoltQed.Piop.Straddle

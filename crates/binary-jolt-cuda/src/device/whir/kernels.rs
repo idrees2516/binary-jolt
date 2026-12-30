@@ -909,6 +909,3 @@ fn enqueue_pass(
 }
 
 const _: () = assert!(OOD_SAMPLES == 2);
-
-#[cfg(all(test, feature = "test-utils"))]
-mod grind_tests;

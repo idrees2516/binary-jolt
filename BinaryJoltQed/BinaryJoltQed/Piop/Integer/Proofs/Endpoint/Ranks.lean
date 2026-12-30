@@ -14,7 +14,7 @@ open Interactive Hosted Records Bridge Verifier.Transcript
 namespace Endpoints
 
 /-- The local indices covered by a tile, in increasing order. -/
-private def tileRecords (tile : SharedTile) : List (MOpcode × ℕ) :=
+def tileRecords (tile : SharedTile) : List (MOpcode × ℕ) :=
   (List.range' tile.localStart (2 ^ tile.logSize)).map (Prod.mk tile.opcode)
 
 /-- The low set bits of a count tile the corresponding suffix of its records. -/
@@ -49,7 +49,7 @@ private theorem classSuffix (op : MOpcode) (count n : ℕ) :
         decide_false, Bool.false_eq_true, ↓reduceIte, ih, len]
 
 /-- Placement changes offsets only, so a rank looks up its entry in the expanded tiles. -/
-private theorem lookupPlaced (tiles : List SharedTile) (start rank : ℕ) (hr : start ≤ rank) :
+theorem placeTiles_lookup (tiles : List SharedTile) (start rank : ℕ) (hr : start ≤ rank) :
     (((placeTiles start tiles).find? fun tile =>
       decide (tile.offset ≤ rank ∧ rank < tile.offset + 2 ^ tile.logSize)).map fun tile =>
         (tile.opcode, tile.localStart + (rank - tile.offset))) =
@@ -68,12 +68,12 @@ private theorem lookupPlaced (tiles : List SharedTile) (start rank : ℕ) (hr : 
       exact ih _ (by omega)
 
 /-- The expanded tiles in the order in which the bridge looks up ranks. -/
-private def placedRecords (plan : ConfiguredLayout) :=
+def placedRecords (plan : ConfiguredLayout) :=
   ((MOpcode.all.flatMap fun op => classTiles op (plan.layout.counts op)).mergeSort
     fun a b => decide (b.logSize ≤ a.logSize)).flatMap tileRecords
 
 /-- Sorting by tile height permutes the concatenated local ranges. -/
-private theorem recordsPerm (plan : ConfiguredLayout) :
+theorem placedRecords_perm (plan : ConfiguredLayout) :
     (placedRecords plan).Perm (MOpcode.all.flatMap fun op =>
       (List.range (plan.layout.counts op)).map (Prod.mk op)) := by
   unfold placedRecords
@@ -101,8 +101,8 @@ private noncomputable def contribution (claim : MEndpoint) (records : MOpcode �
 private theorem sumRecords (plan : ConfiguredLayout) (claim : MEndpoint)
     (records : MOpcode → ℕ → MRecord) :
     ((placedRecords plan).map (contribution claim records)).sum = claim.evaluate plan records := by
-  rw [((recordsPerm plan).map _).sum_eq, List.map_flatMap, List.flatMap_def, List.sum_flatten,
-    List.map_map]
+  rw [((placedRecords_perm plan).map _).sum_eq, List.map_flatMap, List.flatMap_def,
+    List.sum_flatten, List.map_map]
   have present : claim.opcode ∈ MOpcode.all := by
     rcases claim.opcode with op | op <;> cases op <;> decide
   rw [← List.sum_toFinset _ (show MOpcode.all.Nodup by decide), Finset.sum_eq_single_of_mem
@@ -137,11 +137,11 @@ theorem virtualEvaluationOfSize (logRecords live : ℕ) (live_le : live ≤ 2 ^ 
         table rank bit = claim.source.read (records claim.opcode index) bit) :
     virtualClaim (fun rank => claim.onTiles layout rank) table = claim.evaluate layout records := by
   have len : (placedRecords layout).length = live := by
-    rw [(recordsPerm layout).length_eq, List.length_flatMap, count]
+    rw [(placedRecords_perm layout).length_eq, List.length_flatMap, count]
     simp
   have lookup (rank : ℕ) : layout.rankRecord rank = (placedRecords layout)[rank]? := by
     unfold ConfiguredLayout.rankRecord recordTiles placedRecords
-    rw [lookupPlaced _ _ _ (Nat.zero_le _), Nat.sub_zero]
+    rw [placeTiles_lookup _ _ _ (Nat.zero_le _), Nat.sub_zero]
   rw [← sumRecords, ← sumLookup _ _ _ (len.le.trans live_le)]
   refine Finset.sum_congr rfl fun rank _ => ?_
   rw [← lookup]

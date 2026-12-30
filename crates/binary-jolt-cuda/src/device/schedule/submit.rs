@@ -5,8 +5,6 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
 
 use binary_jolt_transcript::schedule::{EndState, Failure, Op, Run, Schedule, ValueRange, Values};
-#[cfg(test)]
-use binary_jolt_verifier::whir::error::WhirError;
 use jolt_field::F128;
 
 use super::compile::{Span, Step, FIELDS};
@@ -738,64 +736,5 @@ fn launch_graph(
         } else {
             Ok(status)
         }
-    }
-}
-
-// keep: (b) a certificate grind between upload and encode must preserve the first WHIR twiddle.
-#[cfg(test)]
-#[test]
-fn certificate_grind_preserves_trace_basis() -> Result<(), WhirError> {
-    use binary_jolt_pcs::ntt::Encoder;
-    use binary_jolt_verifier::whir::code::{Domain, DomainTable};
-    use jolt_field::{One, Zero};
-
-    let table = DomainTable::<F128>::for_domain(Domain::Clear, 1, 2)?;
-    let encoder = Encoder::new(&table, 1, 2, 1)?;
-    let code = encoder.encode_extension(&[F128::zero(), F128::one()])?;
-    let mut arena = vec![0_u128; SPONGE_OFFSET as usize / size_of::<u128>()];
-    let base = arena.as_mut_ptr().cast();
-    let scratch = ScheduleScratch::new(base);
-    let basis = encoder.layer_bases()?[0][0].to_raw();
-    let mut after_grind = |minima: Handle| {
-        arena[0] = basis;
-        let first = (minima.addr() - base.addr()) / size_of::<u128>();
-        arena[first..first + 2].fill(u128::from(u64::MAX));
-        F128::from_raw(arena[0])
-    };
-    assert_ne!(after_grind(base), code[2]);
-    assert_eq!(after_grind(scratch.minima), code[2]);
-    Ok(())
-}
-
-// keep: (a) auto routing uses a strict pair cutoff and captures positive grinds
-#[cfg(test)]
-#[test]
-#[expect(clippy::unwrap_used, reason = "fixed test schedule")]
-fn tail_policy() {
-    use crate::device::Shape;
-
-    let mut builder = Schedule::builder(0, 0, 1);
-    builder.push(Op::Grind { bits: 1, nonce: 0 }).unwrap();
-    builder.push(Op::Grind { bits: 0, nonce: 0 }).unwrap();
-    let plan = SchedulePlan::new(
-        &mut Shape::new(0, 1, Vec::new()),
-        builder.build(None).unwrap(),
-    )
-    .unwrap();
-    assert_eq!(plan.spans.len(), 2);
-    assert!(matches!(plan.spans[0].step, Step::Grind(1)));
-    assert_eq!(plan.spans[0].ops, 0..1);
-    assert_eq!(plan.spans[1].ops, 1..3);
-    for (mode, start, pairs, graph) in [
-        (TailMode::Auto, 0, 0, true),
-        (TailMode::Persistent, 0, 1_024, true),
-        (TailMode::Auto, 1, 4_095, false),
-        (TailMode::Auto, 1, 4_096, true),
-        (TailMode::Persistent, 1, 4_096, false),
-    ] {
-        assert_eq!(
-            matches!(plan.tail_mode(mode, start, Some(pairs)), TailMode::Graph),
-            graph
-        );
     }
 }

@@ -95,43 +95,6 @@ pub(crate) struct RawHistory {
     streams: Streams,
 }
 
-#[cfg(all(test, feature = "test-utils"))]
-impl RawHistory {
-    pub(crate) fn crossing_test(
-        records: u64,
-        directory: u64,
-        occurrences: u64,
-        writers: u64,
-        [headers, payload]: [u64; 2],
-        groups: u32,
-        fault: u64,
-    ) -> Self {
-        let mut streams = Streams {
-            fault,
-            count: 1,
-            groups,
-            ..Streams::default()
-        };
-        streams.families[0] = Stream {
-            headers,
-            old: payload,
-            live: groups,
-            kind: 2,
-            stride: 4,
-            delta_width: 2,
-            ..Stream::default()
-        };
-        Self {
-            records,
-            directory,
-            occurrences,
-            writers,
-            streams,
-            ..Self::default()
-        }
-    }
-}
-
 /// Element counts for the resident port shape. Only `records` stores `u64`;
 /// the remaining tables store `F128` fields.
 struct PortFields {
@@ -1646,25 +1609,6 @@ mod raw {
     }
     pub(super) unsafe fn bjg_ram_ports_weight(_: *const Weight, _: Handle) -> Status {
         ERROR_NO_DEVICE
-    }
-}
-
-#[cfg(all(test, feature = "cuda", feature = "test-utils"))]
-pub(crate) mod host_compact {
-    use std::collections::BTreeMap;
-
-    use binary_jolt_verifier::stages::memory::read::ports::RamMemoryRead;
-    use jolt_field::{Zero, F128};
-
-    pub(crate) fn cpu_word_weights(
-        memory: &RamMemoryRead<F128>,
-    ) -> BTreeMap<(usize, usize, usize, usize), F128> {
-        // RamPre and RamPost both contribute to a read-write port's old word.
-        let mut weights = BTreeMap::new();
-        for &(id, weight) in &memory.words {
-            *weights.entry(id).or_insert(F128::zero()) += weight;
-        }
-        weights
     }
 }
 

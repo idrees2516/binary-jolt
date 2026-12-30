@@ -1,24 +1,12 @@
-//! CUDA probes used by the hardware conformance and benchmark tests.
+//! CUDA probes used by the hardware conformance tests.
 
 #![cfg(feature = "cuda-probe")]
 
-use std::ffi::{c_float, c_int, c_void};
+use std::ffi::{c_int, c_void};
 use std::io::{Error, Result};
-use std::num::NonZeroU32;
-use std::time::Duration;
 
 extern "C" {
     fn bjg_test_fold(src: *const c_void, dst: *mut c_void, n: usize) -> c_int;
-    fn bjg_test_mul_chain(
-        src: *const c_void,
-        n: usize,
-        factor_lo: u64,
-        factor_hi: u64,
-        rounds: u32,
-        warmup: u32,
-        repeats: u32,
-        elapsed_ms: *mut c_float,
-    ) -> c_int;
 }
 
 fn status(code: c_int) -> Result<()> {
@@ -46,31 +34,4 @@ pub fn fold(input: &[u128]) -> Result<Vec<u128>> {
     };
     status(code)?;
     Ok(output)
-}
-
-/// Times dependent F128 multiplications between two device events.
-pub fn mul_chain(
-    input: &[u128],
-    factor: u128,
-    rounds: u32,
-    warmup: u32,
-    repeats: NonZeroU32,
-) -> Result<Duration> {
-    let mut elapsed_ms = 0.0;
-    // SAFETY: input spans input.len() u128s and elapsed_ms is writable for
-    // the duration of the probe. The input copy completes before launch.
-    let code = unsafe {
-        bjg_test_mul_chain(
-            input.as_ptr().cast(),
-            input.len(),
-            factor as u64,
-            (factor >> 64) as u64,
-            rounds,
-            warmup,
-            repeats.get(),
-            &raw mut elapsed_ms,
-        )
-    };
-    status(code)?;
-    Duration::try_from_secs_f64(f64::from(elapsed_ms) * 1e-3).map_err(Error::other)
 }

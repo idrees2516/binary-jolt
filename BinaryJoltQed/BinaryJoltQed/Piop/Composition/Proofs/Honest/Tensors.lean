@@ -21,7 +21,7 @@ open private advice_cell from BinaryJoltQed.Piop.Composition.Proofs.Honest.Packe
 open private upper_advice_bit from BinaryJoltQed.Piop.Composition.Proofs.Honest.Trace
 open private adviceSupport adviceEvaluation from BinaryJoltQed.Piop.Integer.Proofs.Physical
 
-variable {shape : Spec.Shape} {inst : Spec.Instance shape} (live : LivePlan inst)
+variable {shape : Spec.Shape} {inst : Spec.Instance shape} (live : Configured.LivePlan inst)
   {bundle : OracleBundle} {view : BridgeView bundle} {read : bundle.Data → Witness shape}
 
 /-- The packed record's advice is unchanged by truncation and virtualization. -/
@@ -53,7 +53,7 @@ private theorem paired_width (inter : live.front.packing.placement.interleaved) 
   simp [Records.RecordPlacement.wordLogStride, nz, show p.interleaved = true from inter]
 
 /-- The cell read by a nonzero advice weight is in the commitment and holds the requested bit. -/
-theorem LivePlan.reads_advice (matched : live.Matches read view) (data : bundle.Data) :
+theorem Configured.LivePlan.reads_advice (matched : live.Matches read view) (data : bundle.Data) :
     live.physical.ReadsAdvice (committedTable view) data
       (live.front.stage.plan.recordsOf (read data)) := by
   intro rank _ op index atRank bit low
@@ -103,7 +103,7 @@ theorem LivePlan.reads_advice (matched : live.Matches read view) (data : bundle.
     exact live.shared_cell matched data _ _ inside fitsCell
 
 /-- The reported endpoints therefore give true tensor claims on the same original sheets. -/
-theorem LivePlan.advice_tensors (matched : live.Matches read view) (data : bundle.Data)
+theorem Configured.LivePlan.advice_tensors (matched : live.Matches read view) (data : bundle.Data)
     (split : live.front.stage.Split)
     (sparse : SparseShape) (draws : Fin sparse.drawCount → F128)
     (batch : SparseBatch live.front.stage.extended) {nativeShape : NativeShape}

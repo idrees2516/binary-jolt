@@ -110,4 +110,26 @@ def reportedPortClaims {geometry : PortGeometry} {admitted : Verifier.Admitted}
         input draws preceding.length family
       (outputs.getD first []).getD index.val 0
 
+/-- **The host point read back from its challenge list.** The port packet lists the host's
+point and reads it back with `Hosted.pointOfChallenges`; any tail of the result is the same tail
+of the original point. -/
+theorem tailPoint_roundtrip {n m : ℕ} (p : Fin n → F128) :
+    Hosted.tailPoint m (Hosted.pointOfChallenges (List.ofFn p).length (List.ofFn p)) =
+      Hosted.tailPoint m p := by
+  rw [List.length_ofFn]
+  suffices Hosted.pointOfChallenges n (List.ofFn p) = p by rw [this]
+  funext i
+  unfold Hosted.pointOfChallenges
+  rw [List.getD_eq_getElem _ _ (by simp), List.getElem_ofFn]
+
+/-- **A block of the flattened host output has its member's output count.** The port packet
+flattens the host's member outputs into a list of lists; the block of member `j` has as many
+entries as the shape of `j` has outputs, so reading it neither truncates nor pads. -/
+theorem ofFn_block_length {shapes : List Hosted.MemberShape}
+    (values : (i : Fin shapes.length) → Fin (shapes.get i).outputCount → F128)
+    {j : ℕ} {s : Hosted.MemberShape} (h : shapes[j]? = some s) :
+    ((List.ofFn fun i => List.ofFn (values i)).getD j []).length = s.outputCount := by
+  obtain ⟨hj, rfl⟩ := List.getElem?_eq_some_iff.mp h
+  simp [List.getD_eq_getElem?_getD, hj]
+
 end BinaryJoltQed.Piop.Reduce.Ports

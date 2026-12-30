@@ -1,3 +1,4 @@
+import BinaryJoltQed.Piop.Composition.Configured.Defs.Arithmetic
 import BinaryJoltQed.Piop.Composition.Proofs.Pointer
 
 /-!
@@ -51,7 +52,7 @@ private theorem locate_advice (rects : List (RecordSpan × Spec.Rect)) (logT ran
     · simp [hit]
     · simpa [List.find?_cons, hit] using ih
 
-variable {shape : Spec.Shape} {inst : Spec.Instance shape} (live : LivePlan inst)
+variable {shape : Spec.Shape} {inst : Spec.Instance shape} (live : Configured.LivePlan inst)
   {read : bundle.Data → Witness shape} (matched : live.Matches read view) (data : bundle.Data)
 
 include matched in
@@ -167,7 +168,8 @@ private theorem shared_covered (p : RecordPlacement) {rank index : ℕ}
 
 include matched in
 /-- The shared advice tensor reads the packed word, including any interleaved upper half. -/
-theorem LivePlan.shared_cell (rank index : ℕ) (hr : rank < live.front.packing.placement.ranks)
+theorem Configured.LivePlan.shared_cell (rank index : ℕ)
+    (hr : rank < live.front.packing.placement.ranks)
     (hi : index < 2 ^ live.front.packing.placement.wordLogStride) :
     let p := live.front.packing.placement
     let addr := packedCell live.physical.advice live.front.stage.plan.logT rank index
@@ -177,7 +179,7 @@ theorem LivePlan.shared_cell (rank index : ℕ) (hr : rank < live.front.packing.
       boolField (p.packedBit (read data) p.sharedSpans 0 rank index) := by
   intro p addr
   have blocks : live.physical.advice = spans p.sharedSpans (p.rectangles.drop 0) := by
-    simp only [LivePlan.physical, p, List.drop_zero]
+    simp only [Configured.LivePlan.physical, p, List.drop_zero]
   have time : live.front.stage.plan.logT = p.logT := rfl
   have same := congrArg₂ (fun blocks t => packedCell blocks t rank index) blocks time
   exact group_read live matched data p.sharedSpans 0 rank index
@@ -185,7 +187,8 @@ theorem LivePlan.shared_cell (rank index : ℕ) (hr : rank < live.front.packing.
 
 include matched in
 /-- The upper tensor reads the upper span that contains the compact slot. -/
-theorem LivePlan.upper_cell (rank index : ℕ) (mixed : live.front.packing.placement.mixed)
+theorem Configured.LivePlan.upper_cell (rank index : ℕ)
+    (mixed : live.front.packing.placement.mixed)
     (plain : live.front.packing.placement.interleaved = false)
     (hr : rank < live.front.packing.placement.wideCount) (hi : index < 32) :
     let p := live.front.packing.placement

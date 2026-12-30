@@ -14,7 +14,6 @@ indicator columns, including on a row with several set indicators in one chunk.
 namespace BinaryJoltQed.Piop.Composition
 
 open Interactive Protocol Verifier.Transcript Integer.Bridge Reduce.Ports Reduce.Cycles
-open private equality_weight from BinaryJoltQed.Piop.Integer.Bridge.Proofs.Configured
 
 /-- The values on singleton rows reconstruct the decoded bit on every Boolean row. -/
 private def LinearBit (f : (Fin Layout.width → Bool) → Bool) : Prop :=
@@ -109,7 +108,7 @@ private theorem increment_columns {T : ℕ} (bits : Fin T → Fin 256 → F128) 
       ∑ y, BridgeRead.weight p y .increment * bits j y := by
   have atColumn (y : Fin 256) : bits j y = Tables.column bits j y.val := by
     simp [Tables.column, y.isLt]
-  simp only [EvalContext.mleAt, equality_weight, Tables.incTable, Layout.incColumn,
+  simp only [EvalContext.mleAt, eq_bits_cubeWeight, Tables.incTable, Layout.incColumn,
     BridgeRead.weight, ite_mul, zero_mul, atColumn]
   rw [Fin.sum_univ_eq_sum_range (fun y =>
       if y < 2 ^ wordBits then Integer.cubeWeight p y * Tables.column bits j y else 0),

@@ -1,4 +1,4 @@
-import BinaryJoltQed.Piop.Ports.History
+import BinaryJoltQed.Piop.PortRam.History
 
 /-!
 # Virtual port reads

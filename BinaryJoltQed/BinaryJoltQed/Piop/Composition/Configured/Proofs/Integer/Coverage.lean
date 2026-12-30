@@ -78,7 +78,7 @@ theorem outer_exit (live : LivePlan inst) {read : B.Data → Witness s}
         (Facts live read order.registeredView endpoints input opening d) := by
   intro placement stage batch endpoints existsOrder order cert input
   have reg := live.registered_matches matched order
-  have ordered := Composition.LivePlan.registered_reads order
+  have ordered := Configured.LivePlan.registered_reads order
   have rectangles := port_rectangles (view := committedTable view) matched.native matched.sheets
     (live.geometry_eq matched)
   have tail := live.prove_tail order.registeredView reg placement rectangles cert

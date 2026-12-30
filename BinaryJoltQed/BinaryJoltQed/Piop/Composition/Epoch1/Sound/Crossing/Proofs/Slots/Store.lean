@@ -153,7 +153,6 @@ open private Obligations.selected_residual Obligations.live_update from
   BinaryJoltQed.Piop.Composition.Epoch1.Sound.Proofs.Obligations
 open private CrossingRegistration.reservation_enabled from
   BinaryJoltQed.Piop.Composition.Proofs.Reduction.ReadSeparation
-open private MachineProof.validSelection from BinaryJoltQed.Piop.Composition.Proofs.Machine.Entries
 
 /-- The sheet indices used by the trace and the RAM scan are the reader's indices.
 Only a live pointer needs agreement of the two extensions of the trace. -/
@@ -828,7 +827,7 @@ private theorem control_count {t : ℕ} {w : Layout.ChunkWidths}
   have hot : Machine.Run.Hot w B := hot_of_embed B w (fun _ _ => rfl) one
   obtain ⟨bound, fetch⟩ := bytecodeRowSelected_bytecodeIndex (R := F128) w B j
     (fun c hc => hot j c (by simp [Layout.constraintChunks, hc]))
-  have hv := MachineProof.validSelection valid.encoded B rs rt j ⟨_, bound⟩ fetch (lanes 1 j)
+  have hv := Constraints.Run.validSelection valid.encoded B rs rt j ⟨_, bound⟩ fetch (lanes 1 j)
   obtain ⟨_, bc, _, _, stored⟩ := valid.lists _ hv
   have control := canonical_crossing_control cfg
     ((Composition.Configured.inScope_iff_mask_le _).mp scope) on F128 w P low occ _ B rs j
@@ -837,8 +836,7 @@ private theorem control_count {t : ℕ} {w : Layout.ChunkWidths}
     unfold bits
     rw [Tables.embed_eq_mapTable, Router.Slots.Routing.witness_map]
     exact Tables.isBit_bitHom _
-  have zero := control.symm.trans (Composition.Configured.AccessProof.packedCrossing _ j bit
-    (lanes 4 j))
+  have zero := control.symm.trans (Constraints.Run.packedCrossing _ j bit (lanes 4 j))
   rw [crossingCorrection, ite_eq_left on, add_assoc, familyCount_sum] at zero
   exact zero
 

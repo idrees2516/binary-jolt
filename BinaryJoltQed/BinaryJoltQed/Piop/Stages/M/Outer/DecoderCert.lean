@@ -36,24 +36,6 @@ open BinaryJoltQed.Piop.Integer.Records (decoderMember decoderProjection decoder
 open BinaryJoltQed.Verifier.Transcript (F128)
 open scoped ENNReal
 
-/-- **The sum over the cube of a polynomial is the records layer's sum of its values**, when the
-polynomial takes the values of `f` at every point: both sum over the `2 ^ n` vertices, read low
-bit first. -/
-private theorem cubeSum_eq_records {n : ℕ} (p : MvPolynomial (Fin n) F128)
-    (f : (Fin n → F128) → F128) (h : ∀ x, eval x p = f x) :
-    Hosted.cubeSum p = Records.cubeSum f := by
-  unfold Hosted.cubeSum Records.cubeSum
-  rw [← finFunctionFinEquiv.sum_comp]
-  refine Finset.sum_congr rfl fun v _ => ?_
-  rw [h]
-  congr 1
-  funext j
-  have digit := Exec.bits_finFunctionFinEquiv (F := F128) v j
-  change (![0, 1] : Fin 2 → F128) (v j) = (bits (finFunctionFinEquiv v) : Fin n → F128) j
-  rw [digit]
-  generalize v j = b
-  fin_cases b <;> simp
-
 variable {O : OracleBundle} (B : DecoderBlock O)
 
 namespace DecoderBlock
@@ -62,13 +44,13 @@ namespace DecoderBlock
 theorem eval_poly (x : WithValue DecoderInput (Fin 2 → F128)) (d : O.Data)
     (r : Fin B.rounds → F128) : eval r (B.poly x d) = (B.member x d).summand r :=
   (Classical.choose_spec (Records.SparseProof.decoder_bound B.op B.logCapacity (B.records d)
-    (2 ^ B.logCapacity) (B.pieces x))).2 r
+    B.live (B.pieces x))).2 r
 
 /-- The member's polynomial has degree at most `degree j` in variable `j`. -/
 theorem degreeOf_poly_le (x : WithValue DecoderInput (Fin 2 → F128)) (d : O.Data)
     (j : Fin B.rounds) : (B.poly x d).degreeOf j ≤ B.degree j :=
   (Classical.choose_spec (Records.SparseProof.decoder_bound B.op B.logCapacity (B.records d)
-    (2 ^ B.logCapacity) (B.pieces x))).1 j
+    B.live (B.pieces x))).1 j
 
 /-- **The member's polynomial sums over the cube to the coefficient-weighted true projections**
 `c_Q p_Q + c_G p_G`, whatever the claimed values: the position chunks select the column
@@ -77,7 +59,7 @@ gap bits below it (`Records.SparseProof.decoder_sum`). -/
 theorem cubeSum_poly (x : WithValue DecoderInput (Fin 2 → F128)) (d : O.Data) :
     Hosted.cubeSum (B.poly x d) = ((B.pieces x).map fun p =>
       p.2.1 * decoderProjection B.op B.logCapacity (B.records d) p.1).sum := by
-  rw [cubeSum_eq_records _ _ (B.eval_poly x d)]
+  rw [← Records.SparseProof.host_cube, funext (B.eval_poly x d)]
   refine Records.SparseProof.decoder_sum B.op B.rem B.logCapacity (B.records d) (B.pieces x)
     fun p hp => ?_
   obtain ⟨j, -, rfl⟩ := List.mem_map.mp hp
@@ -164,7 +146,9 @@ theorem decoderGroup_degree_sum :
 
 /-- **The front's true output claims give each block's true pieces**, under the handoff of the
 decoder claims (`DecoderHandoff`): the output language of the front asserts every decoder claim
-on the logical record bits. -/
+on the logical record bits. `Handoff.lean` proves the handoff for the decoder class blocks
+for every context (`Rv64imContext.decoderInput_holds`, through `decoderHandoff_rv64im`, which
+uses `Rv64imContext.decoderRouting`, the proof of `Rv64imContext.DecoderRouting`). -/
 theorem decoderHandoff_holds {ctx : Rv64imContext} {ι : Type}
     {blocks : ι → DecoderBlock ctx.front.extended} {inputOf : ι → ctx.front.Split → DecoderInput}
     (handoff : DecoderHandoff ctx blocks inputOf)

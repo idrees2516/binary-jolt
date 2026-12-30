@@ -46,7 +46,7 @@ protocol
 
 The verifier draws `β_ρ` for each router, the `t = log T` rounds of degree five reduce
 `∑_ρ β_ρ Fold_ρ` to `v'` at the cycle point `r₃`, the prover sends the 18 factor values `v`, and
-the verifier checks `v' = ∑_ρ β_ρ · routerTerm c r₃ v ρ` (`eval_routerCycles`). The side families
+the verifier checks `v' = eq(r₁, r₃) · ∑_ρ β_ρ Source_ρ Select_ρ` (`eval_routerCycles`). The side families
 add no line. The error is that of `router.cycles`, `(5t + 1) / |F|`. The input claims are the fold
 claims, `AddressChunksOneHot`, and `ProtectedAtSlot`, `PosMirrorAtSlot`, `EntryAt`, `OutputsAt`
 at `x`. The output claims, at the slot point `x` and the cycle point `r₃`, are the openings of the
@@ -432,7 +432,7 @@ sides.
 1. The verifier draws `β_ρ` for each router.
 2. The `t = log T` rounds of degree five reduce `∑_ρ β_ρ Fold_ρ` to `v'` at `r₃`.
 3. The prover sends the 18 values `v`.
-4. The verifier checks `v' = ∑_ρ β_ρ · routerTerm c r₃ v ρ`.
+4. The verifier checks `v' = eq(r₁, r₃) · ∑_ρ β_ρ Source_ρ Select_ρ`.
 
 These are the messages and checks of `routerCyclesStage`. The router batch carries the three side
 families (`cyclesDeferredSide`) in place of `routerMirrorSide`, and `EntryAt`, `OutputsAt` pass

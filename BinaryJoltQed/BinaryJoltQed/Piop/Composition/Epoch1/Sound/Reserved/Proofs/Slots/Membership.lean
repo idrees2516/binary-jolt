@@ -26,8 +26,6 @@ open Router.Slots (Checked Errors)
 open Memory.Bytecode.HostComposition (errors)
 open Commitment (reader)
 open PathBudget (atNode coverageNodes coverageUniform)
-open private Integer.Bridge.gather_on_live Integer.Bridge.endpoint_live from
-  BinaryJoltQed.Piop.Integer.Bridge.Proofs.Configured
 open private Integer.Records.RecordPlacement.selected_cycle from
   BinaryJoltQed.Piop.Integer.Records.Proofs.VerifiedDigits
 
@@ -54,8 +52,7 @@ theorem coverage_of_sum (v : BridgeView B) (d : B.Data) (π : ℕ → ℕ)
       (gatherWeight v.registration v.live out.membershipPoint out.coefficients)
       out.gatherValues π).map fun g => g.residual v.logT d).sum = 0) :
     (out, d) ∈ coverageSumLanguage v := by
-  have live := Integer.Bridge.gather_on_live v out.membershipPoint out.coefficients
-    (Integer.Bridge.endpoint_live v)
+  have live := Integer.Bridge.gatherWeight_onLive v out.membershipPoint out.coefficients
   have virtual : VirtualAgreesWithTrace v d := fun _ _ _ _ => rfl
   change coverageResidual v out d = 0
   rw [coverageResidual, Finset.sum_sub_distrib, sub_eq_zero]

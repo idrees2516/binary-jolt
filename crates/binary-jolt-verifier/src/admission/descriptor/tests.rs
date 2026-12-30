@@ -1103,7 +1103,7 @@ fn experimental_routes_a_bitz_zk_row_to_its_selected_schedule() {
         assert_eq!(row.bitz_zk_schedule(shape), absent);
         let schedule = row.private_trace_schedule(1, 0).unwrap();
         let carry = schedule.private_lanes().unwrap().unwrap()[0].carry();
-        assert_eq!(carry as u64, private_trace_carry(1, mode).unwrap());
+        assert_eq!(carry as u64, private_trace_carry(1, mode, false).unwrap());
     }
     let xbigint = admit(Configuration::RV64I.with(Addon::M).with(Addon::Xbigint));
     (bigint.counts[secp.unwrap()], bigint.log_T) = (1 << 25, 25);

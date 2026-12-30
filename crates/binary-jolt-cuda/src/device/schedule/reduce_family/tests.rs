@@ -1,7 +1,4 @@
-#![cfg(feature = "cuda")]
 #![expect(clippy::unwrap_used, reason = "fixture failures fail the test")]
-
-mod recipes;
 
 use super::*;
 use crate::device::Shape;
@@ -15,9 +12,6 @@ use binary_jolt_verifier::stages::reduce::cycles::family::{
 };
 use jolt_field::{One, Zero};
 use jolt_transcript::{protocol_tag, TAG_BYTES};
-
-pub(in crate::device::schedule) use device::{packed_rows, placement, program, prover};
-use device::{placement_case, recipe_program};
 
 const TAG: [u8; TAG_BYTES] = protocol_tag(b"device family reduction");
 
@@ -146,9 +140,9 @@ fn claims(reads: Vec<TensorRead>, rows: &[BitsRow]) -> Vec<TensorClaim> {
 }
 
 /// A drawn family member over `rows` and its standalone batch schedule.
-pub(in crate::device::schedule) struct Case {
+struct Case {
     log_t: usize,
-    pub(in crate::device::schedule) rows: Vec<BitsRow>,
+    rows: Vec<BitsRow>,
     member: FamilyMember,
     schedule: Schedule,
     values: Values,
@@ -245,14 +239,6 @@ mod device {
     /// `mask`, with `muls` MUL records: the read geometry a proof's family member
     /// sees for that configuration.
     pub(super) fn placement_case(log_t: usize, mask: u16, muls: u64) -> Case {
-        placement(log_t, mask, muls).1
-    }
-
-    pub(in crate::device::schedule) fn placement(
-        log_t: usize,
-        mask: u16,
-        muls: u64,
-    ) -> (Layout, Case) {
         let configuration = Configuration::from_mask(mask).unwrap();
         let base = Layout::new_with_configuration(6, 6, 0, configuration).unwrap();
         let counts = MOpcode::ALL.map(|op| u64::from(op == MOpcode::MUL) * muls);
@@ -283,14 +269,14 @@ mod device {
             &mut tape(),
         )
         .unwrap();
-        (layout, batch(log_t, rows, member))
+        batch(log_t, rows, member)
     }
 
-    pub(in crate::device::schedule) fn prover(case: &Case) -> FamilyProver {
+    fn prover(case: &Case) -> FamilyProver {
         FamilyProver::new(&case.member, &case.rows).unwrap()
     }
 
-    pub(in crate::device::schedule) fn program(case: &Case) -> FamilyProgram {
+    fn program(case: &Case) -> FamilyProgram {
         let prover = prover(case);
         let Some(HostedDeviceSpec::FamilyReduction(spec)) = prover.device_spec() else {
             unreachable!("a family prover has a family device spec");
@@ -298,35 +284,10 @@ mod device {
         FamilyProgram::new(&spec, case.log_t).unwrap()
     }
 
-    pub(in crate::device::schedule) fn packed_rows(
-        case: &Case,
-        program: &FamilyProgram,
-    ) -> Vec<F128> {
+    fn packed_rows(case: &Case, program: &FamilyProgram) -> Vec<F128> {
         let mut rows = row_fields(&case.rows);
         rows.resize(rows.len().max(program.row_fields()), F128::zero());
         rows
-    }
-
-    pub(super) fn recipe_program(case: &Case, advised_m: bool) -> FamilyProgram {
-        let prover =
-            FamilyProver::new_shared(&case.member, case.rows.clone().into(), advised_m).unwrap();
-        let Some(HostedDeviceSpec::FamilyReduction(spec)) = prover.device_spec() else {
-            unreachable!();
-        };
-        let (member, recipes) = spec.recipes().unwrap();
-        let measured = FamilyProgram::new(&spec, case.log_t).unwrap();
-        let mut shape = Shape::new(case.log_t as u32, 1, Vec::new());
-        let tables =
-            FamilyDeclaration::new(&mut shape, FamilyCapacity::for_program(&measured), 0..=0)
-                .unwrap();
-        let plan = || {
-            tables
-                .program(member, recipes, case.rows.len() * 2)
-                .unwrap()
-        };
-        let first = plan();
-        assert!(Arc::ptr_eq(&first.jobs, &plan().jobs));
-        first
     }
 
     /// The CPU prover as a schedule sink: each round is the coefficient times the
@@ -410,7 +371,7 @@ mod device {
         device_matches_program(case, &program(case));
     }
 
-    pub(super) fn device_matches_program(case: &Case, program: &FamilyProgram) {
+    fn device_matches_program(case: &Case, program: &FamilyProgram) {
         let log_t = case.log_t;
         let host = run_host(
             &case.schedule,

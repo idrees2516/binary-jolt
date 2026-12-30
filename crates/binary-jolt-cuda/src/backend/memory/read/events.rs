@@ -329,15 +329,6 @@ struct TailHalf {
 
 // Crossing deltas are inline. Calls index a separate stream in writing-port order,
 // including zero deltas, as consumed by port_emit in ram/ports.cuh.
-#[cfg(all(test, feature = "cuda", feature = "test-utils"))]
-pub(super) fn encode<D: DigitWord>(
-    kernels: &CpuKernels<'_, D>,
-    witness: BinaryWitnessView<'_>,
-    plan: &RamPortPlan,
-) -> Result<Encoded, BinaryJoltProverError> {
-    encode_reusing(kernels, witness, plan, ReadPortScratch::default())
-}
-
 pub(super) fn encode_reusing<D: DigitWord>(
     kernels: &CpuKernels<'_, D>,
     witness: BinaryWitnessView<'_>,

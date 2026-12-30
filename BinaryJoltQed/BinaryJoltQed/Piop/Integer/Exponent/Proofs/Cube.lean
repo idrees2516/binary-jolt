@@ -12,16 +12,6 @@ namespace BinaryJoltQed.Piop.Integer.ExponentModel
 
 open BF128Ghash
 
-/-- Group the entries of a flattened table by their high index. -/
-theorem sum_blocks {R : Type} [AddCommMonoid R] (f : ℕ → R) (m n : ℕ) :
-    ∑ i ∈ Finset.range (m * n), f i =
-      ∑ j ∈ Finset.range n, ∑ i ∈ Finset.range m, f (i + m * j) := by
-  induction n with
-  | zero => simp
-  | succ n ih =>
-    rw [Nat.mul_succ, Finset.sum_range_add, ih, Finset.sum_range_succ]
-    simp only [Nat.add_comm (m * n)]
-
 local notation "F" => ConcreteBF128Ghash
 
 /-- Low and high index bits contribute independent interpolation weights. -/

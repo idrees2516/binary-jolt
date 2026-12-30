@@ -1,3 +1,4 @@
+import BinaryJoltQed.Piop.Integer.Defs.Endpoints
 import BinaryJoltQed.Piop.Integer.Defs.Routing
 
 /-!

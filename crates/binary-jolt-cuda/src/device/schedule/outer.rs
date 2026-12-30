@@ -907,6 +907,3 @@ pub fn message(reply: [F128; 3], scalar: F128, tau: F128, coefficient: F128) -> 
     ]
     .map(|c| c * coefficient)
 }
-
-#[cfg(test)]
-mod tests;

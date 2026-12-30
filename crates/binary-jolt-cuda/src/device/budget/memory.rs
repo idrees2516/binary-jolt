@@ -69,10 +69,4 @@ impl Shape {
                 .iter()
                 .any(|cut| cut.memory.declared_records())
     }
-
-    /// Estimates a separate M record array until a typed record layout is declared.
-    #[cfg(any(test, feature = "test-utils"))]
-    pub fn estimate_integer_records(&mut self, log_records: Option<u32>) {
-        self.integer_record_estimate = log_records;
-    }
 }

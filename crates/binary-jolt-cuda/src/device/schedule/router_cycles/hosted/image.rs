@@ -2,11 +2,7 @@
 //! pinned upload slots take them. A T26 M batch describes about a gigabyte of
 //! record weights, so nothing here copies them.
 
-#[cfg(test)]
-pub(super) mod carryless;
 mod ports;
-#[cfg(test)]
-mod tests;
 
 use std::borrow::Cow;
 

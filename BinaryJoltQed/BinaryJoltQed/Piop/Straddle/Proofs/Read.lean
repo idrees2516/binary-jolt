@@ -22,7 +22,7 @@ open BinaryJoltQed.Verifier.Sumcheck (CompressedRound)
 
 attribute [local instance] fieldComparison lawfulFieldComparison
 
-open private draw_prefix lift_injective recordBasis recordBasis_degree
+open private draw_prefix recordBasis recordBasis_degree
   from BinaryJoltQed.Piop.Straddle.Proofs.Link
 open private initial_entry sum_read_cube folded_claim
   from BinaryJoltQed.Piop.Straddle.Proofs.Protection
@@ -286,7 +286,7 @@ theorem portReads_match_history : PortReadsMatchHistory := by
   have laneWord (lane : Fin 2) :
       oldWord record lane = history record.cycle ⟨record.baseWord + lane.val, by omega⟩ := by
     let word : Fin (2 ^ shape.addressBits) := ⟨record.baseWord + lane.val, by omega⟩
-    apply lift_injective
+    apply KeyLink.lift_injective
     intro b
     have selected := select_lane (shape := shape) ⟨history, records, b⟩ index record live lane (holds b)
     dsimp only [historyTable] at selected

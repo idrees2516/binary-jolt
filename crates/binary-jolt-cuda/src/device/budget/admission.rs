@@ -488,5 +488,9 @@ mod tests {
             [at(STATIC_CODEWORD), at(STATIC_ROWS), at(STATIC_TREE)]
         };
         assert_eq!(static_offsets(&plan), static_offsets(&empty_plan));
+        use crate::continuation_plan::{working_envelope_bytes, working_growth_cap_bytes};
+        let env = working_envelope_bytes(23_569_280_512, 4_624_301_568, true, Some(28_465_152_512));
+        assert!(env >= 24_715_589_376 && env + 4_624_301_568 <= DEVICE_BYTES - ARENA_RESERVE_BYTES);
+        assert!(working_growth_cap_bytes(4_624_301_568, env, Some(500 << 20)) < env);
     }
 }

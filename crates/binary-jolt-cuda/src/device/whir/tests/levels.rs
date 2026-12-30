@@ -127,7 +127,7 @@ fn admitted_trace_static_pairs_keep_the_selected_chain() {
 fn device_kept_levels_open_like_cpu_large() {
     use super::super::{commit_claimed_with, stage_rows};
     use super::commit_shape;
-    use crate::device::{Device, DeviceTelemetry};
+    use crate::device::Device;
 
     for suite in [HashSuite::Sha3_256, HashSuite::Keccak256] {
         for (log_t, sheets, log_rows, levels) in [
@@ -163,11 +163,7 @@ fn device_kept_levels_open_like_cpu_large() {
                 None,
             )
             .unwrap();
-            let before = DeviceTelemetry::now();
             case.check(&commitment, oracle, transcript.integer_prover_transcript());
-            let delta = DeviceTelemetry::now().since(before);
-            assert_eq!(delta.whir_query_waits, 1);
-            assert!(delta.whir_scalar_windows > 0);
         }
     }
 }

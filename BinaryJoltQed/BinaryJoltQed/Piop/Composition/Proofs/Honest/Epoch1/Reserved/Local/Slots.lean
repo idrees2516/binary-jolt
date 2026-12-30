@@ -23,8 +23,6 @@ open private CrossingRegistration.IntegerHost.live_pointers from
   BinaryJoltQed.Piop.Composition.Proofs.Reduction.PhysicalReplay
 open private CrossingRegistration.ExchangeSupport.by_capacity from
   BinaryJoltQed.Piop.Composition.Proofs.Honest.Epoch1.ExchangeSupport
-open private Integer.Bridge.gather_on_live Integer.Bridge.endpoint_live from
-  BinaryJoltQed.Piop.Integer.Bridge.Proofs.Configured
 
 variable {B : OracleBundle} {b : BridgeView B} {p : Placement (committedTable b)}
     {s : Shape} {i : Instance s} {w : s.Sheets} {π : ℕ → ℕ} {ρ : UnreservedVerifier.Route}
@@ -106,7 +104,7 @@ private theorem residuals (cov : Coverage b) (xs : Selections p.frame)
   have ordered := (shares.2.1 route live).trans (shares.2.2
     (fun x hx => (replies.1 x hx).1) (fun x hx => (replies.2.1 x hx).1))
   have initial := (mProvider_honest b cov pointer d pointers (fun _ _ _ _ => rfl)
-    (Integer.Bridge.gather_on_live b _ _ (Integer.Bridge.endpoint_live b))
+    (Integer.Bridge.gatherWeight_onLive b _ _)
     (coverageOutput_subset_sum b truth)).1
   refine (congrArg (fun a : List F128 => a.sum) ordered).trans ?_
   rw [List.sum_append, List.sum_append, zero_pairs, zero_pairs, add_zero, add_zero]

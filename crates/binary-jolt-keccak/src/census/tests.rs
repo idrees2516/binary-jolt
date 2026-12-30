@@ -156,7 +156,7 @@ fn source_model_is_pinned_to_the_verifier_it_counts() {
         ),
         (
             include_bytes!("../../../binary-jolt-keccak-gkr/src/keccak.rs").as_slice(),
-            "130f1d9f6f7b3af3dbed9b2fc3075a61a14ebfb935a449d4cca031b07d2bc77e",
+            "ffb12dfea77471319d4010a4b29286e7a6432420cd3b367f8098e2d694bb8d76",
         ),
         (
             include_bytes!("../../../binary-jolt-keccak-gkr/src/transcript.rs").as_slice(),

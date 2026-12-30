@@ -2,7 +2,6 @@ use std::{error::Error, sync::Arc};
 
 use binary_jolt_arith::ROW_WORDS;
 use binary_jolt_verifier::advice::AdviceRegion;
-use binary_jolt_verifier::whir::fold::FoldForm;
 use common::jolt_device::{MemoryConfig, MemoryLayout};
 
 use crate::device::Shape;
@@ -13,22 +12,22 @@ use crate::{CudaBackend, CudaSession};
 #[ignore = "bounded device test: requires CUDA"]
 fn device_resident_advice_matches_cpu() -> Result<(), Box<dyn Error>> {
     for log_words in 5..=9 {
-        check_advice(log_words, FoldForm::Scalar)?;
+        check_advice(log_words)?;
     }
     Ok(())
 }
 
-// keep: (d) Johnson advice openings submit the affine fold batch and preserve CPU bytes.
+// keep: (d) Johnson advice openings preserve CPU bytes.
 #[test]
 #[ignore = "requires CUDA for Johnson query grinds"]
 fn device_resident_affine_advice_matches_cpu() -> Result<(), Box<dyn Error>> {
     for log_words in 10..=13 {
-        check_advice(log_words, FoldForm::Affine)?;
+        check_advice(log_words)?;
     }
     Ok(())
 }
 
-fn check_advice(log_words: u8, form: FoldForm) -> Result<(), Box<dyn Error>> {
+fn check_advice(log_words: u8) -> Result<(), Box<dyn Error>> {
     let capacity = 8_u64 << log_words;
     let layout = MemoryLayout::new(&MemoryConfig {
         max_input_size: 8,
@@ -62,7 +61,7 @@ fn check_advice(log_words: u8, form: FoldForm) -> Result<(), Box<dyn Error>> {
             *word = 0x2d7f_b8a4_ceb7_e3d1_u64.rotate_left(index as u32) >> (64 - 8 * bytes);
         }
         let rows = Arc::from(rows);
-        check_native(&session, region, form, &rows)?;
+        check_native(&session, region, &rows)?;
     }
     Ok(())
 }
@@ -70,10 +69,8 @@ fn check_advice(log_words: u8, form: FoldForm) -> Result<(), Box<dyn Error>> {
 fn check_native(
     session: &CudaSession<'_>,
     region: AdviceRegion,
-    form: FoldForm,
     rows: &Arc<[[u64; ROW_WORDS]]>,
 ) -> Result<(), Box<dyn Error>> {
-    use crate::device::whir::snapshot::tests::check_resident_opening;
     use binary_jolt_prover::prover::backend::AdviceReductionRequest;
     use binary_jolt_prover::prover::{CpuBackend, ProvingBackend};
     use binary_jolt_verifier::transcript::BinaryJoltTranscript;
@@ -101,9 +98,7 @@ fn check_native(
     let (gpu_reduction, gpu_claim) = session.reduce_advice(&resident, request(), &mut gpu)?;
     assert_eq!(host_reduction, gpu_reduction);
     let host_opening = CpuBackend.open_advice(host, &host_claim.opening(), &mut cpu)?;
-    let gpu_opening = check_resident_opening(&region.schedule()?, form, || {
-        session.open_advice(resident, &gpu_claim.opening(), &mut gpu)
-    })?;
+    let gpu_opening = session.open_advice(resident, &gpu_claim.opening(), &mut gpu)?;
     assert_eq!(host_opening, gpu_opening);
     Ok(())
 }

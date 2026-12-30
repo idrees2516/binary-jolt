@@ -152,50 +152,11 @@ theorem termTrueValue_store (x : BytecodeInput admitted) (bits : BitTable admitt
   sum_mul_weighted x.r₅ (fun k => Tables.ofBool (admitted.pub.store k))
     (fun k j => Tables.bcRa admitted.widths (fieldTable bits) k j)
 
-variable {O : OracleBundle} {view : TableView admitted O} {shape : CycleBatchShape admitted}
-
-/-- The router weight `eq(r₃, j)` reads only `r₃`. -/
-theorem bytecodeCycleWeight_router {n : ℕ} (r₃ r₄ r₅ : Fin n → F128) :
-    Tables.bytecodeCycleWeight r₃ r₄ r₅ .router = fun j => eq r₃ (bits j) :=
-  rfl
-
-/-- The entry weight `eq(0, j)` reads no point. -/
-theorem bytecodeCycleWeight_entry {n : ℕ} (r₃ r₄ r₅ : Fin n → F128) :
-    Tables.bytecodeCycleWeight r₃ r₄ r₅ .entry = fun j => eq (fun _ => 0) (bits j) :=
-  rfl
-
-/-- The next weight `next(r₃, j)` reads only `r₃`. -/
-theorem bytecodeCycleWeight_next {n : ℕ} (r₃ r₄ r₅ : Fin n → F128) :
-    Tables.bytecodeCycleWeight r₃ r₄ r₅ .next = fun j => Protocol.next r₃ (bits j) :=
-  rfl
-
-/-- **The terms of `memory.bytecode` outside the read and value groups do not depend on the
-memory stages**: their claimed and true values read only the slot point, `r₃` and the fetched
-claims of the tail input, so a term that holds at the input built from one pair of outputs
-`(y, z)` holds at the input built from any other. -/
-theorem bytecodeTerm_transport {x : TailInput view shape} {bits : BitTable admitted}
-    {y y' : ReadStageOutput admitted} {z z' : ValueOutput admitted} (t : BytecodeTerm)
-    (h₁ : t.group ≠ some .read) (h₂ : t.group ≠ some .value)
-    (h : claimedValue (bytecodeInputOf x y z) t = termTrueValue (bytecodeInputOf x y z) bits t) :
-    claimedValue (bytecodeInputOf x y' z') t = termTrueValue (bytecodeInputOf x y' z') bits t := by
-  cases t <;> first | exact absurd rfl h₁ | exact absurd rfl h₂ |
-    simpa only [claimedValue, termTrueValue, termTable, termRow, BytecodeTerm.group,
-      bytecodeReadTable, bytecodeCycleWeight_router, bytecodeCycleWeight_entry,
-      bytecodeCycleWeight_next, bytecodeInputOf] using h
-
-/-! ## The claims of `reduce.cycles` -/
-
-variable (view) in
-/-- **The two readings of the committed data agree**: for every committed data `d`, the table
-`Bits₀` that `reduce.cycles` reads from sheet 0 of the trace view (`tableBits`) is the bit table
-`bitsOf d` that the memory stages read, each bit as a field element. This is a statement about
-how the commitment lays out the trace, not about a run: the full verifier supplies it from the
-layout of the committed columns, where sheet 0 holds the 256 bit columns of each cycle
-(`crates/binary-jolt-arith/src/layout.rs::Layout`). -/
-def TableAgrees (bitsOf : O.Data → BitTable admitted) : Prop :=
-  ∀ d, tableBits view d = fieldTable (bitsOf d)
-
 /-! ## The mirror identities outside the tested chunks -/
+
+section Layout
+
+variable {L : StageLayout} {O : OracleBundle} {view : TableView L O} {shape : CycleBatchShape L}
 
 /-- Entry `c` of `A ++ B ++ C` past `A` and `B` reads only `C`. -/
 private theorem getD_append_append_of_le {α : Type} {A A' B B' C : List α} {c : ℕ} {d : α}
@@ -210,9 +171,9 @@ private theorem getD_append_append_of_le {α : Type} {A A' B B' C : List α} {c 
 `a_bc`, then of `a_ram`, then `x_{6:9}` and `x_{9:12}`, so a chunk past the bytecode and RAM
 chunks has a slice of `x_s` as its digit point
 (`crates/binary-jolt-verifier/src/stages/reduce/cycles/chunk_mirror.rs:67-77`). -/
-theorem digitPoint_eq_of_pos (r r' : CycleRecord admitted)
-    (c : Fin (Layout.constraintChunks admitted.widths).length)
-    (hc : admitted.widths.bytecode.length + admitted.widths.ram.length ≤ c.val) (hx : r.x = r'.x) :
+theorem digitPoint_eq_of_pos (r r' : CycleRecord L)
+    (c : Fin (Layout.constraintChunks L.widths).length)
+    (hc : L.widths.bytecode.length + L.widths.ram.length ≤ c.val) (hx : r.x = r'.x) :
     digitPoint r c = digitPoint r' c := by
   have len (u : Array F128) (ws : List ℕ) (o : ℕ) :
       (Exec.chunkPointsAt u ws o).length = ws.length := by
@@ -227,17 +188,17 @@ theorem digitPoint_eq_of_pos (r r' : CycleRecord admitted)
 
 /-- **A bytecode or RAM chunk outside the tested lists has a one-bit digit**: the tested lists
 hold every bytecode and RAM chunk whose digit is not one bit (`Protocol.certifiedIndices`). -/
-theorem digitWidth_eq_one_of_untested (c : Fin (Layout.constraintChunks admitted.widths).length)
-    (hc : c.val < admitted.widths.bytecode.length + admitted.widths.ram.length)
-    (hr : c ∉ ramMirrorChunks admitted) (hb : c ∉ bytecodeMirrorChunks admitted) :
-    digitWidth admitted.widths c = 1 := by
+theorem digitWidth_eq_one_of_untested (c : Fin (Layout.constraintChunks L.widths).length)
+    (hc : c.val < L.widths.bytecode.length + L.widths.ram.length)
+    (hr : c ∉ ramMirrorChunks L) (hb : c ∉ bytecodeMirrorChunks L) :
+    digitWidth L.widths c = 1 := by
   by_contra hw
-  have hmem : c ∈ certifiedIndices (Layout.constraintChunks admitted.widths) :=
+  have hmem : c ∈ certifiedIndices (Layout.constraintChunks L.widths) :=
     List.mem_filter.mpr ⟨List.mem_finRange c, bne_iff_ne.mpr hw⟩
-  by_cases hbc : c.val < admitted.widths.bytecode.length
+  by_cases hbc : c.val < L.widths.bytecode.length
   · exact hb (List.mem_filter.mpr ⟨hmem, decide_eq_true hbc⟩)
   · exact hr (List.mem_filter.mpr
-      ⟨hmem, decide_eq_true (show IsRamChunk admitted c from ⟨Nat.le_of_not_lt hbc, hc⟩)⟩)
+      ⟨hmem, decide_eq_true (show IsRamChunk L c from ⟨Nat.le_of_not_lt hbc, hc⟩)⟩)
 
 /-- The restored digit `0` of a one-bit chunk is one plus its stored digit `1`. -/
 private theorem restoredEntry_oneBit {T : ℕ} (b : Fin T → Fin 256 → F128) (col : ℕ → ℕ) {k : ℕ}
@@ -291,7 +252,7 @@ theorem sum_mul_oneBit {n k : ℕ} (hk : k = 1) (r : Fin n → F128) (u : Fin k 
 (`sum_mul_oneBit`), which does not read the digit point `u`. -/
 theorem mirrorSum_transport_oneBit (x x' : CycleInput view shape) (d : O.Data)
     (k : Fin shape.mirror.chunks.card)
-    (hw : digitWidth admitted.widths (mirrorIndex shape.mirror k) = 1)
+    (hw : digitWidth L.widths (mirrorIndex shape.mirror k) = 1)
     (hr : x.base.r₃ = x'.base.r₃)
     (h : mirrorSum view shape x d k = ∏ p, digitPoint x.base (mirrorIndex shape.mirror k) p *
       (1 + digitPoint x.base (mirrorIndex shape.mirror k) p)) :
@@ -300,8 +261,8 @@ theorem mirrorSum_transport_oneBit (x x' : CycleInput view shape) (d : O.Data)
   have key (y : CycleInput view shape) := sum_mul_oneBit hw (pointOf y.base.r₃)
     (digitPoint y.base (mirrorIndex shape.mirror k))
     (fun j v => Tables.restoredEntry (fun _ : Fin 1 => tableBits view d j)
-      (fun w => ((Layout.constraintChunks admitted.widths)[mirrorIndex shape.mirror k]).1 + w - 1)
-      ((Layout.constraintChunks admitted.widths)[mirrorIndex shape.mirror k]).2 v 0)
+      (fun w => ((Layout.constraintChunks L.widths)[mirrorIndex shape.mirror k]).1 + w - 1)
+      ((Layout.constraintChunks L.widths)[mirrorIndex shape.mirror k]).2 v 0)
     (fun _ => restoredEntry_oneBit _ _ hw 0)
   have hx := (key x).symm.trans h
   rw [hr] at hx
@@ -316,13 +277,13 @@ with the same `x_s` and `r₃`; the points `a_ram`, `a_bc` that the memory stage
 matter. -/
 theorem untestedMirror_transport (x x' : CycleInput view shape) (d : O.Data)
     (k : Fin shape.mirror.chunks.card) (hx : x.base.x = x'.base.x) (hr : x.base.r₃ = x'.base.r₃)
-    (h₁ : mirrorIndex shape.mirror k ∉ ramMirrorChunks admitted)
-    (h₂ : mirrorIndex shape.mirror k ∉ bytecodeMirrorChunks admitted)
+    (h₁ : mirrorIndex shape.mirror k ∉ ramMirrorChunks L)
+    (h₂ : mirrorIndex shape.mirror k ∉ bytecodeMirrorChunks L)
     (h : mirrorSum view shape x d k = ∏ p, digitPoint x.base (mirrorIndex shape.mirror k) p *
       (1 + digitPoint x.base (mirrorIndex shape.mirror k) p)) :
     mirrorSum view shape x' d k = ∏ p, digitPoint x'.base (mirrorIndex shape.mirror k) p *
       (1 + digitPoint x'.base (mirrorIndex shape.mirror k) p) := by
-  by_cases hpos : admitted.widths.bytecode.length + admitted.widths.ram.length ≤
+  by_cases hpos : L.widths.bytecode.length + L.widths.ram.length ≤
       (mirrorIndex shape.mirror k).val
   · have hp := digitPoint_eq_of_pos x.base x'.base _ hpos hx
     have same : mirrorSum view shape x' d k = mirrorSum view shape x d k := by
@@ -331,6 +292,51 @@ theorem untestedMirror_transport (x x' : CycleInput view shape) (d : O.Data)
     rw [same, h, hp]
   · exact mirrorSum_transport_oneBit x x' d k
       (digitWidth_eq_one_of_untested _ (Nat.lt_of_not_le hpos) h₁ h₂) hr h
+
+end Layout
+
+variable {O : OracleBundle} {view : TableView admitted O} {shape : CycleBatchShape admitted}
+
+/-- The router weight `eq(r₃, j)` reads only `r₃`. -/
+theorem bytecodeCycleWeight_router {n : ℕ} (r₃ r₄ r₅ : Fin n → F128) :
+    Tables.bytecodeCycleWeight r₃ r₄ r₅ .router = fun j => eq r₃ (bits j) :=
+  rfl
+
+/-- The entry weight `eq(0, j)` reads no point. -/
+theorem bytecodeCycleWeight_entry {n : ℕ} (r₃ r₄ r₅ : Fin n → F128) :
+    Tables.bytecodeCycleWeight r₃ r₄ r₅ .entry = fun j => eq (fun _ => 0) (bits j) :=
+  rfl
+
+/-- The next weight `next(r₃, j)` reads only `r₃`. -/
+theorem bytecodeCycleWeight_next {n : ℕ} (r₃ r₄ r₅ : Fin n → F128) :
+    Tables.bytecodeCycleWeight r₃ r₄ r₅ .next = fun j => Protocol.next r₃ (bits j) :=
+  rfl
+
+/-- **The terms of `memory.bytecode` outside the read and value groups do not depend on the
+memory stages**: their claimed and true values read only the slot point, `r₃` and the fetched
+claims of the tail input, so a term that holds at the input built from one pair of outputs
+`(y, z)` holds at the input built from any other. -/
+theorem bytecodeTerm_transport {x : TailInput view shape} {bits : BitTable admitted}
+    {y y' : ReadStageOutput admitted} {z z' : ValueOutput admitted} (t : BytecodeTerm)
+    (h₁ : t.group ≠ some .read) (h₂ : t.group ≠ some .value)
+    (h : claimedValue (bytecodeInputOf x y z) t = termTrueValue (bytecodeInputOf x y z) bits t) :
+    claimedValue (bytecodeInputOf x y' z') t = termTrueValue (bytecodeInputOf x y' z') bits t := by
+  cases t <;> first | exact absurd rfl h₁ | exact absurd rfl h₂ |
+    simpa only [claimedValue, termTrueValue, termTable, termRow, BytecodeTerm.group,
+      bytecodeReadTable, bytecodeCycleWeight_router, bytecodeCycleWeight_entry,
+      bytecodeCycleWeight_next, bytecodeInputOf] using h
+
+/-! ## The claims of `reduce.cycles` -/
+
+variable (view) in
+/-- **The two readings of the committed data agree**: for every committed data `d`, the table
+`Bits₀` that `reduce.cycles` reads from sheet 0 of the trace view (`tableBits`) is the bit table
+`bitsOf d` that the memory stages read, each bit as a field element. This is a statement about
+how the commitment lays out the trace, not about a run: the full verifier supplies it from the
+layout of the committed columns, where sheet 0 holds the 256 bit columns of each cycle
+(`crates/binary-jolt-arith/src/layout.rs::Layout`). -/
+def TableAgrees (bitsOf : O.Data → BitTable admitted) : Prop :=
+  ∀ d, tableBits view d = fieldTable (bitsOf d)
 
 /-- **The claims of `reduce.cycles` that no stage of the tail leaves do not depend on the memory
 stages**: they read the slot point, `r₃`, the router claims, the added column claims and the

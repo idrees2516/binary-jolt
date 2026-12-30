@@ -1,3 +1,4 @@
+import BinaryJoltQed.Piop.KeyLink.Agreement
 import BinaryJoltQed.Piop.Straddle.KeyLink
 import BinaryJoltQed.Records.PublicTiles.Proofs.Mass
 
@@ -29,26 +30,8 @@ variable {F : Type} [CommRing F]
 
 /-- The equality weight at the Boolean point of rank `g` is the indicator of `g` on the cube. -/
 theorem cubeWeight_rankPoint {m g h : ℕ} (hg : g < 2 ^ m) (hh : h < 2 ^ m) :
-    cubeWeight (rankPoint m g : Fin m → F) h = if g = h then 1 else 0 := by
-  unfold cubeWeight
-  split
-  · subst h
-    apply Finset.prod_eq_one
-    intro k _
-    cases bit : g.testBit k <;> simp [rankPoint, bit]
-  · rename_i ne
-    have different : ∃ k : Fin m, g.testBit k ≠ h.testBit k := by
-      by_contra! same
-      apply ne
-      apply Nat.eq_of_testBit_eq
-      intro i
-      by_cases hi : i < m
-      · exact same ⟨i, hi⟩
-      · have le := Nat.pow_le_pow_right (by decide : 0 < 2) (le_of_not_gt hi)
-        rw [Nat.testBit_lt_two_pow (hg.trans_le le), Nat.testBit_lt_two_pow (hh.trans_le le)]
-    obtain ⟨k, hk⟩ := different
-    apply Finset.prod_eq_zero (Finset.mem_univ k)
-    cases a : g.testBit k <;> cases b : h.testBit k <;> simp [rankPoint, a, b] at hk ⊢
+    cubeWeight (rankPoint m g : Fin m → F) h = if g = h then 1 else 0 :=
+  KeyLink.cubeWeight_rankPoint hg hh
 
 /-- **Joint tile evaluation.** The joint tile mass is the sum over the live ranks of the product
 of the two equality weights.

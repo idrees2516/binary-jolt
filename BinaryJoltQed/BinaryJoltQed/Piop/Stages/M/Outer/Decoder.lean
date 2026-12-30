@@ -57,7 +57,13 @@ member's degree there.
 * `DecoderOutput`, `DecoderBlock.EndpointsHold`: the endpoint values at the member's point.
 * `decoderDrawStage`: the draw of the two coefficients.
 * `decoderGroup`: the member as a hosted group.
-* `DecoderHandoff`: the front's decoder claims are the blocks' pieces (not proved here).
+* `decoderPart`: the part that each piece projects, the quotient then the gap.
+* `DecoderHandoff`: the front's decoder claims are the blocks' pieces (proved in `Handoff.lean`).
+
+## Main statements
+
+* `DecoderBlock.member_register`: the member registers its endpoint values at the block's live
+  count, as Rust's `register` does.
 
 `DecoderCert.lean` proves the certificate of the draw and the member facts.
 -/
@@ -73,9 +79,11 @@ open BinaryJoltQed.Piop.Integer.Records (MOpcode MRecord DecoderPart DecoderPiec
 open BinaryJoltQed.Verifier.Transcript (F128)
 open scoped ENNReal
 
-/-- **A decoder block**: a reserved `REM` or `REMW` block with `2 ^ logCapacity` slots, and its
-records as read from the committed data. Rust visits each decoder block of the layout once, in
-opcode order (`crates/binary-jolt-verifier/src/bitz/sparse.rs:713-802`). -/
+/-- **A decoder block**: a reserved `REM` or `REMW` block with `2 ^ logCapacity` slots, its live
+count, and its records as read from the committed data. Rust visits each decoder block of the
+layout once, in opcode order (`crates/binary-jolt-verifier/src/bitz/sparse.rs:713-802`), and keeps
+the layout's live count in `MemberBlock::records`
+(`crates/binary-jolt-verifier/src/bitz/sparse.rs:297-322`). -/
 structure DecoderBlock (O : OracleBundle) where
   /-- The opcode, `REM` or `REMW`. -/
   op : MOpcode
@@ -83,6 +91,10 @@ structure DecoderBlock (O : OracleBundle) where
   rem : op.shape = .rem
   /-- The capacity exponent `ℓ` of the block. -/
   logCapacity : ℕ
+  /-- The number of live records. The registered advice claim reads the committed advice bits of
+  the live records only (`live_weight`,
+  `crates/binary-jolt-verifier/src/bitz/sparse/endpoints.rs:22-45`). -/
+  live : ℕ
   /-- The records of the block, from the committed data; slot `i` is record `i`. -/
   records : O.Data → ℕ → MRecord
 
@@ -146,17 +158,28 @@ abbrev rounds : ℕ :=
 def degree (j : Fin B.rounds) : ℕ :=
   if j.val < decoderBitVariables B.op + 6 then 2 else 4
 
-/-- **The member's data** on the records of `d`: summand, endpoints and terminal
-(`decoderMember`). -/
+/-- **The member's data** on the records of `d`: summand, endpoints, terminal, and the
+registration of its endpoint values at the block's live count (`decoderMember`). Rust registers
+the masked advice value over the live prefix of the records, then the two position digits
+(`crates/binary-jolt-verifier/src/bitz/sparse/endpoints.rs:224-238`). -/
 def member (x : WithValue DecoderInput (Fin 2 → F128)) (d : O.Data) : HostedMemberData :=
-  decoderMember B.op B.logCapacity (B.records d) (B.pieces x)
+  decoderMember B.op B.logCapacity (B.records d) (B.pieces x) B.live
+
+/-- **The member registers its endpoint values at the block's live count**: the masked advice
+value at the bit point and the live prefix of the records, then the two position digits, as Rust's
+`register` does with `MemberBlock::records`
+(`crates/binary-jolt-verifier/src/bitz/sparse/endpoints.rs:224-238`). -/
+theorem member_register (x : WithValue DecoderInput (Fin 2 → F128)) (d : O.Data) :
+    (B.member x d).register = Records.registerDecoder (logCapacity := B.logCapacity)
+      (bitVariables := decoderBitVariables B.op) B.op B.live :=
+  rfl
 
 /-- **The member's polynomial**: its value at every point is the summand of `decoderMember`, and
 it has degree at most `degree j` in variable `j` (`Records.SparseProof.decoder_bound`). -/
 def poly (x : WithValue DecoderInput (Fin 2 → F128)) (d : O.Data) :
     MvPolynomial (Fin B.rounds) F128 :=
   Classical.choose
-    (Records.SparseProof.decoder_bound B.op B.logCapacity (B.records d) (2 ^ B.logCapacity)
+    (Records.SparseProof.decoder_bound B.op B.logCapacity (B.records d) B.live
       (B.pieces x))
 
 /-- **The verifier's term** at the member's point from the three endpoint values `[W̄, D₀, D₁]`:
@@ -219,12 +242,15 @@ def decoderGroup : HostedGroup O (WithValue DecoderInput (Fin 2 → F128)) (Deco
   Pre := B.SumHolds
   Post := B.EndpointsHold
 
-/-- **The front's decoder claims are the blocks' pieces** (not proved here). For a family of
+/-- **The front's decoder claims are the blocks' pieces.** For a family of
 decoder blocks on the data after the front, with the pieces `inputOf i split` that the verifier
 reads from the front's split for block `i`: the front's decoder claims on the logical record bits
 all hold exactly when every block's pieces hold on its records. The records layer proves this
-handoff on its sparse plan (`Records.ExponentHandoff`, `Records.ExponentWeights`); the transport
-to the configured front `IntegerStage` is open.
+handoff on its sparse plan (`Records.ExponentHandoff`, `Records.ExponentWeights`), and
+`Integer.configured_routing` transports it to the configured front `IntegerStage`. `Handoff.lean`
+proves it for the decoder class blocks, with the pieces read from the split, from the decoder part
+of that transport (`Rv64imContext.decoderHandoff_rv64im`, through `DecoderRouting`, which
+`Rv64imContext.decoderRouting` proves for every context).
 `crates/binary-jolt-verifier/src/bitz/leaves.rs::BoundLeaves::split_decoder`,
 `crates/binary-jolt-verifier/src/bitz/sparse.rs:713-736` -/
 def DecoderHandoff (ctx : Rv64imContext) {ι : Type} (blocks : ι → DecoderBlock ctx.front.extended)

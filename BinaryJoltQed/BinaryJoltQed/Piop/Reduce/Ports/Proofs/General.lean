@@ -105,29 +105,11 @@ private theorem shapes_at (id : PortId) {first : Hosted.MemberShape}
       rw [List.getElem?_append_right (by omega), Nat.add_sub_cancel_left]
       exact ih
 
-/-- A block of the host output has the output count of its shape. -/
-private theorem block_size {shapes : List Hosted.MemberShape}
-    (values : (i : Fin shapes.length) → Fin (shapes.get i).outputCount → F128)
-    {j : ℕ} {s : Hosted.MemberShape} (h : shapes[j]? = some s) :
-    ((List.ofFn fun i => List.ofFn (values i)).getD j []).length = s.outputCount := by
-  obtain ⟨hj, rfl⟩ := List.getElem?_eq_some_iff.mp h
-  simp [List.getD_eq_getElem?_getD, hj]
-
 /-- Reading a list at every index of its length gives the list back. -/
 private theorem ofFn_getD (xs : List F128) (n : ℕ) (h : xs.length = n) :
     (List.ofFn fun i : Fin n => xs.getD i 0) = xs := by
   subst n
   simp only [List.getD_eq_get, List.ofFn_get]
-
-/-- The host point survives the round trip through a list. -/
-private theorem point_roundtrip {n m : ℕ} (p : Fin n → F128) :
-    Hosted.tailPoint m (Hosted.pointOfChallenges (List.ofFn p).length (List.ofFn p)) =
-      Hosted.tailPoint m p := by
-  rw [List.length_ofFn]
-  suffices Hosted.pointOfChallenges n (List.ofFn p) = p by rw [this]
-  funext i
-  unfold Hosted.pointOfChallenges
-  rw [List.getD_eq_getElem _ _ (by simp), List.getElem_ofFn]
 
 section Security
 
@@ -321,7 +303,7 @@ theorem portOutput_fields {shape : Hosted.NativeShape} (draws : Draws contracts 
         (firstMember contracts ids preceding.length id) [] := by
   have at_first := firstMember_shape contracts ids (claimShapes preceding) id listed first_eq
   rw [show (claimShapes preceding).length = preceding.length by simp [claimShapes]] at at_first
-  have len := block_size out.2.2.2.1 at_first
+  have len := ofFn_block_length out.2.2.2.1 at_first
   have count : (contracts id).fieldCount = first.outputCount := by
     unfold PortFamilyContract.fieldCount
     rw [first_eq]
@@ -336,7 +318,7 @@ theorem portOutput_point {shape : Hosted.NativeShape} (draws : Draws contracts i
     (id : PortId) :
     (portOutput contracts ids draws preceding out).point id =
       Hosted.tailPoint (contracts id).pointBits out.1 := by
-  exact point_roundtrip out.1
+  exact tailPoint_roundtrip out.1
 
 end Packet
 

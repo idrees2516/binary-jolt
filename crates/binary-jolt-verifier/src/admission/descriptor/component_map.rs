@@ -6,6 +6,7 @@
 //! and BitZ records with the integer auxiliary commitments.
 
 use binary_jolt_arith::family::planner::PLACEMENT_RULE_VERSION;
+use binary_jolt_arith::Configuration;
 use thiserror::Error;
 
 use super::{contains, RegistrationDescriptor, Route, ZkProfile, ZK_BACKEND, ZK_SETS};
@@ -146,24 +147,23 @@ fn row(rows: &[ZkTraceRow], log_T: u32) -> Result<Option<&ZkTraceRow>, Component
     }
 }
 
-/// The rows and sites of `mode`'s private trace schedule on `2^sheets` committed sheets
-/// ([`private_trace_sheets`]): the one-sheet rows, or those of more sheets.
-fn schedule(mode: CarryMode, sheets: u32) -> (&'static [ZkTraceRow], &'static [ZkSite]) {
-    match (mode, sheets) {
-        (CarryMode::Public, 0) => (ZK_PUBLIC_ROWS, ZK_PUBLIC_SITES),
-        (CarryMode::Committed, 0) => (ZK_COMMITTED_ROWS, ZK_COMMITTED_SITES),
-        (CarryMode::Advised, 0) => (ZK_ADVISED_ROWS, ZK_ADVISED_SITES),
-        (CarryMode::BitzPublic, 0) => (ZK_BITZ_PUBLIC_ROWS, ZK_BITZ_PUBLIC_SITES),
-        (CarryMode::BitzCommitted, 0) => (ZK_BITZ_COMMITTED_ROWS, ZK_BITZ_COMMITTED_SITES),
-        (CarryMode::Public, _) => (ZK_PUBLIC_SHEETED_ROWS, ZK_PUBLIC_SHEETED_SITES),
-        (CarryMode::Committed, _) => (ZK_COMMITTED_SHEETED_ROWS, ZK_COMMITTED_SHEETED_SITES),
-        (CarryMode::Advised, _) => (ZK_ADVISED_SHEETED_ROWS, ZK_ADVISED_SHEETED_SITES),
-        (CarryMode::BitzPublic, _) => (ZK_BITZ_PUBLIC_SHEETED_ROWS, ZK_BITZ_PUBLIC_SHEETED_SITES),
-        (CarryMode::BitzCommitted, _) => (
-            ZK_BITZ_COMMITTED_SHEETED_ROWS,
-            ZK_BITZ_COMMITTED_SHEETED_SITES,
-        ),
-    }
+/// A private trace schedule's key: its carry mode, its committed sheets
+/// ([`private_trace_sheets`]) and whether it carries the
+/// [`keccak_pads`](crate::whir::lanes::keccak_pads) ([`keccak_rows`]).
+type Key = (CarryMode, u32, bool);
+
+/// The rows and sites of the private trace schedule of `key`: the one-sheet rows, or those
+/// of more sheets.
+fn schedule((mode, sheets, keccak): Key) -> (&'static [ZkTraceRow], &'static [ZkSite]) {
+    let found = ZK_SCHEDULES
+        .iter()
+        .find(|(key, ..)| *key == (mode, sheets > 0, keccak));
+    found.map_or((&[], &[]), |&(_, rows, sites)| (rows, sites))
+}
+
+/// Whether `configuration`'s trace rows carry the Keccak pads: whether it has Xkeccak.
+pub(super) fn keccak_rows(configuration: Configuration) -> bool {
+    configuration.xkeccak()
 }
 
 /// The carry mode of a single on `route` with program modes `program_modes`: a single
@@ -179,25 +179,23 @@ pub(super) fn carry_mode(route: Route, program_modes: u8, bitz: bool) -> CarryMo
     }
 }
 
-/// Whether `mode`'s schedule on `2^sheets` sheets has a row for every trace exponent of
-/// `trace_bits` (one bit per `log T`) under hash suite `suite`, after checking the map for
-/// `set`.
+/// Whether the schedule of `key` has a row for every trace exponent of `trace_bits` (one
+/// bit per `log T`) under hash suite `suite`, after checking the map for `set`.
 pub(super) fn covers(
-    (mode, sheets): (CarryMode, u32),
+    key: Key,
     set: u8,
     suite: u16,
     trace_bits: u64,
 ) -> Result<bool, ComponentMapError> {
-    let tables = schedule(mode, sheets);
-    check(tables, (mode, sheets), set, suite, trace_bits)
+    check(schedule(key), key, set, suite, trace_bits)
 }
 
 /// Whether a committed row can derive its join's sites from the trace schedule at every
 /// trace exponent of `trace_bits`: level 0 folds [`Schedule::PRIVATE_STATIC_K`], and a
 /// later level's entry gives the tail's (`specs/zk-whir.md`, "Joint entrance").
 #[cfg(any(test, feature = "test-utils"))]
-pub(super) fn joins(mode: CarryMode, trace_bits: u64) -> bool {
-    let (rows, sites) = schedule(mode, 0);
+pub(super) fn joins((mode, keccak): (CarryMode, bool), trace_bits: u64) -> bool {
+    let (rows, sites) = schedule((mode, 0, keccak));
     let mut requested = (0..u64::BITS).filter(|bit| trace_bits >> bit & 1 == 1);
     requested.all(|log_T| {
         let width = |s: &ZkSite| usize::try_from(s.record.k) == Ok(Schedule::PRIVATE_STATIC_K);
@@ -233,13 +231,17 @@ impl RegistrationDescriptor {
             .filter(|r| matches!(r, Route::Single | Route::SingleAdvice));
         let bitz = fields.bitz();
         let mode = carry_mode(route.unwrap_or(Route::Single), fields.program_modes, bitz);
-        let sheets = private_trace_sheets(log_T, log_sheets);
-        let (rows, sites) = schedule(mode, sheets.unwrap_or_default());
+        let (sheets, keccak) = (
+            private_trace_sheets(log_T, log_sheets),
+            keccak_rows(fields.configuration),
+        );
+        let (rows, sites) = schedule((mode, sheets.unwrap_or_default(), keccak));
         let admitted = fields.commitment_backend == ZK_BACKEND
             && route.is_some()
             && contains(fields.sizes.trace_bits, log_rows);
-        let covered =
-            |set, sheets| covers((mode, sheets), set, fields.hash_suite, 1 << log_T) == Ok(true);
+        let covered = |set, sheets| {
+            covers((mode, sheets, keccak), set, fields.hash_suite, 1 << log_T) == Ok(true)
+        };
         let row = set
             .zip(sheets)
             .filter(|&(set, sheets)| admitted && covered(set, sheets))
@@ -313,7 +315,7 @@ impl RegistrationDescriptor {
 /// the level before it.
 fn check(
     (rows, sites): (&[ZkTraceRow], &[ZkSite]),
-    mode: (CarryMode, u32),
+    key: Key,
     set: u8,
     suite: u16,
     trace_bits: u64,
@@ -343,7 +345,7 @@ fn check(
         for level in 0..row.levels.max(1) {
             let site = sites.iter().find(|s| (s.log_T, s.level) == (log_T, level));
             let site = site.ok_or(ComponentMapError::Absent { log_T, level })?;
-            if !follows((row, mode), records.last().copied(), site, suite) {
+            if !follows((row, key), records.last().copied(), site, suite) {
                 return Err(incompatible(level));
             }
             records.push(&site.record);
@@ -357,10 +359,10 @@ fn check(
 /// The record of `site` names its site and its neighbours, admits `suite` and the current
 /// versions, and has lanes in the layout of its stored carry, with `last` and the base pair
 /// on the row's last level only. Level 0 opens the `mu` variables and carries the fields
-/// of its trace exponent and carry mode at the set's rate, on the rows of its sheets; each
-/// later level shrinks the domain by the set's shrink.
+/// of its trace exponent and key at the set's rate, on the rows of its sheets; each later
+/// level shrinks the domain by the set's shrink.
 fn follows(
-    (row, (mode, sheets)): (&ZkTraceRow, (CarryMode, u32)),
+    (row, (mode, sheets, keccak)): (&ZkTraceRow, Key),
     previous: Option<&ZkLevel>,
     site: &ZkSite,
     suite: u16,
@@ -390,7 +392,7 @@ fn follows(
                     && d.checked_sub(c) == Some(rate)
                     && k + c == row.mu
                     && Some(row.mu) == row.log_T.checked_add(sheets).map(private_trace_mu)
-                    && private_trace_carry(row.log_T, mode) == Some(row.carry)
+                    && private_trace_carry(row.log_T, mode, keccak) == Some(row.carry)
             }
             Some(p) => {
                 record.entry == ZkEntry::Shrink(shrink) && p.d.checked_sub(d) == Some(shrink)

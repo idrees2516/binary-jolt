@@ -24,6 +24,17 @@ is occupied (`any`) but has no straddle load.
 * `ZicclsmOccupancy.M`: the largest record dimension, which sets the loss of the key link.
 * `ZicclsmOccupancy.d`, `ZicclsmOccupancy.e`: the digit counts of a cycle and of a RAM word
   index in a straddle segment.
+
+## Main statements
+
+* `ZicclsmOccupancy.count_eq_length`, `ZicclsmOccupancy.any_eq_decide`,
+  `ZicclsmOccupancy.any_eq_false_iff`: the regime read from the count and the declared list.
+* `ZicclsmOccupancy.le_M`, `ZicclsmOccupancy.M_le_of_records_le`: `M` bounds every declared record
+  dimension and is bounded by any common bound.
+* `ZicclsmOccupancy.empty_regime`, `loadOnly_regime`, `storeOnly_regime`, `both_regime`: the four
+  regimes, evaluated.
+* `ZicclsmOccupancy.one_le_d`, `ZicclsmOccupancy.two_le_e`: the digit counts at the admitted
+  sizes.
 -/
 
 namespace BinaryJoltQed.Piop.Stages
@@ -111,9 +122,11 @@ def e (logKRam : ℕ) : ℕ :=
 /-- The empty regime: no straddle record. -/
 def empty : ZicclsmOccupancy := ⟨none, none⟩
 
+/-- The number $k$ of declared families is the length of the list of declared families. -/
 theorem count_eq_length : occ.count = occ.occupied.length := by
   rcases occ with ⟨_ | _, _ | _⟩ <;> rfl
 
+/-- Some family is declared exactly when at least one is: $k > 0$. -/
 theorem any_eq_decide : occ.any = decide (0 < occ.count) := by
   rcases occ with ⟨_ | _, _ | _⟩ <;> rfl
 
@@ -121,8 +134,10 @@ theorem any_eq_decide : occ.any = decide (0 < occ.count) := by
 theorem any_eq_false_iff : occ.any = false ↔ occ = empty := by
   rcases occ with ⟨_ | _, _ | _⟩ <;> simp [any, hasLoad, hasStore, empty]
 
+/-- The record dimension of the load family is $m_L$, when declared. -/
 theorem records_load : occ.records .load = occ.load := rfl
 
+/-- The record dimension of the store family is $m_S$, when declared. -/
 theorem records_store : occ.records .store = occ.store := rfl
 
 /-- Each declared record dimension is at most $M$. -/
@@ -130,6 +145,11 @@ theorem le_M {family : Family} {m : ℕ} (h : occ.records family = some m) : m �
   cases family <;> simp only [records] at h <;> simp only [M, h, Option.getD_some]
   · exact le_max_left _ _
   · exact le_max_right _ _
+
+/-- **A bound on every family's record dimension bounds $M$**, an absent family reading 0. -/
+theorem M_le_of_records_le {n : ℕ} (h : ∀ family, (occ.records family).getD 0 ≤ n) :
+    occ.M ≤ n :=
+  max_le (h .load) (h .store)
 
 /-! ## The four occupancy regimes -/
 
@@ -168,6 +188,7 @@ theorem one_le_d {logT : ℕ} (h : 1 ≤ logT) : 1 ≤ d logT := by
   unfold d
   omega
 
+/-- At $\log K_{\mathrm{ram}} \ge 5$ a RAM word index has at least two digits. -/
 theorem two_le_e {logKRam : ℕ} (h : 5 ≤ logKRam) : 2 ≤ e logKRam := by
   unfold e
   omega

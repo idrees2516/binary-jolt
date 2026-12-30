@@ -21,31 +21,8 @@ impl OracleEvent {
     }
 }
 
-#[cfg(not(feature = "cuda"))]
-mod stub {
-    use super::OracleEvent;
-    use std::cell::Cell;
-
-    thread_local! {
-        static OPENING: Cell<Option<u64>> = const { Cell::new(None) };
-        pub(crate) static LAST_ORACLE: Cell<Option<(&'static str, u64)>> = const { Cell::new(None) };
-    }
-
-    #[inline(always)]
-    pub(crate) fn oracle(event: OracleEvent, generation: u64) {
-        let mut opening = OPENING.take();
-        LAST_ORACLE.set(Some((event.record(&mut opening, generation), generation)));
-        OPENING.set(opening);
-    }
-}
-
-#[cfg(not(feature = "cuda"))]
-pub(crate) use stub::{oracle, LAST_ORACLE};
-
-#[cfg(feature = "cuda")]
 pub(crate) use native::*;
 
-#[cfg(feature = "cuda")]
 mod native {
     use super::OracleEvent;
     use crate::device::ffi::{Handle, Status, SUCCESS};

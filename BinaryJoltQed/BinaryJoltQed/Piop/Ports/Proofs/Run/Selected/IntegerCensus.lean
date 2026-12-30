@@ -31,7 +31,6 @@ open private bridgeTrace castTrace from BinaryJoltQed.Piop.Ports.Proofs.Run.Brid
 open private bridgeLength framePlan from BinaryJoltQed.Piop.Ports.Proofs.Run.CapacityReplay
 open private countActive pointedRecord from BinaryJoltQed.Piop.Ports.Proofs.Run.IntegerCensus
 open private atTrace inactiveRows selectedNative from BinaryJoltQed.Piop.Ports.Proofs.Run.IntegerRows
-open private replayFetch replayPc from BinaryJoltQed.Piop.Ports.Proofs.Run.ReplayStep
 open private immediate_of_mode from BinaryJoltQed.Piop.Composition.Configured.Proofs.Integer
 open private integerRecord_iff_eval from BinaryJoltQed.Piop.Integer.Proofs.Configured.Trace
 open private classOf from BinaryJoltQed.Spec.Proofs.Counts
@@ -59,7 +58,7 @@ private theorem selectedAdvice {t : ℕ} {w : ChunkWidths}
   obtain ⟨D, ed, lanes⟩ := laneRows
   cases embedded_unique embed ed
   let cycle := Fin.castLE hn j
-  obtain ⟨instr, fetch, lower, _⟩ := (replayFetch (w := W) valid hot lanes cycle).2
+  obtain ⟨instr, fetch, lower, _⟩ := (replayFetch valid hot lanes cycle).2
   have embedded : bits = fun j c => ofBool (B j c) := funext fun j => funext (embed j)
   have first : Protocol.EntryPc w (boolTable B) P := by
     have mapped : bits = mapTable bitHom (boolTable B) :=

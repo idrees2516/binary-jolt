@@ -1,5 +1,6 @@
 import BinaryJoltQed.Piop.Ports.Proofs.Run.SailReplay
 import BinaryJoltQed.Spec.Proofs.Straddle.Epoch1
+import BinaryJoltQed.Piop.Stages.Zicclsm.Sail.CrossingRows
 
 /-!
 # Live crossing classes of the lifted Sail run
@@ -28,18 +29,9 @@ open BinaryJoltQed.Spec.Epoch1 (classCount classType classType_straddlePair
   classCount_crossing_eq_zero straddleClassOf straddlePairOf straddleType_classType)
 open BinaryJoltQed.Verifier.Transcript (F128)
 open private lower_of_base_instruction from BinaryJoltQed.Cycle.M
-open private replayFetch replayObligations replayPc from
+open private replayObligations from
   BinaryJoltQed.Piop.Ports.Proofs.Run.ReplayStep
 open private pairOf_fetch crossingCountOf from BinaryJoltQed.Spec.Proofs.Counts.Epoch1
-
-/-- Under Zicclsm the row and the source instruction select the same discard kind. -/
-private theorem loadKind {cfg : Configuration} (lines : cfg.ZicclsmLines)
-    (low pc : Word) (op : LoadOp) (rd a : Reg) (imm : BitVec 12) :
-    (rowOf low pc (.load op rd a imm)).accessKind cfg =
-      (Instr.load op rd a imm).accessKind := by
-  by_cases discard : rd = 0 <;> cases op <;>
-    simp only [Instr.accessKind, rowOf, BytecodeRow.accessKind, sourceRow, discard, ↓reduceIte,
-      Option.bind_some, Bytecode.Variant.lineFor_eq_withFlags cfg, lines.1, lines.2] <;> rfl
 
 /-- The odd bucket has a member. Agreement fixes both fields of that member's class.
 `crates/binary-jolt-prover/src/stages/link/ports/straddle.rs::straddle_class` -/
@@ -152,26 +144,6 @@ private theorem rankOfRecord {T : ℕ} {B : Fin T → Fin 256 → Bool} {widths 
   subst a
   exact ⟨g, i, tile, fields.2.symm.trans (eq_of_beq time)⟩
 
-/-- Distinct steps have distinct cycle numbers. The image of all local indices can
-only shrink if several of their records point to the same cycle. -/
-private theorem countCoveredClass {n : ℕ} {f : Family} (table : Table f) (h : Fin f.flagCount)
-    (steps : Finset (Fin n))
-    (cover : ∀ j ∈ steps, ∃ g i, table.census.unrank g = some (h, i) ∧
-      (table.row g).cycle = j.val) :
-    steps.card ≤ table.census.count h := by
-  let pointer := fun i => (table.census.rank h i).map fun g => (table.row g).cycle
-  let localRanks := Finset.range (table.census.count h)
-  calc
-    steps.card ≤ (localRanks.image pointer).card := by
-      apply Finset.card_le_card_of_injOn (fun j : Fin n => some j.val)
-      · intro j hj
-        obtain ⟨g, i, tile, cycle⟩ := cover j hj
-        refine Finset.mem_image.mpr ⟨i, Finset.mem_range.mpr (table.census.unrank_lt tile), ?_⟩
-        simp only [pointer, table.census.rank_unrank tile, Option.map_some, cycle]
-      · exact fun _ _ _ _ eq => Fin.ext (Option.some.inj eq)
-    _ ≤ localRanks.card := Finset.card_image_le
-    _ = table.census.count h := Finset.card_range _
-
 variable {F : Type} [Field F] [CharP F 2] [DecidableEq F] {rows : List CrossingRow}
 
 /-- Count only the represented pre-states of retired steps. If misalignment is disabled,
@@ -228,7 +200,7 @@ private theorem liftedCount {shape : Shape} (inst : Instance shape)
       apply Run.Sound.bitHom_injective (F := F)
       rw [← Protocol.Tables.pc_map, ← mapped, Protocol.Tables.map_wordBit, entry]
     obtain ⟨i, fetch, lower, _⟩ :=
-      (replayFetch (w := machineWindow inst) admitted hot lanes t).2
+      (replayFetch admitted hot lanes t).2
     rw [← replayPc shape.configuration rows first _ t.isLt.le] at fetch lower
     have rep := reps j.castSucc
     unfold extract at rep

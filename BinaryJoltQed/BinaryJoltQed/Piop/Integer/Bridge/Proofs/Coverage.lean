@@ -1,5 +1,5 @@
 import ArkLib.Data.CodingTheory.ProximityGenerator.ZeroEvading
-import BinaryJoltQed.Piop.Integer.Bridge.Defs.Gather
+import BinaryJoltQed.Piop.Integer.Bridge.Defs.Records
 import BinaryJoltQed.Piop.Integer.Bridge.Proofs.Cube
 import BinaryJoltQed.Piop.Stages.M.Bridge.Register
 
@@ -34,6 +34,11 @@ source from the trace and each gather weight vanishes off the live records.
 * `Integer.Bridge.prefixGatherSummand_degreeOf_le`, `Integer.Bridge.cubeSum_prefixGatherSummand`:
   each prefix gather polynomial has degree at most two in each word bit and sums over the
   word-bit cube to its gather's weighted claim.
+* `Integer.Bridge.multilinearAt_pushedWeightTable`: when the direct digit products extend the
+  pointer indicators, a pushed weight at the cycle point is its record sum over the digit
+  products.
+* `Integer.Bridge.record_input_of_identities`: with the pointer identities, the trace facts give
+  a true record preparation input.
 -/
 
 noncomputable section
@@ -288,5 +293,67 @@ theorem cubeSum_prefixGatherSummand
   by_cases h : record.val < view.live
   · simp only [h, ite_true, hVirtual source record bit h, Finset.mul_sum, mul_assoc]
   · simp only [h, ite_false, hLive record bit (le_of_not_gt h), zero_mul, Finset.sum_const_zero]
+
+/-- **The pointer identities of the M certificate** on `data`: at every cycle point the direct
+digit products of the live records extend their pointer indicators; one-hot digits with zero
+padding make the certificate identities hold at every cycle point; and the coverage identity at
+every cycle gives it at every cycle point with the live digit products.
+`crates/binary-jolt-verifier/src/bitz/bridge/certificate.rs:37` (`PointerRelation::new`) and
+`crates/binary-jolt-verifier/src/bitz/bridge/coverage.rs::check_coverage` (lines 262-280) -/
+def PointerIdentities (certificate : PointerCertificateView view) (data : O.Data) : Prop :=
+  (∀ point, DigitsMatchPointer certificate data point) ∧
+    (view.pointer.OneHot view.live data → ∀ point, PointerCertified certificate data point) ∧
+    ((∀ cycle, liveCountTable view data cycle + view.otherCountTable data cycle =
+        view.adviceTable data cycle) →
+      ∀ point, (∑ record : Fin (2 ^ view.logRecords),
+        if record.val < view.live then digitProduct certificate data point record else 0) +
+          multilinearAt point (view.otherCountTable data) =
+        multilinearAt point (view.adviceTable data))
+
+/-- **A pushed weight at the cycle point is its record sum** over the digit products, when the
+direct digit products extend the pointer indicators and the weight vanishes off the live
+records: summing over the records first separates each bit weight from its cycle indicator. -/
+theorem multilinearAt_pushedWeightTable (certificate : PointerCertificateView view)
+    (data : O.Data) (weight : Fin (2 ^ view.logRecords) → Fin (2 ^ wordBits) → F128)
+    (bits : Fin wordBits → F128) (cycles : Fin view.logT → F128)
+    (hDigits : DigitsMatchPointer certificate data cycles)
+    (hLive : WeightsOnLive view.live weight) :
+    multilinearAt cycles (atBitPoint bits (pushedWeightTable view weight data)) =
+      ∑ i : Fin (2 ^ view.logRecords),
+        weightAtBit weight bits i * digitProduct certificate data cycles i := by
+  have hBit (t : Fin (2 ^ view.logT)) :
+      atBitPoint bits (pushedWeightTable view weight data) t =
+        ∑ i, weightAtBit weight bits i * view.pointerIndicator data i t := by
+    simp only [atBitPoint, pushedWeightTable, Finset.mul_sum, weightAtBit, Finset.sum_mul]
+    rw [Finset.sum_comm]
+    refine Finset.sum_congr rfl fun i _ => Finset.sum_congr rfl fun b _ => ?_
+    by_cases h : i.val < view.live
+    · rw [ite_eq_left h, mul_assoc]
+    · simp [h, hLive i b (le_of_not_gt h)]
+  simp only [multilinearAt, hBit, Finset.mul_sum]
+  rw [Finset.sum_comm]
+  refine Finset.sum_congr rfl fun i _ => ?_
+  by_cases h : i.val < view.live
+  · rw [hDigits i h, multilinearAt, Finset.mul_sum]
+    exact Finset.sum_congr rfl fun _ _ => mul_left_comm _ _ _
+  · simp [weightAtBit, fun b => hLive i b (le_of_not_gt h)]
+
+/-- **The trace facts give a true record preparation input**, given the pointer identities:
+each pushed weight is its record sum over the digit products, the coverage identity holds at
+$r_3$ with the live digit products, and the pointer certificate holds. -/
+theorem record_input_of_identities (certificate : PointerCertificateView view)
+    (gatherWeights : Fin view.sourceCount → Fin (2 ^ view.logRecords) → Fin (2 ^ wordBits) → F128)
+    (bitPoint : Fin wordBits → F128) (cyclePoint : Fin view.logT → F128) {readCount : ℕ}
+    (reads : Fin readCount → BridgeRead)
+    (identities : ∀ data, PointerIdentities view certificate data) :
+    recordTraceLanguage view gatherWeights bitPoint cyclePoint reads ⊆
+      recordPreparationInputLanguage view certificate gatherWeights bitPoint cyclePoint reads := by
+  rintro ⟨input, data⟩ ⟨hPushed, hReads, hAdvice, hOther, hParity, hHot, hLive⟩
+  obtain ⟨hDigits, hCertified, hCoverage⟩ := identities data
+  refine ⟨fun source => (hPushed source).trans (multilinearAt_pushedWeightTable view certificate
+    data _ bitPoint cyclePoint (hDigits cyclePoint) (hLive source)), ?_, hReads,
+    hCertified hHot cyclePoint⟩
+  rw [hOther, hAdvice]
+  exact hCoverage hParity cyclePoint
 
 end BinaryJoltQed.Piop.Integer.Bridge

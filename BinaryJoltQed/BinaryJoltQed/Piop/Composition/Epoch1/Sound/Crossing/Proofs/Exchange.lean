@@ -478,8 +478,6 @@ open Reduce.Ports (PortGeometry occupiedFamilies)
 open Memory.Read (readFieldTable)
 open Protocol.Tables (ofBool)
 open BinaryJoltQed.Records.PublicTiles (cubeWeight)
-open private Straddle.pair_fields from BinaryJoltQed.Piop.Straddle.Proofs.KeyLink.Agreement
-open private Straddle.decode_kind from BinaryJoltQed.Piop.Straddle.Proofs.Link
 open private Memory.Bytecode.selected_variant from
   BinaryJoltQed.Piop.Memory.Bytecode.Proofs.Configured
 open private CrossingRegistration.reader_mem from
@@ -564,7 +562,7 @@ private theorem load_gate (n : Memory.Bytecode.NativeConfiguration a)
     obtain ⟨q, v, hv, hq, _, _, _, _, store, _⟩ := n.encoded.kinds k valid
     unfold Memory.Bytecode.straddleRowTable at eq
     rw [Memory.Bytecode.selected_variant n k hv hq] at eq
-    have actual := Straddle.decode_kind mem ((v.lineFor n.configuration).access.bind (·.kind)) eq
+    have actual := KeyLink.decode_kindCode mem ((v.lineFor n.configuration).access.bind (·.kind)) eq
     refine store.trans ?_
     rw [Protocol.Configured.isStore, actual]
     cases kind <;> first | rfl | simp [Family.kinds] at mem
@@ -596,7 +594,7 @@ private theorem live_code {family : Family} (t : Straddle.Table family)
   obtain ⟨row, member, rfl⟩ := List.mem_map.mp hr
   obtain ⟨l, hl, found⟩ := List.mem_filterMap.mp member
   obtain ⟨⟨flag, _⟩, tile, rfl⟩ := Option.map_eq_some_iff.mp found
-  have kind := (Straddle.pair_fields (family := family)
+  have kind := (KeyLink.pair_kind_offset (family := family)
     (pair := family.pair flag) (List.get_mem _ _)).1
   refine ⟨l, List.mem_range.mp hl, rfl, (family.pair flag).kind, kind, ?_⟩
   simp only [Straddle.Table.recordCode, Straddle.Table.pairAt, tile, Option.map_some,

@@ -100,6 +100,10 @@ table on two parts, `eq(τ_{0..5}, i) · eq(τ_{6..}, j)`, so that the member is
 two-part tables (`twoPartProd`). The verifier's term `eq(τ, r)` over `6 + t` coordinates splits the
 same way (`eq_castAdd_mul_natAdd`, `Spartan/OuterCert.lean`).
 
+Every table and stage here takes the public rows and the lane route tensor of the configuration
+as two last arguments, which default to RV64I's (`outerLaneWitness`). The RV64IM stage passes
+the rows of its configured encoding and the RV64IM routes, whose `Variant` selectors differ.
+
 The derivation of the machine constraints from the vanishing residual is outside this stage: it
 needs the routing facts of the protocol model and lives with the RV64I statement.
 
@@ -131,28 +135,44 @@ variable {admitted : Admitted}
 /-! ## The lane tables -/
 
 /-- **The routed witness**: the 448 columns of Rust's one-lane relation at cycle `j`, routed from
-the witness table by the lane route tensor of the layout; column `c` at cycle `j` is written
-`Z[c, j]`. The columns form seven blocks of 64.
+the witness table and the public rows `rows` by the lane route tensor `route`; column `c` at
+cycle `j` is written `Z[c, j]`. Both depend on the configuration: Rust puts the configuration's
+variant positions into the selectors of the `Variant` router
+(`crates/binary-jolt-verifier/src/public/routes/template.rs:311-345`), and the public rows are
+the program's rows in the configured encoding. They default to those of RV64I, the admitted
+rows and `Routes.laneRoute`; every statement that omits them is about RV64I. The columns form
+seven blocks of 64.
 Blocks 1 to 6 hold the six words `A`, `B`, `C`, `RdResidual`, `RamResidual` and `NextPCResidual`.
 In block 0, column 0 holds `LessThan`, columns 1 to 11 the eleven control bits and column 12
 `KeyBit`. These `6 · 64 + 13 = 397` columns hold the paper's routed bits `V`. Columns 13 to 63
 enter no lane row.
 `crates/binary-jolt-verifier/src/public/routes.rs::RouteTensors::lane` (lines 459-474);
 `crates/binary-jolt-arith/src/words.rs::column` (lines 269-273) -/
-def outerLaneWitness (bits : BitTable admitted) : Fin 448 → Fin (2 ^ admitted.logT) → F128 :=
-  Tables.routedWitness admitted.widths (fieldTable bits) admitted.pub
-    (Routes.laneRoute admitted.widths admitted.lowestAddress.toBitVec.toNat)
+def outerLaneWitness (bits : BitTable admitted)
+    (rows : Tables.PublicRows admitted.logKRam admitted.logKBytecode := admitted.pub)
+    (route : Tables.RouteTensor :=
+      Routes.laneRoute admitted.widths admitted.lowestAddress.toBitVec.toNat) :
+    Fin 448 → Fin (2 ^ admitted.logT) → F128 :=
+  Tables.routedWitness admitted.widths (fieldTable bits) rows route
 
 /-- **The lane factor** `A[i, j]` (Rust `Az`): column `i` of block 1, `Z[64 + i, j]`, the word `A`
 (`Tables.laneA`). -/
-def outerFactorA (bits : BitTable admitted) : Fin (2 ^ 6) → Fin (2 ^ admitted.logT) → F128 :=
-  Tables.laneA (outerLaneWitness bits)
+def outerFactorA (bits : BitTable admitted)
+    (rows : Tables.PublicRows admitted.logKRam admitted.logKBytecode := admitted.pub)
+    (route : Tables.RouteTensor :=
+      Routes.laneRoute admitted.widths admitted.lowestAddress.toBitVec.toNat) :
+    Fin (2 ^ 6) → Fin (2 ^ admitted.logT) → F128 :=
+  Tables.laneA (outerLaneWitness bits rows route)
 
 /-- **The lane factor** `B′[i, j]` (Rust `Bz`): column `i` of block 2 plus the key bit on row 0,
 `B′[i, j] = Z[128 + i, j] + θ⁴ · [i = 0] · KeyBit[j]` with `KeyBit[j] = Z[12, j]` and `θ = X`
 (`Tables.laneB`). -/
-def outerFactorB (bits : BitTable admitted) : Fin (2 ^ 6) → Fin (2 ^ admitted.logT) → F128 :=
-  Tables.laneB Encoding.theta (outerLaneWitness bits)
+def outerFactorB (bits : BitTable admitted)
+    (rows : Tables.PublicRows admitted.logKRam admitted.logKBytecode := admitted.pub)
+    (route : Tables.RouteTensor :=
+      Routes.laneRoute admitted.widths admitted.lowestAddress.toBitVec.toNat) :
+    Fin (2 ^ 6) → Fin (2 ^ admitted.logT) → F128 :=
+  Tables.laneB Encoding.theta (outerLaneWitness bits rows route)
 
 /-- **The lane factor** `C″[i, j]` (Rust `Cz`): blocks 3 to 6 and columns 0 to 11 of block 0,
 combined by powers of `θ = X`,
@@ -160,16 +180,29 @@ combined by powers of `θ = X`,
   + θ⁴ · σ[i, j]`,
 where `σ[i, j] = Z[i, j]` for `i < 12` (`LessThan` and the eleven control bits) and `0` otherwise
 (`Tables.laneC`, `Tables.laneSmallC`). -/
-def outerFactorC (bits : BitTable admitted) : Fin (2 ^ 6) → Fin (2 ^ admitted.logT) → F128 :=
-  Tables.laneC Encoding.theta (outerLaneWitness bits)
+def outerFactorC (bits : BitTable admitted)
+    (rows : Tables.PublicRows admitted.logKRam admitted.logKBytecode := admitted.pub)
+    (route : Tables.RouteTensor :=
+      Routes.laneRoute admitted.widths admitted.lowestAddress.toBitVec.toNat) :
+    Fin (2 ^ 6) → Fin (2 ^ admitted.logT) → F128 :=
+  Tables.laneC Encoding.theta (outerLaneWitness bits rows route)
 
 /-- **The lane residual** `A[i, j] B′[i, j] + C″[i, j]` of row `i` at cycle `j`. -/
-def outerResidual (bits : BitTable admitted) : Fin (2 ^ 6) → Fin (2 ^ admitted.logT) → F128 :=
-  fun i j => outerFactorA bits i j * outerFactorB bits i j + outerFactorC bits i j
+def outerResidual (bits : BitTable admitted)
+    (rows : Tables.PublicRows admitted.logKRam admitted.logKBytecode := admitted.pub)
+    (route : Tables.RouteTensor :=
+      Routes.laneRoute admitted.widths admitted.lowestAddress.toBitVec.toNat) :
+    Fin (2 ^ 6) → Fin (2 ^ admitted.logT) → F128 :=
+  fun i j => outerFactorA bits rows route i j * outerFactorB bits rows route i j +
+    outerFactorC bits rows route i j
 
 /-- The residual is the protocol's lane residual of the routed witness. -/
-theorem outerResidual_eq_laneResidual (bits : BitTable admitted) :
-    outerResidual bits = Tables.laneResidual Encoding.theta (outerLaneWitness bits) :=
+theorem outerResidual_eq_laneResidual (bits : BitTable admitted)
+    (rows : Tables.PublicRows admitted.logKRam admitted.logKBytecode := admitted.pub)
+    (route : Tables.RouteTensor :=
+      Routes.laneRoute admitted.widths admitted.lowestAddress.toBitVec.toNat) :
+    outerResidual bits rows route =
+      Tables.laneResidual Encoding.theta (outerLaneWitness bits rows route) :=
   rfl
 
 /-! ## The claims -/
@@ -210,22 +243,31 @@ structure SpartanOuterOutput where
 
 /-- **The input claim**: the lane residual vanishes at every row and cycle,
 `A[i, j] B′[i, j] + C″[i, j] = 0` for `i < 64` and `j < T`. -/
-def OuterResidualVanishes (bits : BitTable admitted) : Prop :=
-  ∀ i j, outerResidual bits i j = 0
+def OuterResidualVanishes (bits : BitTable admitted)
+    (rows : Tables.PublicRows admitted.logKRam admitted.logKBytecode := admitted.pub)
+    (route : Tables.RouteTensor :=
+      Routes.laneRoute admitted.widths admitted.lowestAddress.toBitVec.toNat) : Prop :=
+  ∀ i j, outerResidual bits rows route i j = 0
 
 /-- **The Sum-check claim after the draw of `τ`**: the residual read at `τ` is zero,
 `∑_{i,j} eq(τ_{0..5}, i) eq(τ_{6..}, j) (A B′ + C″)[i, j] = 0`, the sum of the module docstring. -/
-def OuterSumcheckClaim (τ : Fin (6 + admitted.logT) → F128) (bits : BitTable admitted) :
-    Prop :=
+def OuterSumcheckClaim (τ : Fin (6 + admitted.logT) → F128) (bits : BitTable admitted)
+    (rows : Tables.PublicRows admitted.logKRam admitted.logKBytecode := admitted.pub)
+    (route : Tables.RouteTensor :=
+      Routes.laneRoute admitted.widths admitted.lowestAddress.toBitVec.toNat) : Prop :=
   twoPartValue (fun i => τ (Fin.castAdd admitted.logT i)) (fun i => τ (Fin.natAdd 6 i))
-    (outerResidual bits) = 0
+    (outerResidual bits rows route) = 0
 
 /-- **The true values** of the output claims at `(ρ, r)`: `A(ρ, r)`, `B′(ρ, r)` and `C″(ρ, r)`.
 They are what the honest prover sends. -/
-def outerTrueValues (bits : BitTable admitted) (ρ : Fin 6 → F128) (r : Fin admitted.logT → F128) :
+def outerTrueValues (bits : BitTable admitted) (ρ : Fin 6 → F128) (r : Fin admitted.logT → F128)
+    (rows : Tables.PublicRows admitted.logKRam admitted.logKBytecode := admitted.pub)
+    (route : Tables.RouteTensor :=
+      Routes.laneRoute admitted.widths admitted.lowestAddress.toBitVec.toNat) :
     SpartanOuterValues :=
-  ⟨twoPartValue ρ r (outerFactorA bits), twoPartValue ρ r (outerFactorB bits),
-    twoPartValue ρ r (outerFactorC bits)⟩
+  ⟨twoPartValue ρ r (outerFactorA bits rows route),
+    twoPartValue ρ r (outerFactorB bits rows route),
+    twoPartValue ρ r (outerFactorC bits rows route)⟩
 
 /-! ## The member -/
 
@@ -240,15 +282,21 @@ def outerEqTable (τ : Fin (6 + admitted.logT) → F128) :
 `eq(τ, ·) A B′ + eq(τ, ·) C″`, a sum of products of multilinear extensions, of degree at most
 three in each variable. It is what the prover runs the rounds on: away from the cube it differs
 from the extension of the residual. -/
-def outerSummand (τ : Fin (6 + admitted.logT) → F128) (bits : BitTable admitted) :
+def outerSummand (τ : Fin (6 + admitted.logT) → F128) (bits : BitTable admitted)
+    (rows : Tables.PublicRows admitted.logKRam admitted.logKBytecode := admitted.pub)
+    (route : Tables.RouteTensor :=
+      Routes.laneRoute admitted.widths admitted.lowestAddress.toBitVec.toNat) :
     MvPolynomial (Fin (6 + admitted.logT)) F128 :=
-  twoPartProd [outerEqTable τ, outerFactorA bits, outerFactorB bits] +
-    twoPartProd [outerEqTable τ, outerFactorC bits]
+  twoPartProd [outerEqTable τ, outerFactorA bits rows route, outerFactorB bits rows route] +
+    twoPartProd [outerEqTable τ, outerFactorC bits rows route]
 
 /-! ## The draw and the batch -/
 
 variable (admitted)
 variable {O : OracleBundle} (bitsOf : O.Data → BitTable admitted)
+  (rows : Tables.PublicRows admitted.logKRam admitted.logKBytecode := admitted.pub)
+  (route : Tables.RouteTensor :=
+    Routes.laneRoute admitted.widths admitted.lowestAddress.toBitVec.toNat)
 
 /-- **The draw of `τ`**, from the input zero-check `OuterResidualVanishes` to the Sum-check claim
 `OuterSumcheckClaim`. In this model the prover sends nothing and the verifier checks nothing:
@@ -259,8 +307,9 @@ most `(6 + t) / |F|` (`prob_mleAt_eq_zero_le`).
 `crates/binary-jolt-verifier/src/stages/spartan/lane/verify.rs::draw_outer` (lines 69-86) -/
 def outerDraw : Stage O SpartanOuterInput
     (WithValue SpartanOuterInput (Fin (6 + admitted.logT) → F128)) :=
-  drawStage (Fin (6 + admitted.logT) → F128) (fun _ d => OuterResidualVanishes (bitsOf d))
-    (fun x d => OuterSumcheckClaim x.value (bitsOf d))
+  drawStage (Fin (6 + admitted.logT) → F128)
+    (fun _ d => OuterResidualVanishes (bitsOf d) rows route)
+    (fun x d => OuterSumcheckClaim x.value (bitsOf d) rows route)
     (((6 + admitted.logT : ℕ) : ℝ≥0∞) / Fintype.card F128)
 
 /-- **The outer batch**, over the `6 + t` rounds of degree three, with one member on all rounds,
@@ -287,12 +336,12 @@ def outerBatch : Batch O (WithValue SpartanOuterInput (Fin (6 + admitted.logT) �
   term x r v _ := eq x.value r * (v.az * v.bz + v.cz)
   makeOutput _ r _ v _ :=
     ⟨fun i => r (Fin.castAdd admitted.logT i), fun i => r (Fin.natAdd 6 i), v⟩
-  summand x d _ := outerSummand x.value (bitsOf d)
+  summand x d _ := outerSummand x.value (bitsOf d) rows route
   honestSent _ r d :=
     outerTrueValues (bitsOf d) (fun i => r (Fin.castAdd admitted.logT i))
-      fun i => r (Fin.natAdd 6 i)
-  Pre x d := OuterSumcheckClaim x.value (bitsOf d)
-  Post y d := y.values = outerTrueValues (bitsOf d) y.ρ₁ y.r₁
+      (fun i => r (Fin.natAdd 6 i)) rows route
+  Pre x d := OuterSumcheckClaim x.value (bitsOf d) rows route
+  Post y d := y.values = outerTrueValues (bitsOf d) y.ρ₁ y.r₁ rows route
 
 /-! ## The stage and its block -/
 
@@ -315,28 +364,30 @@ With `n = 6 + t`:
 `spartanOuterStage_pre` and `spartanOuterStage_post` state the input and output claims; the error
 is `spartanOuterStage_errBound`. -/
 def spartanOuterStage : Stage O SpartanOuterInput (SpartanOuterOutput admitted) :=
-  (outerDraw admitted bitsOf).seq (outerBatch admitted bitsOf).stage id
+  (outerDraw admitted bitsOf rows route).seq (outerBatch admitted bitsOf rows route).stage id
 
 /-- **The input claim of `spartan.outer`**: `A[i, j] B′[i, j] + C″[i, j] = 0` at every row `i` and
 cycle `j`. -/
 theorem spartanOuterStage_pre (x : SpartanOuterInput) (d : O.Data) :
-    (spartanOuterStage admitted bitsOf).Pre x d ↔ OuterResidualVanishes (bitsOf d) :=
+    (spartanOuterStage admitted bitsOf rows route).Pre x d ↔
+      OuterResidualVanishes (bitsOf d) rows route :=
   Iff.rfl
 
 /-- **The output claims of `spartan.outer`**: `az = A(ρ₁, r₁)`, `bz = B′(ρ₁, r₁)` and
 `cz = C″(ρ₁, r₁)`. -/
 theorem spartanOuterStage_post (y : SpartanOuterOutput admitted) (d : O.Data) :
-    (spartanOuterStage admitted bitsOf).Post y d ↔
-      y.values = outerTrueValues (bitsOf d) y.ρ₁ y.r₁ :=
+    (spartanOuterStage admitted bitsOf rows route).Post y d ↔
+      y.values = outerTrueValues (bitsOf d) y.ρ₁ y.r₁ rows route :=
   Iff.rfl
 
 /-- **The error of `spartan.outer`** is `(4t + 25) / |F|`: `(6 + t) / |F|` at `τ`, `1 / |F|` at
 `β` and `3 / |F|` at each of the `6 + t` rounds of degree three. -/
-theorem spartanOuterStage_errBound : (spartanOuterStage admitted bitsOf).errBound =
+theorem spartanOuterStage_errBound :
+    (spartanOuterStage admitted bitsOf rows route).errBound =
     (4 * admitted.logT + 25 : ℝ≥0∞) / Fintype.card F128 := by
   have q : (Fintype.card F128 : NNReal) ≠ 0 := Nat.cast_ne_zero.mpr Fintype.card_ne_zero
-  have degree (j) : (outerBatch admitted bitsOf).degree j = 3 := rfl
-  have rounds : (outerBatch admitted bitsOf).rounds = 6 + admitted.logT := rfl
+  have degree (j) : (outerBatch admitted bitsOf rows route).degree j = 3 := rfl
+  have rounds : (outerBatch admitted bitsOf rows route).rounds = 6 + admitted.logT := rfl
   simp only [spartanOuterStage, Stage.seq, outerDraw, drawStage, Batch.stage,
     BatchSpec.errBound, degree, Finset.sum_const, Finset.card_univ, Fintype.card_fin, rounds,
     nsmul_eq_mul, Nat.cast_ofNat, ENNReal.coe_div q]
@@ -345,32 +396,35 @@ theorem spartanOuterStage_errBound : (spartanOuterStage admitted bitsOf).errBoun
 
 /-- **The block of `spartan.outer`**: the draw of `τ`, then the batch. -/
 def spartanOuter : Choreo.OracleScript SpartanOuterInput O (SpartanOuterOutput admitted) O
-    (spartanOuterStage admitted bitsOf).spec Unit Unit :=
+    (spartanOuterStage admitted bitsOf rows route).spec Unit Unit :=
   protocol
     input x
-    run drawn ← fun _ => (outerDraw admitted bitsOf).script x
-    run y, oracles o ← fun _ => (outerBatch admitted bitsOf).stage.script drawn
+    run drawn ← fun _ => (outerDraw admitted bitsOf rows route).script x
+    run y, oracles o ← fun _ => (outerBatch admitted bitsOf rows route).stage.script drawn
     output y, oracles o
 
 /-- **The block is the script of the stage**, by definition. -/
 theorem spartanOuter_eq_script :
-    spartanOuter admitted bitsOf = (spartanOuterStage admitted bitsOf).script :=
+    spartanOuter admitted bitsOf rows route =
+      (spartanOuterStage admitted bitsOf rows route).script :=
   rfl
 
 /-- **The block is the draw followed by the batch**, by definition. -/
 theorem spartanOuter_eq_bind (x : SpartanOuterInput) :
-    spartanOuter admitted bitsOf x =
-      ((outerDraw admitted bitsOf).script x).bind fun drawn =>
-        ((outerBatch admitted bitsOf).stage.script drawn).bind fun y => outputLine y :=
+    spartanOuter admitted bitsOf rows route x =
+      ((outerDraw admitted bitsOf rows route).script x).bind fun drawn =>
+        ((outerBatch admitted bitsOf rows route).stage.script drawn).bind fun y => outputLine y :=
   rfl
 
 /-- **The transcript of `spartan.outer`**, in transcript order: the point `τ`, the batching
 coefficient `β`, the rounds and the sent values. -/
 def outerTranscript (τ : Fin (6 + admitted.logT) → F128) (β : Unit → F128)
-    (rounds : OracleTranscript (outerBatch admitted bitsOf).roundsSpec)
-    (sent : SpartanOuterValues) : OracleTranscript (spartanOuterStage admitted bitsOf).spec :=
-  (outerDraw admitted bitsOf).seqTranscript (input := id) (outerBatch admitted bitsOf).stage
-    ⟨τ, ⟨⟩⟩ ((outerBatch admitted bitsOf).transcript β rounds sent)
+    (rounds : OracleTranscript (outerBatch admitted bitsOf rows route).roundsSpec)
+    (sent : SpartanOuterValues) :
+    OracleTranscript (spartanOuterStage admitted bitsOf rows route).spec :=
+  (outerDraw admitted bitsOf rows route).seqTranscript (input := id)
+    (outerBatch admitted bitsOf rows route).stage
+    ⟨τ, ⟨⟩⟩ ((outerBatch admitted bitsOf rows route).transcript β rounds sent)
 
 /-- **The verifier's checks**, in Rust order (steps 1-6 of `spartanOuterStage`). On the draws `τ`
 and `β`, the rounds and the sent values, the verifier makes the round checks of the decoded
@@ -380,10 +434,12 @@ round checks pass on every transcript (`roundChecks_decodeRounds`), so the termi
 test.
 `crates/binary-jolt-verifier/src/stages/engine.rs::verify` (lines 723-799) -/
 theorem eval_spartanOuter (x : SpartanOuterInput) (d : O.Data) (τ : Fin (6 + admitted.logT) → F128)
-    (β : Unit → F128) (rounds : OracleTranscript (outerBatch admitted bitsOf).roundsSpec)
+    (β : Unit → F128)
+    (rounds : OracleTranscript (outerBatch admitted bitsOf rows route).roundsSpec)
     (sent : SpartanOuterValues) :
-    (spartanOuter admitted bitsOf x).eval d (outerTranscript admitted bitsOf τ β rounds sent) =
-      let B := outerBatch admitted bitsOf
+    (spartanOuter admitted bitsOf rows route x).eval d
+        (outerTranscript admitted bitsOf rows route τ β rounds sent) =
+      let B := outerBatch admitted bitsOf rows route
       let tr := B.decode 0 rounds
       let r := B.point tr
       let v' := B.finalValue 0 tr
@@ -392,17 +448,18 @@ theorem eval_spartanOuter (x : SpartanOuterInput) (d : O.Data) (τ : Fin (6 + ad
       (B.roundChecks 0 tr ++
           [⟨"terminal", decide (v' = β () * (eq τ r * (sent.az * sent.bz + sent.cz)))⟩],
         ⟨ρ₁, r₁, sent⟩, d) := by
-  have claim (y m) : (outerBatch admitted bitsOf).claim y m = 0 := rfl
-  have window (m) : (outerBatch admitted bitsOf).window m = MemberWindow.full := rfl
-  have sum (f : (outerBatch admitted bitsOf).Member → F128) : ∑ m, f m = f () :=
+  have claim (y m) : (outerBatch admitted bitsOf rows route).claim y m = 0 := rfl
+  have window (m) : (outerBatch admitted bitsOf rows route).window m = MemberWindow.full := rfl
+  have sum (f : (outerBatch admitted bitsOf rows route).Member → F128) : ∑ m, f m = f () :=
     Fintype.sum_unique (ι := Unit) f
-  rw [spartanOuter_eq_script]
+  rw [spartanOuter_eq_script admitted bitsOf rows route]
   dsimp -zeta only [spartanOuterStage, outerDraw, outerTranscript]
-  refine (eval_drawStage_seq (outerBatch admitted bitsOf) _ x d τ β rounds sent).trans ?_
+  refine (eval_drawStage_seq (outerBatch admitted bitsOf rows route) _ x d τ β rounds
+    sent).trans ?_
   simp only [BatchSpec.Terminal, BatchSpec.residual, BatchSpec.combinedClaim, BatchSpec.expected,
     claim, window, MemberWindow.idleScale_full, sum, mul_zero, mul_one,
-    show (outerBatch admitted bitsOf).deferred = none from rfl, reduceCtorEq, ite_false, ne_eq,
-    not_true_eq_false, false_or, Option.map_none]
+    show (outerBatch admitted bitsOf rows route).deferred = none from rfl, reduceCtorEq,
+    ite_false, ne_eq, not_true_eq_false, false_or, Option.map_none]
   rfl
 
 end BinaryJoltQed.Piop.Stages

@@ -435,28 +435,6 @@ impl PlanBuilder {
             variable_trace_rows: false,
         })
     }
-
-    #[cfg(test)]
-    pub(super) fn assert_disjoint(&self, plan: &ArenaPlan) {
-        assert!(plan.tables.len() >= self.requests.len());
-        let tables = self.requests.iter().zip(&plan.tables);
-        let regions = plan.reservations.iter();
-        let placements = tables
-            .map(|(request, table)| (*request, table.offset))
-            .chain(regions.map(|(region, offset)| (Request::from(region), *offset)))
-            .filter(|(request, _)| request.bytes != 0)
-            .collect::<Vec<_>>();
-        for (i, &(a, start)) in placements.iter().enumerate() {
-            assert_eq!(start % ALIGN, 0);
-            assert!(start >= SCRATCH_BYTES && start + a.bytes <= plan.bytes());
-            for &(b, other) in &placements[..i] {
-                let same_cut = a.variant.is_none() || b.variant.is_none() || a.variant == b.variant;
-                if same_cut && a.meets(b) {
-                    assert!(start + a.bytes <= other || other + b.bytes <= start);
-                }
-            }
-        }
-    }
 }
 
 fn place_requests(

@@ -1,5 +1,6 @@
 import BinaryJoltQed.Piop.Stages.BatchSide
 import BinaryJoltQed.Piop.Stages.Memory.Mirror
+import BinaryJoltQed.Piop.Stages.Memory.View
 import BinaryJoltQed.Piop.Stages.Seq
 import BinaryJoltQed.Piop.Stages.TableEval
 
@@ -22,8 +23,8 @@ The block `memoryRead` is two stages in sequence:
 ```
 protocol
   input x
-  run drawn ← fun _ => (readDraw admitted bitsOf).script x
-  run y, oracles o ← fun _ => (readBatch admitted bitsOf).stage.script drawn
+  run drawn ← fun _ => (readDraw mem bitsOf).script x
+  run y, oracles o ← fun _ => (readBatch mem bitsOf).stage.script drawn
   output y, oracles o
 ```
 
@@ -94,6 +95,9 @@ scalar per member in sequence (`crates/binary-jolt-verifier/src/stages/engine.rs
 lines 724-728), and the model draws them as one uniform function `β : ReadMember → F`; no prover
 message falls between the scalar draws, so the two have the same distribution.
 
+The tables read the public rows `rows`, by default the program's rows `mem.pub`. The RV64IM
+tail passes the configured rows, as Rust reads one set of public rows.
+
 ## References
 
 * `sections/04_piop.tex`, batch 3.
@@ -113,11 +117,10 @@ open Interactive Interaction OracleComp
 open MvPolynomial (MLE)
 open BinaryJoltQed.Protocol
 open BinaryJoltQed.Protocol.EvalContext (mleAt)
-open BinaryJoltQed.Verifier (Admitted)
 open BinaryJoltQed.Verifier.Transcript (F128)
 open scoped ENNReal Interactive.Choreo.ProtocolNotation
 
-variable (admitted : Admitted)
+variable (mem : MemoryView)
 
 /-! ## The claims -/
 
@@ -128,7 +131,7 @@ structure ReadInput where
   /-- The bit point `p`, the first six coordinates of the point of `router.slots`. -/
   p : Fin 6 → F128
   /-- The cycle point `r₃`. -/
-  r₃ : Fin admitted.logT → F128
+  r₃ : Fin mem.logT → F128
   /-- The claimed value of `Rs1(p, r₃)`. -/
   rs1Value : F128
   /-- The claimed value of `Rs2(p, r₃)`. -/
@@ -166,16 +169,17 @@ structure ReadOutput where
   /-- The bit point `p`. -/
   p : Fin 6 → F128
   /-- The address point `a_ram`, the first `a` round challenges. -/
-  aRam : Fin admitted.logKRam → F128
+  aRam : Fin mem.logKRam → F128
   /-- The cycle point `r₄`, the last `t` round challenges. -/
-  r₄ : Fin admitted.logT → F128
+  r₄ : Fin mem.logT → F128
   /-- The protection coefficient `γ_p`, which `ramVal` carries. -/
   γp : F128
   /-- The sent values. -/
   values : ReadValues
 
-variable {admitted}
+variable {mem}
 
+variable (mem) in
 /-- **The protected-write residual** `P[i, j] = (∑_k RamRa[k, j] C[k]) Store[j] Inc[i, j]`, with
 `C` the mask of the protected RAM words (`Tables.protectedMask`). It vanishes at every bit `i`
 and cycle `j` exactly when no store writes a protected word with a nonzero increment. The RAM
@@ -186,82 +190,92 @@ member carries it with the coefficient `γ_p`. No earlier stage produces the cla
 claim is true of an honest trace, in which no store changes a protected word, and a nonzero
 `P(p, r₃)` passes the RAM claim with probability at most `1 / |F|`.
 `crates/binary-jolt-kernels/src/ram/protection.rs::Protection` (lines 11-17) -/
-def protectedResidual (bits : BitTable admitted) (bit : Fin 64)
-    (cycle : Fin (2 ^ admitted.logT)) : F128 :=
-  (∑ k, Tables.ramRa admitted.widths (fieldTable bits) k cycle *
-      Tables.protectedMask admitted.protectedWords k) *
-    Tables.store admitted.widths (fieldTable bits) admitted.pub cycle *
-      Tables.incTable (fieldTable bits) bit cycle
+def MemoryView.protectedResidual (bits : mem.BitTable) (bit : Fin 64)
+    (cycle : Fin (2 ^ mem.logT))
+    (rows : Tables.PublicRows mem.logKRam mem.logKBytecode := mem.pub) : F128 :=
+  (∑ k, Tables.ramRa mem.widths (bitsField bits) k cycle *
+      Tables.protectedMask mem.protectedWords k) *
+    Tables.store mem.widths (bitsField bits) rows cycle *
+      Tables.incTable (bitsField bits) bit cycle
 
+variable (mem) in
 /-- **The output residual at the bit point `p`**:
 `IoMask(k) (RamFinal(k, p) + ValIo(k, p))` at the RAM word `k`. It vanishes at every word when
 the final RAM agrees with the public outputs on the I/O region. -/
-def outputResidual (bits : BitTable admitted) (p : Fin 6 → F128)
-    (k : Fin (2 ^ admitted.logKRam)) : F128 :=
-  Tables.ioMask admitted.widths admitted.pub k * mleAt p fun bit =>
-    Tables.ramFinal admitted.widths (fieldTable bits) admitted.pub k bit +
-      Tables.valIo admitted.widths admitted.pub k bit
+def MemoryView.outputResidual (bits : mem.BitTable) (p : Fin 6 → F128)
+    (k : Fin (2 ^ mem.logKRam))
+    (rows : Tables.PublicRows mem.logKRam mem.logKBytecode := mem.pub) : F128 :=
+  Tables.ioMask mem.widths rows k * mleAt p fun bit =>
+    Tables.ramFinal mem.widths (bitsField bits) rows k bit +
+      Tables.valIo mem.widths rows k bit
 
 /-- **The input claims hold** for the witness `bits`: the read claims are the tables
 `Tables.rs1`, `Tables.rs2`, `Tables.rdPre` and `Tables.ramRead` at `(p, r₃)`, the
 protected-write residual vanishes at `(p, r₃)`, and the output residual at `p` vanishes at every
 RAM word. -/
-structure InputHolds (x : ReadInput admitted) (bits : BitTable admitted) : Prop where
+structure InputHolds (x : ReadInput mem) (bits : mem.BitTable)
+    (rows : Tables.PublicRows mem.logKRam mem.logKBytecode := mem.pub) : Prop where
   /-- `rs1 = Rs1(p, r₃)`. -/
   rs1 : x.rs1Value =
-    twoPartValue x.p x.r₃ (Tables.rs1 admitted.widths (fieldTable bits) admitted.pub)
+    twoPartValue x.p x.r₃ (Tables.rs1 mem.widths (bitsField bits) rows)
   /-- `rs2 = Rs2(p, r₃)`. -/
   rs2 : x.rs2Value =
-    twoPartValue x.p x.r₃ (Tables.rs2 admitted.widths (fieldTable bits) admitted.pub)
+    twoPartValue x.p x.r₃ (Tables.rs2 mem.widths (bitsField bits) rows)
   /-- `rdPre = RdPre(p, r₃)`. -/
   rdPre : x.rdPreValue =
-    twoPartValue x.p x.r₃ (Tables.rdPre admitted.widths (fieldTable bits) admitted.pub)
+    twoPartValue x.p x.r₃ (Tables.rdPre mem.widths (bitsField bits) rows)
   /-- `ramRead = RamRead(p, r₃)`. -/
   ramRead : x.ramReadValue =
-    twoPartValue x.p x.r₃ (Tables.ramRead admitted.widths (fieldTable bits) admitted.pub)
+    twoPartValue x.p x.r₃ (Tables.ramRead mem.widths (bitsField bits) rows)
   /-- `P(p, r₃) = 0`. -/
-  protectedWrites : twoPartValue x.p x.r₃ (protectedResidual bits) = 0
+  protectedWrites : twoPartValue x.p x.r₃ (mem.protectedResidual bits · · rows) = 0
   /-- `IoMask(k) (RamFinal(k, p) + ValIo(k, p)) = 0` at every RAM word `k`. -/
-  outputs : ∀ k, outputResidual bits x.p k = 0
+  outputs : ∀ k, mem.outputResidual bits x.p k rows = 0
 
+variable (mem) in
 /-- **The register point** `a_reg`: the top five coordinates of `a_ram`, `a ≥ 5` by admission. -/
-def registerPoint (aRam : Fin admitted.logKRam → F128) : Fin 5 → F128 :=
-  fun i => aRam (Fin.cast (Nat.sub_add_cancel admitted.dims.ram.1)
-    (Fin.natAdd (admitted.logKRam - 5) i))
+abbrev MemoryView.registerPoint (aRam : Fin mem.logKRam → F128) : Fin 5 → F128 :=
+  fun i => aRam (Fin.cast (Nat.sub_add_cancel mem.ramFive)
+    (Fin.natAdd (mem.logKRam - 5) i))
 
+variable (mem) in
 /-- **The true values of the openings** for the witness `bits`, the bit point `p`, the
 coefficient `γ_p` and the batch point `(a_ram, r₄)`: `rs1Ra`, `rs2Ra` and `rdWa` at
 `(a_reg, r₄)`, `registersVal` at `(a_reg, p, r₄)`, `ramRa` at `(a_ram, r₄)`, `ramVal` (the
 protected state `Tables.protectedRamVal`) at `(a_ram, p, r₄)` and `ramFinal` at `(a_ram, p)`.
 These are the honest prover's messages.
 `crates/binary-jolt-verifier/src/stages/memory/read/verify.rs::Output` (lines 48-60) -/
-def trueValues (bits : BitTable admitted) (p : Fin 6 → F128) (γp : F128)
-    (aRam : Fin admitted.logKRam → F128) (r₄ : Fin admitted.logT → F128) : ReadValues :=
-  let table := fieldTable bits
-  let aReg := registerPoint aRam
-  ⟨twoPartValue aReg r₄ (Tables.rs1Ra admitted.widths table admitted.pub),
-    twoPartValue aReg r₄ (Tables.rs2Ra admitted.widths table admitted.pub),
-    twoPartValue aReg r₄ (Tables.rdWa admitted.widths table admitted.pub),
-    threePartValue aReg p r₄ (Tables.regVal admitted.widths table admitted.pub),
-    twoPartValue aRam r₄ (Tables.ramRa admitted.widths table),
+def MemoryView.trueValues (bits : mem.BitTable) (p : Fin 6 → F128) (γp : F128)
+    (aRam : Fin mem.logKRam → F128) (r₄ : Fin mem.logT → F128)
+    (rows : Tables.PublicRows mem.logKRam mem.logKBytecode := mem.pub) :
+    ReadValues :=
+  let table := bitsField bits
+  let aReg := mem.registerPoint aRam
+  ⟨twoPartValue aReg r₄ (Tables.rs1Ra mem.widths table rows),
+    twoPartValue aReg r₄ (Tables.rs2Ra mem.widths table rows),
+    twoPartValue aReg r₄ (Tables.rdWa mem.widths table rows),
+    threePartValue aReg p r₄ (Tables.regVal mem.widths table rows),
+    twoPartValue aRam r₄ (Tables.ramRa mem.widths table),
     threePartValue aRam p r₄
-      (Tables.protectedRamVal admitted.widths table admitted.pub admitted.protectedWords γp),
-    twoPartValue aRam p (Tables.ramFinal admitted.widths table admitted.pub)⟩
+      (Tables.protectedRamVal mem.widths table rows mem.protectedWords γp),
+    twoPartValue aRam p (Tables.ramFinal mem.widths table rows)⟩
 
-variable (admitted) in
+variable (mem) in
 /-- **The true output claims**: the sent values are the true openings at their points
 (`trueValues`). -/
-def readOutputLanguage : Set (ReadOutput admitted × BitTable admitted) :=
-  {y | y.1.values = trueValues y.2 y.1.p y.1.γp y.1.aRam y.1.r₄}
+def readOutputLanguage
+    (rows : Tables.PublicRows mem.logKRam mem.logKBytecode := mem.pub) :
+    Set (ReadOutput mem × mem.BitTable) :=
+  {y | y.1.values = mem.trueValues y.2 y.1.p y.1.γp y.1.aRam y.1.r₄ rows}
 
-variable (admitted)
+variable (mem)
 
 section Batch
 
 /-- **The challenges drawn before the batch**, in transcript order. -/
 structure ReadDraws where
   /-- The output-check point `τ`, drawn in `from_upstream`. -/
-  τ : Fin admitted.logKRam → F128
+  τ : Fin mem.logKRam → F128
   /-- The coefficients `γ₀, γ₁, γ₂` of the reads of `rs1`, `rs2` and `rd`, drawn in
   `finish_read`. -/
   γ : Fin 3 → F128
@@ -270,30 +284,30 @@ structure ReadDraws where
 
 /-- The draws are the triple `(τ, γ, γ_p)`. -/
 def ReadDraws.equiv :
-    (Fin admitted.logKRam → F128) × (Fin 3 → F128) × F128 ≃ ReadDraws admitted where
+    (Fin mem.logKRam → F128) × (Fin 3 → F128) × F128 ≃ ReadDraws mem where
   toFun d := ⟨d.1, d.2.1, d.2.2⟩
   invFun d := (d.τ, d.γ, d.γp)
   left_inv _ := rfl
   right_inv _ := rfl
 
 /-- The verifier draws the triple `(τ, γ, γ_p)` uniformly. -/
-instance : SampleableType (ReadDraws admitted) :=
-  .ofEquiv (ReadDraws.equiv admitted)
+instance : SampleableType (ReadDraws mem) :=
+  .ofEquiv (ReadDraws.equiv mem)
 
 /-- **The batch point** `(a_ram, r₄)`. -/
 structure ReadPoint where
   /-- The address point `a_ram`, the first `a` round challenges. -/
-  aRam : Fin admitted.logKRam → F128
+  aRam : Fin mem.logKRam → F128
   /-- The cycle point `r₄`, the last `t` round challenges. -/
-  r₄ : Fin admitted.logT → F128
+  r₄ : Fin mem.logT → F128
 
 /-- **The output claims of the stage**: the openings and the cycle point `r₃` of the input claims,
 at which the mirror claim sets the cycle variables. -/
 structure ReadStageOutput where
   /-- The bit point, the batch point, `γ_p` and the sent values. -/
-  openings : ReadOutput admitted
+  openings : ReadOutput mem
   /-- The cycle point `r₃`. -/
-  r₃ : Fin admitted.logT → F128
+  r₃ : Fin mem.logT → F128
 
 /-- **The three members of the batch**, in the order of the Rust batch. -/
 inductive ReadMember
@@ -321,74 +335,82 @@ all rounds, and the output check in the `a` address rounds.
 `crates/binary-jolt-verifier/src/proof.rs::DimensionedRelation::point_offset` (lines 273-280),
 `crates/binary-jolt-verifier/src/stages/memory/read/ram_output_check.rs::point_offset`
 (lines 195-203) -/
-def ReadMember.window : ReadMember → MemberWindow (admitted.logKRam + admitted.logT)
-  | .registers => .range (admitted.logKRam - 5) (5 + admitted.logT)
-      (by have : 5 ≤ admitted.logKRam := admitted.dims.ram.1; omega)
+def ReadMember.window : ReadMember → MemberWindow (mem.logKRam + mem.logT)
+  | .registers => .range (mem.logKRam - 5) (5 + mem.logT)
+      (by have : 5 ≤ mem.logKRam := mem.ramFive; omega)
   | .ram => .full
-  | .output => .range 0 admitted.logKRam (by omega)
+  | .output => .range 0 mem.logKRam (by omega)
 
 /-- The registers member is idle exactly in the low `a − 5` address rounds. -/
-theorem ReadMember.mem_idle_registers {j : Fin (admitted.logKRam + admitted.logT)} :
-    j ∈ (ReadMember.window admitted .registers).idle ↔ j.val < admitted.logKRam - 5 := by
-  have : 5 ≤ admitted.logKRam := admitted.dims.ram.1
+theorem ReadMember.mem_idle_registers {j : Fin (mem.logKRam + mem.logT)} :
+    j ∈ (ReadMember.window mem .registers).idle ↔ j.val < mem.logKRam - 5 := by
+  have : 5 ≤ mem.logKRam := mem.ramFive
   rw [ReadMember.window, MemberWindow.mem_idle_range]
   omega
 
 /-- The output check is idle exactly in the `t` cycle rounds. -/
-theorem ReadMember.mem_idle_output {j : Fin (admitted.logKRam + admitted.logT)} :
-    j ∈ (ReadMember.window admitted .output).idle ↔ admitted.logKRam ≤ j.val := by
+theorem ReadMember.mem_idle_output {j : Fin (mem.logKRam + mem.logT)} :
+    j ∈ (ReadMember.window mem .output).idle ↔ mem.logKRam ≤ j.val := by
   rw [ReadMember.window, MemberWindow.mem_idle_range]
   omega
 
-variable {admitted}
+variable {mem}
 
+variable (mem) in
 /-- **The factor tables of the registers member** at the register `k` and the cycle `j`:
 `eq(r₃, j)`, `γ₀ Rs1Ra[k, j] + γ₁ Rs2Ra[k, j] + γ₂ RdWa[k, j]` and `RegVal[k, p, j]`, the
 register state read at the bit point `p`.
 `crates/binary-jolt-verifier/src/stages/memory/read/registers_read_checking.rs::derive_output_term`
 (line 168) -/
-def registersFactors (bits : BitTable admitted) (p : Fin 6 → F128) (r₃ : Fin admitted.logT → F128)
-    (γ : Fin 3 → F128) : Fin 3 → Fin (2 ^ 5) → Fin (2 ^ admitted.logT) → F128 :=
-  let table := fieldTable bits
+def MemoryView.registersFactors (bits : mem.BitTable) (p : Fin 6 → F128) (r₃ : Fin mem.logT → F128)
+    (γ : Fin 3 → F128) (i : Fin 3) (k : Fin (2 ^ 5)) (j : Fin (2 ^ mem.logT))
+    (rows : Tables.PublicRows mem.logKRam mem.logKBytecode := mem.pub) : F128 :=
+  let table := bitsField bits
   ![fun _ j => eq r₃ (Protocol.bits j),
-    fun k j => γ 0 * Tables.rs1Ra admitted.widths table admitted.pub k j +
-      γ 1 * Tables.rs2Ra admitted.widths table admitted.pub k j +
-      γ 2 * Tables.rdWa admitted.widths table admitted.pub k j,
-    fun k j => mleAt p fun i => Tables.regVal admitted.widths table admitted.pub k i j]
+    fun k j => γ 0 * Tables.rs1Ra mem.widths table rows k j +
+      γ 1 * Tables.rs2Ra mem.widths table rows k j +
+      γ 2 * Tables.rdWa mem.widths table rows k j,
+    fun k j => mleAt p fun i => Tables.regVal mem.widths table rows k i j] i k j
 
+variable (mem) in
 /-- **The factor tables of the RAM member** at the RAM word `k` and the cycle `j`: `eq(r₃, j)`,
 `RamRa[k, j]` and the protected state `RamVal_{γ_p}[k, p, j]` read at the bit point `p`.
 `crates/binary-jolt-verifier/src/stages/memory/read/ram_read_checking.rs::derive_output_term`
 (line 194) -/
-def ramFactors (bits : BitTable admitted) (p : Fin 6 → F128) (r₃ : Fin admitted.logT → F128)
-    (γp : F128) : Fin 3 → Fin (2 ^ admitted.logKRam) → Fin (2 ^ admitted.logT) → F128 :=
-  let table := fieldTable bits
-  ![fun _ j => eq r₃ (Protocol.bits j), fun k j => Tables.ramRa admitted.widths table k j,
+def MemoryView.ramFactors (bits : mem.BitTable) (p : Fin 6 → F128) (r₃ : Fin mem.logT → F128)
+    (γp : F128) (rows : Tables.PublicRows mem.logKRam mem.logKBytecode := mem.pub) :
+    Fin 3 → Fin (2 ^ mem.logKRam) → Fin (2 ^ mem.logT) → F128 :=
+  let table := bitsField bits
+  ![fun _ j => eq r₃ (Protocol.bits j), fun k j => Tables.ramRa mem.widths table k j,
     fun k j => mleAt p fun i =>
-      Tables.protectedRamVal admitted.widths table admitted.pub admitted.protectedWords γp k i j]
+      Tables.protectedRamVal mem.widths table rows mem.protectedWords γp k i j]
 
+variable (mem) in
 /-- **The factor tables of the output check** at the RAM word `k`: `eq(τ, k)`, `IoMask[k]` and
 `RamFinal[k, p] + ValIo[k, p]` read at the bit point `p`.
 `crates/binary-jolt-verifier/src/stages/memory/read/ram_output_check.rs::derive_output_term`
 (line 134) -/
-def outputFactors (bits : BitTable admitted) (p : Fin 6 → F128) (τ : Fin admitted.logKRam → F128) :
-    Fin 3 → Fin (2 ^ admitted.logKRam) → F128 :=
-  ![fun k => eq τ (Protocol.bits k), fun k => Tables.ioMask admitted.widths admitted.pub k,
-    fun k => mleAt p fun i => Tables.ramFinal admitted.widths (fieldTable bits) admitted.pub k i +
-      Tables.valIo admitted.widths admitted.pub k i]
+def MemoryView.outputFactors (bits : mem.BitTable) (p : Fin 6 → F128) (τ : Fin mem.logKRam → F128)
+    (rows : Tables.PublicRows mem.logKRam mem.logKBytecode := mem.pub) :
+    Fin 3 → Fin (2 ^ mem.logKRam) → F128 :=
+  ![fun k => eq τ (Protocol.bits k), fun k => Tables.ioMask mem.widths rows k,
+    fun k => mleAt p fun i => Tables.ramFinal mem.widths (bitsField bits) rows k i +
+      Tables.valIo mem.widths rows k i]
 
 /-- **The polynomial of each member on its window**: the product of the multilinear extensions
 of its factor tables. The registers member's window has the five register coordinates,
 then the `t` cycle coordinates; the RAM member's, the `a` address coordinates, then the cycle
 coordinates; the output check's, the address coordinates. -/
-def ReadMember.summand (x : WithValue (ReadInput admitted) (ReadDraws admitted))
-    (bits : BitTable admitted) :
-    (m : ReadMember) → MvPolynomial (Fin (ReadMember.window admitted m).len) F128
-  | .registers => ∏ i, MLE (twoPart (registersFactors bits x.claims.p x.claims.r₃ x.value.γ i))
-  | .ram => ∏ i, MLE (twoPart (ramFactors bits x.claims.p x.claims.r₃ x.value.γp i))
-  | .output => ∏ i, MLE (onePart (outputFactors bits x.claims.p x.value.τ i))
+def ReadMember.summand (x : WithValue (ReadInput mem) (ReadDraws mem))
+    (bits : mem.BitTable)
+    (rows : Tables.PublicRows mem.logKRam mem.logKBytecode := mem.pub) :
+    (m : ReadMember) → MvPolynomial (Fin (ReadMember.window mem m).len) F128
+  | .registers =>
+    ∏ i, MLE (twoPart (mem.registersFactors bits x.claims.p x.claims.r₃ x.value.γ i · · rows))
+  | .ram => ∏ i, MLE (twoPart (mem.ramFactors bits x.claims.p x.claims.r₃ x.value.γp rows i))
+  | .output => ∏ i, MLE (onePart (mem.outputFactors bits x.claims.p x.value.τ rows i))
 
-variable (admitted)
+variable (mem)
 
 /-! ## The claims after the draws -/
 
@@ -398,28 +420,29 @@ over the cube, which `Memory/ReadCert.lean` computes as the table values below
 `γ₀ rs1 + γ₁ rs2 + γ₂ rdPre` is the same combination of `Rs1(p, r₃)`, `Rs2(p, r₃)` and
 `RdPre(p, r₃)`, the RAM claim `ramRead` is `RamRead(p, r₃) + γ_p P(p, r₃)`, and the output
 residual vanishes at `τ`. -/
-structure ReadSumsHold (x : WithValue (ReadInput admitted) (ReadDraws admitted))
-    (bits : BitTable admitted) : Prop where
+structure ReadSumsHold (x : WithValue (ReadInput mem) (ReadDraws mem))
+    (bits : mem.BitTable)
+    (rows : Tables.PublicRows mem.logKRam mem.logKBytecode := mem.pub) : Prop where
   /-- `γ₀ rs1 + γ₁ rs2 + γ₂ rdPre = γ₀ Rs1(p, r₃) + γ₁ Rs2(p, r₃) + γ₂ RdPre(p, r₃)`. -/
   registers : x.value.γ 0 * x.claims.rs1Value + x.value.γ 1 * x.claims.rs2Value +
       x.value.γ 2 * x.claims.rdPreValue =
     x.value.γ 0 * twoPartValue x.claims.p x.claims.r₃
-        (Tables.rs1 admitted.widths (fieldTable bits) admitted.pub) +
+        (Tables.rs1 mem.widths (bitsField bits) rows) +
       x.value.γ 1 * twoPartValue x.claims.p x.claims.r₃
-        (Tables.rs2 admitted.widths (fieldTable bits) admitted.pub) +
+        (Tables.rs2 mem.widths (bitsField bits) rows) +
       x.value.γ 2 * twoPartValue x.claims.p x.claims.r₃
-        (Tables.rdPre admitted.widths (fieldTable bits) admitted.pub)
+        (Tables.rdPre mem.widths (bitsField bits) rows)
   /-- `ramRead = RamRead(p, r₃) + γ_p P(p, r₃)`. -/
   ram : x.claims.ramReadValue =
     twoPartValue x.claims.p x.claims.r₃
-        (Tables.ramRead admitted.widths (fieldTable bits) admitted.pub) +
-      x.value.γp * twoPartValue x.claims.p x.claims.r₃ (protectedResidual bits)
+        (Tables.ramRead mem.widths (bitsField bits) rows) +
+      x.value.γp * twoPartValue x.claims.p x.claims.r₃ (mem.protectedResidual bits · · rows)
   /-- `∑_k eq(τ, k) IoMask(k) (RamFinal(k, p) + ValIo(k, p)) = 0`. -/
-  output : mleAt x.value.τ (outputResidual bits x.claims.p) = 0
+  output : mleAt x.value.τ (mem.outputResidual bits x.claims.p · rows) = 0
 
 /-! ## The batch -/
 
-variable {O : OracleBundle} (bitsOf : O.Data → BitTable admitted)
+variable {O : OracleBundle} (bitsOf : O.Data → mem.BitTable)
 
 /-- **The memory read batch**, over the `a + t` rounds of degree three, on the windows
 `ReadMember.window`, from the claims after the draws `ReadSumsHold` (field `Pre`). The members'
@@ -435,18 +458,18 @@ and 191), `ram_read_checking.rs::RamReadChecking` (lines 194 and 226) and
 `crates/binary-jolt-verifier/src/claims/registers_read_checking.rs::output_expression` (line 194),
 `crates/binary-jolt-verifier/src/claims/ram/read_checking.rs::output_expression` (line 127) and
 `crates/binary-jolt-verifier/src/claims/ram/output_check.rs::output_expression` (line 69) -/
-def readBatch : Batch O (WithValue (ReadInput admitted) (ReadDraws admitted))
-    (ReadStageOutput admitted) where
+def readBatch (rows : Tables.PublicRows mem.logKRam mem.logKBytecode := mem.pub) :
+    Batch O (WithValue (ReadInput mem) (ReadDraws mem)) (ReadStageOutput mem) where
   Member := ReadMember
-  rounds := admitted.logKRam + admitted.logT
-  window := ReadMember.window admitted
+  rounds := mem.logKRam + mem.logT
+  window := ReadMember.window mem
   degree _ := 3
   degree_pos _ := by omega
   deferred := none
-  Points := ReadPoint admitted
+  Points := ReadPoint mem
   SentOut := ReadValues
   points _ r :=
-    ⟨fun i => r (Fin.castAdd admitted.logT i), fun i => r (Fin.natAdd admitted.logKRam i)⟩
+    ⟨fun i => r (Fin.castAdd mem.logT i), fun i => r (Fin.natAdd mem.logKRam i)⟩
   claim x
     | .registers => x.value.γ 0 * x.claims.rs1Value + x.value.γ 1 * x.claims.rs2Value +
         x.value.γ 2 * x.claims.rdPreValue
@@ -457,51 +480,52 @@ def readBatch : Batch O (WithValue (ReadInput admitted) (ReadDraws admitted))
         (x.value.γ 0 * v.rs1Ra + x.value.γ 1 * v.rs2Ra + x.value.γ 2 * v.rdWa) * v.registersVal
     | .ram => eq x.claims.r₃ point.r₄ * v.ramRa * v.ramVal
     | .output => eq x.value.τ point.aRam *
-        mleAt point.aRam (Tables.ioMask admitted.widths admitted.pub) *
+        mleAt point.aRam (Tables.ioMask mem.widths rows) *
         (v.ramFinal +
-          twoPartValue point.aRam x.claims.p (Tables.valIo admitted.widths admitted.pub))
+          twoPartValue point.aRam x.claims.p (Tables.valIo mem.widths rows))
   makeOutput x point _ v _ := ⟨⟨x.claims.p, point.aRam, point.r₄, x.value.γp, v⟩, x.claims.r₃⟩
-  summand x d m := ReadMember.summand x (bitsOf d) m
-  honestSent x point d := trueValues (bitsOf d) x.claims.p x.value.γp point.aRam point.r₄
-  Pre x d := ReadSumsHold admitted x (bitsOf d)
+  summand x d m := ReadMember.summand x (bitsOf d) rows m
+  honestSent x point d := mem.trueValues (bitsOf d) x.claims.p x.value.γp point.aRam point.r₄ rows
+  Pre x d := ReadSumsHold mem x (bitsOf d) rows
   Post y d := y.openings.values =
-    trueValues (bitsOf d) y.openings.p y.openings.γp y.openings.aRam y.openings.r₄
+    mem.trueValues (bitsOf d) y.openings.p y.openings.γp y.openings.aRam y.openings.r₄ rows
 
 /-- **The mirror claim as a side family of the batch**, one polynomial per RAM chunk that Rust
 tests (`ramMirrorPoly`): the input claim is `RamMirrorRestricted` at `r₃`, the output claim is
 `RamMirrorPending` at `r₃` and `a_ram`. The degree is at most two in each address round and zero
 in each cycle round (`degreeOf_ramMirrorPoly_le`), within the batch's degree three. -/
-def readMirror : (readBatch admitted bitsOf).Side {c // c ∈ ramMirrorChunks admitted} where
-  poly x d := ramMirrorPoly admitted x.claims.r₃ (bitsOf d)
-  degree_le _ _ j i := (degreeOf_ramMirrorPoly_le admitted _ _ j i).trans (by
+def readMirror (rows : Tables.PublicRows mem.logKRam mem.logKBytecode := mem.pub) :
+    (readBatch mem bitsOf rows).Side {c // c ∈ ramMirrorChunks mem} where
+  poly x d := ramMirrorPoly mem x.claims.r₃ (bitsOf d)
+  degree_le _ _ j i := (degreeOf_ramMirrorPoly_le mem _ _ j i).trans (by
     show _ ≤ 3; split <;> omega)
-  post y d := RamMirrorPending admitted y.r₃ y.openings.aRam (bitsOf d)
-  post_iff x d r _ _ _ := (ramMirrorPoly_eval_eq_zero_iff admitted x.claims.r₃ (bitsOf d) r).symm
+  post y d := RamMirrorPending mem y.r₃ y.openings.aRam (bitsOf d)
+  post_iff x d r _ _ _ := (ramMirrorPoly_eval_eq_zero_iff mem x.claims.r₃ (bitsOf d) r).symm
 
 /-- The registers member's idle factor is `s_R = ∏_{j < a−5} (1 − (a_ram)_j)`. -/
-theorem ReadMember.idleScale_registers (r : Fin (admitted.logKRam + admitted.logT) → F128) :
-    (ReadMember.window admitted .registers).idleScale r =
-      ∏ j : Fin admitted.logKRam with j.val < admitted.logKRam - 5, (1 - r (Fin.castAdd _ j)) := by
-  have high (i : Fin admitted.logT) : ¬ admitted.logKRam + i.val < admitted.logKRam - 5 := by omega
+theorem ReadMember.idleScale_registers (r : Fin (mem.logKRam + mem.logT) → F128) :
+    (ReadMember.window mem .registers).idleScale r =
+      ∏ j : Fin mem.logKRam with j.val < mem.logKRam - 5, (1 - r (Fin.castAdd _ j)) := by
+  have high (i : Fin mem.logT) : ¬ mem.logKRam + i.val < mem.logKRam - 5 := by omega
   rw [MemberWindow.idleScale, ← Finset.univ_inter (MemberWindow.idle _), ← Finset.prod_ite_mem,
     Fin.prod_univ_add, Finset.prod_filter]
   simp only [ReadMember.mem_idle_registers, Fin.val_castAdd, Fin.val_natAdd, high, ite_false,
     Finset.prod_const_one, mul_one]
 
 /-- The output check's idle factor is `s_O = ∏_{i < t} (1 − (r₄)_i)`. -/
-theorem ReadMember.idleScale_output (r : Fin (admitted.logKRam + admitted.logT) → F128) :
-    (ReadMember.window admitted .output).idleScale r =
-      ∏ i, (1 - r (Fin.natAdd admitted.logKRam i)) := by
-  have low (i : Fin admitted.logKRam) : ¬ admitted.logKRam ≤ i.val := by omega
+theorem ReadMember.idleScale_output (r : Fin (mem.logKRam + mem.logT) → F128) :
+    (ReadMember.window mem .output).idleScale r =
+      ∏ i, (1 - r (Fin.natAdd mem.logKRam i)) := by
+  have low (i : Fin mem.logKRam) : ¬ mem.logKRam ≤ i.val := by omega
   rw [MemberWindow.idleScale, ← Finset.univ_inter (MemberWindow.idle _), ← Finset.prod_ite_mem,
     Fin.prod_univ_add]
   simp only [ReadMember.mem_idle_output, Fin.val_castAdd, Fin.val_natAdd, low, ite_false,
     Nat.le_add_right, ite_true, Finset.prod_const_one, one_mul]
 
 /-- The RAM member is never idle. -/
-theorem ReadMember.idleScale_ram (r : Fin (admitted.logKRam + admitted.logT) → F128) :
-    (ReadMember.window admitted .ram).idleScale r = 1 :=
-  Finset.prod_eq_one fun j hj => ((ReadMember.window admitted .ram).mem_idle.mp hj j rfl).elim
+theorem ReadMember.idleScale_ram (r : Fin (mem.logKRam + mem.logT) → F128) :
+    (ReadMember.window mem .ram).idleScale r = 1 :=
+  Finset.prod_eq_one fun j hj => ((ReadMember.window mem .ram).mem_idle.mp hj j rfl).elim
 
 end Batch
 
@@ -509,7 +533,7 @@ end Batch
 
 section Block
 
-variable {O : OracleBundle} (bitsOf : O.Data → BitTable admitted)
+variable {O : OracleBundle} (bitsOf : O.Data → mem.BitTable)
 
 /-- **The draw of `(τ, γ, γ_p)`**, from the input claims `InputHolds` to the claims after the
 draws `ReadSumsHold`, with the mirror claim `RamMirrorRestricted` beside them, which the draw
@@ -517,13 +541,13 @@ does not touch. The prover sends nothing and the verifier checks nothing. From f
 claims the draw makes the claims after the draws true with probability at most `a / |F|`: one
 false claim suffices, and it passes with probability at most `1 / |F|` through `γ` (registers),
 `1 / |F|` through `γ_p` (RAM) or `a / |F|` through `τ` (output), and `a ≥ 5`. -/
-def readDraw : Stage O (ReadInput admitted)
-    (WithValue (ReadInput admitted) (ReadDraws admitted)) :=
-  drawStage (ReadDraws admitted)
-    (fun x d => InputHolds x (bitsOf d) ∧ RamMirrorRestricted admitted x.r₃ (bitsOf d))
-    (fun x d => ReadSumsHold admitted x (bitsOf d) ∧
-      RamMirrorRestricted admitted x.claims.r₃ (bitsOf d))
-    (admitted.logKRam / Fintype.card F128)
+def readDraw (rows : Tables.PublicRows mem.logKRam mem.logKBytecode := mem.pub) :
+    Stage O (ReadInput mem) (WithValue (ReadInput mem) (ReadDraws mem)) :=
+  drawStage (ReadDraws mem)
+    (fun x d => InputHolds x (bitsOf d) rows ∧ RamMirrorRestricted mem x.r₃ (bitsOf d))
+    (fun x d => ReadSumsHold mem x (bitsOf d) rows ∧
+      RamMirrorRestricted mem x.claims.r₃ (bitsOf d))
+    (mem.logKRam / Fintype.card F128)
 
 /-- **`memory.read`**, from the input claims `InputHolds` and the claim that the mirror
 residuals at `r₃` of the RAM chunks that Rust tests are zero (`RamMirrorRestricted`) to the claims
@@ -547,38 +571,43 @@ and the idle factors `s_R`, `s_O` of the module docstring:
 
 The mirror claim adds no message and no check. `memoryReadStage_pre` and `memoryReadStage_post`
 state the input and output claims; the error is `memoryReadStage_errBound`. -/
-def memoryReadStage : Stage O (ReadInput admitted)
-    (ReadStageOutput admitted) :=
-  (readDraw admitted bitsOf).seq ((readBatch admitted bitsOf).stageWithSide
-    (readMirror admitted bitsOf)) id
+def memoryReadStage
+    (rows : Tables.PublicRows mem.logKRam mem.logKBytecode := mem.pub) :
+    Stage O (ReadInput mem) (ReadStageOutput mem) :=
+  (readDraw mem bitsOf rows).seq ((readBatch mem bitsOf rows).stageWithSide
+    (readMirror mem bitsOf rows)) id
 
 /-- **The input claims of `memory.read`**: the input claims hold (`InputHolds`) and the mirror
 residuals at `r₃` of the RAM chunks that Rust tests are zero (`RamMirrorRestricted`). -/
-theorem memoryReadStage_pre (x : ReadInput admitted) (d : O.Data) :
-    (memoryReadStage admitted bitsOf).Pre x d ↔
-      InputHolds x (bitsOf d) ∧
-        RamMirrorRestricted admitted x.r₃ (bitsOf d) :=
+theorem memoryReadStage_pre (x : ReadInput mem) (d : O.Data)
+    (rows : Tables.PublicRows mem.logKRam mem.logKBytecode := mem.pub) :
+    (memoryReadStage mem bitsOf rows).Pre x d ↔
+      InputHolds x (bitsOf d) rows ∧
+        RamMirrorRestricted mem x.r₃ (bitsOf d) :=
   Iff.rfl
 
 /-- **The output claims of `memory.read`**: the sent values are the true openings at their
 points (`readOutputLanguage`) and the mirror residuals vanish at `r₃` and the slices of `a_ram`
 (`RamMirrorPending`). -/
-theorem memoryReadStage_post (y : ReadStageOutput admitted) (d : O.Data) :
-    (memoryReadStage admitted bitsOf).Post y d ↔
-      (y.openings, bitsOf d) ∈ readOutputLanguage admitted ∧
-        RamMirrorPending admitted y.r₃ y.openings.aRam
+theorem memoryReadStage_post (y : ReadStageOutput mem) (d : O.Data)
+    (rows : Tables.PublicRows mem.logKRam mem.logKBytecode := mem.pub) :
+    (memoryReadStage mem bitsOf rows).Post y d ↔
+      (y.openings, bitsOf d) ∈ readOutputLanguage mem rows ∧
+        RamMirrorPending mem y.r₃ y.openings.aRam
           (bitsOf d) :=
   Iff.rfl
 
 /-- **The error of `memory.read`** is `(4a + 3t + 1) / |F|`: `a / |F|` at `(τ, γ, γ_p)`, `1 / |F|`
 at `β` and `3 / |F|` at each of the `a + t` rounds of degree three. -/
-theorem memoryReadStage_errBound : (memoryReadStage admitted bitsOf).errBound =
-    (4 * admitted.logKRam + 3 * admitted.logT + 1 : ℝ≥0∞) /
+theorem MemoryView.memoryReadStage_errBound
+    (rows : Tables.PublicRows mem.logKRam mem.logKBytecode := mem.pub) :
+    (memoryReadStage mem bitsOf rows).errBound =
+    (4 * mem.logKRam + 3 * mem.logT + 1 : ℝ≥0∞) /
       Fintype.card F128 := by
   have q : (Fintype.card F128 : NNReal) ≠ 0 := Nat.cast_ne_zero.mpr Fintype.card_ne_zero
-  have degree (j) : (readBatch admitted bitsOf).degree j = 3 := rfl
-  have rounds : (readBatch admitted bitsOf).rounds =
-      admitted.logKRam + admitted.logT := rfl
+  have degree (j) : (readBatch mem bitsOf rows).degree j = 3 := rfl
+  have rounds : (readBatch mem bitsOf rows).rounds =
+      mem.logKRam + mem.logT := rfl
   simp only [memoryReadStage, Stage.seq, readDraw, drawStage, Batch.stageWithSide,
     BatchSpec.errBound, degree, Finset.sum_const, Finset.card_univ, Fintype.card_fin, rounds,
     nsmul_eq_mul, Nat.cast_ofNat, ENNReal.coe_div q]
@@ -586,29 +615,29 @@ theorem memoryReadStage_errBound : (memoryReadStage admitted bitsOf).errBound =
   ring
 
 /-- **The block of `memory.read`**: the draw of `(τ, γ, γ_p)`, then the batch. -/
-def memoryRead : Choreo.OracleScript (ReadInput admitted) O
-    (ReadStageOutput admitted) O
-    (memoryReadStage admitted bitsOf).spec Unit Unit :=
+def memoryRead : Choreo.OracleScript (ReadInput mem) O
+    (ReadStageOutput mem) O
+    (memoryReadStage mem bitsOf).spec Unit Unit :=
   protocol
     input x
-    run drawn ← fun _ => (readDraw admitted bitsOf).script x
-    run y, oracles o ← fun _ => (readBatch admitted bitsOf).stage.script drawn
+    run drawn ← fun _ => (readDraw mem bitsOf).script x
+    run y, oracles o ← fun _ => (readBatch mem bitsOf).stage.script drawn
     output y, oracles o
 
 /-- **The block is the script of the stage**, by definition. -/
 theorem memoryRead_eq_script :
-    memoryRead admitted bitsOf = (memoryReadStage admitted bitsOf).script :=
+    memoryRead mem bitsOf = (memoryReadStage mem bitsOf).script :=
   rfl
 
 /-- **The transcript of `memory.read`**, in transcript order: the draws `τ`, `γ`, `γ_p`, the
 batching coefficients `β`, the rounds and the sent values. -/
-def readTranscript (τ : Fin admitted.logKRam → F128) (γ : Fin 3 → F128)
+def readTranscript (τ : Fin mem.logKRam → F128) (γ : Fin 3 → F128)
     (γp : F128) (β : ReadMember → F128)
-    (rounds : OracleTranscript (readBatch admitted bitsOf).roundsSpec)
-    (sent : ReadValues) : OracleTranscript (memoryReadStage admitted bitsOf).spec :=
-  (readDraw admitted bitsOf).seqTranscript (input := id)
-    (readBatch admitted bitsOf).stage ⟨⟨τ, γ, γp⟩, ⟨⟩⟩
-    ((readBatch admitted bitsOf).transcript β rounds sent)
+    (rounds : OracleTranscript (readBatch mem bitsOf).roundsSpec)
+    (sent : ReadValues) : OracleTranscript (memoryReadStage mem bitsOf).spec :=
+  (readDraw mem bitsOf).seqTranscript (input := id)
+    (readBatch mem bitsOf).stage ⟨⟨τ, γ, γp⟩, ⟨⟩⟩
+    ((readBatch mem bitsOf).transcript β rounds sent)
 
 /-- **The verifier's checks**, in transcript order (steps 1-6 of `memoryReadStage`). On the draws
 `τ`, `γ`, `γ_p` and `β`, the rounds and the sent values, the verifier makes the round checks of
@@ -616,20 +645,20 @@ the decoded rounds from the combined claim, which give `(a_ram, r₄)` and `v'`,
 check, and outputs the sent values as the openings at their points, with `r₃`. The round checks
 pass on every transcript (`roundChecks_decodeRounds`), so the terminal check is the test.
 `crates/binary-jolt-verifier/src/stages/memory/read/verify.rs::verify_stream` (lines 367-416) -/
-theorem eval_memoryRead (x : ReadInput admitted) (d : O.Data)
-    (τ : Fin admitted.logKRam → F128) (γ : Fin 3 → F128) (γp : F128)
+theorem eval_memoryRead (x : ReadInput mem) (d : O.Data)
+    (τ : Fin mem.logKRam → F128) (γ : Fin 3 → F128) (γp : F128)
     (β : ReadMember → F128)
-    (rounds : OracleTranscript (readBatch admitted bitsOf).roundsSpec)
+    (rounds : OracleTranscript (readBatch mem bitsOf).roundsSpec)
     (sent : ReadValues) :
-    (memoryRead admitted bitsOf x).eval d (readTranscript admitted bitsOf τ γ γp β rounds sent) =
-      let B := readBatch admitted bitsOf
+    (memoryRead mem bitsOf x).eval d (readTranscript mem bitsOf τ γ γp β rounds sent) =
+      let B := readBatch mem bitsOf
       let claim := β .registers * (γ 0 * x.rs1Value + γ 1 * x.rs2Value + γ 2 * x.rdPreValue) +
         β .ram * x.ramReadValue
       let tr := B.decode claim rounds
       let r := B.point tr
       let v' := B.finalValue claim tr
-      let a := admitted.logKRam
-      let aRam : Fin a → F128 := fun i => r (Fin.castAdd admitted.logT i)
+      let a := mem.logKRam
+      let aRam : Fin a → F128 := fun i => r (Fin.castAdd mem.logT i)
       let r₄ := fun i => r (Fin.natAdd a i)
       let e := eq x.r₃ r₄
       let s_R := ∏ j : Fin a with j.val < a - 5, (1 - aRam j)
@@ -639,19 +668,19 @@ theorem eval_memoryRead (x : ReadInput admitted) (d : O.Data)
               (γ 0 * sent.rs1Ra + γ 1 * sent.rs2Ra + γ 2 * sent.rdWa) * sent.registersVal) +
             β .ram * (e * sent.ramRa * sent.ramVal) +
             β .output * s_O * (eq τ aRam *
-              mleAt aRam (Tables.ioMask admitted.widths admitted.pub) * (sent.ramFinal +
-                twoPartValue aRam x.p (Tables.valIo admitted.widths admitted.pub))))⟩],
+              mleAt aRam (Tables.ioMask mem.widths mem.pub) * (sent.ramFinal +
+                twoPartValue aRam x.p (Tables.valIo mem.widths mem.pub))))⟩],
         ⟨⟨x.p, aRam, r₄, γp, sent⟩, x.r₃⟩, d) := by
-  have split (f : (readBatch admitted bitsOf).Member → F128) :
+  have split (f : (readBatch mem bitsOf).Member → F128) :
       ∑ m, f m = f .registers + f .ram + f .output :=
     ReadMember.sum_univ f
   rw [memoryRead_eq_script]
   dsimp -zeta only [memoryReadStage, readDraw, readTranscript]
-  refine (eval_drawStage_seq (readBatch admitted bitsOf) _ x d
+  refine (eval_drawStage_seq (readBatch mem bitsOf) _ x d
     (ReadDraws.mk τ γ γp) β rounds sent).trans ?_
-  have output (y) : (readBatch admitted bitsOf).claim y .output = 0 := rfl
+  have output (y) : (readBatch mem bitsOf).claim y .output = 0 := rfl
   simp only [BatchSpec.Terminal, BatchSpec.residual, BatchSpec.combinedClaim, BatchSpec.expected,
-    split, output, show (readBatch admitted bitsOf).deferred = none from rfl,
+    split, output, show (readBatch mem bitsOf).deferred = none from rfl,
     reduceCtorEq, ite_false, ne_eq, not_true_eq_false, false_or, Option.map_none, mul_zero,
     add_zero]
   erw [ReadMember.idleScale_registers, ReadMember.idleScale_ram, ReadMember.idleScale_output]
@@ -659,5 +688,82 @@ theorem eval_memoryRead (x : ReadInput admitted) (d : O.Data)
   rfl
 
 end Block
+
+/-! ## The helpers over an admitted RV64I proof
+
+A caller stated over `Admitted` passes a bit table or a point, whose type does not determine a
+view, so it reads the helpers above through these forms. `outputResidual`, `registerPoint` and
+`trueValues` keep their bodies, which callers unfold; each equals the view's helper by `rfl`. -/
+
+section Admitted
+
+open BinaryJoltQed.Verifier (Admitted)
+
+variable {admitted : Admitted}
+
+/-- `MemoryView.protectedResidual` on an admitted RV64I proof. -/
+abbrev protectedResidual (bits : BitTable admitted) (bit : Fin 64)
+    (cycle : Fin (2 ^ admitted.logT))
+    (rows : Tables.PublicRows admitted.logKRam admitted.logKBytecode := admitted.pub) : F128 :=
+  admitted.memoryView.protectedResidual bits bit cycle rows
+
+/-- `MemoryView.outputResidual` on an admitted RV64I proof. -/
+def outputResidual (bits : BitTable admitted) (p : Fin 6 → F128)
+    (k : Fin (2 ^ admitted.logKRam))
+    (rows : Tables.PublicRows admitted.logKRam admitted.logKBytecode := admitted.pub) : F128 :=
+  Tables.ioMask admitted.widths rows k * mleAt p fun bit =>
+    Tables.ramFinal admitted.widths (fieldTable bits) rows k bit +
+      Tables.valIo admitted.widths rows k bit
+
+/-- `MemoryView.registerPoint` on an admitted RV64I proof. -/
+abbrev registerPoint (aRam : Fin admitted.logKRam → F128) : Fin 5 → F128 :=
+  fun i => aRam (Fin.cast (Nat.sub_add_cancel admitted.dims.ram.1)
+    (Fin.natAdd (admitted.logKRam - 5) i))
+
+/-- `MemoryView.trueValues` on an admitted RV64I proof. -/
+def trueValues (bits : BitTable admitted) (p : Fin 6 → F128) (γp : F128)
+    (aRam : Fin admitted.logKRam → F128) (r₄ : Fin admitted.logT → F128)
+    (rows : Tables.PublicRows admitted.logKRam admitted.logKBytecode := admitted.pub) :
+    ReadValues :=
+  let table := bitsField bits
+  let aReg := registerPoint aRam
+  ⟨twoPartValue aReg r₄ (Tables.rs1Ra admitted.widths table rows),
+    twoPartValue aReg r₄ (Tables.rs2Ra admitted.widths table rows),
+    twoPartValue aReg r₄ (Tables.rdWa admitted.widths table rows),
+    threePartValue aReg p r₄ (Tables.regVal admitted.widths table rows),
+    twoPartValue aRam r₄ (Tables.ramRa admitted.widths table),
+    threePartValue aRam p r₄
+      (Tables.protectedRamVal admitted.widths table rows admitted.protectedWords γp),
+    twoPartValue aRam p (Tables.ramFinal admitted.widths table rows)⟩
+
+/-- `outputResidual` is the helper of the admitted proof's view. -/
+theorem outputResidual_eq (bits : BitTable admitted) (p : Fin 6 → F128)
+    (k : Fin (2 ^ admitted.logKRam)) (rows : Tables.PublicRows admitted.logKRam
+      admitted.logKBytecode) :
+    outputResidual bits p k rows = admitted.memoryView.outputResidual bits p k rows :=
+  rfl
+
+/-- `registerPoint` is the helper of the admitted proof's view. -/
+theorem registerPoint_eq (aRam : Fin admitted.logKRam → F128) :
+    registerPoint aRam = admitted.memoryView.registerPoint aRam :=
+  rfl
+
+/-- `trueValues` is the helper of the admitted proof's view. -/
+theorem trueValues_eq (bits : BitTable admitted) (p : Fin 6 → F128) (γp : F128)
+    (aRam : Fin admitted.logKRam → F128) (r₄ : Fin admitted.logT → F128)
+    (rows : Tables.PublicRows admitted.logKRam admitted.logKBytecode) :
+    trueValues bits p γp aRam r₄ rows = admitted.memoryView.trueValues bits p γp aRam r₄ rows :=
+  rfl
+
+variable (admitted) in
+/-- `MemoryView.memoryReadStage_errBound` on an admitted RV64I proof: the error of `memory.read`
+is `(4a + 3t + 1) / |F|`. -/
+theorem memoryReadStage_errBound {O : OracleBundle} (bitsOf : O.Data → BitTable admitted)
+    (rows : Tables.PublicRows admitted.logKRam admitted.logKBytecode := admitted.pub) :
+    (memoryReadStage admitted bitsOf rows).errBound =
+      (4 * admitted.logKRam + 3 * admitted.logT + 1 : ℝ≥0∞) / Fintype.card F128 :=
+  MemoryView.memoryReadStage_errBound admitted bitsOf rows
+
+end Admitted
 
 end BinaryJoltQed.Piop.Stages

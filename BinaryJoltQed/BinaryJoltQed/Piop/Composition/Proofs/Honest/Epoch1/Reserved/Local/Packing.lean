@@ -23,8 +23,9 @@ open private indicator_sizes indicator_entry from BinaryJoltQed.Piop.Composition
 open private wordOffsets paired_column shared_entry wide_entry from
   BinaryJoltQed.Piop.Composition.Proofs.Honest.Advice
 open private advice_cell pointer_of_points from BinaryJoltQed.Piop.Composition.Proofs.Honest.Packed
-open private rank_record rank_lookup tileRecords records_nodup from
+open private rank_record rank_lookup records_nodup from
   BinaryJoltQed.Piop.Integer.Records.Proofs.Bridge
+open BinaryJoltQed.Piop.Integer.Records.LayoutProof (tileRecords)
 open private wideRecords from BinaryJoltQed.Piop.Integer.Records.Proofs.Witness.Ranks
 open private Admission.shared_tiles from BinaryJoltQed.Piop.Integer.Records.Proofs.Admission.Plan
 open private location from BinaryJoltQed.Spec.Proofs.Cells.Epoch1

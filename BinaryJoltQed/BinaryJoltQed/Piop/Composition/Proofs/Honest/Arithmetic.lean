@@ -1,3 +1,4 @@
+import BinaryJoltQed.Piop.Composition.Configured.Defs.Arithmetic
 import BinaryJoltQed.Piop.Composition.Defs.Arithmetic
 import BinaryJoltQed.Piop.Composition.Defs.SampledArithmetic
 import BinaryJoltQed.Piop.Composition.Proofs.Honest.Batches
@@ -179,9 +180,9 @@ private theorem sparse_complete {bundle : OracleBundle} (data : bundle.Data) (co
   refine Batches.complete_step ?_
   exact complete (earlier, data) () rfl
 
-namespace LivePlan
+namespace Configured.LivePlan
 
-variable {shape : Spec.Shape} {inst : Instance shape} (live : LivePlan inst)
+variable {shape : Spec.Shape} {inst : Instance shape} (live : Configured.LivePlan inst)
 
 /-- The exponent levels use the same row bound that selected the prime table. -/
 private theorem prime_rows : live.front.stage.levels.maxRowLog = live.plan.rank.val + 1 := by
@@ -234,6 +235,6 @@ theorem arithmetic_complete
         (multiple nonterminal out.2) ?_
       exact fun prologue => many nonterminal out.2 prologue payload claims
 
-end LivePlan
+end Configured.LivePlan
 
 end BinaryJoltQed.Piop.Composition

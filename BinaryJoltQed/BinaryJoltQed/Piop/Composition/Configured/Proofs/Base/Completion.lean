@@ -1,6 +1,6 @@
 import BinaryJoltQed.Piop.Composition.Configured.Proofs.Base.Router
 import BinaryJoltQed.Piop.Composition.Configured.Proofs.Base.Native
-import BinaryJoltQed.Piop.Composition.Configured.Proofs.Base.Packing
+import BinaryJoltQed.Piop.Composition.Configured.Defs.Families
 import BinaryJoltQed.Piop.Composition.Proofs.Honest.Live
 
 /-!
@@ -525,7 +525,7 @@ private theorem outer_bridge_complete {read : bundle.Data → Witness shape} (vi
   exact live.registered_complete order.registeredView (live.registered_matches matched order)
     placement rectangles ⟨certificate.ranks, certificate.ranks_eq, certificate.placed⟩
     existsOrder.choose.reads claims input (opening view result) data honest
-    (Composition.LivePlan.registered_reads order) coverage slots advice (opens result pending)
+    (LivePlan.registered_reads order) coverage slots advice (opens result pending)
 
 /-- The prologue prepares the same bridge on the original projection of either bundle. -/
 private theorem after_prologue_complete (read : bundle.Data → Witness shape)

@@ -70,15 +70,12 @@ pub fn classes<S: BitsCommitmentScheme>(
         let ty = if let Some(MemoryCall::Bigint(flavour)) = code.and_then(|code| code.call) {
             RecordType::Bigint(flavour)
         } else if let Some(MemoryCall::Keccak(call)) = code.and_then(|code| code.call) {
-            let partition = KeccakPartition::ALL.into_iter().find_map(|partition| {
-                let index = partition
-                    .flavours()
-                    .iter()
-                    .position(|&flavour| flavour == call)?;
-                Some((partition, index))
-            });
-            let (partition, index) = partition.ok_or_else(shape)?;
-            flag = 1 << index;
+            let partition = KeccakPartition::of(call);
+            let index = partition
+                .flavours()
+                .iter()
+                .position(|&flavour| flavour == call);
+            flag = 1 << index.ok_or_else(shape)?;
             RecordType::Keccak(partition)
         } else {
             let access =
@@ -98,17 +95,20 @@ pub fn classes<S: BitsCommitmentScheme>(
     }
     // Each class fills its capacity past the live prefix with neutral records
     // at cycle 0.
-    let (mut live, mut start) = (Vec::with_capacity(classes.len()), 0);
-    for (class, cycles) in classes.iter().zip(&mut cycles) {
-        let capacity = class.capacity() as usize;
-        if cycles.len() > capacity {
+    let mut live = Vec::with_capacity(classes.len());
+    let mut out: (Vec<u64>, Vec<u8>) = Default::default();
+    for (class, records) in classes.iter().zip(cycles) {
+        let (start, count) = (out.0.len(), records.len());
+        let end = start + class.capacity() as usize;
+        if start + count > end {
             return Err(shape());
         }
-        live.push((start, cycles.len()));
-        cycles.resize(capacity, (0, 0));
-        start += capacity;
+        live.push((start, count));
+        out.extend(records);
+        out.0.resize(end, 0);
+        out.1.resize(end, 0);
     }
-    let (cycles, flags): (Vec<u64>, Vec<u8>) = cycles.concat().into_iter().unzip();
+    let (cycles, flags) = out;
     let t = checked.log_T();
     let allowance = 1 << rounds(t).ok_or_else(shape)?;
     if cycles.len() > allowance {
@@ -124,7 +124,7 @@ pub fn classes<S: BitsCommitmentScheme>(
     })
 }
 
-/// Sends the host when the row reserves a crossing class: the initial grind,
+/// Sends the host when the row reserves a hosted class: the initial grind,
 /// `log₂ A_t` rounds of `eq(τ,·) Σ_k c_k E_k`, low variable first, then the
 /// exit.
 pub(super) fn prove(

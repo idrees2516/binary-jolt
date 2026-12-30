@@ -1,4 +1,5 @@
 import BinaryJoltQed.Piop.Integer.Bridge.Proofs.PointerRelation
+import BinaryJoltQed.Piop.Integer.Bridge.Statements
 
 /-!
 # The cycle that a one-hot pointer names

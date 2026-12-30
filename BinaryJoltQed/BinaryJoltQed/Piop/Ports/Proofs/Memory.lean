@@ -1,4 +1,4 @@
-import BinaryJoltQed.Piop.Ports.Defs.Memory
+import BinaryJoltQed.Piop.PortRam.Memory
 import BinaryJoltQed.Piop.Ports.Proofs.Records
 import BinaryJoltQed.Piop.Reduce.Ports.Proofs.Statements
 import BinaryJoltQed.Piop.Straddle.Defs.Records

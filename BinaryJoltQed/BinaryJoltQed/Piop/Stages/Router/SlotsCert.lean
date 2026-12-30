@@ -38,8 +38,10 @@ open scoped ENNReal
 
 variable (admitted : Admitted)
 
-/-- The folds of `ofFn v` are the values of `v`. -/
-private theorem RouterSlotsFolds.get_ofFn (v : LaneRouter → F128) (ρ : LaneRouter) :
+/-- The fold claims built from one value per router read back that value at each router: the
+five fold claims of `router.slots` are named by their router.
+`crates/binary-jolt-verifier/src/claims/router_short.rs::RouterShortOutputClaims` (lines 11-22) -/
+theorem RouterSlotsFolds.get_ofFn (v : LaneRouter → F128) (ρ : LaneRouter) :
     (RouterSlotsFolds.ofFn v).get ρ = v ρ := by
   cases ρ <;> rfl
 

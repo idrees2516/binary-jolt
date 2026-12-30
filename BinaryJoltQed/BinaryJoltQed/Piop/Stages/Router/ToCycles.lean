@@ -1,6 +1,7 @@
 import BinaryJoltQed.Piop.Stages.Beside
 import BinaryJoltQed.Piop.Stages.Router.CyclesCert
 import BinaryJoltQed.Piop.Stages.Router.SlotsCert
+import BinaryJoltQed.Piop.Stages.TwoPartSum
 
 /-!
 # From the output claims of `router.slots` to the input claims of `router.cycles`
@@ -102,22 +103,6 @@ def RouterSlotsOutput.cyclesInput (z : RouterSlotsOutput admitted) :
 
 /-! ## The fold as a cycle sum -/
 
-/-- A two-part table that is a cycle sum of a product of a low table and a high table reads at
-`(u, v)` as the cycle sum of the product of their readings. -/
-private theorem twoPartValue_cycleSum {m n T : ℕ} (u : Fin m → F128) (v : Fin n → F128)
-    (E : Fin T → F128) (S : Fin (2 ^ m) → Fin T → F128) (G : Fin (2 ^ n) → Fin T → F128) :
-    twoPartValue u v (fun s h => ∑ j, E j * (S s j * G h j)) =
-      ∑ j, E j * mleAt u (fun s => S s j) * mleAt v (fun h => G h j) := by
-  have expand (j : Fin T) : E j * mleAt u (fun s => S s j) * mleAt v (fun h => G h j) =
-      ∑ s, ∑ h, eq u (bits s) * eq v (bits h) * (E j * (S s j * G h j)) := by
-    simp only [mleAt]
-    rw [mul_assoc (E j), Finset.sum_mul_sum, Finset.mul_sum]
-    refine Finset.sum_congr rfl fun _ _ => ?_
-    rw [Finset.mul_sum]
-    exact Finset.sum_congr rfl fun _ _ => by ring
-  simp only [expand, twoPartValue, Finset.mul_sum]
-  exact (Finset.sum_congr rfl fun _ _ => Finset.sum_comm).trans Finset.sum_comm
-
 variable (w : BitTable admitted) (r₁ : Fin admitted.logT → F128) (x : Fin 17 → F128)
 
 /-- **The fold of router `ρ` is a cycle sum**:
@@ -130,7 +115,7 @@ theorem slotFold_eq_sum (ρ : LaneRouter) :
     slotFold admitted w r₁ x ρ = ∑ j, eqFactor r₁ j * sourceFactor w x ρ j *
       atAddress (Tables.select admitted.widths (fieldTable w) admitted.pub ρ)
         (fun i => x (ρ.selectSlot i)) j :=
-  twoPartValue_cycleSum _ _ _ _ _
+  twoPartValue_sum_mul _ _ _ _ _
 
 /-! ## The selector factors -/
 
@@ -228,11 +213,6 @@ theorem summand_eq_routerFactors (c : RouterCyclesInput admitted) (ρ : LaneRout
 
 /-! ## The seam -/
 
-/-- The folds with value `v ρ` have the fold `v ρ` at router `ρ`. -/
-private theorem RouterSlotsFolds.get_ofFn_apply (v : LaneRouter → F128) (ρ : LaneRouter) :
-    (RouterSlotsFolds.ofFn v).get ρ = v ρ := by
-  cases ρ <;> rfl
-
 /-- **The fold claims of `router.cycles` are the output claims of `router.slots`**: at the input
 `z.cyclesInput`, each claimed fold is the cycle sum of the product of its member's factors exactly
 when each sent fold is the fold `Fold_ρ(x)` of its router (`routerSlotsStage_post`). -/
@@ -246,7 +226,7 @@ theorem routerFoldsHold_iff_post (z : RouterSlotsOutput admitted) :
       z.cyclesInput.fold ρ = ∑ j, ((routerFactors z.cyclesInput w ρ).map fun f => f j).prod ↔
         z.folds.get ρ = (slotTrueFolds admitted w z.r₁ z.x).get ρ := by
     rw [show z.cyclesInput.fold ρ = z.folds.get ρ by cases ρ <;> rfl, slotTrueFolds,
-      RouterSlotsFolds.get_ofFn_apply, sum]
+      RouterSlotsFolds.get_ofFn, sum]
   refine ⟨fun h => RouterSlotsFolds.ext ((each .variant).mp h.variant) ((each .shift).mp h.shift)
     ((each .memory).mp h.memory) ((each .compare).mp h.compare) ((each .branch).mp h.branch),
     fun post => ?_⟩

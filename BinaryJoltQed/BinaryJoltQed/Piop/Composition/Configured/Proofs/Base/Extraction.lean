@@ -345,7 +345,7 @@ open Bytecode (Configuration BytecodeRow BaseWords SourceParts stores)
 open Tables (logKRam logKBytecode PublicRows ofBool)
 open private discard_result from BinaryJoltQed.Constraints.Run.Proofs.Registers
 open private lower_of_base_instruction cycleRelation_m_iff from BinaryJoltQed.Cycle.M
-open private validSelection loadsAdmitted from
+open private loadsAdmitted from
   BinaryJoltQed.Piop.Composition.Proofs.Machine.Entries
 
 /-- On a non-store row the decoded destination equation enforces a discarded write. -/

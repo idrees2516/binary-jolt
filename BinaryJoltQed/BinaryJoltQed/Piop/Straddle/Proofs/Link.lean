@@ -1,5 +1,6 @@
 import Batteries.Tactic.OpenPrivate
 import BinaryJoltQed.Exec.SparseIo
+import BinaryJoltQed.Piop.KeyLink.Agreement
 import BinaryJoltQed.Piop.CubicRounds
 import VCVio.OracleComp.Constructions.SampleableType.SchwartzZippel
 import BinaryJoltQed.Piop.Straddle.Statements
@@ -578,63 +579,6 @@ theorem straddleMembers_project : StraddleMembersProject := by
 
 /-! ## Agreement with the decoded row -/
 
-/-- The catalogue assigns distinct nonzero codes to the admissible kinds. -/
-private theorem decode_kind {family : Family} {kind : AccessKind}
-    (hKind : kind ∈ family.kinds) (actual : Option AccessKind)
-    (hCode : (match actual with | some k => kindCodeField k | none => 0) = kindCodeField kind) :
-    actual = some kind := by
-  have hBits := congrArg BF128Ghash.equivBitVec hCode
-  let read := fun bits : BitVec 128 =>
-    (none :: (Family.load.kinds ++ Family.store.kinds).map some)[bits.toNat]?.join
-  have hRead : read (BitVec.ofNat 128 (kindCode kind)) = some kind := by
-    unfold read
-    cases family <;> cases kind <;> first
-    | decide
-    | simp [Family.kinds] at hKind
-  cases actual with
-  | none =>
-    change BF128Ghash.equivBitVec 0 =
-      BF128Ghash.equivBitVec (BF128Ghash.equivBitVec.symm _) at hBits
-    rw [Equiv.apply_symm_apply] at hBits
-    exact (congrArg read hBits).trans hRead
-  | some k =>
-    have hEqual := BF128Ghash.equivBitVec.symm.injective
-      (show kindCodeField k = kindCodeField kind from hCode)
-    have hActual : read (BitVec.ofNat 128 (kindCode k)) = some k ∨
-        read (BitVec.ofNat 128 (kindCode k)) = none := by
-      unfold read
-      cases k <;> decide
-    rw [hEqual, hRead] at hActual
-    exact hActual.elim Eq.symm (fun h => nomatch h)
-
-/-- XOR with the three low offset bits adds them to an aligned address. -/
-private theorem address_xor (word offset : ℕ) (hOffset : offset < 8) :
-    BitVec.ofNat 64 (8 * word) ^^^ BitVec.ofNat 64 offset =
-      BitVec.ofNat 64 (8 * word + offset) := by
-  have hNat : (8 * word) ^^^ offset = 8 * word + offset := by
-    have hDiv := Nat.xor_div_two_pow (a := 8 * word) (b := offset) (n := 3)
-    have hMod := Nat.xor_mod_two_pow (a := 8 * word) (b := offset) (n := 3)
-    rw [Nat.div_eq_of_lt hOffset, Nat.xor_zero] at hDiv
-    rw [Nat.mul_mod_right, Nat.zero_xor, Nat.mod_eq_of_lt hOffset] at hMod
-    omega
-  apply BitVec.eq_of_toNat_eq
-  rw [BitVec.toNat_xor, BitVec.toNat_ofNat, BitVec.toNat_ofNat, BitVec.toNat_ofNat,
-    ← Nat.xor_mod_two_pow, hNat]
-
-/-- Reading all Boolean bit positions separates 64-bit words. -/
-private theorem lift_injective {a b : BitVec 64}
-    (h : ∀ p : Fin 6 → F128, lift a p = lift b p) : a = b := by
-  refine BitVec.eq_of_getLsbD_eq fun i hi => ?_
-  specialize h (bits (⟨i, hi⟩ : Fin 64))
-  rw [lift_bits, lift_bits] at h
-  change (if a.getLsbD i then (1 : F128) else 0) = (if b.getLsbD i then 1 else 0) at h
-  cases ha : a.getLsbD i <;> cases hb : b.getLsbD i <;> simp_all
-
-/-- Word lifting turns the XOR of the two link sources into field addition. -/
-private theorem lift_bitvec_xor (a b : BitVec 64) (p : Fin 6 → F128) :
-    lift (a ^^^ b) p = lift a p + lift b p := by
-  exact Exec.lift_xor ⟨a⟩ ⟨b⟩ p
-
 /-- A Boolean record point isolates the unique cycle named by a live record, if in range. -/
 private theorem at_live_record {n m : ℕ} {family : Family} {cycles : Fin (2 ^ n) → LinkCycle}
     {records : Fin (2 ^ m) → Option StraddleRecord} (hIdentity : LinkIdentity family cycles records)
@@ -655,7 +599,7 @@ theorem straddleLink_identity_agrees : StraddleLinkIdentityAgrees := by
     have hMiss : ∀ j : Fin (2 ^ n), record.cycle ≠ j.val := fun j => by omega
     have hZero := hAt ⟨1, 0, 0⟩ 0
     simp [hMiss, recordLinkValue] at hZero
-    exact nomatch decode_kind hKind none hZero
+    exact nomatch KeyLink.decode_kindCode hKind none hZero
   let j : Fin (2 ^ n) := ⟨record.cycle, hCycle⟩
   have hValues (α : LinkCoefficients) (b : Fin 6 → F128) :
       cycleLinkValue family α b (cycles j) = recordLinkValue family α b record := by
@@ -668,16 +612,16 @@ theorem straddleLink_identity_agrees : StraddleLinkIdentityAgrees := by
   refine ⟨hCycle, ?_, ?_, ?_⟩
   · simpa [cycleLinkValue, linkValue, recordLinkValue] using hValues ⟨1, 0, 0⟩ 0
   · have hOffset := (of_decide_eq_true record.straddling).1
-    rw [← address_xor _ _ hOffset]
-    apply lift_injective
+    rw [← KeyLink.ofNat_xor_offset _ _ hOffset]
+    apply KeyLink.lift_injective
     intro b
-    rw [lift_bitvec_xor]
+    rw [KeyLink.lift_xor_eq_add]
     simpa [cycleLinkValue, linkValue, recordLinkValue] using hValues ⟨0, 1, 0⟩ b
-  · apply lift_injective
+  · apply KeyLink.lift_injective
     intro b
     have hValue := hValues ⟨0, 0, 1⟩ b
     cases family <;> simpa [cycleValueWord, cycleLinkValue, linkValue, recordLinkValue,
-      loadIncrement, lift_bitvec_xor] using hValue
+      loadIncrement, KeyLink.lift_xor_eq_add] using hValue
 
 /-- The catalogue and address bounds recover the decoded kind, word, offset and value. -/
 theorem straddleLink_gives_agreement : StraddleLinkGivesAgreement := by
@@ -694,12 +638,12 @@ theorem straddleLink_gives_agreement : StraddleLinkGivesAgreement := by
     apply BitVec.eq_of_toNat_eq
     rw [BitVec.toNat_shiftLeft, Nat.shiftLeft_eq, BitVec.toNat_ofNat, Nat.mul_comm]
   dsimp only [linkCycleOf] at hAddress
-  rw [hLow, hHigh, address_xor _ _ (Nat.mod_lt _ (by decide))] at hAddress
+  rw [hLow, hHigh, KeyLink.ofNat_xor_offset _ _ (Nat.mod_lt _ (by decide))] at hAddress
   have hNat := congrArg BitVec.toNat hAddress
   simp only [BitVec.toNat_ofNat] at hNat
   rw [Nat.mod_eq_of_lt (show 8 * parts.ramIndex.toNat + parts.pos.toNat % 8 < 2 ^ 64 by omega),
     Nat.mod_eq_of_lt (show 8 * record.baseWord + record.offset < 2 ^ 64 by omega)] at hNat
-  refine ⟨decode_kind hKind _ hAgree.code, by omega, by omega, ?_, ?_⟩
+  refine ⟨KeyLink.decode_kindCode hKind _ hAgree.code, by omega, by omega, ?_, ?_⟩
   · intro hStore
     cases family with
     | store => exact hAgree.value.symm

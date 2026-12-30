@@ -84,6 +84,8 @@ private theorem group_sum {M : Type} [AddCommMonoid M] (g : BytecodeGroup → M)
   show ∑ e ∈ {.router, .read, .value, .entry, .next}, g e = _
   simp [add_assoc]
 
+section Address
+
 variable (view : TableView admitted O) (shape : CycleBatchShape admitted)
 
 /-- **The true address claim of `memory.bytecode` is the address claim of `CycleInputClaims`**
@@ -108,6 +110,12 @@ theorem addressClaim_of_bytecodePost (x : CycleInput view shape) (d : O.Data)
   exact Finset.sum_comm.trans (Finset.sum_congr rfl fun _ _ => Finset.sum_comm.trans
     (Finset.sum_congr rfl fun _ _ => Finset.sum_congr rfl fun _ _ => mul_left_comm _ _ _))
 
+end Address
+
+section Layout
+
+variable {L : StageLayout} (view : TableView L O) (shape : CycleBatchShape L)
+
 /-- Digit `h` of slice `i` of consecutive slices from offset `o` is coordinate
 `o + ∑_{i' < i} w_{i'} + h` of the point. -/
 private theorem getD_chunkPoints {n : ℕ} (u : Fin n → F128) :
@@ -129,37 +137,37 @@ private theorem getD_chunkPoints {n : ℕ} (u : Fin n → F128) :
 slice `(a_bc, offset..offset + width)` of
 `crates/binary-jolt-verifier/src/stages/reduce/cycles/chunk_mirror.rs::ChunkMirror::new_shared`
 (lines 69-70). -/
-private theorem digitPoint_bytecode (record : CycleRecord admitted)
-    (c : {c // c ∈ bytecodeMirrorChunks admitted}) :
-    digitPoint record c.val = pointOf record.aBc ∘ bytecodeMirrorRound admitted c := by
-  have hc : c.val.val < admitted.widths.bytecode.length :=
+private theorem digitPoint_bytecode (record : CycleRecord L)
+    (c : {c // c ∈ bytecodeMirrorChunks L}) :
+    digitPoint record c.val = pointOf record.aBc ∘ bytecodeMirrorRound L c := by
+  have hc : c.val.val < L.widths.bytecode.length :=
     of_decide_eq_true (List.mem_filter.mp c.2).2
-  have width : ((Layout.constraintChunks admitted.widths)[c.val]).2 =
-      admitted.widths.bytecode[c.val.val] := by
-    have chunk := Verifier.Stages.Reduce.getElem_constraintChunks_bytecode admitted.widths hc
+  have width : ((Layout.constraintChunks L.widths)[c.val]).2 =
+      L.widths.bytecode[c.val.val] := by
+    have chunk := Verifier.Stages.Reduce.getElem_constraintChunks_bytecode L.widths hc
     rw [Exec.chunkWidth_bytecodeChunk] at chunk
     exact congrArg Prod.snd chunk
-  have length := Exec.length_chunkPoints (pointOf record.aBc) admitted.widths.bytecode 0
+  have length := Exec.length_chunkPoints (pointOf record.aBc) L.widths.bytecode 0
   have layout : record.digitPoints =
-      EvalContext.chunkPoints (pointOf record.aBc) admitted.widths.bytecode 0 ++
-        (EvalContext.chunkPoints (pointOf record.aRam) admitted.widths.ram 0 ++
+      EvalContext.chunkPoints (pointOf record.aBc) L.widths.bytecode 0 ++
+        (EvalContext.chunkPoints (pointOf record.aRam) L.widths.ram 0 ++
           [List.ofFn (EvalContext.slice (pointOf record.x) 6 3),
             List.ofFn (EvalContext.slice (pointOf record.x) 9 3)]) := by
     simp only [CycleRecord.digitPoints, Verifier.Stages.Reduce.digitPoints,
       toArray_eq_ofFn_pointOf, Exec.chunkPointsAt_ofFn, Exec.slicePt_ofFn, Array.toList_ofFn,
       List.append_assoc]
   funext h
-  have hh : h.val < admitted.widths.bytecode.getD c.val.val 0 := by
+  have hh : h.val < L.widths.bytecode.getD c.val.val 0 := by
     rw [List.getD_eq_getElem _ _ hc]
     exact width ▸ h.isLt
   rw [digitPoint, layout, List.getD_append _ _ _ _ (by omega),
     getD_chunkPoints _ _ _ _ _ hc hh, Nat.zero_add, EvalContext.coord,
-    dite_eq_left (bytecode_digit_lt admitted c.val hc h)]
+    dite_eq_left (bytecode_digit_lt L c.val hc h)]
   rfl
 
 /-- Each tested bytecode chunk is a chunk of the mirror set, since it is wider than one bit. -/
-private theorem exists_mirrorIndex (c : Fin (Layout.constraintChunks admitted.widths).length)
-    (hc : c ∈ bytecodeMirrorChunks admitted) : ∃ k, mirrorIndex shape.mirror k = c := by
+private theorem exists_mirrorIndex (c : Fin (Layout.constraintChunks L.widths).length)
+    (hc : c ∈ bytecodeMirrorChunks L) : ∃ k, mirrorIndex shape.mirror k = c := by
   have wide := (List.mem_filter.mp (List.mem_filter.mp hc).1).2
   have mem : c ∈ shape.mirror.chunks := by
     by_contra out
@@ -175,11 +183,11 @@ identities of the chunks of `bytecodeMirrorChunks` hold exactly when the claim
 of each such chunk is its slice of `a_bc`, and the chunk is in the mirror set because it is wider
 than one bit. -/
 theorem bytecodeMirror_iff_pending (x : CycleInput view shape) (d : O.Data)
-    (bits : BitTable admitted) (hbits : tableBits view d = fieldTable bits) :
-    (∀ k, mirrorIndex shape.mirror k ∈ bytecodeMirrorChunks admitted →
+    (bits : L.BitTable) (hbits : tableBits view d = bitsField bits) :
+    (∀ k, mirrorIndex shape.mirror k ∈ bytecodeMirrorChunks L →
         mirrorSum view shape x d k = ∏ p, digitPoint x.base (mirrorIndex shape.mirror k) p *
           (1 + digitPoint x.base (mirrorIndex shape.mirror k) p)) ↔
-      BytecodeMirrorPending admitted (pointOf x.base.r₃) (pointOf x.base.aBc) bits := by
+      BytecodeMirrorPending L (pointOf x.base.r₃) (pointOf x.base.aBc) bits := by
   constructor
   · intro h ⟨c, hc⟩
     obtain ⟨k, rfl⟩ := exists_mirrorIndex shape c hc
@@ -189,6 +197,8 @@ theorem bytecodeMirror_iff_pending (x : CycleInput view shape) (d : O.Data)
     refine (mirrorSum_eq_iff view shape x d k).2 ?_
     rw [hbits, digitPoint_bytecode x.base ⟨_, hk⟩]
     exact h ⟨_, hk⟩
+
+end Layout
 
 open OracleComp in
 open scoped ENNReal in

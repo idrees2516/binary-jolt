@@ -1,13 +1,11 @@
 //! Plan the device arena shared by the cuts of one continuation execution.
 
 pub(crate) mod bridge;
-#[cfg(test)]
-mod queries;
 mod release_stream;
-#[cfg(all(test, feature = "cuda"))]
-pub(crate) use release_stream::CompiledCut;
 #[cfg(test)]
-pub(crate) use release_stream::{working_envelope_bytes, working_growth_cap_bytes, CutPlanCache};
+pub(crate) use release_stream::{working_envelope_bytes, working_growth_cap_bytes};
+#[cfg(all(test, feature = "cuda"))]
+pub(crate) use release_stream::{CompiledCut, CutPlanCache};
 pub use release_stream::{ReleaseOracles, ReleaseStream, WorkingCut};
 
 use std::error::Error;

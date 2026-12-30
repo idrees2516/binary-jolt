@@ -137,6 +137,7 @@ binary, bigint and port families).
 
 ## Main statements
 
+* `memoryBytecodeStage_pre`, `memoryBytecodeStage_post`: the input and output claims.
 * `memoryBytecodeStage_errBound`: the error is `(2b + 2) / |F|`; the halt check adds none.
 * `memoryBytecode_eq_script`, `bytecodeAddress_eq_script`: each block is the script of its
   stage, by `rfl`.
@@ -566,6 +567,24 @@ docstring). The error is `0` at the halt check, `1 / |F|` at `γ`, `1 / |F|` at 
 at each of the `b` rounds (`memoryBytecodeStage_errBound`). -/
 def memoryBytecodeStage : Stage O (BytecodeInput admitted) (BytecodeOutput admitted) :=
   (haltCheckStage admitted bitsOf).seq (bytecodeAddressStage admitted bitsOf) id
+
+/-- **The input claims of `memory.bytecode`**: every term's claimed value is its true value
+(`BytecodeInputHolds`), the bytecode mirror claim that `router.cycles` leaves at `r₃`
+(`BytecodeMirrorRestricted`), and the final row of the public program is the halt that the
+statement's panic bit claims (`FinalRowHalts`), which the halt check tests. -/
+theorem memoryBytecodeStage_pre (x : BytecodeInput admitted) (d : O.Data) :
+    (memoryBytecodeStage admitted bitsOf).Pre x d ↔
+      BytecodeInputHolds x (bitsOf d) ∧ BytecodeMirrorRestricted admitted x.r₃ (bitsOf d) ∧
+        FinalRowHalts admitted.widths admitted.pub admitted.statement.panic :=
+  Iff.rfl
+
+/-- **The output claims of `memory.bytecode`**: `z_bc` is the true address claim at `a_bc`
+(`BytecodePost`), and the bytecode mirror claim is pending at `a_bc` for `reduce.cycles`
+(`BytecodeMirrorPending`). -/
+theorem memoryBytecodeStage_post (y : BytecodeOutput admitted) (d : O.Data) :
+    (memoryBytecodeStage admitted bitsOf).Post y d ↔
+      BytecodePost y (bitsOf d) ∧ BytecodeMirrorPending admitted y.input.r₃ y.aBc (bitsOf d) :=
+  Iff.rfl
 
 /-- **The error of `memory.bytecode`** is `(2b + 2) / |F|`: `0` at the halt check, which draws
 nothing, `1 / |F|` at `γ`, `1 / |F|` at `β` and `2 / |F|` at each of the `b` rounds. -/

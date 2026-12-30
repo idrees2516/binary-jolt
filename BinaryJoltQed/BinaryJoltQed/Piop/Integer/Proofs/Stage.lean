@@ -135,8 +135,12 @@ section
 open Choreo PFunctor FreeM
 variable {Mid Out : OracleBundle} {Q R B C : Type} {t : OracleProtocolSpec}
 
-/-- The uniform sampler of a composition uses the two component samplers in sequence. -/
-private theorem sound_bind_uniform {In : OracleBundle} {A P : Type}
+/-- **Round-by-round soundness of a sequential composition under uniform challenges.** If the
+first script is sound from `input` to `mid` and the second from `mid` to `out`, both with
+uniformly drawn challenges, then running one after the other is sound from `input` to `out`:
+the uniform sampler of the composition draws the two samplers in sequence, and each challenge
+keeps the error of its own part. -/
+theorem sound_bind_uniform {In : OracleBundle} {A P : Type}
     {p : OracleProtocolSpec} [HasUniformChallenges p] [HasUniformChallenges t]
     (s : A → Choreo .oracle (.base In) Mid P Q B p)
     (tail : B → Choreo .oracle (.base Mid) Out Q R C t)

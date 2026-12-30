@@ -241,8 +241,9 @@ end Checked
 variable {F : Type} [Field F] [CharP F 2] [DecidableEq F]
   {bits : Fin (2 ^ logT) → Fin 256 → F} {routes : ConfiguredRoutes cfg}
 
-/-- The common Boolean embedding supplies the execution invariant and the masked final RAM. -/
-theorem extract_trace (mask : cfg.mask = 3) (flag : w.zicclsm = cfg.zicclsm)
+/-- The common Boolean embedding supplies the execution invariant and the masked final RAM, for
+every configuration with the Zicclsm control flow and access lines (`ZicclsmLines`). -/
+theorem extract_trace (lines : cfg.ZicclsmLines) (flag : w.zicclsm = cfg.zicclsm)
     (sound : SoundPremises cfg widths bits records pub w.lowestAddress routes panic prog) :
     BinaryJoltQed.Run.TraceRuns prog w pub panic (extract cfg widths bits records pub) ∧
       (extract cfg widths bits records pub (Fin.last _)).pc = pub.final := by
@@ -266,7 +267,6 @@ theorem extract_trace (mask : cfg.mask = 3) (flag : w.zicclsm = cfg.zicclsm)
     · rw [← Protocol.Tables.rs2Ra_map, ← mapped, hb, Protocol.Tables.map_indicator]
     · rw [← Protocol.Tables.rdWa_map, ← mapped, hd, Protocol.Tables.map_indicator]
   have back : BinaryJoltQed.Run.boolOf bits = B := by rw [embedded, Run.Sound.boolOf_embed]
-  have lines := lines_of_three mask
   have h : Checked cfg widths B records pub w prog panic := by
     refine ⟨lines, flag.trans lines.1, sound.aligned, by have := sound.dims.ram.2; omega,
       hot, sound.encoded, sound.lists, reads, ?_, ?_, eq.finalRow,

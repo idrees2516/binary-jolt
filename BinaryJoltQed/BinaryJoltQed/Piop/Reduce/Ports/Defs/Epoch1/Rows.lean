@@ -1,6 +1,6 @@
 import BinaryJoltQed.Piop.Reduce.Ports.Defs.Members
 import BinaryJoltQed.Piop.Straddle.KeyLink
-import BinaryJoltQed.Piop.Ports.Write
+import BinaryJoltQed.Piop.PortRam.Write
 import BinaryJoltQed.Spec.Defs.Machine.Epoch1
 
 /-!

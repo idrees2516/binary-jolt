@@ -392,7 +392,6 @@ dependencies = [
  "binary-jolt-integer",
  "binary-jolt-isa",
  "binary-jolt-keccak",
- "binary-jolt-keccak-gkr",
  "binary-jolt-kernels",
  "binary-jolt-pcs",
  "binary-jolt-prover",
@@ -403,7 +402,6 @@ dependencies = [
  "jolt-field",
  "jolt-poly",
  "jolt-program",
- "jolt-riscv",
  "jolt-sumcheck",
  "jolt-transcript",
  "keccak",
@@ -412,11 +410,9 @@ dependencies = [
  "rand_chacha",
  "rayon",
  "sha2 0.11.0",
- "spongefish",
  "thiserror",
  "tracer",
  "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]

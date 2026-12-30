@@ -559,20 +559,6 @@ impl ExpandInput {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn with_tape_and_patches(&self, tape: Vec<u64>, patches: Vec<u64>) -> Self {
-        Self {
-            statics: self.statics.clone(),
-            payload: ExpandPayload::Owned {
-                checkpoints: self.checkpoints().to_vec(),
-                explicit: self.explicit().to_vec(),
-                tape,
-                patches,
-                last_next_pc: self.last_next_pc(),
-            },
-        }
-    }
-
     pub(crate) fn build(
         geometry: &Geometry,
         rows: HostRows<'_>,

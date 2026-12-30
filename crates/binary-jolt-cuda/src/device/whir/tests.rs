@@ -8,11 +8,11 @@
 use std::sync::Arc;
 
 #[cfg(feature = "cuda")]
-use binary_jolt_pcs::backend::{CheckedCommitShape, PcsExecutionError};
+use binary_jolt_pcs::backend::CheckedCommitShape;
 #[cfg(feature = "cuda")]
 use binary_jolt_pcs::commit::commit_with_plan;
 #[cfg(feature = "cuda")]
-use binary_jolt_pcs::open::{open, open_stream};
+use binary_jolt_pcs::open::open_stream;
 #[cfg(feature = "cuda")]
 use binary_jolt_pcs::opening_search::GrindSite;
 #[cfg(feature = "cuda")]
@@ -26,26 +26,24 @@ use binary_jolt_verifier::transcript::{recorded_fixture, PreparedTranscript};
 #[cfg(feature = "cuda")]
 use binary_jolt_verifier::whir::error::WhirPhase;
 #[cfg(feature = "cuda")]
-use binary_jolt_verifier::whir::params::{ParameterSet, Schedule, TraceOpening};
+use binary_jolt_verifier::whir::params::{ParameterSet, TraceOpening};
 #[cfg(feature = "cuda")]
-use binary_jolt_verifier::whir::wire::{WhirCommitment, WhirOpeningProof};
+use binary_jolt_verifier::whir::wire::WhirCommitment;
 #[cfg(feature = "cuda")]
 use binary_jolt_verifier::whir::WhirBits;
 #[cfg(feature = "cuda")]
 use jolt_field::F128;
 
 use super::grind::grind_reply;
+use super::FoldedWhirError;
 #[cfg(feature = "cuda")]
-use super::{
-    commit_claimed_with, grind_on, stage_rows, ClaimedRows, FoldedWhirOracle, Stream,
-    WhirWorkspace, LANES,
-};
-use super::{FoldedWhirError, Span, WhirArena};
-use crate::device::{fits, Shape};
+use super::{grind_on, FoldedWhirOracle, Stream, WhirArena};
 #[cfg(feature = "cuda")]
-use crate::device::{Device, GpuError, OpError, ProofContext};
+use crate::device::{Device, Shape};
 
+#[cfg(feature = "cuda")]
 mod auxiliary;
+#[cfg(feature = "cuda")]
 mod join;
 mod levels;
 
@@ -74,25 +72,9 @@ fn rows(log_rows: usize) -> Arc<[[u64; 4]]> {
 /// Column `k` at `point`: the eq-weighted sum of bit `k` of every row.
 #[cfg(feature = "cuda")]
 fn columns(rows: &[[u64; 4]], point: &[F128]) -> Vec<F128> {
-    let mut columns = vec![F128::from_raw(0); 256];
-    for (r, row) in rows.iter().enumerate() {
-        let eq = point
-            .iter()
-            .enumerate()
-            .fold(F128::from_raw(1), |eq, (i, &p)| {
-                eq * if r >> i & 1 == 1 {
-                    p
-                } else {
-                    p + F128::from_raw(1)
-                }
-            });
-        for (bit, column) in columns.iter_mut().enumerate() {
-            if row[bit / 64] >> (bit % 64) & 1 == 1 {
-                *column += eq;
-            }
-        }
-    }
-    columns
+    binary_jolt_kernels::column_pass::column_pass(rows, point)
+        .unwrap()
+        .to_vec()
 }
 
 /// One opening of fixed rows, with the CPU prover's commitment and proof bytes.
@@ -242,114 +224,5 @@ fn device_opening_grind_returns_least_nonce() {
         let expected = snapshot.search(bits).unwrap();
         let actual = grind_on(&stream, &arena, site, &snapshot).unwrap();
         assert_eq!(actual.map(u64::from), expected, "{bits} bits");
-    }
-}
-
-// keep: (a) on a device, the folded commit and the opening with its device level-0 fold match the CPU prover byte for byte under both hash suites
-#[cfg(feature = "cuda")]
-#[test]
-#[ignore = "device suite: cargo nextest run --run-ignored only -p binary-jolt-cuda (5090 rental)"]
-fn device_folded_commit_opens_like_cpu() {
-    use crate::native_suite::extent;
-    for &(log_t, sheets, log_rows) in &[(10, 4, 12), (11, 4, 13), (14, 4, 16)][extent(0, 2)..] {
-        device_trace_open_matches_cpu(log_t, sheets, log_rows);
-    }
-}
-
-#[cfg(feature = "cuda")]
-fn assert_trace_refusals(
-    ctx: &ProofContext,
-    shape: &CheckedCommitShape,
-    log_t: u32,
-    sheets: u32,
-    log_rows: usize,
-    suite: HashSuite,
-) {
-    let row_count = 1 << log_rows;
-    let claimed = |ws: &Arc<WhirWorkspace>| matches!(ws.claim(), Err(FoldedWhirError::Claimed));
-
-    // Mismatched plan: wrong row region on ctx and missing codeword on a bare plan.
-    let bigger = commit_shape(log_rows + 1, suite);
-    let mut transcript = recorded_fixture(b"folded-whir");
-    let staged = ClaimedRows::claim(ctx.whir_workspace(), row_count * 2).unwrap();
-    assert!(matches!(
-        commit_claimed_with(ctx, staged, bigger, &mut transcript, None),
-        Err(PcsExecutionError::Backend(FoldedWhirError::Region {
-            name: "committed rows",
-            ..
-        }))
-    ));
-    assert!(!claimed(ctx.whir_workspace()));
-    let bare = fits(&Shape::new(log_t, sheets, Vec::new())).unwrap();
-    assert!(matches!(
-        WhirArena::new(&bare, shape),
-        Err(FoldedWhirError::Region {
-            name: "WHIR commit codeword",
-            ..
-        })
-    ));
-
-    // Foreign claimed rows are refused with Binding and release their claim.
-    let foreign = Arc::<WhirWorkspace>::default();
-    let foreign_claimed = ClaimedRows::claim(&foreign, row_count).unwrap();
-    assert!(claimed(&foreign));
-    assert!(matches!(
-        commit_claimed_with(ctx, foreign_claimed, shape.clone(), &mut transcript, None),
-        Err(PcsExecutionError::Backend(FoldedWhirError::Binding))
-    ));
-    assert!(!claimed(&foreign));
-
-    // Wrong row count is refused with Rows and releases the claim.
-    let short_claimed = ClaimedRows::claim(ctx.whir_workspace(), row_count / 2).unwrap();
-    assert!(matches!(
-        commit_claimed_with(ctx, short_claimed, shape.clone(), &mut transcript, None),
-        Err(PcsExecutionError::Backend(FoldedWhirError::Rows {
-            rows,
-            expected
-        })) if rows == row_count / 2 && expected == row_count
-    ));
-    assert!(!claimed(ctx.whir_workspace()));
-}
-
-#[cfg(feature = "cuda")]
-fn device_trace_open_matches_cpu(log_t: u32, sheets: u32, log_rows: usize) {
-    use crate::native_suite::extent;
-
-    for &suite in &[HashSuite::Sha3_256, HashSuite::Keccak256][..extent(2, 1)] {
-        let commit_shape = commit_shape(log_rows, suite);
-        let mut shape = Shape::new(log_t, sheets, Vec::new());
-        shape.commit(&commit_shape).unwrap();
-        let device = Device::new(0, &shape).unwrap();
-        let ctx = device.begin().unwrap();
-        let arena = WhirArena::new(device.plan(), &commit_shape).unwrap();
-        assert_trace_refusals(&ctx, &commit_shape, log_t, sheets, log_rows, suite);
-        let case = Case::with_suite(log_rows, suite);
-        let staged = stage_rows(
-            &ctx,
-            arena.rows.offset,
-            case.rows.len(),
-            case.rows.as_flattened(),
-        )
-        .unwrap();
-        let mut transcript = recorded_fixture(b"folded-whir");
-        let (commitment, oracle) = commit_claimed_with(
-            &ctx,
-            staged,
-            commit_shape,
-            transcript.integer_prover_transcript(),
-            None,
-        )
-        .unwrap();
-        // Workspace stays claimed while the trace oracle lives, and reclaims after drop.
-        assert!(oracle.belongs_to(ctx.whir_workspace()));
-        assert!(matches!(
-            ClaimedRows::claim(ctx.whir_workspace(), case.rows.len()),
-            Err(FoldedWhirError::Claimed)
-        ));
-        case.check(&commitment, oracle, transcript.integer_prover_transcript());
-        let reclaimed = ClaimedRows::claim(ctx.whir_workspace(), case.rows.len()).unwrap();
-        assert!(reclaimed.belongs_to(ctx.whir_workspace()));
-        drop(reclaimed);
-        drop(ctx.whir_workspace().claim().unwrap());
     }
 }

@@ -1,3 +1,4 @@
+import BinaryJoltQed.Piop.Composition.Configured.Proofs.Sources
 import BinaryJoltQed.Piop.Composition.Proofs.Honest.Port.Rows
 import BinaryJoltQed.Piop.Composition.Proofs.Honest.Segments
 import BinaryJoltQed.Piop.Composition.Proofs.Pointer
@@ -8,6 +9,9 @@ import BinaryJoltQed.Piop.Integer.Records.Proofs.Witness.Packing
 
 The physical reader and the writer split both axes at the same dyadic boundaries.
 Within one rectangle the column index varies first.
+
+The placement lemmas here and in the modules above it are stated for a configured plan.
+A mask-3 plan uses them through `Configured.LivePlan.ofMask`.
 -/
 
 namespace BinaryJoltQed.Piop.Composition
@@ -122,10 +126,10 @@ theorem upper_names (wide : List ℕ) (n sharedWidth : ℕ) {slot c rank : ℕ}
       slot_entry wide _ (fun _ => by simp) found hc _ _ lo (by omega)]
     simp [List.getElem?_range (show c < 32 from hc)]
 
-variable {shape : Spec.Shape} {inst : Instance shape} (live : LivePlan inst)
+variable {shape : Spec.Shape} {inst : Instance shape} (live : Configured.LivePlan inst)
 
 /-- Dropping the port prefix from the named blocks leaves precisely the integer blocks. -/
-theorem LivePlan.integer_suffix :
+theorem Configured.LivePlan.integer_suffix :
     (blocks inst).drop (Spec.StraddleFamily.all.flatMap inst.header.straddlePrefix).length =
       integerCells shape.logT live.integer (inst.integerRanks.map Prod.fst) := by
   have sizes (family : Spec.StraddleFamily) :
@@ -137,7 +141,7 @@ theorem LivePlan.integer_suffix :
   rw [← List.length_append, List.drop_left]
 
 /-- A hit in a named integer block reads the bit written there by the prover. -/
-theorem LivePlan.packed_entry (table : Fin (2 ^ shape.logT) → Fin 256 → Bool)
+theorem Configured.LivePlan.packed_entry (table : Fin (2 ^ shape.logT) → Fin 256 → Bool)
     (straddles : List StraddleRecord) (integer : List Constraints.Run.MRecord)
     (spans : List RecordSpan) (start rank column : ℕ) (name : RecordCell)
     (cover : ∃ span ∈ spans, contains span rank column)

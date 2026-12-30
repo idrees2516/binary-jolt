@@ -1,4 +1,5 @@
 import BinaryJoltQed.Cycle.Access.Decode
+import BinaryJoltQed.Piop.KeyLink.Agreement
 import BinaryJoltQed.Piop.Straddle.Proofs.KeyLink.Tiles
 import BinaryJoltQed.Piop.Straddle.Proofs.Link
 import BinaryJoltQed.Records.PublicTiles.Proofs.Rank
@@ -35,32 +36,6 @@ open BinaryJoltQed.Piop.VirtualOperands (RecordTable)
 open BinaryJoltQed.Piop.Reduce.Ports (StraddlePair)
 open BinaryJoltQed.Verifier.Transcript (F128)
 
-open private decode_kind address_xor lift_injective lift_bitvec_xor
-  from BinaryJoltQed.Piop.Straddle.Proofs.Link
-
-/-- At a live Boolean rank the trace contributes just the named cycle, or zero if it is absent. -/
-private theorem key_at_rank {F : Type} [CommRing F] {logT g : ℕ} {T : RecordTable}
-    {traceCode traceAddress recordCode recordAddress : ℕ → F} {α : KeyCoefficients F}
-    (fits : T.live ≤ 2 ^ T.logRecords) (hg : g < T.live)
-    (link : KeyLinkAt logT T traceCode traceAddress recordCode recordAddress α
-      (rankPoint T.logRecords g)) :
-    (if T.pointer g < 2 ^ logT then α.combine (traceCode (T.pointer g)) (traceAddress (T.pointer g))
-      else 0) = α.combine (recordCode g) (recordAddress g) := by
-  have pick (f : ℕ → F) :
-      ∑ h ∈ Finset.range T.live, cubeWeight (rankPoint T.logRecords g) h * f h = f g := by
-    rw [Finset.sum_eq_single_of_mem g (Finset.mem_range.mpr hg)]
-    · rw [cubeWeight_rankPoint (hg.trans_le fits) (hg.trans_le fits), ite_eq_left rfl, one_mul]
-    · intro h hh ne
-      rw [cubeWeight_rankPoint (hg.trans_le fits) ((Finset.mem_range.mp hh).trans_le fits),
-        ite_eq_right (Ne.symm ne), zero_mul]
-  have pushed (j : ℕ) :
-      pushWeight T (cubeWeight (rankPoint T.logRecords g)) j =
-        if T.pointer g = j then (1 : F) else 0 := by
-    simpa only [pushWeight, RecordTable.push, mul_ite, mul_one, mul_zero] using
-      pick (fun h => if T.pointer h = j then 1 else 0)
-  simpa only [KeyLinkAt, keyCycleSum, keyRecordSum, pick, pushed, ite_mul, one_mul, zero_mul,
-    Finset.sum_ite_eq, Finset.mem_range] using link
-
 /-- **Rankwise agreement.** If the key link holds at every coefficient pair and record point, then
 the trace code and address at each live record's cycle are the record's. -/
 theorem keyLink_agrees {F : Type} [CommRing F] (logT : ℕ) (T : RecordTable)
@@ -68,23 +43,10 @@ theorem keyLink_agrees {F : Type} [CommRing F] (logT : ℕ) (T : RecordTable)
     (inside : ∀ g < T.live, T.pointer g < 2 ^ logT) (fits : T.live ≤ 2 ^ T.logRecords)
     (identity : ∀ α u, KeyLinkAt logT T traceCode traceAddress recordCode recordAddress α u) :
     ∀ g < T.live,
-      traceCode (T.pointer g) = recordCode g ∧ traceAddress (T.pointer g) = recordAddress g := by
-  intro g hg
-  have atRank (α : KeyCoefficients F) :=
-    key_at_rank fits hg (identity α (rankPoint T.logRecords g))
-  constructor
-  · simpa [inside g hg, KeyCoefficients.combine] using atRank ⟨1, 0⟩
-  · simpa [inside g hg, KeyCoefficients.combine] using atRank ⟨0, 1⟩
+      traceCode (T.pointer g) = recordCode g ∧ traceAddress (T.pointer g) = recordAddress g :=
+  KeyLink.keyLink_agrees logT T inside fits identity
 
 variable {family : Family}
-
-/-- A catalogue pair has a kind from its family and an offset within the first word. -/
-private theorem pair_fields {pair : StraddlePair} (member : pair ∈ family.pairs) :
-    pair.kind ∈ family.kinds ∧ pair.offset < 8 := by
-  simp only [Family.pairs, List.mem_flatMap, List.mem_map, List.mem_filter,
-    List.mem_range] at member
-  obtain ⟨_, hk, _, ⟨ho, _⟩, rfl⟩ := member
-  exact ⟨hk, ho⟩
 
 /-- **The pair link.** If a valid table's key link holds at every coefficient pair, bit point
 and record point, then every live record points inside the trace and its cycle's key words agree
@@ -94,33 +56,8 @@ theorem tableKey_agrees (logT : ℕ) (table : Table family) (valid : table.Valid
     (identity : ∀ α b u, TableKeyLinkAt logT table cycles α b u) :
     ∀ g < table.census.live, (table.row g).cycle < 2 ^ logT ∧
       ∀ pair, table.pairAt g = some pair →
-        KeyAgrees (cycles (table.row g).cycle) pair (table.row g).baseWord := by
-  intro g hg
-  obtain ⟨⟨h, i⟩, unrank⟩ :=
-    Option.isSome_iff_exists.mp ((table.census.unrank_isSome_iff g).mpr hg)
-  have pair : table.pairAt g = some (family.pair h) := by simp [Table.pairAt, unrank]
-  obtain ⟨kind, offset⟩ := pair_fields (family := family)
-    (pair := family.pair h) (List.get_mem _ _)
-  unfold TableKeyLinkAt at identity
-  have atRank (α : KeyCoefficients F128) (b : Fin 6 → F128) :=
-    key_at_rank (T := table.records) (g := g) (valid.1.trans valid.2) hg
-      (identity α b (rankPoint table.logRecords g))
-  have code := atRank ⟨1, 0⟩ 0
-  simp [Table.records, KeyCoefficients.combine, Table.recordCode, pair] at code
-  have inside : (table.row g).cycle < 2 ^ logT := by
-    by_contra miss
-    rw [ite_eq_right miss] at code
-    exact nomatch decode_kind kind none code
-  refine ⟨inside, fun p hp => ?_⟩
-  have same := Option.some.inj (hp.symm.trans pair)
-  subst p
-  refine ⟨(ite_eq_left inside).symm.trans code, ?_⟩
-  rw [← address_xor _ _ offset]
-  apply lift_injective
-  intro b
-  rw [lift_bitvec_xor]
-  simpa [Table.records, inside, KeyCoefficients.combine, Table.recordAddress, pair] using
-    atRank ⟨0, 1⟩ b
+        KeyAgrees (cycles (table.row g).cycle) pair (table.row g).baseWord :=
+  KeyLink.tableKey_agrees logT table valid cycles identity
 
 /-- The word bound prevents the 64-bit byte address from wrapping. -/
 private theorem address_toNat {A o : ℕ} (word : A < 2 ^ 61) (offset : o < 8) :
@@ -133,9 +70,10 @@ word. -/
 theorem KeyAgrees.unique {cycle : KeyCycle} {f f' : Family} {p q : StraddlePair} {A B : ℕ}
     (hp : p ∈ f.pairs) (hq : q ∈ f'.pairs) (hA : A < 2 ^ 61) (hB : B < 2 ^ 61)
     (ap : KeyAgrees cycle p A) (aq : KeyAgrees cycle q B) : f = f' ∧ p = q ∧ A = B := by
-  obtain ⟨kp, op⟩ := pair_fields hp
-  obtain ⟨kq, oq⟩ := pair_fields hq
-  have kind := Option.some.inj (decode_kind kq (some p.kind) (ap.code.symm.trans aq.code))
+  obtain ⟨kp, op⟩ := KeyLink.pair_kind_offset hp
+  obtain ⟨kq, oq⟩ := KeyLink.pair_kind_offset hq
+  have kind :=
+    Option.some.inj (KeyLink.decode_kindCode kq (some p.kind) (ap.code.symm.trans aq.code))
   have disjoint : ∀ k ∈ f.kinds, ∀ l ∈ f'.kinds, k = l → f = f' := by
     cases f <;> cases f' <;> decide
   have address := congrArg BitVec.toNat (ap.address.symm.trans aq.address)
@@ -152,10 +90,10 @@ theorem keyAgreement_of_keyAgrees {config : Configuration} {row : BytecodeRow} {
     (ram : parts.ramIndex.toNat < 2 ^ 61) (word : baseWord < 2 ^ 61)
     (agree : KeyAgrees (linkCycleOf config row base parts).key pair baseWord) :
     KeyAgreement config row parts pair baseWord := by
-  obtain ⟨kind, offset⟩ := pair_fields member
+  obtain ⟨kind, offset⟩ := KeyLink.pair_kind_offset member
   have decoded : (linkCycleOf config row base parts).key.address.toNat =
       8 * parts.ramIndex.toNat + parts.pos.toNat % 8 := ramAddress_toNat row base parts 0 ram
   rw [agree.address, address_toNat word offset] at decoded
-  exact ⟨decode_kind kind _ agree.code, by omega, by omega⟩
+  exact ⟨KeyLink.decode_kindCode kind _ agree.code, by omega, by omega⟩
 
 end BinaryJoltQed.Piop.Straddle

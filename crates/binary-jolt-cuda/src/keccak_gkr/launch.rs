@@ -1,9 +1,7 @@
-//! Launch records shared with `cuda/keccak_gkr/kernels.cuh`, and the driver seam that runs
-//! them on a CUDA device or on the host reference build.
+//! Launch records shared with `cuda/keccak_gkr/kernels.cuh`.
 
 use super::KeccakGkrError;
 use crate::device::keccak::Groups;
-use crate::device::DeviceTable;
 use jolt_field::F128;
 
 /// A device address in the driver's address space.
@@ -26,18 +24,6 @@ pub(super) struct WitnessLaunch {
     pub point: Address,
     pub outputs: Address,
     pub low: u32,
-}
-
-impl WitnessLaunch {
-    pub(super) fn new(extent: Extent, counts: [usize; 2]) -> Self {
-        Self {
-            extent,
-            counts: counts.map(|n| n as u64),
-            point: 0,
-            outputs: 0,
-            low: 0,
-        }
-    }
 }
 
 #[repr(C)]
@@ -282,46 +268,4 @@ pub(super) enum Launch {
     Build(BuildLaunch),
     Fold(FoldLaunch),
     Inputs(InputsLaunch),
-}
-
-/// Stream-ordered device memory and kernels. Downloads and `synchronize` wait for all
-/// earlier work. A successful `Launch::Walk` also waits for the in-place write to finish.
-/// Uploads may return before their copy lands, and the caller may release the
-/// source slice as soon as `upload` returns. The driver owns every allocation until a free of
-/// it succeeds, and frees the rest when it drops.
-pub(super) trait Driver: Send {
-    fn arena(&self) -> Option<&DeviceTable<u8>> {
-        None
-    }
-    fn alloc(&mut self, bytes: usize) -> Result<Address, KeccakGkrError>;
-    #[cfg(test)]
-    fn free(&mut self, address: Address) -> Result<(), KeccakGkrError>;
-    fn upload(&mut self, dst: Address, bytes: &[u8]) -> Result<(), KeccakGkrError>;
-    fn download(&mut self, src: Address, out: &mut [u8]) -> Result<(), KeccakGkrError>;
-    fn zero(&mut self, dst: Address, bytes: usize) -> Result<(), KeccakGkrError>;
-    fn launch(&mut self, launch: &Launch) -> Result<(), KeccakGkrError>;
-    fn synchronize(&mut self) -> Result<(), KeccakGkrError>;
-    fn shared_tick_init(
-        &mut self,
-        _state: Address,
-        _plan: &SharedTickPlan,
-    ) -> Result<(), KeccakGkrError> {
-        Err(KeccakGkrError::Order("shared_tick_init"))
-    }
-    fn shared_tick_nibbles(&mut self, _state: Address) -> Result<(), KeccakGkrError> {
-        Err(KeccakGkrError::Order("shared_tick_nibbles"))
-    }
-    fn shared_tick_fold(
-        &mut self,
-        _launch: &FoldLaunch,
-        _rho_dev: Address,
-    ) -> Result<(), KeccakGkrError> {
-        Err(KeccakGkrError::Order("shared_tick_fold"))
-    }
-    fn shared_tick_step(&mut self, _state: Address, _round: u32) -> Result<(), KeccakGkrError> {
-        Err(KeccakGkrError::Order("shared_tick_step"))
-    }
-    fn shared_tick_finish(&mut self, _state: Address) -> Result<(), KeccakGkrError> {
-        Err(KeccakGkrError::Order("shared_tick_finish"))
-    }
 }

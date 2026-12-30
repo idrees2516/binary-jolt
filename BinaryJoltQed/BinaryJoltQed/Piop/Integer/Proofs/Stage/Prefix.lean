@@ -217,21 +217,21 @@ theorem accepted_checks {A B : OracleBundle} {T : Type} {p : OracleProtocolSpec}
     exact List.all_eq_true.mp (Bool.and_eq_true_iff.mp h).2
   · cases ok
 
-/-- Strengthening the output language can only remove valid acceptances. -/
-theorem restrict_output {A B : OracleBundle} {S T : Type} {p : OracleProtocolSpec}
-    (s : Choreo.OracleScript S A T B p) {input : Set (S × A.Data)}
-    {weak strong : Set (T × B.Data)} {draw : QueryImpl (challengeSpec oracleRoles p) ProbComp}
-    {error : ChallengeNode oracleRoles p → ℝ≥0∞}
-    (sound : (Choreo.oracleVerifier s).rbrSoundnessUsing input weak draw error)
-    (sub : strong ⊆ weak) :
-    (Choreo.oracleVerifier s).rbrSoundnessUsing input strong draw error := by
+/-- **Strengthening the output language keeps round-by-round soundness** with the same error: a
+verifier that rarely accepts a false input with an output outside `weak` rarely accepts one with
+an output outside a smaller `strong`, since such an output is also outside `weak`. The stages use
+it to add the honest exit equations that a sound sub-protocol does not certify itself. -/
+theorem restrict_output {spec : OracleProtocolSpec} {S T : Type} {A B : OracleBundle}
+    (verifier : OracleVerifier spec S T A B) {input : Set (S × A.Data)}
+    {weak strong : Set (T × B.Data)} {draw : QueryImpl (challengeSpec oracleRoles spec) ProbComp}
+    {error : ChallengeNode oracleRoles spec → ℝ≥0∞}
+    (sound : verifier.rbrSoundnessUsing input weak draw error) (sub : strong ⊆ weak) :
+    verifier.rbrSoundnessUsing input strong draw error := by
   rw [OracleVerifier.rbrSoundnessUsing_iff] at sound ⊢
   obtain ⟨state, bound⟩ := sound
   refine ⟨{state with fullTranscript := ?_}, bound⟩
-  rintro path history ⟨x, d⟩ bad accepted
-  apply state.fullTranscript path history (x, d) bad
-  rw [Choreo.oracleVerifier_validAcceptance_iff] at accepted ⊢
-  exact ⟨accepted.1, sub accepted.2⟩
+  rintro path history stmt bad ⟨output, accepted, valid⟩
+  exact state.fullTranscript path history stmt bad ⟨output, accepted, sub valid⟩
 
 /-- The projected language forgets precisely the modulus bounds. -/
 theorem query_sub : stage.queryLanguage ⊆ (context stage).outputLanguage :=

@@ -10,10 +10,6 @@ pub mod cycles;
 pub mod registration;
 pub mod view;
 
-#[cfg(all(test, feature = "cuda", feature = "test-utils"))]
-#[expect(clippy::expect_used, reason = "test fixture setup fails the test")]
-mod tests;
-
 use std::ffi::c_void;
 use std::mem::size_of;
 

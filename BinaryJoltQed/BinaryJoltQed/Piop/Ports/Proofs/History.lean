@@ -1,5 +1,5 @@
-import BinaryJoltQed.Piop.Ports.Defs.Memory
-import BinaryJoltQed.Piop.Ports.History
+import BinaryJoltQed.Piop.PortRam.Memory
+import BinaryJoltQed.Piop.PortRam.History
 import BinaryJoltQed.Piop.Straddle.BitMap
 import BinaryJoltQed.Protocol.Tables.Public
 

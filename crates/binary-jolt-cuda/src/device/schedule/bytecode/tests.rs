@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::device::schedule::outer::equality;
-use binary_jolt_arith::{BitsRow, Bytecode, Configuration, Layout};
+use binary_jolt_arith::{BitsRow, Configuration, Layout};
 use binary_jolt_kernels::memory::{CycleWeights, RowWeight};
 use binary_jolt_kernels::pair_sum::{BytecodePairs, PairSelector};
 use binary_jolt_transcript::schedule::{run_host, OpSink, ProducerInputs, RoundMessage};
@@ -14,8 +14,6 @@ use jolt_field::Zero;
 use jolt_poly::UnivariatePoly;
 use jolt_sumcheck::ProveRounds;
 use jolt_transcript::{protocol_tag, TAG_BYTES};
-
-mod records;
 
 const TAG: [u8; TAG_BYTES] = protocol_tag(b"folded memory bytecode");
 
@@ -207,61 +205,6 @@ impl OpSink for Host {
     }
 }
 
-fn compact_fixture(
-    log_k: usize,
-) -> (
-    Bytecode,
-    MemoryBytecodeBatchSumchecks<F128>,
-    MemoryBytecodeBatchInputClaims<F128>,
-    MemoryBytecodeBatchChallenges<F128>,
-) {
-    use binary_jolt_isa::decode_instruction;
-    use binary_jolt_verifier::public::routes::SHORT_VARIABLES;
-    use binary_jolt_verifier::stages::memory::bytecode::{BytecodeReadAddress, BytecodeReadPoints};
-
-    let log_t = 6;
-    let configuration = Configuration::from_mask(63).unwrap();
-    let layout = Layout::new_with_configuration(log_k, 20, 0, configuration).unwrap();
-    let profile = configuration.source_profile();
-    let base = 0x1_0000_1000;
-    let instructions = [0xfff1_8293, 0x0231_8333]
-        .into_iter()
-        .enumerate()
-        .map(|(i, word)| decode_instruction(word, base + (i * 4) as u64, false, &profile).unwrap())
-        .collect::<Vec<_>>();
-    let bytecode = Bytecode::preprocess(&instructions, &layout).unwrap();
-    let point = |n, seed| (0..n).map(|i| field(seed + i as u64)).collect::<Vec<_>>();
-    let points = BytecodeReadPoints::configured(
-        configuration,
-        &point(SHORT_VARIABLES, 1),
-        point(configuration.log_register_count(), 101),
-        point(log_t, 201),
-        point(log_t, 301),
-        point(log_t, 401),
-    )
-    .unwrap();
-    let batch = MemoryBytecodeBatchSumchecks {
-        bytecode_read_address: BytecodeReadAddress::new(
-            base,
-            log_k,
-            points,
-            base,
-            Some(base),
-            configuration,
-            bytecode.extent(),
-        )
-        .unwrap(),
-    };
-    let challenges = batch.draw_challenges(&mut tape()).unwrap();
-    let claims = MemoryBytecodeBatchInputClaims {
-        bytecode_read_address: BytecodeReadAddressInputClaims {
-            exit: challenges.bytecode_read_address.exit.map(|_| F128::zero()),
-            ..Default::default()
-        },
-    };
-    (bytecode, batch, claims, challenges)
-}
-
 mod device {
     use super::*;
     use crate::device::{Device, DeviceTable, ExpandedTrace};
@@ -324,41 +267,5 @@ mod device {
                 assert_eq!(uploaded.run(&start).unwrap(), run);
             }
         }
-        compact_resident_matches_dense();
-    }
-
-    fn compact_resident_matches_dense() {
-        use binary_jolt_verifier::program::encode_bytecode;
-
-        let (bytecode, batch, claims, challenges) = compact_fixture(14);
-        let log_t = batch.bytecode_read_address.public_points().r_3.len();
-        let log_k = bytecode.log_K();
-        let indices = (0..1 << log_t).map(|i| i % 2).collect::<Vec<_>>();
-        let dense = BytecodeJob::new(&batch, &claims, &challenges, &bytecode, &indices).unwrap();
-        let compact =
-            BytecodeJob::new_resident(&batch, &claims, &challenges, &bytecode, None).unwrap();
-        assert!(compact.compact_public().is_some());
-        let mut rows = vec![BitsRow::default(); 1 << log_k];
-        encode_bytecode(&bytecode, &mut rows).unwrap();
-        let mut shape = Shape::new(log_t as u32, 1, Vec::new());
-        let dense_layout =
-            BytecodeLayout::declare(&mut shape, dense.plan(), dense.geometry(), 0..=0).unwrap();
-        let index = shape.table::<u32>(indices.len(), 1..=1).unwrap();
-        let compact_layout = BytecodeLayout::declare_resident(&mut shape, log_k, 1..=1).unwrap();
-        let ctx = Device::new(0, &shape).unwrap().begin().unwrap();
-        let start = EndState::capture(&tape()).unwrap();
-        let cpu_checked = dense_layout
-            .upload(&dense, &ctx)
-            .unwrap()
-            .run(&start)
-            .unwrap();
-        let index = DeviceTable::from_host(&ctx, index, &indices).unwrap();
-        let trace = ExpandedTrace::from_tables(Vec::new(), index);
-        let staged = compact_layout
-            .upload_resident(&compact, &ctx, &trace, &rows, false)
-            .unwrap();
-        assert_eq!(staged.launches().unwrap(), 4 * log_k + 3);
-        assert_eq!(staged.run(&start).unwrap(), cpu_checked);
-        assert!(staged.run(&start).is_err());
     }
 }

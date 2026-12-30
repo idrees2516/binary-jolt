@@ -166,7 +166,7 @@ pub(crate) fn dot(a: &[F128], b: &[F128]) -> F128 {
 }
 
 #[cfg(all(target_arch = "x86_64", not(feature = "binary-mul-count")))]
-pub(crate) use x86::{delta_sums, marginals, pair_sums, residuals, Sums};
+pub(crate) use x86::{delta_sums, marginals, pair_sums, residuals, weighted_pair_evals, Sums};
 
 #[cfg(not(all(target_arch = "x86_64", not(feature = "binary-mul-count"))))]
 #[derive(Clone, Copy, Default)]

@@ -41,11 +41,15 @@ pub const fn lanes(t: usize, flags: usize) -> usize {
     2 + flags + 3 * t
 }
 
-/// The Keccak flag lanes `F` of `classes`: one per flavour of a partition when any
-/// Keccak class is reserved (`KeccakPartition::flavours`), else none.
-pub fn flags(classes: &[Reservation]) -> usize {
-    let keccak = classes.iter().any(|class| matches!(class.ty(), RecordType::Keccak(_)));
+/// The Keccak flag lanes `F`: one per flavour of a partition (`KeccakPartition::flavours`)
+/// when the row reserves a Keccak class, else none.
+pub const fn flag_width(keccak: bool) -> usize {
     if keccak { KeccakPartition::Short.flavours().len() } else { 0 }
+}
+
+/// The Keccak flag lanes `F` of `classes`.
+pub fn flags(classes: &[Reservation]) -> usize {
+    flag_width(classes.iter().any(|class| matches!(class.ty(), RecordType::Keccak(_))))
 }
 
 /// The coefficients `c_0, …` in equation order: the bit `a`, the prefix, the `F` flag bits
@@ -60,10 +64,10 @@ pub fn rounds(log_T: usize) -> Option<usize> {
     usize::try_from(allowance.ilog2()).ok()
 }
 
-/// The private fields that the host adds at `log_T` without a Keccak class: its exit
+/// The private fields that the host adds at `log_T` with `flags` flag lanes: its exit
 /// lanes and the `DEGREE` fields of each round.
-pub fn pads(log_T: usize) -> Option<usize> {
-    rounds(log_T)?.checked_mul(DEGREE)?.checked_add(lanes(log_T, 0))
+pub fn pads(log_T: usize, flags: usize) -> Option<usize> {
+    rounds(log_T)?.checked_mul(DEGREE)?.checked_add(lanes(log_T, flags))
 }
 
 /// The loss of the initial group: `τ` of `variables` coordinates and the
@@ -207,7 +211,7 @@ pub fn check<D: StageDomain>(
     claim: &D::Value,
 ) -> Read<()> {
     let shape = || BinaryJoltVerifierError::from(ProofDecodeError::ProofShape);
-    let flags = keccak.map_or(0, |_| KeccakPartition::Short.flavours().len());
+    let flags = flag_width(keccak.is_some());
     if lanes.len() != self::lanes(t, flags) || coefficients.len() != equations(t, flags) {
         return Err(shape());
     }
@@ -268,7 +272,7 @@ mod tests {
     #[test]
     fn the_final_check_rejects_each_broken_record() {
         let t = 2;
-        let coefficients: Vec<_> = (0..3 + 3 * t as u128).map(|k| F128::from_raw(3 + 2 * k)).collect();
+        let coefficients: Vec<_> = (0..equations(t, 0) as u128).map(|k| F128::from_raw(3 + 2 * k)).collect();
         let run = |lanes: [u128; 8]| {
             let lanes = lanes.map(F128::from_raw);
             let mut domain = Counted::default();

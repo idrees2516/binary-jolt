@@ -5,20 +5,24 @@ import BinaryJoltQed.Piop.Stages.M.Front.Cert
 
 The exponent checks of the RV64IM integer front
 (`crates/binary-jolt-verifier/src/bitz/front.rs:464-472` and `verify_exponent`, `front.rs:486`)
-charge each challenge a fixed error over $\mathbb{F}_{2^{128}}$ (`IntegerStage.openingError`):
+charge each challenge a fixed error over `𝔽_{2^128}` (`IntegerStage.openingError`):
 
-* the column point $\kappa \in \mathbb{F}_{2^{128}}^C$: $C/2^{128}$;
-* the slot point $\sigma \in \mathbb{F}_{2^{128}}^s$: $s/2^{128}$;
-* each of the $C + 2j + s$ rounds of layer $j$, of degree four: $4/2^{128}$, and the
-  two-coordinate selector of the layer: $2/2^{128}$;
-* the coefficients of the bit equations, on which the discrepancy is linear: $1/2^{128}$.
+* the column point `κ ∈ 𝔽_{2^128}^C`: `C/2^128`;
+* the slot point `σ ∈ 𝔽_{2^128}^s`: `s/2^128`;
+* each of the `C + 2j + s` rounds of layer `j`, of degree four: `4/2^128`, and the
+  two-coordinate selector of the layer: `2/2^128`;
+* the coefficients of the bit equations, on which the discrepancy is linear: `1/2^128`.
 
 The terminal partials, the roots, the leaf values and the splits draw nothing. Every run meets
 every challenge once, so along every run the errors add up to
-$$\Big(C + s + \sum_{j < J} \big(4 (C + 2j + s) + 2\big) + 1\Big) / 2^{128}
-  = \big(C + s + J (4 (C + s) + 2) + 4 J (J - 1) + 1\big) / 2^{128},$$
-with $C = \max_k (n_k - r_k)$ over the levels $k$, $s$ the bit width of $2L - 2$ for $L$ levels,
-and $J = D/2$ arity-four layers for the even row logarithm $D$ of the forest. The verifier fixes
+
+```
+(C + s + ∑_{j < J} (4 (C + 2j + s) + 2) + 1) / 2^128
+  = (C + s + J (4 (C + s) + 2) + 4 J (J - 1) + 1) / 2^128,
+```
+
+with `C = max_k (n_k - r_k)` over the levels `k`, `s` the bit width of `2L - 2` for `L` levels,
+and `J = D/2` arity-four layers for the even row logarithm `D` of the forest. The verifier fixes
 these parameters in `crates/binary-jolt-verifier/src/bitz/exponent/batch.rs::BatchGeometry::new`
 and `crates/binary-jolt-verifier/src/bitz/exponent/batch.rs::Batch::layers`. It grinds before
 these challenges except the last: it draws the coefficients of the bit equations without a grind
@@ -29,7 +33,7 @@ the polynomial commitment, which the PIOP does not model.
 
 ## Main definitions
 
-* `exponentAtoms`: the number of field atoms $1/2^{128}$ that the exponent checks charge.
+* `exponentAtoms`: the number of field atoms `1/2^128` that the exponent checks charge.
 
 ## Main statements
 
@@ -37,7 +41,7 @@ the polynomial commitment, which the PIOP does not model.
 * `Rv64imContext.sum_openingError_path`: along every run the errors add up to the atom count.
 * `nonempty_logicalArgumentPath`: the exponent checks have a run.
 * `Rv64imContext.exponentErrorBound_eq`: the bound of the exponent stage is that total.
-* `Rv64imContext.bitzFrontOStage_errBound_eq`: the soundness error of the whole front.
+* `Rv64imContext.integerFront_errBound_eq`: the soundness error of the whole front.
 -/
 
 noncomputable section
@@ -137,7 +141,7 @@ private theorem pathTotal_sumcheck {R : Type} [CommSemiring R] [Fintype R] {deg 
     (pathTotal_zero _) path).trans ?_
   rw [Finset.sum_const, Finset.card_univ, Fintype.card_fin, nsmul_eq_mul, add_zero]
 
-/-- A round of degree four over $\mathbb{F}_{2^{128}}$ costs four atoms. -/
+/-- A round of degree four over `𝔽_{2^128}` costs four atoms. -/
 private theorem four_div_card :
     ((((4 : ℕ) : ℝ≥0) / Fintype.card ConcreteBF128Ghash : ℝ≥0) : ℝ≥0∞) = 4 * fieldAtom := by
   have card : Fintype.card ConcreteBF128Ghash = 2 ^ 128 := field_card_eq_two_pow_128
@@ -197,7 +201,7 @@ private theorem nonempty_fieldValues : (n : ℕ) → Nonempty (Path (fieldValues
 
 variable {logBits : ℕ} (levels : ExponentSchedule logBits) (sources : LogicalSources logBits)
 
-/-- **Layer `j` costs $4 (C + 2j + s) + 2$ atoms**: four per round and two for the selector. -/
+/-- **Layer `j` costs `4 (C + 2j + s) + 2` atoms**: four per round and two for the selector. -/
 private theorem pathTotal_layer (layer : ℕ) :
     PathTotal (layerProtocolSpec levels layer) (layerRoundError levels layer)
       (((4 * levels.parentVars layer + 2 : ℕ) : ℝ≥0∞) * fieldAtom) := by
@@ -237,13 +241,13 @@ theorem nonempty_logicalArgumentPath :
               nonempty_append (nonempty_fieldValues _) fun _ => nonempty_done)
 
 /-- **The number of field atoms that the exponent checks charge**:
-$C + s + \sum_{j < J} (4 (C + 2j + s) + 2) + 1$, for the column point, the slot point, the rounds
+`C + s + ∑_{j < J} (4 (C + 2j + s) + 2) + 1`, for the column point, the slot point, the rounds
 and selector of each layer and the equation coefficients. -/
 def exponentAtoms : ℕ :=
   levels.maxColumnLog + levels.slotLog +
     ∑ layer ∈ Finset.range levels.layerCount, (4 * levels.parentVars layer + 2) + 1
 
-/-- **The atom count in closed form**: $C + s + J (4 (C + s) + 2) + 4 J (J - 1) + 1$. -/
+/-- **The atom count in closed form**: `C + s + J (4 (C + s) + 2) + 4 J (J - 1) + 1`. -/
 theorem exponentAtoms_eq : exponentAtoms levels =
     levels.maxColumnLog + levels.slotLog +
       levels.layerCount * (4 * (levels.maxColumnLog + levels.slotLog) + 2) +
@@ -283,7 +287,7 @@ namespace Rv64imContext
 variable (ctx : Rv64imContext)
 
 /-- **Along every run of the exponent stage the errors add up to `exponentAtoms` atoms**
-$1/2^{128}$: every run meets each point, round, selector and the equation coefficients once. -/
+`1/2^128`: every run meets each point, round, selector and the equation coefficients once. -/
 theorem sum_openingError_path
     (path : Path (logicalArgumentProtocolSpec ctx.front.levels ctx.front.sources)) :
     ∑ c ∈ challengeNodesOn oracleRoles
@@ -292,7 +296,7 @@ theorem sum_openingError_path
   sum_checksError_path ctx.front.levels ctx.front.sources path
 
 /-- **The soundness bound of the exponent checks in closed form**:
-$(C + s + \sum_{j < J} (4 (C + 2j + s) + 2) + 1) / 2^{128}$, the same on every run
+`(C + s + ∑_{j < J} (4 (C + 2j + s) + 2) + 1) / 2^128`, the same on every run
 (`sum_openingError_path`); `exponentAtoms_eq` gives the sum in closed form. -/
 theorem exponentErrorBound_eq :
     ctx.exponentErrorBound = (exponentAtoms ctx.front.levels : ℝ≥0∞) * fieldAtom :=
@@ -300,12 +304,12 @@ theorem exponentErrorBound_eq :
   (iSup_congr ctx.sum_openingError_path).trans iSup_const
 
 /-- **The soundness error of the RV64IM integer front in closed form**: the prefix's
-`prefixErrorBound` (the prime's share and the atoms of the PIOP over $\mathbb{F}_q$) plus the
-`exponentAtoms` atoms $1/2^{128}$ of the exponent checks. -/
-theorem bitzFrontOStage_errBound_eq :
-    ctx.bitzFrontOStage.errBound =
+`prefixErrorBound` (the prime's share and the atoms of the PIOP over `𝔽_q`) plus the
+`exponentAtoms` atoms `1/2^128` of the exponent checks. -/
+theorem integerFront_errBound_eq :
+    ctx.integerFront.errBound =
       ctx.prefixErrorBound + (exponentAtoms ctx.front.levels : ℝ≥0∞) * fieldAtom := by
-  rw [ctx.bitzFrontOStage_errBound, ctx.exponentErrorBound_eq]
+  rw [ctx.integerFront_errBound, ctx.exponentErrorBound_eq]
 
 end Rv64imContext
 

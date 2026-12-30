@@ -181,13 +181,15 @@ pub fn private_report(zk: &CertifiedZk, clear: &Certified) -> Result<String, Rep
             carry,
             mode,
             sheets,
+            keccak,
         } = private.id
         else {
             unreachable!("a certified private row")
         };
+        let mode = [mode.name(), if keccak { " keccak" } else { "" }].concat();
         let mode = match sheets {
-            0 => mode.name().to_owned(),
-            _ => format!("{} on 2^{sheets} sheets", mode.name()),
+            0 => mode,
+            _ => format!("{mode} on 2^{sheets} sheets"),
         };
         let clear = trace_row(clear, t + sheets, ParameterSet::default())?;
         let (_, clear_milli) = public_floor(clear, &public_front_ends(t + sheets));
@@ -263,7 +265,7 @@ pub fn private_report(zk: &CertifiedZk, clear: &Certified) -> Result<String, Rep
     };
     let (base, slope) = (carry(0)?, carry(1)? - carry(0)?);
     let advice = advice_cells(PRICED_ADVICE_BYTES).ok_or_else(|| ReportError::new("advice"))?;
-    let at = |mode| private_trace_carry(1, mode).ok_or_else(|| ReportError::new("carry"));
+    let at = |mode| private_trace_carry(1, mode, false).ok_or_else(|| ReportError::new("carry"));
     let committed = at(CarryMode::Committed)? - at(CarryMode::Public)?;
     Ok(format!(
         "{rows}\nOpening bytes: clear rows on the clear wire (expected LEB128 nonces, count words, \
@@ -277,6 +279,8 @@ pub fn private_report(zk: &CertifiedZk, clear: &Certified) -> Result<String, Rep
          shape cells; the pads of the RV64I front at the largest admitted bytecode and RAM \
          exponents, an allowance of 70 residual cells and the 129 bridge fields; and the crossing \
          pads of the records host over the Classes allowance and of the straddle family stages. A \
+         keccak row, of a configuration with Xkeccak, adds keccak_pads(log T): the host's flag lanes, \
+         the GKR proof of a batch of the Classes allowance and a bound on the other Keccak stages. A \
          committed carry adds the {committed} pads of a committed program at the largest admitted \
          image, and an advised carry adds those and the {advice} cells of a genesis with 4 KiB of \
          advice. A BitZ carry takes ceil((W + J_bits)/128) shape cells, with J_bits the integer pad bits' \

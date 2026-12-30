@@ -797,6 +797,6 @@ pub mod device_ffi {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "cuda"))]
 #[expect(clippy::expect_used, clippy::unwrap_used, reason = "fixed test values")]
 mod tests;

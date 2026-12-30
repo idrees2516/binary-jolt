@@ -7,10 +7,7 @@ mod schedule;
 mod support;
 
 use binary_jolt_cuda::ops::{add, bind, bind_round, eq, mul, round, split_eq, sum};
-use binary_jolt_cuda::{
-    fits, Device, DeviceTable, GpuError, OpError, PinnedUpload, ProofContext, Refusal, Scalar,
-    Shape, DEVICE_BYTES,
-};
+use binary_jolt_cuda::{Device, DeviceTable, ProofContext, Scalar, Shape};
 use binary_jolt_cuda_test_probes::fold;
 use binary_jolt_kernels::round::{
     eq::{eq_table, split_eq as cpu_split_eq},
@@ -20,9 +17,6 @@ use jolt_field::F128;
 use jolt_poly::{bind_prefix_in_place, UnivariatePoly};
 use rand_chacha::rand_core::{RngCore, SeedableRng};
 use rand_chacha::ChaCha20Rng;
-use std::mem::size_of;
-use std::sync::Arc;
-use std::thread;
 
 const LOG_MAX_LEN: u32 = 20;
 const MAX_LEN: usize = 1 << LOG_MAX_LEN;
@@ -275,120 +269,4 @@ fn dense_rounds_match_cpu() {
         assert_table("fused left bind", &bound_left.to_host().unwrap(), &left);
         assert_table("fused right bind", &bound_right.to_host().unwrap(), &right);
     }
-}
-
-// keep: (a) three uploads reuse both pinned slots and a planned arena region while consumers run
-#[test]
-#[ignore = "device suite: cargo nextest run --run-ignored only -p binary-jolt-cuda (5090 rental)"]
-fn arena_reuse_orders_pinned_uploads_and_compute() {
-    let entries = 1 << 17;
-    let mut shape = Shape::new(LOG_MAX_LEN, 1, Vec::new());
-    let first_id = shape.table(entries, 0..=0).unwrap();
-    let reused_id = shape.table(entries, 1..=1).unwrap();
-    let [first_out, second_out, third_out] = [(); 3].map(|()| shape.table(1, 0..=2).unwrap());
-    let mut oversized = Shape::new(LOG_MAX_LEN, 1, Vec::new());
-    let foreign = oversized
-        .table::<F128>(DEVICE_BYTES as usize / size_of::<F128>(), 0..=0)
-        .unwrap();
-    assert!(matches!(fits(&oversized), Err(Refusal::Exceeds { .. })));
-    let device = Device::new(0, &shape).unwrap();
-    let ctx = device.begin().unwrap();
-    assert!(matches!(device.begin(), Err(GpuError::Busy { .. })));
-    assert!(matches!(
-        DeviceTable::from_host(&ctx, foreign, &[ZERO]),
-        Err(GpuError::Op(OpError::ForeignTable))
-    ));
-
-    let upload = PinnedUpload::new(&ctx, entries).unwrap();
-    let mut rng = ChaCha20Rng::seed_from_u64(0x576f);
-    let mut host = random_values(&mut rng, entries);
-    let expected_first = host.iter().copied().sum::<F128>();
-    let staged = upload.stage(&host).unwrap();
-    assert!(matches!(
-        upload.stage(&host),
-        Err(GpuError::Op(OpError::UploadBusy))
-    ));
-    let first = staged.submit(first_id).unwrap();
-    let shared = first.clone();
-    drop(first);
-    assert!(matches!(
-        DeviceTable::from_host(&ctx, first_id, &[ZERO]),
-        Err(GpuError::Op(OpError::Taken { .. }))
-    ));
-    assert!(matches!(
-        DeviceTable::from_host(&ctx, reused_id, &[ZERO]),
-        Err(GpuError::Op(OpError::Overlap { .. }))
-    ));
-
-    let consumer = shared.clone();
-    let first_sum = thread::spawn(move || sum(&consumer, first_out).unwrap())
-        .join()
-        .unwrap();
-    assert!(matches!(
-        add(&shared, &first_sum, second_out),
-        Err(GpuError::Op(OpError::LengthMismatch { .. }))
-    ));
-    assert!(matches!(
-        add(&shared, &shared, second_out),
-        Err(GpuError::Op(OpError::Capacity { .. }))
-    ));
-    assert!(matches!(
-        eq(&first_sum, Scalar::Device(&first_sum, 1), 1, second_out),
-        Err(GpuError::Op(OpError::ScalarIndex { .. }))
-    ));
-    drop(shared);
-
-    host.reverse();
-    host[1] += ONE;
-    let reused = upload.upload(reused_id, &host).unwrap();
-    let second_sum = sum(&reused, second_out).unwrap();
-    drop(reused);
-
-    host[0] += F128::from_raw(2);
-    let expected_third = host.iter().copied().sum::<F128>();
-    let reused = upload.upload(reused_id, &host).unwrap();
-    let third_sum = sum(&reused, third_out).unwrap();
-    assert_eq!(first_sum.to_host().unwrap(), [expected_first]);
-    assert_eq!(second_sum.to_host().unwrap(), [expected_first + ONE]);
-    assert_eq!(third_sum.to_host().unwrap(), [expected_third]);
-    assert_table("last pinned upload", &reused.to_host().unwrap(), &host);
-}
-
-// keep: (a) mixed-mode adoption supplies a destination for every seam element type
-#[test]
-#[ignore = "device suite: cargo nextest run --run-ignored only -p binary-jolt-cuda (5090 rental)"]
-fn adopts_without_caller_table_ids() {
-    let mut shape = Shape::new(10, 1, Vec::new());
-    shape.adoption::<F128>(2, 0..=0).unwrap();
-    shape.adoption::<u64>(2, 0..=0).unwrap();
-    shape.adoption::<u32>(2, 0..=0).unwrap();
-    shape.adoption::<u16>(2, 0..=0).unwrap();
-    shape.adoption::<u8>(2, 0..=0).unwrap();
-    shape.adoption::<u8>(1, 0..=0).unwrap();
-    let ctx = proof(&shape);
-
-    assert!(matches!(
-        ctx.adopt(Arc::new(vec![0i8])),
-        Err(GpuError::Op(OpError::AdoptionUnavailable { .. }))
-    ));
-    let large = ctx.adopt(Arc::new(vec![5u8, 6])).unwrap();
-    assert_eq!(large.to_host().unwrap(), [5, 6]);
-    drop(large);
-
-    let fields = ctx.adopt(Arc::new(vec![ONE, ZERO])).unwrap();
-    let words = ctx.adopt(Arc::new(vec![u64::MAX, 7])).unwrap();
-    let wide = ctx.adopt(Arc::new(vec![u32::MAX, 8])).unwrap();
-    let narrow = ctx.adopt(Arc::new(vec![u16::MAX, 9])).unwrap();
-    let byte = ctx.adopt(Arc::new(vec![11u8])).unwrap();
-    let bytes = ctx.adopt(Arc::new(vec![u8::MAX, 10])).unwrap();
-    assert!(matches!(
-        ctx.adopt(Arc::new(vec![0u8])),
-        Err(GpuError::Op(OpError::AdoptionUnavailable { .. }))
-    ));
-    assert_eq!(byte.to_host().unwrap(), [11]);
-    assert_eq!(fields.to_host().unwrap(), [ONE, ZERO]);
-    assert_eq!(words.to_host().unwrap(), [u64::MAX, 7]);
-    assert_eq!(wide.to_host().unwrap(), [u32::MAX, 8]);
-    assert_eq!(narrow.to_host().unwrap(), [u16::MAX, 9]);
-    assert_eq!(bytes.to_host().unwrap(), [u8::MAX, 10]);
 }

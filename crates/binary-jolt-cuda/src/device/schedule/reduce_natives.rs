@@ -836,5 +836,5 @@ impl PreparedNatives<'_> {
     }
 }
 
-#[cfg(test)]
-pub(in crate::device::schedule) mod tests;
+#[cfg(all(test, feature = "cuda"))]
+mod tests;

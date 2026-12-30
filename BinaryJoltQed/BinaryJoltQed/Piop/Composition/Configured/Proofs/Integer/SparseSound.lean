@@ -19,7 +19,7 @@ open Interactive Interaction Hosted Integer Integer.Records Integer.Bridge Verif
 open Router Reduce.Ports Openings Reduce.Cycles
 open private bridge_tiles original_table from
   BinaryJoltQed.Piop.Composition.Configured.Proofs.Base.Completion
-open private counts_eq from BinaryJoltQed.Piop.Composition.Configured.Proofs.Base.PackingRows
+open private counts_eq from BinaryJoltQed.Piop.Composition.Proofs.Honest.Widths
 open private record_rank from BinaryJoltQed.Piop.Integer.Records.Proofs.Bridge
 open private MachineProofs.native_record MachineProofs.native_record_eq MachineProofs.packed_native
   from BinaryJoltQed.Piop.Integer.Bridge.Proofs.CommittedFront

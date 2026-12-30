@@ -15,25 +15,27 @@ open scoped ENNReal
 
 variable {logBits : ℕ} (levels : ExponentSchedule logBits)
 
-/-- Each interval ends at the start of the next table. -/
-private theorem offset_succ (i : ℕ) :
+/-- In the exponent payload, the interval of each auxiliary table ends where the next table's
+interval starts. -/
+theorem tableOffset_succ (i : ℕ) :
     tableOffset levels (i + 1) = tableOffset levels i + 2 ^ levels.logBits (i + 1) := by
   simp [tableOffset, List.range_succ]
 
-/-- Later intervals start beyond all earlier ones. -/
-private theorem offset_mono : Monotone (tableOffset levels) := by
+/-- Later auxiliary tables start no earlier than earlier ones in the payload. -/
+theorem tableOffset_mono : Monotone (tableOffset levels) := by
   apply monotone_nat_of_le_succ
   intro i
-  rw [offset_succ]
+  rw [tableOffset_succ]
   exact Nat.le_add_right _ _
 
-/-- Each step at least halves the table, leaving room for another copy of the last one. -/
-private theorem prefix_bound (n : ℕ) (positive : 0 < n) (live : n ≤ levels.nonterminalCount) :
+/-- Each level at least halves the auxiliary table, so the first `n` tables and one more copy of
+the last fit in twice the first table. -/
+theorem tableOffset_prefix_le (n : ℕ) (positive : 0 < n) (live : n ≤ levels.nonterminalCount) :
     tableOffset levels n + 2 ^ levels.logBits n ≤ 2 ^ (levels.logBits 1 + 1) := by
   induction n with
   | zero => omega
   | succ i ih =>
-    rw [offset_succ]
+    rw [tableOffset_succ]
     by_cases first : i = 0
     · simp [first, tableOffset, pow_succ, Nat.mul_two]
     have smaller : levels.logBits (i + 1) + 1 ≤ levels.logBits i := by
@@ -47,7 +49,7 @@ private theorem prefix_bound (n : ℕ) (positive : 0 < n) (live : n ≤ levels.n
     omega
 
 /-- A true bit in the honest payload comes from a live interval. -/
-private theorem honest_bit (tables : levels.AuxiliaryTables) (pos : Fin levels.payloadSize) :
+theorem packTables_eq_true_iff (tables : levels.AuxiliaryTables) (pos : Fin levels.payloadSize) :
     levels.packTables tables pos = true ↔
       ∃ (level : Fin levels.nonterminalCount) (i : Fin (2 ^ levels.logBits (level.val + 1))),
         pos.val = tableOffset levels level + i.val ∧ tables level i = true := by
@@ -64,41 +66,41 @@ private theorem honest_bit (tables : levels.AuxiliaryTables) (pos : Fin levels.p
     simpa [eq, i.isLt] using bit
 
 /-- The physical payload contains the whole interval of each live table. -/
-private theorem table_fits (level : Fin levels.nonterminalCount) :
+theorem tableOffset_add_le_payloadSize (level : Fin levels.nonterminalCount) :
     tableOffset levels level + 2 ^ levels.logBits (level.val + 1) ≤ levels.payloadSize := by
-  rw [← offset_succ]
+  rw [← tableOffset_succ]
   have live := Nat.zero_lt_of_lt level.isLt
-  apply (offset_mono levels level.isLt).trans
+  apply (tableOffset_mono levels level.isLt).trans
   apply le_trans (b := 2 ^ Planner.auxiliaryLog levels)
   · unfold Planner.auxiliaryLog
     split
-    · exact le_trans (Nat.le_add_right _ _) (prefix_bound levels _ live le_rfl)
-    · rw [show levels.nonterminalCount = 1 by omega, offset_succ]
+    · exact le_trans (Nat.le_add_right _ _) (tableOffset_prefix_le levels _ live le_rfl)
+    · rw [show levels.nonterminalCount = 1 by omega, tableOffset_succ]
       simp [tableOffset]
   · rw [ExponentSchedule.payloadSize, ite_eq_right live.ne']
     apply Nat.pow_le_pow_right (by decide)
     unfold ExponentSchedule.payloadVariables
     omega
 
-/-- Projection recovers each table in the honest concatenation. -/
-private theorem project (tables : levels.AuxiliaryTables) :
+/-- Unpacking the honest payload recovers every auxiliary table. -/
+theorem tablesOf_packTables (tables : levels.AuxiliaryTables) :
     levels.tablesOf (levels.packTables tables) = tables := by
   funext level i
   have bound := Nat.add_lt_add_left i.isLt (tableOffset levels level)
   simp only [ExponentSchedule.tablesOf, ExponentSchedule.payloadBit,
-    dite_eq_left (bound.trans_le (table_fits levels level))]
-  rw [Bool.eq_iff_iff, honest_bit]
+    dite_eq_left (bound.trans_le (tableOffset_add_le_payloadSize levels level))]
+  rw [Bool.eq_iff_iff, packTables_eq_true_iff]
   constructor
   · rintro ⟨other, j, eq, bit⟩
     dsimp at eq
     have same : level = other := by
       rcases lt_trichotomy level.val other.val with lt | eq | gt
-      · have sep := offset_mono levels (show level.val + 1 ≤ other.val from lt)
-        rw [offset_succ] at sep
+      · have sep := tableOffset_mono levels (show level.val + 1 ≤ other.val from lt)
+        rw [tableOffset_succ] at sep
         omega
       · exact Fin.ext eq
-      · have sep := offset_mono levels (show other.val + 1 ≤ level.val from gt)
-        rw [offset_succ] at sep
+      · have sep := tableOffset_mono levels (show other.val + 1 ≤ level.val from gt)
+        rw [tableOffset_succ] at sep
         omega
     subst other
     exact (show j = i from Fin.ext (Nat.add_left_cancel eq).symm) ▸ bit
@@ -145,7 +147,7 @@ theorem complete_of_binding
   unfold jointRun IntegerStage.openPartials at possible
   dsimp only at possible
   rw [jointRunAux_check, keep_run, jointRunAux_mapStmt, jointRunAux_mapBundle,
-    route_eq, project, _root_.support_map] at possible
+    route_eq, tablesOf_packTables, _root_.support_map] at possible
   obtain ⟨_, mapped, rfl⟩ := possible
   rw [_root_.support_map] at mapped
   obtain ⟨o, run, rfl⟩ := mapped
@@ -155,7 +157,7 @@ theorem complete_of_binding
   refine ⟨?_, carried, ?_⟩
   · simp only [verdict, Option.map_some]
   · change (s.claims o.2.1.1.1).Holds (s.bits d) (s.levels.tablesOf (s.levels.packTables _))
-    rw [project, IntegerStage.claims, claims_iff]
+    rw [tablesOf_packTables, IntegerStage.claims, claims_iff]
     exact claims
 
 /-- The empty tree meets any nonnegative error budget. -/

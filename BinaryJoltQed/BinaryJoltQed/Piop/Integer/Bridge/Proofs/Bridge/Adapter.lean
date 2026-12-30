@@ -1,4 +1,5 @@
 import BinaryJoltQed.Piop.Integer.Bridge.ConfiguredStatements
+import BinaryJoltQed.Piop.Integer.Bridge.Proofs.Bridge.Position
 import BinaryJoltQed.Piop.Integer.Bridge.Proofs.Cube
 import BinaryJoltQed.Piop.Integer.Bridge.Statements
 import Mathlib.Data.List.GetD
@@ -67,59 +68,6 @@ theorem cycle_opening_order : CycleOpeningOrder := by
   intro load store cells
   cases load <;> cases store <;> constructor <;> rfl
 
-/-- The seven position reads are exactly the nonzero entries of the restored digit table. -/
-private theorem pos_succ {n : ℕ} (bits : Fin n → Fin 256 → F128)
-    (chunk : Fin 2) (entry : Fin 7) (cycle : Fin n) :
-    Tables.posTable bits chunk entry.succ cycle =
-      Tables.column bits cycle (Layout.posColumn chunk entry) := by
-  simp [Tables.posTable, Tables.restoredEntry, Layout.posColumn, Layout.posChunkStart,
-    ← Nat.add_assoc]
-
-/-- The restored zero entry is one plus the sum of the seven stored entries. -/
-private theorem pos_zero {n : ℕ} (bits : Fin n → Fin 256 → F128)
-    (chunk : Fin 2) (cycle : Fin n) :
-    Tables.posTable bits chunk 0 cycle =
-      1 + ∑ entry : Fin 7, Tables.column bits cycle (Layout.posColumn chunk entry) := by
-  simp only [Tables.posTable, Tables.restoredEntry, Fin.val_zero, ite_true,
-    Finset.sum_Ico_eq_sum_range, Finset.sum_range]
-  congr 1
-
-/-- Only the three low bits contribute to the binary position word. -/
-private theorem binary_position {n : ℕ} (bits : Fin n → Fin 256 → F128)
-    (p : Fin wordBits → F128) (chunk : Fin 2) (cycle : Fin n) :
-    (∑ bit : Fin (2 ^ wordBits), cubeWeight p bit * ∑ digit : Fin 8,
-      if digit.val.testBit bit then Tables.posTable bits chunk digit cycle else 0) =
-    ∑ entry : Fin 7, Tables.column bits cycle (Layout.posColumn chunk entry) *
-      ∑ bit : Fin 3, if (entry.val + 1).testBit bit then cubeWeight p bit else 0 := by
-  rw [show (2 : ℕ) ^ wordBits = 3 + 61 from rfl, Fin.sum_trunc (a := 3) (b := 61)]
-  · simp only [Fin.sum_univ_succ (n := 7), Fin.val_zero, Nat.zero_testBit, Bool.false_eq_true,
-      ite_false, zero_add, pos_succ, Fin.val_succ, Fin.val_castAdd, Finset.mul_sum]
-    rw [Finset.sum_comm]
-    refine Finset.sum_congr rfl fun entry _ => Finset.sum_congr rfl fun bit _ => ?_
-    split <;> simp [mul_comm]
-  · intro bit
-    suffices h : ∀ digit : Fin 8, digit.val.testBit (3 + bit.val) = false by simp [h]
-    intro digit
-    apply Nat.testBit_lt_two_pow
-    exact lt_of_lt_of_le (show digit.val < 2 ^ 3 from digit.isLt)
-      (Nat.pow_le_pow_right (by decide) (by simp))
-
-/-- The one-hot position word uses the restored zero entry and seven independent columns. -/
-private theorem oneHot_position {n : ℕ} (bits : Fin n → Fin 256 → F128)
-    (p : Fin wordBits → F128) (chunk : Fin 2) (cycle : Fin n) :
-    (∑ bit : Fin (2 ^ wordBits), cubeWeight p bit *
-      if h : bit.val < 8 then Tables.posTable bits chunk ⟨bit.val, h⟩ cycle else 0) =
-    cubeWeight p 0 + ∑ entry : Fin 7, Tables.column bits cycle (Layout.posColumn chunk entry) *
-      (cubeWeight p (entry.val + 1) + cubeWeight p 0) := by
-  rw [show (2 : ℕ) ^ wordBits = 8 + 56 from rfl, Fin.sum_trunc (a := 8) (b := 56)]
-  · simp only [Fin.val_castAdd, Fin.isLt, dite_true, Fin.eta]
-    rw [Fin.sum_univ_succ (n := 7)]
-    simp only [pos_zero, pos_succ, Fin.val_zero, Fin.val_succ, mul_add, mul_one, Finset.mul_sum,
-      Finset.sum_add_distrib]
-    simp only [mul_comm (cubeWeight p _) _, add_assoc, add_comm]
-  · intro bit
-    simp
-
 /-- Multilinear evaluation commutes with an affine combination of columns. -/
 private theorem eval_columns {n k : ℕ} (p : Fin n → F128)
     (columns : Fin k → Fin (2 ^ n) → F128) (weights : Fin k → F128) (constant : F128) :
@@ -168,7 +116,7 @@ theorem eval_source (view : BridgeView O) (data : O.Data)
       rw [hRead i.val (by simp [SourceId.reads])]
       simp [SourceId.reads, readValue]
     unfold atBitPoint
-    simp only [SourceId.nativeClaim, hColumn, BridgeView.nativeSource, binary_position]
+    simp only [SourceId.nativeClaim, hColumn, BridgeView.nativeSource, binaryPosition_eq]
     have hEval := eval_columns r
       (fun i cycle => Tables.column (fieldTable (view.trace data)) cycle (Layout.posColumn chunk i))
       (fun i => ∑ bit : Fin 3, if (i.val + 1).testBit bit then cubeWeight p bit else 0) 0
@@ -178,7 +126,7 @@ theorem eval_source (view : BridgeView O) (data : O.Data)
       rw [hRead i.val (by simp [SourceId.reads])]
       simp [SourceId.reads, readValue]
     unfold atBitPoint
-    simp only [SourceId.nativeClaim, hColumn, BridgeView.nativeSource, oneHot_position]
+    simp only [SourceId.nativeClaim, hColumn, BridgeView.nativeSource, oneHotPosition_eq]
     exact (eval_columns r
       (fun i cycle => Tables.column (fieldTable (view.trace data)) cycle (Layout.posColumn chunk i))
       (fun i => cubeWeight p (i.val + 1) + cubeWeight p 0) (cubeWeight p 0)).symm

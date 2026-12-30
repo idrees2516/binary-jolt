@@ -196,32 +196,6 @@ impl Debug for ResidentProgram {
     }
 }
 
-#[cfg(all(test, feature = "cuda"))]
-impl ResidentProgram {
-    /// `lift` and `plan` name the digit columns the images will read.
-    pub(crate) fn new(
-        lift: &LiftPlan,
-        plan: &RouterRoundPlan,
-        layout: &TraceLayout,
-        rows: &[BytecodeRow],
-    ) -> Result<Self, ImageError> {
-        Ok(Self {
-            bytecode: Arc::new(ProgramBytecode::new(lift, plan, layout, rows)?),
-            input: None,
-        })
-    }
-
-    pub(crate) fn declare(
-        shape: &mut Shape,
-        lift: &LiftPlan,
-        plan: &RouterRoundPlan,
-        layout: &TraceLayout,
-        rows: &[BytecodeRow],
-    ) -> Result<Arc<Self>, ScheduleError> {
-        Self::declare_with_artifacts(shape, lift, plan, layout, rows, None)
-    }
-}
-
 impl ResidentProgram {
     pub(crate) fn declare_with_artifacts(
         shape: &mut Shape,
@@ -300,19 +274,6 @@ impl RouterCyclesImage {
             source.bytecode_rows(),
             Some(|word, row| source.bytecode_word(word, row)),
         )
-    }
-
-    /// Compiles only the static bytecode and layout metadata. The run reads
-    /// dynamic selector digits, flags and word openings from the leased trace.
-    #[cfg(all(test, feature = "cuda"))]
-    pub(crate) fn compile_resident(
-        lift: &LiftPlan,
-        plan: &RouterRoundPlan,
-        additive: bool,
-        layout: &TraceLayout,
-        program: &Arc<ResidentProgram>,
-    ) -> Result<Self, ImageError> {
-        Self::compile_resident_with_counts(lift, plan, additive, layout, program, None)
     }
 
     /// Compiles static bytecode, layout metadata, and optional placed straddle

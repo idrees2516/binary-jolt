@@ -154,12 +154,6 @@ def signEndpoints (shape : SparseShape) (draws : Fin shape.drawCount → F128) :
         (if bit.val = sign then upper else if sign < bit.val then cubeWeight point bit else 0)
       else 0, 0⟩
 
-/-- The sparse members of the M catalogue. A signed remainder uses the decoder,
-and the other divisions use a comparison. -/
-def sparseBlocks (shape : SparseShape) : List Block :=
-  shape.blocks.filter fun block =>
-    SparseShape.hasComparison block.opcode || SparseShape.hasDecoder block.opcode
-
 /-- Convert a member's outputs to word and scalar claims and two position claims.
 The typed host fixes the length of each output vector. The first three comparison
 values are the two keys and the right key at the position point.

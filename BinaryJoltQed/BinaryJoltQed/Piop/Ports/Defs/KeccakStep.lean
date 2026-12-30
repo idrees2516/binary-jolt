@@ -1,4 +1,4 @@
-import BinaryJoltQed.Piop.Ports.Defs.Memory
+import BinaryJoltQed.Piop.PortRam.Memory
 import BinaryJoltQed.Ext.Window
 
 /-!

@@ -18,8 +18,6 @@ open Interactive Interaction Hosted Integer Integer.Bridge Ledger Verifier.Trans
 open private BinaryJoltQed.Piop.Composition.Configured.LivePlan.height_eq from BinaryJoltQed.Piop.Composition.Configured.Proofs.Schedule
 open private pointer_nonempty pointer_losses shared_charge from
   BinaryJoltQed.Piop.Ledger.Proofs.Statements
-open private endpoint_live gather_on_live from BinaryJoltQed.Piop.Integer.Bridge.Proofs.Configured
-open private pushed_at_point from BinaryJoltQed.Piop.Integer.Bridge.Proofs.Statements
 
 variable {shape : Spec.Shape} {inst : Spec.Instance shape} {O : OracleBundle}
   {view : BridgeView O} {read : O.Data → Witness shape}
@@ -36,8 +34,9 @@ private theorem gather_of_prepared (host : CycleHost O) (out : host.Output) (d :
     (cert : PointerCertificateView host.view)
     (prepared : (host.projectInput out, d) ∈ recordPreparationInputLanguage host.view cert
       host.weights (host.bitPoint out) (host.cyclePoint out) host.reads) : GatherFacts host out d :=
-  ⟨fun i => (prepared.1 i).trans (pushed_at_point host.view cert d _ _ _
-    (gather_on_live host.view host.membershipPoint host.coefficients (endpoint_live host.view) i)).symm,
+  ⟨fun i => (prepared.1 i).trans (multilinearAt_pushedWeightTable host.view cert d _ _ _
+    ((pointer_residual_degrees host.view cert d).1 _)
+    (gatherWeight_onLive host.view host.membershipPoint host.coefficients i)).symm,
     prepared.2.2.1⟩
 
 /-- The placement fixes the record height and digit widths for all reserved M classes.

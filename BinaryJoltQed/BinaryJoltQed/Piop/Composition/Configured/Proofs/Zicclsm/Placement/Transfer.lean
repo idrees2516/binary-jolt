@@ -202,8 +202,8 @@ variable (selected : BytecodeRowSelected admitted.widths (fieldTable (trace data
   (tables : ∀ f ∈ occupiedFamilies geometry,
     ∃ d, TableDecodes (pointerReads geometry f) (placement.tables data f) d)
   (linksOk : ∀ x : Router.Cycles.Input admitted,
-    (nativeRouter (bundle := bundle) geometry native trace records placement.tables x false).familyHolds
-      () data)
+    (Composition.nativeRouter (bundle := bundle) geometry native trace records placement.tables x
+      false).familyHolds () data)
 
 include tables in
 /-- A physical count sums all active slots, including repeated records and inactive gaps. -/
@@ -283,8 +283,8 @@ variable {inst : Spec.Instance shape} (live : LivePlan inst)
   (decodeRows : ∀ f ∈ occupiedFamilies (portGeometry inst v.straddleLoad v.straddleStore),
     ∃ a, TableDecodes (pointerReads _ f) (place.tables d f) a)
   (link : ∀ x : Router.Cycles.Input v.admitted,
-    (nativeRouter (bundle := bundle) _ v.bytecode v.trace v.straddles place.tables x false).familyHolds
-      () d)
+    (Composition.nativeRouter (bundle := bundle) _ v.bytecode v.trace v.straddles place.tables x
+      false).familyHolds () d)
 
 include matched rects select decodeRows link
 

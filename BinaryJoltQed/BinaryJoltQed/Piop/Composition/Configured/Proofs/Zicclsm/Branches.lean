@@ -74,7 +74,7 @@ private theorem outer_bridge (routesOk : live.RoutesAll) {read : B.Data → Witn
     have rectangles := port_rectangles (view := committedTable view) matched.native matched.sheets
       (live.geometry_eq matched)
     have reg := live.registered_matches matched order
-    have ordered := Composition.LivePlan.registered_reads order
+    have ordered := Configured.LivePlan.registered_reads order
     let cert : PointerCertificateView order.registeredView :=
       ⟨certificate.ranks, certificate.ranks_eq, certificate.placed⟩
     have tail := live.prove_tail order.registeredView reg placement rectangles cert

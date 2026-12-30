@@ -1,6 +1,7 @@
 import BinaryJoltQed.Piop.Bigint.Proofs.CycleMember
 import BinaryJoltQed.Piop.Bigint.Proofs.RecordInput
 import BinaryJoltQed.Piop.Integer.Bridge.Proofs.PointerRelation
+import BinaryJoltQed.Piop.Integer.Bridge.Statements
 
 /-!
 # The record side's true pushes are the cycle side's pushed weights

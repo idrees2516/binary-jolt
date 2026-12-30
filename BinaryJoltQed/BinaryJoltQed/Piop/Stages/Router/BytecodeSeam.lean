@@ -91,7 +91,7 @@ def FinalRowValid : Prop :=
 /-! ## Weighted sums over the cycles -/
 
 /-- Swapping the row and cycle sums of a term with any cycle weight `E`. -/
-private theorem sum_mle_mul_fetch {m N : ℕ} {ι : Type} [Fintype ι] (a : Fin m → F128)
+theorem sum_mle_mul_fetch {m N : ℕ} {ι : Type} [Fintype ι] (a : Fin m → F128)
     (E : Fin N → F128) (g : ι → Fin (2 ^ m) → F128) (B : ι → Fin N → F128) :
     ∑ k, mleAt a (g k) * ∑ j, E j * B k j =
       ∑ j, E j * mleAt a fun u => ∑ k, B k j * g k u := by
@@ -102,7 +102,7 @@ private theorem sum_mle_mul_fetch {m N : ℕ} {ι : Type} [Fintype ι] (a : Fin 
   exact Finset.sum_congr rfl fun _ _ => Finset.sum_congr rfl fun _ _ => by ring
 
 /-- The successor weight shifts a cycle table one place, with zero after the last cycle. -/
-private theorem sum_next_mul {n : ℕ} (r : Fin n → F128) (f : Fin (2 ^ n) → F128) :
+theorem sum_next_mul {n : ℕ} (r : Fin n → F128) (f : Fin (2 ^ n) → F128) :
     ∑ l, Protocol.next r (bits l) * f l =
       mleAt r (fun j => ∑ l, (if l.val = j.val + 1 then 1 else 0) * f l) := by
   simp only [mleAt, Finset.mul_sum, ← mul_assoc]
@@ -122,7 +122,7 @@ private theorem sum_next_mul {n : ℕ} (r : Fin n → F128) (f : Fin (2 ^ n) →
   rfl
 
 /-- The weight `eq(r, T − 1)` of the last cycle is `∏_i rᵢ`. -/
-private theorem mleAt_last {n : ℕ} (r : Fin n → F128) (a : F128) :
+theorem mleAt_last {n : ℕ} (r : Fin n → F128) (a : F128) :
     mleAt r (fun j => if j.val + 1 = 2 ^ n then a else 0) = (∏ i, r i) * a := by
   let last : Fin (2 ^ n) := ⟨2 ^ n - 1, by have := Nat.two_pow_pos n; omega⟩
   have hLast (j : Fin (2 ^ n)) : j.val + 1 = 2 ^ n ↔ j = last := by
@@ -136,7 +136,7 @@ private theorem mleAt_last {n : ℕ} (r : Fin n → F128) (a : F128) :
     hWeight]
 
 /-- At the zero point the extension reads cycle zero. -/
-private theorem mleAt_zero {n : ℕ} (f : Fin (2 ^ n) → F128) :
+theorem mleAt_zero {n : ℕ} (f : Fin (2 ^ n) → F128) :
     mleAt (fun _ => 0) f = f ⟨0, Nat.two_pow_pos n⟩ := by
   have hZero : (fun _ => 0 : Fin n → F128) = bits (⟨0, Nat.two_pow_pos n⟩ : Fin (2 ^ n)) := by
     funext i

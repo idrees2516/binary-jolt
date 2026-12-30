@@ -34,4 +34,4 @@ pub use device::{
 };
 pub use error::{CapabilityMiss, CudaError};
 #[cfg(any(feature = "cuda", feature = "test-utils"))]
-pub use keccak_gkr::{KeccakGkrBackend, KeccakGkrError, KeccakGkrInputs};
+pub use keccak_gkr::{KeccakGkrBackend, KeccakGkrError};

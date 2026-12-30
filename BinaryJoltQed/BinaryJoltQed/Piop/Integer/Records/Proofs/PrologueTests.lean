@@ -1,5 +1,6 @@
 import BinaryJoltQed.Piop.Integer.Records.Proofs.LinearTests
 import BinaryJoltQed.Piop.Integer.Records.Proofs.RecordTests
+import BinaryJoltQed.Piop.Integer.Records.Proofs.Sparse
 
 /-!
 # From local member checks to the sparse relations and Rust's maximum loss

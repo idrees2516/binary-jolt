@@ -648,6 +648,18 @@ mod crossings {
             })
             .collect();
         assert_eq!(patches.to_host().unwrap(), expected);
+        // Malformed descriptors and out-of-range bytecode indices poison the receipt.
+        let mut malformed = d.words().to_vec();
+        malformed[0] = u64::MAX;
+        ctx.stage_table(code, &malformed).unwrap();
+        assert_eq!(submit(Some(f.masks), 0, 2), None);
+        ctx.stage_table(code, d.words()).unwrap();
+        let mut bad_index: Vec<u32> = (0..T as u32).collect();
+        bad_index[32] = T as u32;
+        ctx.stage_table(index, &bad_index).unwrap();
+        assert_eq!(submit(Some(f.masks), 0, 2), None);
+        ctx.stage_table(index, &(0..T as u32).collect::<Vec<_>>())
+            .unwrap();
         assert_eq!(submit(Some(f.masks), 0, 2), Some(0));
         // SAFETY: the device receipt certified all T regular lanes and no patches.
         let patches = unsafe { RowPatches::on_device(flags, patches, T, 0) }.unwrap();

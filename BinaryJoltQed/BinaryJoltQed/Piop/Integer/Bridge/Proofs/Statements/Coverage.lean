@@ -28,8 +28,7 @@ namespace BinaryJoltQed.Piop.Integer.Bridge
 
 open scoped ENNReal
 open Interactive Interaction OracleComp Verifier.Transcript
-open private registrationError gather_error membership_error_bound from
-  BinaryJoltQed.Piop.Integer.Bridge.Proofs.Statements
+open Stages.M (RegisterView)
 
 variable {O : OracleBundle}
 
@@ -52,11 +51,20 @@ theorem coverageResidual_gatherValue (view : BridgeView O) (data : O.Data)
         (registeredValue view.registration view.live point values claim -
           virtualClaim (registeredWeight view.registration view.live point claim)
             (view.virtualSource (registeredSource view.registration claim) data)) := by
-  simp only [coverageResidual, gather_error, dotProduct]
+  have gather (source : Fin view.sourceCount) :
+      gatherValue view.registration view.live point coefficients values source -
+          virtualClaim (gatherWeight view.registration view.live point coefficients source)
+            (view.virtualSource source data) =
+        ∑ claim, coefficients claim * if registeredSource view.registration claim = source then
+          registeredValue view.registration view.live point values claim -
+            virtualClaim (registeredWeight view.registration view.live point claim)
+              (view.virtualSource (registeredSource view.registration claim) data) else 0 :=
+    (RegisterView.ofBridge view).gatherValue_sub_virtualClaim data values point coefficients source
+  simp only [coverageResidual, gather]
   rw [Finset.sum_comm]
   refine Finset.sum_congr rfl fun claim _ => ?_
   rw [← Finset.mul_sum]
-  simp [registrationError]
+  simp
 
 /-- **Completeness of coverage registration with the summed output**, with error `0` for every
 challenge oracle. -/
@@ -83,10 +91,12 @@ theorem coverageSum_round_by_round_sound (view : BridgeView O) :
       (coverageInputLanguage view) (coverageSumLanguage view)
       (coverageRbrError view.logRecords view.registration.endpointCount) := by
   refine RBRSoundnessTree.oracleVerifier_rbrSoundnessUsing _ _ _ _ _ fun ⟨values, data⟩ hfalse => ?_
-  refine .oracleChallenge (fun p => registrationError view data values p = 0)
-    (fun _ => membership_error_bound view data values hfalse) fun p => ?_
+  refine .oracleChallenge (fun p => (RegisterView.ofBridge view).claimError data values p = 0)
+    (fun _ => (RegisterView.ofBridge view).prob_claimError_eq_zero_le data values hfalse)
+    fun p => ?_
   refine .oracleChallenge (C := Fin (view.registration.endpointCount + 2) → F128)
-    (rest := OracleProtocolSpec.done) (fun c => c ⬝ᵥ registrationError view data values p = 0)
+    (rest := OracleProtocolSpec.done)
+    (fun c => c ⬝ᵥ (RegisterView.ofBridge view).claimError data values p = 0)
     (fun hne => ?_) fun c => ?_
   · have bound := CoreDefinitions.prob_dotProduct_independentGenerator_eq_zero _ hne
     rw [one_div] at bound

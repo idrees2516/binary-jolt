@@ -1,4 +1,4 @@
-import BinaryJoltQed.Piop.Ports.Defs.Records
+import BinaryJoltQed.Piop.PortRam.Records
 import BinaryJoltQed.Piop.Ports.Proofs.Id
 import BinaryJoltQed.Piop.Reduce.Ports.Defs.Records
 

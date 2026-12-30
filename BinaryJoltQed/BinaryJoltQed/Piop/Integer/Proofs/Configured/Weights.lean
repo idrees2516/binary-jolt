@@ -17,26 +17,16 @@ namespace ConfiguredWeights
 
 variable {R : Type} [CommRing R] {n : ℕ}
 
-/-- A low-first index splits the equality weight at the boundary between two fields. -/
+/-- A low-first index splits the equality weight at the boundary between two fields
+(`Records.LayoutProof.cubeWeight_split` with the fields in the other order). -/
 private theorem cubeWeight_split {lo hi : ℕ} (size : n = lo + hi) (point : Fin n → R)
     (high low : ℕ) (bound : low < 2 ^ lo) :
     cubeWeight point (2 ^ lo * high + low) =
       cubeWeight (subPoint point 0 lo) low * cubeWeight (subPoint point lo hi) high := by
   subst n
-  unfold cubeWeight
-  rw [Fin.prod_univ_add]
-  congr 1
-  · refine Finset.prod_congr rfl fun j _ => ?_
-    have hj : j.val < lo + hi := by omega
-    simp only [Fin.val_castAdd, Nat.testBit_two_pow_mul_add high bound, ite_eq_left j.isLt,
-      subPoint, dite_eq_left hj, Nat.zero_add]
-    rfl
-  · refine Finset.prod_congr rfl fun j _ => ?_
-    have hj : lo + j.val < lo + hi := by omega
-    simp only [Fin.val_natAdd, Nat.testBit_two_pow_mul_add high bound,
-      ite_eq_right (Nat.not_lt.mpr (Nat.le_add_right lo j.val)), Nat.add_sub_cancel_left,
-      subPoint, dite_eq_left hj]
-    rfl
+  rw [Nat.add_comm (2 ^ lo * high) low,
+    Records.LayoutProof.cubeWeight_split point (Nat.le_add_right lo hi) bound high,
+    Nat.add_sub_cancel_left]
 
 /-- Summing a product indexed by bits sums each factor over its two values. -/
 private theorem sum_bitProduct (factor : Fin n → Bool → R) :

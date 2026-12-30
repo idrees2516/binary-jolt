@@ -3,6 +3,8 @@ import BinaryJoltQed.Piop.Integer.Proofs.Configured
 import BinaryJoltQed.Piop.Router.Slots.Proofs.Configured
 import BinaryJoltQed.Machine.Run.Proofs.Statements
 import BinaryJoltQed.Protocol.Constraints.Encoding
+import BinaryJoltQed.Constraints.Run.Proofs.Selection
+import BinaryJoltQed.Constraints.Run.Proofs.ZeroRegister
 
 /-!
 # Configured entries of the committed sheets
@@ -19,11 +21,8 @@ open Rv64i (Instr Word StraddleRecord StraddleObligations)
 open Bytecode (Configuration BytecodeRow BaseWords SourceParts stores)
 open Tables (logKRam logKBytecode PublicRows ofBool)
 open Rv64i (rowOf)
-open private record_family from BinaryJoltQed.Machine.Run.Proofs.Witness
 open private integerRecord_iff_eval from BinaryJoltQed.Piop.Integer.Proofs.Configured.Trace
 open private memory from BinaryJoltQed.Machine.Run.Proofs.Complete
-open private discard_result from BinaryJoltQed.Constraints.Run.Proofs.Registers
-open private lower_of_base_instruction cycleRelation_m_iff from BinaryJoltQed.Cycle.M
 
 variable {shape : Shape} (inst : Instance shape)
 
@@ -136,33 +135,6 @@ private theorem integerEntries (checks : IntegerIdentities inst sheets) :
   · rw [Rv64i.Configured.IntegerRecord, mode, ite_eq_right active]
     trivial
 
-/-- Invalid public rows erase every selector and leave the control residual at row one. -/
-private theorem validSelection {T : ℕ} {w : Layout.ChunkWidths}
-    {pub : PublicRows (logKRam w) (logKBytecode w)} {cfg : Configuration}
-    {low : Word} (encoded : Protocol.Configured.RowsEncoded cfg low pub)
-    (B : Fin T → Fin 256 → Bool) (rs : List StraddleRecord) (rt : ConfiguredRoutes cfg)
-    (j : Fin T) (k : Fin (2 ^ logKBytecode w))
-    (read : ∀ f : Fin (2 ^ logKBytecode w) → F128,
-      Tables.fetch w (fun t c => ofBool (B t c)) f j = f k)
-    (zero : Tables.laneResidual Encoding.theta
-      (routedWitness w (fun t c => ofBool (B t c)) rs pub rt) 1 j = 0) :
-    pub.valid k = true := by
-  cases hv : pub.valid k with
-  | true => rfl
-  | false =>
-    obtain ⟨v, s, m, c, b, _⟩ := encoded.invalid k hv
-    have sel (r : Tables.LaneRouter) (h : Fin (2 ^ r.selectBits)) :
-        Tables.select w (fun t y => (ofBool (B t y) : F128)) pub r h j = 0 := by
-      have no : (ofBool false : F128) = 0 := rfl
-      cases r <;> simp only [Tables.select, Tables.variant, Tables.shiftKind, Tables.accessKind,
-        Tables.keyKind, Tables.branch, read, s, m, c, b, no, mul_zero, zero_mul]
-      exact (congrArg ofBool (v h)).trans no
-    have invalid : Tables.laneResidual Encoding.theta
-        (routedWitness w (fun t y => ofBool (B t y)) rs pub rt) 1 j = Encoding.theta ^ 4 := by
-      simp [Tables.laneResidual, Tables.laneA, Tables.laneB, Tables.laneC, Tables.laneSmallC,
-        Lane.controlResidualColumn, Lane.rightKeyBitColumn, routedWitness, sel]
-    exact False.elim (pow_ne_zero 4 (by decide : Encoding.theta ≠ 0) (invalid.symm.trans zero))
-
 /-- Parity removes the extra crossing bit before testing the lane relation. -/
 theorem residualsIff {T : ℕ} {cfg : Configuration} {w : Layout.ChunkWidths}
     {bits : Fin T → Fin 256 → F128} {rs : List StraddleRecord}
@@ -180,53 +152,8 @@ theorem residualsIff {T : ℕ} {cfg : Configuration} {w : Layout.ChunkWidths}
     cases embedded_unique embed other
     exact (laneResidual_eq_residual _ _ j (fun c hc => columns c hc j) i).trans (holds j i)
 
-
-/-- On a non-store row the decoded destination equation enforces a discarded write. -/
-private theorem discard {cfg : Configuration} (lines : cfg.ZicclsmLines)
-    {low pc : Word} {i : Instr} {row : BytecodeRow} {base : BaseWords} {parts : SourceParts}
-    (lower : Rv64i.Configured.lower cfg low pc i = some row)
-    (pos : parts.pos.toNat < 64)
-    (lane : Lane.CycleRelation (Rv64i.Configured.laneWords cfg low row base parts))
-    (dest : row.rd.setWidth 5 = 0) (notStore : stores row = false) :
-    base.rdWriteValue = 0 := by
-  cases access : i.isAccess with
-  | false =>
-    cases mul : i.inM with
-    | true =>
-      unfold Rv64i.Configured.lower at lower
-      split at lower
-      · contradiction
-      cases i <;> try contradiction
-      all_goals
-        cases lower
-        simp only [rowOf, Rv64i.sourceRow_rd] at dest
-        exact ((cycleRelation_m_iff _ _ _ _ _ _ _ _ _ _ pos).mp lane).2 dest
-    | false =>
-      have width := Rv64i.Configured.access_width_eq_none_of_lower_of_no_access lower access
-      rw [Rv64i.Configured.lane_words_of_no_access lines.2 width] at lane
-      rw [(lower_of_base_instruction _ _ _ _ mul).1] at lower
-      cases lower
-      have decoded := (Rv64i.laneWords_relation _ _ _ _ pos).mp lane
-      unfold Rv64i.DecodedRelation Rv64i.Configured.DecodedRelation at decoded
-      split at decoded
-      · contradiction
-      · exact decoded.2.1.trans (discard_result _ _ _ access dest _)
-  | true =>
-    have mul : i.inM = false := by cases i <;> first | rfl | contradiction
-    rw [(lower_of_base_instruction _ _ _ _ mul).1] at lower
-    cases lower
-    have decoded := (Rv64i.Configured.laneWords_relation _ _ _ _ _ pos).mp lane
-    cases i with
-    | load op rd a imm =>
-      rw [Rv64i.rowOf_load_rd] at dest
-      rw [((Rv64i.Configured.load_decoded_zicclsm lines _ _ _ _ _ _ _ _).mp decoded).2.1,
-        ite_eq_left dest]
-    | store => simp at notStore
-    | _ => contradiction
-
 section Registers
 
-open Run.Sound (regAt regAt_succ regAt_zero regVal_eq_regAt)
 variable {T : ℕ} {w : Layout.ChunkWidths} {pub : PublicRows (logKRam w) (logKBytecode w)}
   {cfg : Configuration} {low : Word} {rs : List StraddleRecord}
   {B : Fin T → Fin 256 → Bool}
@@ -236,52 +163,6 @@ def Selected (cfg : Configuration) (low : Word) (w : Layout.ChunkWidths)
     (B : Fin T → Fin 256 → Bool) (pub : PublicRows (logKRam w) (logKBytecode w)) : Prop :=
   ∀ j, ∃ k i row, Layout.bytecodeIndex w (B j) = k.val ∧
     Rv64i.Configured.lower cfg low (pub.pc k) i = some row ∧ Constraints.Run.StoresRow cfg pub k row
-
-/-- The register scan starts at zero. Each write to x0 is gated off or has zero result. -/
-private theorem zeroRegister (lines : cfg.ZicclsmLines) (hot : Machine.Run.Hot w B)
-    (selected : Selected cfg low w B pub)
-    (lanes : ∀ j, Lane.Holds (Constraints.Run.laneWitness rs B w pub cfg low j))
-    (b : Fin 64) (n : ℕ) (hn : n ≤ T) :
-    regAt w (boolTable B) pub 0 b n = 0 := by
-  induction n with
-  | zero => exact regAt_zero ..
-  | succ n ih =>
-    have lt : n < T := hn
-    let j : Fin T := ⟨n, lt⟩
-    obtain ⟨k, i, row, addr, lower, stored⟩ := selected j
-    obtain ⟨_, read⟩ := bytecodeRowSelected_bytecodeIndex (R := ZMod 2) w B j
-      (fun c hc => hot j c (by simp [Layout.constraintChunks, hc]))
-    have fetch (f : Fin (2 ^ logKBytecode w) → ZMod 2) :
-        Tables.fetch w (boolTable B) f j = f k := (read f).trans (congrArg f (Fin.ext addr))
-    have rd (u : Fin 32) : Tables.rdWa w (boolTable B) pub u j =
-        if u.val = row.rd.toNat then 1 else 0 := by
-      rw [Tables.rdWa, fetch, stored.rd]
-      simp [ofBool]
-    rw [regAt_succ _ _ _ _ _ _ lt, rd]
-    by_cases dest : (0 : Fin 32).val = row.rd.toNat
-    · rw [ite_eq_left dest, one_mul]
-      cases store : stores row with
-      | true =>
-        have gate : Tables.store w (boolTable B) pub j = 1 := by
-          rw [Tables.store, fetch, stored.store, store_digit, store]
-          rfl
-        rw [gate, CharTwo.add_self_eq_zero, zero_mul, add_zero, ih lt.le]
-      | false =>
-        have lane := (Lane.holds_witness_iff _).mp (lanes j)
-        rw [laneRow_of_storesRow _ _ _ _ _ _ _ _ _ lower stored fetch] at lane
-        have value := discard lines lower (laneParts_pos_lt B w j) lane
-          ((Run.regOf_eq stored.rd_lt 0).mp dest).symm store
-        have bits := congrArg (fun x : Word => x.getLsbD b) value
-        change (wordOf (fun t => Tables.rdPre w (boolTable B) pub t j +
-          (1 + Tables.store w (boolTable B) pub j) * Tables.incTable (boolTable B) t j)).getLsbD b =
-            (0 : Word).getLsbD b at bits
-        have pre : Tables.rdPre w (boolTable B) pub b j = regAt w (boolTable B) pub 0 b n := by
-          simp only [Tables.rdPre, rd, ← dest, ← Fin.ext_iff]
-          simp [regVal_eq_regAt, j]
-        rw [Run.Sound.getLsbD_wordOf, pre] at bits
-        exact (by decide : ∀ x : ZMod 2, decide (x = 1) = false → x = 0) _
-          (bits.trans (by simp [BitVec.getLsbD]))
-    · rw [ite_eq_right dest, zero_mul, zero_mul, add_zero, ih lt.le]
 
 /-- Fetching stored selectors gives all three register reads and the gated update. -/
 private theorem registers (lines : cfg.ZicclsmLines) (hot : Machine.Run.Hot w B)
@@ -306,9 +187,7 @@ private theorem registers (lines : cfg.ZicclsmLines) (hot : Machine.Run.Hot w B)
     · rw [Tables.rdWa, read, stored.rd]
       simp [Fin.ext_iff, ofBool]
   refine ⟨reads, fun j => ⟨fun b => ?_, fun hs b => ?_⟩⟩
-  · unfold bits
-    rw [Tables.embed_eq_mapTable, Tables.regVal_map, regVal_eq_regAt,
-      zeroRegister lines hot selected lanes b j.val j.isLt.le, map_zero]
+  · exact regVal_zero_of_lowered lines hot selected lanes b j
   · obtain ⟨_, _, _, _, _, sel, _⟩ := reads j
     simp [Tables.rdPre, sel]
     rw [Tables.regVal_succ]
@@ -331,7 +210,7 @@ private theorem loadsAdmitted (lines : shape.configuration.ZicclsmLines)
   obtain ⟨r, mem, ptr⟩ := recordOfOdd StraddleRecord.cycle
     (xs := inst.decodeStraddle sheets) (j := j.val) parity
   have agree := (checked j).agrees r (List.mem_filter.mpr ⟨mem, beq_iff_eq.mpr ptr⟩)
-  have family := record_family lines agree
+  have family := Machine.Run.straddleRecord_family_of_agrees lines agree
   by_contra bad
   rw [ite_eq_right bad] at family
   have hit : r ∈ (inst.decodeStraddle sheets).filter (fun x => x.family = .load) :=

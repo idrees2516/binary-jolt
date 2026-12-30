@@ -4,6 +4,7 @@ import BinaryJoltQed.Piop.Integer.Records.Proofs.Fetch
 import BinaryJoltQed.Piop.Integer.Records.Proofs.Witness.Trace
 import BinaryJoltQed.Piop.Integer.Proofs.Configured
 import BinaryJoltQed.Piop.Integer.Proofs.Endpoint.Values
+import BinaryJoltQed.Piop.Integer.Proofs.Endpoint.Ranks
 import BinaryJoltQed.Constraints.Run.Proofs.Statements
 import BinaryJoltQed.Run.Complete.Trace
 
@@ -11,8 +12,8 @@ import BinaryJoltQed.Run.Complete.Trace
 # Proofs for the placed honest M witness
 
 The same witness supplies the front, the sparse members and the bridge.
-The rank enumeration follows the tile expansion in `Proofs/EndpointRanks.lean` and
-uses disjoint opcode ranges to prove uniqueness.
+The rank enumeration reuses the tile expansion of `Endpoints.placedRecords` and uses
+disjoint opcode ranges to prove uniqueness.
 
 ## Main definitions
 
@@ -33,85 +34,9 @@ open Constraints.Run (mRecordsAt)
 open Protocol.Layout
 open Protocol (boolTable)
 open Rv64i
+open Endpoints (placedRecords placeTiles_lookup placedRecords_perm)
 
 namespace HonestPlacement
-
-/-- The local indices covered by a tile, in increasing order. -/
-private def tileRecords (tile : SharedTile) : List (MOpcode × ℕ) :=
-  (List.range' tile.localStart (2 ^ tile.logSize)).map (Prod.mk tile.opcode)
-
-/-- The low set bits of a count tile the corresponding suffix of its records. -/
-private theorem classSuffix (op : MOpcode) (count n : ℕ) :
-    (((List.range n).reverse.filter fun h => count.testBit h).map
-      fun h => (⟨op, count - count % 2 ^ (h + 1), h, 0⟩ : SharedTile)).flatMap tileRecords =
-    (List.range' (count - count % 2 ^ n) (count % 2 ^ n)).map (Prod.mk op) := by
-  induction n with
-  | zero => simp [Nat.mod_one]
-  | succ n ih =>
-    have rem := Nat.mod_le count (2 ^ (n + 1))
-    rw [pow_succ, Nat.mod_mul] at rem
-    rw [List.range_succ, List.reverse_append, List.reverse_singleton, List.singleton_append,
-      List.filter_cons]
-    by_cases bit : count / 2 ^ n % 2 = 1
-    · have start : count - count % 2 ^ n = count - count % 2 ^ (n + 1) + 2 ^ n := by
-        rw [bit, mul_one] at rem
-        rw [pow_succ, Nat.mod_mul, bit, mul_one]
-        omega
-      simp only [Nat.testBit_eq_decide_div_mod_eq (x := count) (i := n), bit, decide_true,
-        ↓reduceIte, List.map_cons, List.flatMap_cons, ih]
-      unfold tileRecords
-      dsimp only
-      rw [start, ← List.map_append, List.range'_append_1]
-      have len : 2 ^ n + count % 2 ^ n = count % 2 ^ (n + 1) := by
-        rw [pow_succ, Nat.mod_mul, bit, mul_one, add_comm]
-      rw [len]
-    · have zero : count / 2 ^ n % 2 = 0 := by omega
-      have len : count % 2 ^ (n + 1) = count % 2 ^ n := by
-        rw [pow_succ, Nat.mod_mul, zero, mul_zero, add_zero]
-      simp only [Nat.testBit_eq_decide_div_mod_eq (x := count) (i := n), bit,
-        decide_false, Bool.false_eq_true, ↓reduceIte, ih, len]
-
-/-- Placement changes offsets only, so a rank looks up its entry in the expanded tiles. -/
-private theorem lookupPlaced (tiles : List SharedTile) (start rank : ℕ) (hr : start ≤ rank) :
-    (((placeTiles start tiles).find? fun tile =>
-      decide (tile.offset ≤ rank ∧ rank < tile.offset + 2 ^ tile.logSize)).map fun tile =>
-        (tile.opcode, tile.localStart + (rank - tile.offset))) =
-      (tiles.flatMap tileRecords)[rank - start]? := by
-  induction tiles generalizing start with
-  | nil => simp [placeTiles]
-  | cons tile tiles ih =>
-    rw [placeTiles, List.find?_cons, List.flatMap_cons]
-    by_cases hit : rank < start + 2 ^ tile.logSize
-    · have bound : rank - start < 2 ^ tile.logSize := by omega
-      rw [List.getElem?_append_left (by simpa [tileRecords] using bound)]
-      simp [hr, hit, tileRecords, List.getElem?_range' bound]
-    · rw [List.getElem?_append_right (by simp [tileRecords]; omega)]
-      simp only [hr, hit, and_false, decide_false, tileRecords, List.length_map,
-        List.length_range', Nat.sub_sub]
-      exact ih _ (by omega)
-
-/-- The expanded tiles in the order in which the bridge looks up ranks. -/
-private def placedRecords (plan : ConfiguredLayout) :=
-  ((MOpcode.all.flatMap fun op => classTiles op (plan.layout.counts op)).mergeSort
-    fun a b => decide (b.logSize ≤ a.logSize)).flatMap tileRecords
-
-/-- Sorting by tile height permutes the concatenated local ranges. -/
-private theorem recordsPerm (plan : ConfiguredLayout) :
-    (placedRecords plan).Perm (MOpcode.all.flatMap fun op =>
-      (List.range (plan.layout.counts op)).map (Prod.mk op)) := by
-  unfold placedRecords
-  refine (List.Perm.flatMap_right tileRecords (List.mergeSort_perm _ _)).trans ?_
-  rw [List.flatMap_assoc]
-  suffices h : ∀ op, (classTiles op (plan.layout.counts op)).flatMap tileRecords =
-      (List.range (plan.layout.counts op)).map (Prod.mk op) by
-    simp only [h, List.Perm.refl]
-  intro op
-  have bound : plan.layout.counts op < 2 ^ 32 := by
-    rw [plan.census]
-    cases plan.header.integer.toOption with
-    | none => exact Nat.two_pow_pos _
-    | some counts => exact UInt32.toNat_lt _
-  rw [classTiles, classSuffix, Nat.mod_eq_of_lt bound, Nat.sub_self, List.range_eq_range']
 
 /-- Global lookup enumerates the local indices without repetitions. -/
 private theorem rankEnumeration (plan : ConfiguredLayout) :
@@ -121,18 +46,18 @@ private theorem rankEnumeration (plan : ConfiguredLayout) :
       index < plan.layout.counts op := by
   have lookup (rank : ℕ) : plan.rankRecord rank = (placedRecords plan)[rank]? := by
     unfold ConfiguredLayout.rankRecord recordTiles placedRecords
-    rw [lookupPlaced _ _ _ (Nat.zero_le _), Nat.sub_zero]
+    rw [placeTiles_lookup _ _ _ (Nat.zero_le _), Nat.sub_zero]
   have len : (placedRecords plan).length = plan.liveRecords := by
-    rw [(recordsPerm plan).length_eq, List.length_flatMap]
+    rw [(placedRecords_perm plan).length_eq, List.length_flatMap]
     simp [ConfiguredLayout.liveRecords]
   have mem (op : MOpcode) (index : ℕ) :
       (op, index) ∈ placedRecords plan ↔ index < plan.layout.counts op := by
     have listed : op ∈ MOpcode.all := by rcases op with op | op <;> cases op <;> decide
-    simp only [(recordsPerm plan).mem_iff, List.mem_flatMap, List.mem_map, List.mem_range,
+    simp only [(placedRecords_perm plan).mem_iff, List.mem_flatMap, List.mem_map, List.mem_range,
       Prod.mk.injEq]
     exact ⟨by rintro ⟨_, _, _, h, rfl, rfl⟩; exact h, fun h => ⟨op, listed, index, h, rfl, rfl⟩⟩
   have distinct : (placedRecords plan).Nodup := by
-    rw [(recordsPerm plan).nodup_iff, List.nodup_flatMap]
+    rw [(placedRecords_perm plan).nodup_iff, List.nodup_flatMap]
     refine ⟨fun op _ => List.nodup_range.map (fun _ _ e => (Prod.mk.inj e).2), ?_⟩
     apply (show MOpcode.all.Nodup by decide).imp
     intro op other different

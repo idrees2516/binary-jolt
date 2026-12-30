@@ -689,6 +689,3 @@ impl ImageDriver for OnDevice<'_> {
         Ok(self.image.columns(factors)?)
     }
 }
-
-#[cfg(all(test, feature = "cuda"))]
-mod tests;

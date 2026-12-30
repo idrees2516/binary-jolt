@@ -928,6 +928,7 @@ fn block_stream_preserves_cut_before_noninvertible_bigint() {
 fn check_streaming_seam(
     check: impl FnOnce(ProgramRequest<'_>, &Admission) -> PipelineResult<()>,
 ) -> PipelineResult<()> {
+    const LOG_CUDA_T: u8 = 14;
     let configuration = RV64IM_ALL_XBIGINT;
     let row = rows::scoped_eth_block_for(configuration, HashSuite::Sha3_256)?;
     let admission = Admission::admit(DescriptorPolicy::release(), &row.encode())?;
@@ -935,11 +936,15 @@ fn check_streaming_seam(
     let mut guest = BlockGuest::new();
     let layout = MemoryLayout::try_new(&guest.memory)?;
     guest.address(10, layout.untrusted_advice_start);
-    guest.words.push(asm::ld(6, 10, 0));
-    guest.pad_to(4096);
-    guest.words.push(0x0263_03b3); // mul x7, x6, x6
+    guest.words.extend([
+        asm::ld(6, 10, 0),
+        asm::lui(11, 2),
+        asm::addi(11, 11, -1),
+        asm::bne(11, 0, -4),
+        0x0263_03b3, // mul x7, x6, x6
+    ]);
     guest.observe_register(7, 36);
-    let request = guest.request(configuration, 12, &advice);
+    let request = guest.request(configuration, LOG_CUDA_T, &advice);
     check(request, &admission)
 }
 

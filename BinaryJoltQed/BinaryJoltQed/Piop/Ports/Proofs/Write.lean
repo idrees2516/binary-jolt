@@ -1,4 +1,4 @@
-import BinaryJoltQed.Piop.Ports.Write
+import BinaryJoltQed.Piop.PortRam.Write
 
 /-!
 # Epoch-1 port records: the committed increments

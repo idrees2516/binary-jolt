@@ -157,17 +157,6 @@ impl CutPlanCache {
     }
 }
 
-#[cfg(test)]
-impl CutPlanCache {
-    pub(crate) fn entry_count(&self) -> usize {
-        self.entries.len()
-    }
-
-    pub(crate) fn artifact_counts(&self) -> (usize, usize, usize) {
-        self.artifacts.counts()
-    }
-}
-
 fn validated_key(
     preprocessing: &ProverPreprocessing<WhirBits>,
 ) -> Result<&ProgramKey<WhirBits>, Box<dyn Error>> {

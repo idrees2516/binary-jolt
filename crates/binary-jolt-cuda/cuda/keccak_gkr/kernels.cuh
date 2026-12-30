@@ -1,5 +1,5 @@
-// The Keccak GKR layer kernels' arithmetic, shared by the CUDA build (`device.cu`) and the
-// host reference build (`host.cpp`). Launch records mirror `src/keccak_gkr/launch.rs`.
+// The Keccak GKR layer kernels' arithmetic, included by `device.cu`. Launch records mirror
+// `src/keccak_gkr/launch.rs`.
 //
 // Only one slice per segment is live. Each 512-instance block has eight
 // words per bit position. The two occupied prefixes share one padding block.
@@ -8,7 +8,6 @@
 
 #include "f128.cuh"
 
-#ifdef __CUDACC__
 #include "device/sponge.cu"
 #include "whir/grind.cuh"
 #define BJK_FN __host__ __device__ __forceinline__
@@ -16,9 +15,6 @@
 // `lo ^ hi` (`(1 ^ z0) ^ z1`) or `guarded_one()` into `f128_mul_guarded()` back to 1.
 __constant__ uint64_t keccak_gkr_clmad_zero;
 __constant__ uint64_t keccak_gkr_clmad_one_zero[2];
-#else
-#define BJK_FN inline
-#endif
 
 namespace bjk {
 using bjc::F128;
@@ -397,18 +393,6 @@ BJK_FN uint64_t clmul24(uint32_t a, uint32_t b) {
 #endif
 }
 
-// The unprojected chi of pack bits a, b = a's next column, c = the one after:
-// ones * (a + c) + b * c on embeddings.
-BJK_FN uint64_t chi_product(const uint32_t* table, uint32_t ones, uint32_t a, uint32_t b,
-                            uint32_t c) {
-  const uint32_t ec = embed(table, c);
-  return clmul24(ones, embed(table, a) ^ ec) ^ clmul24(embed(table, b), ec);
-}
-
-BJK_FN uint32_t pack_bits(const uint64_t* words, uint32_t q) {
-  return uint32_t(words[q / 4] >> (16 * (q % 4))) & 0xffff;
-}
-
 // The packs of a group a point of {0, 1, infinity}^4 combines: digit k of `point` is pack
 // variable k's value, 2 for infinity.
 BJK_FN uint32_t point_packs(uint32_t point) {
@@ -420,50 +404,6 @@ BJK_FN uint32_t point_packs(uint32_t point) {
     if (in) set |= 1u << q;
   }
   return set;
-}
-
-BJK_FN bool point_binary(uint32_t point) {
-  for (uint32_t k = 0; k < 4; ++k, point /= 3)
-    if (point % 3 == 2) return false;
-  return true;
-}
-
-// The XOR of the 16-bit packs of four words that `masks` keeps.
-BJK_FN uint32_t combine(const uint64_t* words, const uint64_t masks[4]) {
-  uint64_t v = 0;
-  for (uint32_t w = 0; w < 4; ++w) v ^= words[w] & masks[w];
-  v ^= v >> 32;
-  v ^= v >> 16;
-  return uint32_t(v) & 0xffff;
-}
-
-BJK_FN void pack_masks(uint32_t set, uint64_t masks[4]) {
-  for (uint32_t w = 0; w < 4; ++w) {
-    masks[w] = 0;
-    for (uint32_t t = 0; t < 4; ++t)
-      if ((set >> (4 * w + t)) & 1) masks[w] |= uint64_t(0xffff) << (16 * t);
-  }
-}
-
-// sum over a row's positions of weight * Q(point) at s, for one half (group) of a block:
-// Q is chi's product on the combined packs, with chi's linear part only at binary points.
-BJK_FN void skip_row(const uint64_t* row, const F128* weights, uint32_t half,
-                     const uint64_t masks[4], bool binary, const uint32_t* table, uint32_t ones,
-                     const F128* powers, F128Accumulator& acc) {
-  for (uint32_t x = 0; x < 5; ++x) {
-    const uint32_t x1 = (x + 1) % 5, x2 = (x + 2) % 5;
-    for (uint32_t z = 0; z < 64; ++z) {
-      const uint32_t b = combine(row + (64 * x1 + z) * WORDS + 4 * half, masks);
-      const uint32_t c = combine(row + (64 * x2 + z) * WORDS + 4 * half, masks);
-      const uint32_t ec = embed(table, c);
-      uint64_t product = clmul24(embed(table, b), ec);
-      if (binary) {
-        const uint32_t a = combine(row + (64 * x + z) * WORDS + 4 * half, masks);
-        product ^= clmul24(ones, embed(table, a) ^ ec);
-      }
-      acc.add(weights[64 * x + z], lookup_bytes(powers, product, 6));
-    }
-  }
 }
 
 // One group's field value of a position: the 256 bits of half a block against the fold of
@@ -501,7 +441,6 @@ BJK_FN uint32_t gather_packs(uint64_t shifted) {
 
 #include "walk.cuh"
 
-#ifdef __CUDACC__
 #define BJK_LOCAL static __device__ inline
 using Duplex = bjg::Sponge;
 static_assert(sizeof(Duplex) == 208);
@@ -589,7 +528,6 @@ BJK_LOCAL void position_terms(const PositionPair& p, F128 kappa, F128 h[4]) {
 
 }  // namespace local
 #undef BJK_LOCAL
-#endif
 
 }  // namespace bjk
 #undef BJK_FN

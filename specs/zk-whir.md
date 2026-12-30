@@ -467,9 +467,15 @@ following coefficient sequence after the main block.
   Every trace row prices this allowance; 64 is the least power of two that admits one
   record for each of the 37 crossing classes. The entry refuses a reservation with
   `Σ_c B_c > A_t` with a typed error before any payload, and Keccak capacities count toward
-  `Σ_c B_c`. The carry law does not price the Keccak stages or the host's two Keccak flag
-  lanes yet, so a Keccak front can exceed the level-0 carry, which the shared plan refuses
-  as below: at `log_T = 6` one Short call needs 2,129 of the 1,451 scheduled cells. M and Xbigint classes take the BitZ route (`specs/zk-bitz.md`),
+  `Σ_c B_c`. A configuration with Xkeccak takes its own private trace rows, keyed by
+  carry mode, sheets and a Keccak flag, whose level-0 carry adds
+  `crates/binary-jolt-verifier/src/whir/lanes.rs::keccak_pads(log_T)` to `G`: the pads of
+  the host's two Keccak flag lanes, the GKR proof of one batch of `max(A_t, 2^9)`
+  permutations, and `1100 + 16 log_T` cells for the other Keccak stages of both
+  partitions. That last term bounds the counted plans of public fronts up to
+  `log_T = 28` and `n_bc = 24`, with Keccak classes alone or beside every crossing class
+  and full Zbc and Xgf128 classes, by at least 130 cells. The term depends only on the
+  descriptor's configuration and `log_T`, and rows without Xkeccak keep their schedules. M and Xbigint classes take the BitZ route (`specs/zk-bitz.md`),
   which release admission refuses. It admits Xgf128 and Zbc classes, which stay
   outside the Classes range and the records host for now: their family stages read the
   capacity tiles, and the prover refuses a class whose live count is below its capacity
@@ -494,8 +500,8 @@ following coefficient sequence after the main block.
   stages with both straddle kinds present, `13 d_c + 146 + t + (d_c + d_b) r + 2(r − 1)`
   with `d_c = ceil(t/4)` cycle digits, `d_b = 8` base digits at `log_K_ram = 32` and
   `r = log₂ A_t + 1` straddle table rounds, and 11 more for the straddle family hosts,
-  which read the host's private activity in place of their public tiles. Every configuration outside BitZ shares the RV64I row: without
-  reservations, Xgf128, Xkeccak or both add one send pad to `G`, which `R` covers.
+  which read the host's private activity in place of their public tiles. Every configuration outside BitZ and Xkeccak shares the RV64I
+  row: without reservations, Xgf128 adds one send pad to `G`, which `R` covers.
   Every admitted `n_bc` gives the same `ceil(W/128)`, and the trace rows price the
   padding-bit run at `n_bc = 1`, its longest. With `G + I` at the RV64I
   maximum (see "Ordinary layout") plus 70 cells, which the extra Exit send, if

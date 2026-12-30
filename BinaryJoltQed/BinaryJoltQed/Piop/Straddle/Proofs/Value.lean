@@ -23,7 +23,6 @@ open BinaryJoltQed.Verifier.Sumcheck (CompressedRound)
 
 attribute [local instance] fieldComparison lawfulFieldComparison
 
-open private lift_bitvec_xor from BinaryJoltQed.Piop.Straddle.Proofs.Link
 open private initial_entry sum_read_cube no_writer xor_odd draw_error
   from BinaryJoltQed.Piop.Straddle.Proofs.Protection
 open private table_sum table_eq split_basis table_ports from BinaryJoltQed.Piop.Straddle.Proofs.Read
@@ -285,7 +284,7 @@ theorem initialMemory_matches_executable : InitialMemoryMatchesExecutable := by
   rw [wordsEval_eq adm.logKRam_le _ _ adm.inputWords (segmentWords_pairwise _ _),
     wordsEval_eq adm.logKRam_le _ _ adm.imageWords adm.imageWords_pairwise, add_comm]
   simp only [EvalContext.mleAt, Admitted.wordAt_imageWords, Admitted.wordAt_inputWords,
-    lift_bitvec_xor, mul_add, Finset.sum_add_distrib]
+    KeyLink.lift_xor_eq_add, mul_add, Finset.sum_add_distrib]
   rfl
 
 /-- The value projection preserves partial claims and the earlier pending openings. -/
@@ -384,7 +383,7 @@ private theorem history_step {n t : ℕ} (initial : Fin (2 ^ n) → BitVec 64)
         (if (accesses i).isStore then 1 else 0) * lift (accesses i).inc b +
         lift (portIncrement records i.val k.val) b := by
   dsimp only
-  rw [ramHistory, lift_bitvec_xor, lift_bitvec_xor, native_increment]
+  rw [ramHistory, KeyLink.lift_xor_eq_add, KeyLink.lift_xor_eq_add, native_increment]
   ring
 
 /-- At a Boolean read cycle, interpolation selects precisely the protected history there. -/

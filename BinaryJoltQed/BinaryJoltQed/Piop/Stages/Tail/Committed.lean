@@ -369,7 +369,7 @@ def rv64iCommittedTailTranscript
           Generic.Transcript.append _ (fun _ => _) trStatic ⟨⟩
 
 /-- **The checks of a `run` line followed by the rest of a block**, for a stage `s` that keeps
-the committed data on every transcript, as `eval_stage_bind`. -/
+the committed data on every transcript, as `Stage.Cert.eval_bind`. -/
 private theorem eval_bind_of_keeps {In Out B : Type} {q : OracleProtocolSpec} {s : Stage O In Out}
     (keeps : ∀ x d tr, ((s.script x).eval d tr).2.2 = d)
     (k : Out → Choreo .oracle (.base O) O Unit Unit B q) (x : In) (d : O.Data)
@@ -431,8 +431,8 @@ theorem eval_rv64iCommittedTail (x : TailInput view shape) (d : O.Data)
   rw [rv64iCommittedTail_eq_bind, rv64iCommittedTailTranscript,
     eval_bind_of_keeps (memoryReadImageValueStage_keepsData admitted bitsOf staticOf),
     eval_bind_of_keeps (memoryBytecodeCommittedStage_keepsData admitted bitsOf staticOf),
-    eval_stage_bind (cycleReductionStage_cert view shape),
-    eval_stage_bind (columnOpeningStage_cert view shape traceOracle),
+    Stage.Cert.eval_bind (cycleReductionStage_cert view shape),
+    Stage.Cert.eval_bind (columnOpeningStage_cert view shape traceOracle),
     eval_bind_of_keeps (staticOpenings_keeps staticOracle)]
   exact Prod.ext (congrArg (_ ++ ·) (congrArg (_ ++ ·) (congrArg (_ ++ ·)
     (congrArg (_ ++ ·) (List.append_nil _))))) rfl

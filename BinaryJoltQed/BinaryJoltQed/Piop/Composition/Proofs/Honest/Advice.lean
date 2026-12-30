@@ -14,8 +14,9 @@ open Integer Integer.Records Spec Rv64i
 open private contains covered_span from BinaryJoltQed.Piop.Integer.Records.Proofs.Witness.Packing
 open Integer.Records.Admission
 open private shared_tiles from BinaryJoltQed.Piop.Integer.Records.Proofs.Admission.Plan
-open private rank_record rank_lookup tileRecords mem_records records_nodup from
+open private rank_record rank_lookup mem_records records_nodup from
   BinaryJoltQed.Piop.Integer.Records.Proofs.Bridge
+open BinaryJoltQed.Piop.Integer.Records.LayoutProof (tileRecords)
 open private wideRecords wide_index from BinaryJoltQed.Piop.Integer.Records.Proofs.Witness.Ranks
 open private grid_entry from BinaryJoltQed.Piop.Composition.Proofs.Honest.Port.Rows
 open private slice_entry from BinaryJoltQed.Piop.Composition.Proofs.Honest.Grid
@@ -37,10 +38,10 @@ private theorem paired_column (cell : ℕ) (bound : cell < 64) :
   simp only [rows, List.length_cons, List.length_nil, Nat.mod_add_div] at entry
   exact entry
 
-variable {shape : Spec.Shape} {inst : Instance shape} (live : LivePlan inst)
+variable {shape : Spec.Shape} {inst : Instance shape} (live : Configured.LivePlan inst)
 
 /-- Header tiles and the placement reader give the same rank to every class index. -/
-theorem LivePlan.rank_entry {op : MOpcode} {index : ℕ}
+theorem Configured.LivePlan.rank_entry {op : MOpcode} {index : ℕ}
     (active : index < live.front.packing.placement.counts op) :
     inst.integerRanks[(live.front.packing.placement.recordRanks op index).1]? =
       some (op, index) := by
@@ -50,7 +51,7 @@ theorem LivePlan.rank_entry {op : MOpcode} {index : ℕ}
   exact entry
 
 /-- Every live rank fits even when the allocator rounds the length up to a power of two. -/
-theorem LivePlan.rank_bound {op : MOpcode} {index rank : ℕ}
+theorem Configured.LivePlan.rank_bound {op : MOpcode} {index rank : ℕ}
     (entry : inst.integerRanks[rank]? = some (op, index)) :
     rank < live.front.packing.placement.ranks := by
   have layout := selectedLayout inst
@@ -60,7 +61,7 @@ theorem LivePlan.rank_bound {op : MOpcode} {index rank : ℕ}
   exact member
 
 /-- The common advice width is 32 whenever the writer pairs or separates two halves. -/
-theorem LivePlan.half_width (mixed : live.front.packing.placement.mixed) :
+theorem Configured.LivePlan.half_width (mixed : live.front.packing.placement.mixed) :
     2 ^ live.integer.adviceWidth = 32 := by
   let p := live.front.packing.placement
   have nz : p.wideCount ≠ 0 := by
@@ -160,7 +161,8 @@ variable (table : Fin (2 ^ shape.logT) → Fin 256 → Bool)
   (straddles : List StraddleRecord) (integer : List Constraints.Run.MRecord)
 
 /-- The packed shared reader returns the named bit, including the unused upper twins. -/
-theorem LivePlan.shared_bit (rank cell : ℕ) (hr : rank < live.front.packing.placement.ranks)
+theorem Configured.LivePlan.shared_bit (rank cell : ℕ)
+    (hr : rank < live.front.packing.placement.ranks)
     (hc : cell < 2 ^ live.front.packing.placement.wordLogStride) :
     let p := live.front.packing.placement
     p.packedBit (inst.placeRecords table straddles integer) p.sharedSpans 0 rank cell =
@@ -197,7 +199,7 @@ private theorem wide_entry (p : RecordPlacement) (op : MOpcode) (index : ℕ)
     exact get
 
 /-- Retaining the original rank when filtering wide records locates the writer's upper row. -/
-theorem LivePlan.upper_entry (op : MOpcode) (index : ℕ)
+theorem Configured.LivePlan.upper_entry (op : MOpcode) (index : ℕ)
     (active : index < live.front.packing.placement.counts op) (wide : op.width = 64) :
     let p := live.front.packing.placement
     ((inst.integerRanks.map Prod.fst).zipIdx.filter fun pair =>

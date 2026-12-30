@@ -2,8 +2,6 @@
 
 mod joint;
 mod program;
-#[cfg(all(test, feature = "test-utils", feature = "cuda"))]
-mod tests;
 
 use binary_jolt_arith::integer::{Key, MOpcode, Record, RecordWord};
 use binary_jolt_prover::bitz::front::PlacedGeometry;
@@ -497,17 +495,6 @@ impl FactorPlan {
         let mut lengths = Program::sizes(member, metadata, fields);
         lengths[4] += 4; // bjc_sparse::Cursor
         lengths
-    }
-
-    #[cfg(all(test, feature = "cuda", feature = "test-utils"))]
-    fn input_len(&self, member: [u64; 7]) -> usize {
-        // Four replay fields followed by the transcript draws. A decoder
-        // additionally borrows normalized IDs, values and the first tensor.
-        if member[0] == 2 {
-            4 + 2 + 3 + (1usize << self.row_log) + self.column_log as usize
-        } else {
-            4 + member[2] as usize + 8
-        }
     }
 }
 

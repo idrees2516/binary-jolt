@@ -6,14 +6,14 @@ import BinaryJoltQed.Piop.Integer.Proofs.Bigint.FrontError
 /-!
 # The prime-field prefix of the RV64IM integer front
 
-The first part of the integer front chooses the prime $q$ and runs the PIOP over
-$\mathbb{F}_q$ that reduces the integer equations of the M records to one query on their logical
+The first part of the integer front chooses the prime `q` and runs the PIOP over
+`𝔽_q` that reduces the integer equations of the M records to one query on their logical
 bits (`crates/binary-jolt-verifier/src/bitz/front.rs:382-390`):
 
 * the prime choice, `prime::verify_stream` (`front.rs:382`): a published Proth prime with no
   draw, or a sampled prime from the raw draws of the transcript
   (`crates/binary-jolt-verifier/src/bitz/prime/mod.rs:158-165`);
-* the PIOP over $\mathbb{F}_q$, `integer_query_stream` (`front.rs:451`): the joint draw of the
+* the PIOP over `𝔽_q`, `integer_query_stream` (`front.rs:451`): the joint draw of the
   zero-check point and the equation weights, the record rounds of degree two, the claimed
   residues, the claim weights, the bit rounds of degree two and the final bit value
   (`crates/binary-jolt-verifier/src/bitz/piop/verify.rs:148`, `verify_stream`).
@@ -21,7 +21,7 @@ bits (`crates/binary-jolt-verifier/src/bitz/front.rs:382-390`):
 `bitzPrefixOStage` is this script (`Integer.IntegerStage.modularPrefix`) as an oracle stage on
 the committed data of the front. It keeps the data, and an honest run fails only when the prime
 sampler aborts, with probability `primeAbortProbability`. Its soundness error is the prime's
-share and the atoms of the PIOP over $\mathbb{F}_q$ (`Rv64imContext.prefixErrorBound`).
+share and the atoms of the PIOP over `𝔽_q` (`Rv64imContext.prefixErrorBound`).
 
 ## Main definitions
 
@@ -63,13 +63,15 @@ namespace Rv64imContext
 variable (ctx : Rv64imContext)
 
 /-- **The soundness error of the prefix along any run**: the share of the prime choice
-(`primeShare`: zero for a fixed prime, $k/P_{\mathrm{lower}} + 2^{-128}$ for a sampled one), and
-$m + [E > 1] + 2m + 1 + 2n$ atoms of a wide draw reduced modulo $q$, for $m$ record variables,
-$E$ equations and $n$ bit variables: the joint draw, two per record round, one for the claim
+(`primeShare`: zero for a fixed prime, `k/P_lower + 2^(-128)` for a sampled one), and
+`m + [E > 1] + 2m + 1 + 2n` atoms of a wide draw reduced modulo `q`, for `m` record variables,
+`E` equations and `n` bit variables: the joint draw, two per record round, one for the claim
 weights and two per bit round (`crates/binary-jolt-verifier/src/bitz/plan/prime.rs::FqSites`).
 The prime share uses the prime count that the source's interval stores; with only the
-nonemptiness bound of `Composition.idealInterval` it is at least one for a full-width class (see
-the implementation notes of `M/Front/Context.lean`). -/
+nonemptiness bound of `Composition.idealInterval` it is at least one for a full-width class. At
+the planner's source, with the published interval, it is at most `1/P + 2^(-128) < 1`
+(`Rv64imContext.prefixErrorBound_le_planned`, `publishedPrimeShare_lt_one`; see the
+implementation notes of `M/Front/Context.lean`). -/
 def prefixErrorBound : ℝ≥0∞ :=
   primeShare ctx.source ctx.front.plan.system.logBound +
     ((ctx.front.plan.system.logRecords +
@@ -78,8 +80,8 @@ def prefixErrorBound : ℝ≥0∞ :=
       ℝ≥0∞) * wideDrawAtom ctx.source.primeLow
 
 /-- **The prime-field prefix as an oracle stage.** From the claims `x` before the prime choice,
-the verifier chooses $q$, runs the PIOP over $\mathbb{F}_q$ and outputs `x` beside the pending
-query $(q, r, u)$ on the logical record bits. The committed data does not change. The input claim
+the verifier chooses `q`, runs the PIOP over `𝔽_q` and outputs `x` beside the pending
+query `(q, r, u)` on the logical record bits. The committed data does not change. The input claim
 is that the carried claims hold and the integer equations hold on the record bits
 (`IntegerStage.inputLanguage`); the output claim is that the carried claims hold and the query is
 true, with a positive modulus that fits every exponent level (`IntegerStage.queryLanguage`). An

@@ -1,11 +1,7 @@
 // Included inside namespace bjk. Each tile covers 256 instances of one segment.
 #pragma once
 
-#ifdef __CUDACC__
 #define BJK_WALK __device__ __forceinline__
-#else
-#define BJK_WALK inline
-#endif
 
 // Four neighboring threads own one aligned 32-byte sector. Both halves
 // of a 512-instance group are consecutive CTAs and never share a word.
@@ -24,22 +20,13 @@ static_assert(sizeof(WalkTile<false>) == 48 * 1024);
 static_assert(sizeof(WalkTile<true>) == 20 * 1024);
 
 // A thread keeps the 25 lanes at one bit position across parity exchanges.
-// The host driver runs the same phases in lockstep over all positions.
 struct WalkSlices {
-#ifdef __CUDACC__
   uint64_t lanes[LANES];
-#else
-  uint64_t lanes[WALK_THREADS][LANES];
-#endif
 
   template <typename Work>
   BJK_WALK void each(Work work) {
-#ifdef __CUDACC__
     work(threadIdx.x, lanes);
     __syncthreads();
-#else
-    for (uint32_t t = 0; t < WALK_THREADS; ++t) work(t, lanes[t]);
-#endif
   }
 };
 
@@ -72,9 +59,7 @@ BJK_WALK uint64_t column_parity(const uint64_t* a, uint32_t x) {
 // here and apply the final T^128 locally at each bit position.
 template <bool SingleInverse>
 BJK_WALK void inverse_parities(WalkSlices& slices, WalkTile<SingleInverse>& tile) {
-#ifdef __CUDACC__
 #pragma unroll
-#endif
   for (uint32_t k = 0; k < 6; ++k) {
     const uint32_t d = 1u << k;
     slices.each([&](uint32_t t, uint64_t*) {
@@ -170,7 +155,6 @@ BJK_WALK void walk_tile(const WalkLaunch& l, WalkTile<SingleInverse>& tile, uint
   }
 }
 
-#ifdef __CUDACC__
 template <bool SingleInverse>
 __global__ void __launch_bounds__(WALK_THREADS, 2) walk_kernel(WalkLaunch l, const uint32_t* error) {
   if (error && *error) return;
@@ -186,15 +170,5 @@ inline cudaError_t launch_walk_tiles(const WalkLaunch& l, const uint32_t* error,
     walk_kernel<false><<<blocks, WALK_THREADS, 0, s>>>(l, error);
   return cudaGetLastError();
 }
-#else
-inline void host_walk(const WalkLaunch& l) {
-  WalkTile<false> multi;
-  WalkTile<true> single;
-  for (uint32_t b = 0; b < l.extent.groups.stored * l.extent.segments * WALK_TILES; ++b) {
-    if (l.from == l.to + 1) walk_tile(l, single, b);
-    else walk_tile(l, multi, b);
-  }
-}
-#endif
 
 #undef BJK_WALK

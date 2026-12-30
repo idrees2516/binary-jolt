@@ -68,13 +68,14 @@ pub enum RowId {
     },
     /// A planner-only private (zero-knowledge) trace candidate at logical size `t` on
     /// `2^sheets` committed sheets with `carry` fields after the trace at level 0, the carry
-    /// of `mode`, on the first trace set's rate and shrink `(1, 2)`. It names no verifier
-    /// set.
+    /// of `mode` and, when `keccak`, of a configuration with Xkeccak, on the first trace set's
+    /// rate and shrink `(1, 2)`. It names no verifier set.
     Private {
         t: u32,
         carry: u64,
         mode: CarryMode,
         sheets: u32,
+        keccak: bool,
     },
 }
 
@@ -124,11 +125,15 @@ impl Display for RowId {
                 carry,
                 mode,
                 sheets,
+                keccak,
             } => {
                 write!(f, "private {} trace t={t} carry={carry}", mode.name())?;
-                match sheets {
-                    0 => Ok(()),
-                    _ => write!(f, " sheets=2^{sheets}"),
+                if *sheets > 0 {
+                    write!(f, " sheets=2^{sheets}")?;
+                }
+                match keccak {
+                    false => Ok(()),
+                    true => write!(f, " keccak"),
                 }
             }
             RowId::Static { b_s } => write!(f, "static b_s={b_s}"),

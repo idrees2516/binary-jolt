@@ -96,8 +96,6 @@ impl Geometry {
 
 #[cfg(all(test, feature = "cuda", feature = "test-utils"))]
 pub(crate) mod test_support {
-    use binary_jolt_verifier::bitz::piop::BigintCounts;
-
     use super::CompactSource;
 
     pub(crate) const SOURCE: CompactSource = CompactSource {
@@ -105,6 +103,4 @@ pub(crate) mod test_support {
         source_id: 7,
         trace_rows: 1 << 16,
     };
-
-    pub(crate) const B: BigintCounts = [5, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 }

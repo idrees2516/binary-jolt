@@ -582,7 +582,7 @@ fn shared_ticks_keep_the_clear_products() {
     let _ = F128::take_multiplication_counts();
     execution(&prepared, &proof).unwrap();
     let measured = F128::take_multiplication_counts().iter().sum::<u64>();
-    assert_eq!(measured, 58155, "shared-tick proof products {measured}");
+    assert_eq!(measured, 58071, "shared-tick proof products {measured}");
 }
 
 #[cfg(feature = "binary-mul-count")]
