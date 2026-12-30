@@ -1,0 +1,52 @@
+=== Channel.lean ===
+
+
+
+
+
+
+
+105
+120
+120
+true
+true
+true
+792
+792
+'BinaryJoltQed.PqSig.Omelette.Channel.channel_count' depends on axioms: [propext, Quot.sound]
+'BinaryJoltQed.PqSig.Omelette.Channel.channel_total' depends on axioms: [propext, Quot.sound]
+'BinaryJoltQed.PqSig.Omelette.Channel.pairLaw_sum' depends on axioms: [propext, Quot.sound]
+'BinaryJoltQed.PqSig.Omelette.Channel.grid_check' depends on axioms: [propext, grid_check._native.native_decide.ax_1_1]
+'BinaryJoltQed.PqSig.Omelette.Channel.matchings_check' depends on axioms: [propext,
+ Quot.sound,
+ matchings_check._native.native_decide.ax_1_1]
+'BinaryJoltQed.PqSig.Omelette.Channel.norm_check' depends on axioms: [norm_check._native.native_decide.ax_1_1]
+=== Projection.lean ===
+true
+true
+true
+true
+'BinaryJoltQed.PqSig.Omelette.Projection.add_one_mul_geomSum' does not depend on any axioms
+'BinaryJoltQed.PqSig.Omelette.Projection.geomSum_eq_inv' does not depend on any axioms
+'BinaryJoltQed.PqSig.Omelette.Projection.geomSum_one_even' depends on axioms: [propext, Quot.sound]
+'BinaryJoltQed.PqSig.Omelette.Projection.geomSum_one_odd' depends on axioms: [propext, Quot.sound]
+'BinaryJoltQed.PqSig.Omelette.Projection.geom_nat' depends on axioms: [propext, Quot.sound]
+'BinaryJoltQed.PqSig.Omelette.Projection.moment_swap' depends on axioms: [propext]
+'BinaryJoltQed.PqSig.Omelette.Projection.gvec_closed' depends on axioms: [propext]
+'BinaryJoltQed.PqSig.Omelette.Projection.moment_projection_closed' depends on axioms: [propext]
+'BinaryJoltQed.PqSig.Omelette.Projection.proj_check' depends on axioms: [proj_check._native.native_decide.ax_1_1]
+'BinaryJoltQed.PqSig.Omelette.Projection.nat_shadow_check' depends on axioms: [nat_shadow_check._native.native_decide.ax_1_1]
+'BinaryJoltQed.PqSig.Omelette.Projection.swap_check' depends on axioms: [swap_check._native.native_decide.ax_1_1]
+'BinaryJoltQed.PqSig.Omelette.Projection.gvec_check' depends on axioms: [gvec_check._native.native_decide.ax_1_1]
+=== F128.lean ===
+true
+true
+true
+'BinaryJoltQed.PqSig.Omelette.F128.padd_comm' does not depend on any axioms
+'BinaryJoltQed.PqSig.Omelette.F128.padd_assoc' does not depend on any axioms
+'BinaryJoltQed.PqSig.Omelette.F128.pmul_comm' depends on axioms: [propext]
+'BinaryJoltQed.PqSig.Omelette.F128.pmul_cons_left' depends on axioms: [propext]
+'BinaryJoltQed.PqSig.Omelette.F128.mod_defining' does not depend on any axioms
+'BinaryJoltQed.PqSig.Omelette.F128.law_check' depends on axioms: [propext, law_check._native.native_decide.ax_1_1]
+'BinaryJoltQed.PqSig.Omelette.F128.id_check' depends on axioms: [propext, id_check._native.native_decide.ax_1_1]
