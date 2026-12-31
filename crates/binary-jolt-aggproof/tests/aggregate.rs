@@ -373,3 +373,25 @@ fn the_splitmix_stream_is_reproducible() {
     assert_eq!(table_a, table_b);
     assert!(table_a.iter().any(|c| *c != F128::from_raw(0)));
 }
+
+// keep: (c) ground-truth invariant — the stacked witness is the member-major
+// packing of every table, zero-padded to the balanced layout.
+#[test]
+fn the_stacked_witness_is_the_member_major_packing() {
+    use binary_jolt_aggproof::packing::{pack_table, stacked_witness};
+    use binary_jolt_kestrel::ring::RingElt;
+
+    let profile = profile(2, 2, 6);
+    let members = members(profile, 5);
+    let tables = aggregate::all_tables(&members);
+    let (params, witness) = stacked_witness(KAPPA, SEED, &tables);
+    let expected: Vec<_> = tables.iter().flat_map(|table| pack_table(table)).collect();
+    let rows = params.rows;
+    assert_eq!(params.columns, expected.len().div_ceil(rows));
+    for (index, ring) in expected.iter().enumerate() {
+        assert_eq!(&witness.columns()[index / rows][index % rows], ring, "ring {index}");
+    }
+    for index in expected.len()..rows * params.columns {
+        assert_eq!(witness.columns()[index / rows][index % rows], RingElt::zero());
+    }
+}

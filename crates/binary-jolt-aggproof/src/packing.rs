@@ -44,9 +44,18 @@ fn cell_words(value: &F128) -> [u32; 4] {
     ]
 }
 
-/// Packs one member table into ring elements, cell-major: cell `i`'s four
-/// words land at coefficients `4·(i mod 32) .. 4·(i mod 32) + 4` of ring
-/// `i / 32`.
+/// One ring element from the next [`CELLS_PER_RING`] cells: cell `i`'s four
+/// words at coefficients `4·i .. 4·i + 4`.
+fn pack_ring(cells: &[F128]) -> RingElt {
+    let mut coefficients = [0_u64; RING_COEFFICIENTS];
+    for (index, words) in cells.iter().take(CELLS_PER_RING).map(cell_words).enumerate() {
+        let base = index * 4;
+        coefficients[base..base + 4].copy_from_slice(&words.map(u64::from));
+    }
+    RingElt::from_coefficients(coefficients)
+}
+
+/// Packs one member table into ring elements, cell-major.
 ///
 /// The table's cell count must be a multiple of [`CELLS_PER_RING`] — every
 /// cube the lane admits (`2^k`, `k ≥ 5`) is.
@@ -56,26 +65,18 @@ fn cell_words(value: &F128) -> [u32; 4] {
 /// module's shape checks reject such tables before packing.
 #[must_use]
 pub fn pack_table(table: &[F128]) -> Vec<RingElt> {
-    table
-        .chunks(CELLS_PER_RING)
-        .map(|chunk| {
-            let mut coefficients = [0_u64; RING_COEFFICIENTS];
-            for (index, words) in chunk.iter().map(cell_words).enumerate() {
-                let base = index * 4;
-                coefficients[base] = u64::from(words[0]);
-                coefficients[base + 1] = u64::from(words[1]);
-                coefficients[base + 2] = u64::from(words[2]);
-                coefficients[base + 3] = u64::from(words[3]);
-            }
-            RingElt::from_coefficients(coefficients)
-        })
-        .collect()
+    assert!(table.len() % CELLS_PER_RING == 0, "the table is a whole number of rings");
+    table.chunks(CELLS_PER_RING).map(pack_ring).collect()
 }
 
 /// The stacked witness of `tables`: their ring elements table-major,
 /// reshaped into the flat lane's balanced `rows × columns` layout, the
 /// last column zero-padded to the row count, with the parameters that
 /// layout commits under.
+///
+/// One pass, in place: every ring slot of the layout is written once,
+/// straight from the cells it packs, the columns split across the pool —
+/// no per-table allocation, no second copy of the witness.
 #[must_use]
 pub fn stacked_witness(
     kappa: usize,
@@ -83,18 +84,36 @@ pub fn stacked_witness(
     tables: &[&[F128]],
 ) -> (AjtaiParams, OwnedColumns) {
     use rayon::prelude::*;
-    let rings: Vec<RingElt> = tables
-        .par_iter()
-        .flat_map_iter(|table| pack_table(table))
+    // Where each table's rings start in the member-major sequence.
+    let mut total = 0_usize;
+    let starts: Vec<usize> = tables
+        .iter()
+        .map(|table| {
+            let start = total;
+            total += table.len() / CELLS_PER_RING;
+            start
+        })
         .collect();
-    let rows = rings.len().isqrt().max(1);
-    let columns = rings.len().div_ceil(rows).max(1);
-    let mut witness: Vec<Vec<RingElt>> = Vec::with_capacity(columns);
-    for column in rings.chunks(rows) {
-        let mut full = column.to_vec();
-        full.resize(rows, RingElt::zero());
-        witness.push(full);
-    }
+    let rows = total.isqrt().max(1);
+    let columns = total.div_ceil(rows).max(1);
+    let mut witness: Vec<Vec<RingElt>> = (0..columns)
+        .into_par_iter()
+        .map(|_| vec![RingElt::zero(); rows])
+        .collect();
+    witness
+        .par_iter_mut()
+        .enumerate()
+        .for_each(|(column, slots)| {
+            for (row, slot) in slots.iter_mut().enumerate() {
+                let index = column * rows + row;
+                if index >= total {
+                    return;
+                }
+                let table = starts.partition_point(|&start| start <= index) - 1;
+                let ring = index - starts[table];
+                *slot = pack_ring(&tables[table][ring * CELLS_PER_RING..]);
+            }
+        });
     let params = AjtaiParams {
         kappa,
         rows,
