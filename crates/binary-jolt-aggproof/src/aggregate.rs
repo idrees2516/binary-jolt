@@ -271,8 +271,8 @@ pub fn verify(
     statement.check_shape()?;
     let members = statement.members.len();
     let profile = statement.profile;
-    let shout_rounds = profile.residuals_total(members).ilog2() as usize + profile.cells_log;
     if profile.residuals_per_member > 0 {
+        let shout_rounds = profile.residuals_total(members).ilog2() as usize + profile.cells_log;
         match &proof.shout {
             Some(shout) if shout.messages.len() == shout_rounds => {}
             _ => return Err(VerifyError::Shape),
