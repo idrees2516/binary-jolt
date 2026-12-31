@@ -99,8 +99,8 @@ impl Profile {
         if self.cells_log < MIN_CELLS_LOG {
             return Err(ProfileError::Cells);
         }
-        if !(self.residuals_per_member.is_power_of_two()
-            && self.evaluations_per_member.is_power_of_two()
+        if !((self.residuals_per_member == 0 || self.residuals_per_member.is_power_of_two())
+            && (self.evaluations_per_member == 0 || self.evaluations_per_member.is_power_of_two())
             && self.residuals_per_member + self.evaluations_per_member > 0)
         {
             return Err(ProfileError::Counts);

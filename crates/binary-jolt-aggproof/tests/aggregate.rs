@@ -245,9 +245,9 @@ fn mutation_sweep_rejects_every_field_flip() {
             mutations += 1;
         }
     }
-    // 4 twist rounds · 3 + 4 member claims, 4 shout rounds · 3: 28
-    // mutations, every one rejected.
-    assert_eq!(mutations, 28);
+    // Six twist rounds · 3 + 4 member claims, eight shout rounds
+    // (log₂(4) selector + 6 member) · 3: 46 mutations, every one rejected.
+    assert_eq!(mutations, 46);
 }
 
 // keep: (d) wire determinism — the same inputs produce the same proof.
