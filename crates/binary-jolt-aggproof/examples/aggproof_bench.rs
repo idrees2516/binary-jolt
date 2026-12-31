@@ -97,7 +97,7 @@ fn main() {
             let params = AggParams {
                 kappa,
                 cells_log,
-                seed: [0x5EED; 32],
+                seed: [0x5E; 32],
             };
 
             // The commitment layer alone.
