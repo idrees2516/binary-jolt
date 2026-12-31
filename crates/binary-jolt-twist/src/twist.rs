@@ -98,6 +98,66 @@ fn sample<T: Challenger>(challenger: &mut T, count: usize) -> Vec<F128> {
     (0..count).map(|_| challenger.challenge()).collect()
 }
 
+#[cfg(feature = "parallel")]
+use rayon::prelude::*;
+
+/// The members' tables, copied for the in-place folds.
+fn owned_tables(tables: &[&[F128]]) -> Vec<Vec<F128>> {
+    #[cfg(feature = "parallel")]
+    return tables.par_iter().map(|table| table.to_vec()).collect();
+    #[cfg(not(feature = "parallel"))]
+    tables.iter().map(|table| table.to_vec()).collect()
+}
+
+/// The members' equality tables.
+fn eq_tables(points: &[&[F128]]) -> Vec<Vec<F128>> {
+    #[cfg(feature = "parallel")]
+    return points.par_iter().map(|point| eq_table(point)).collect();
+    #[cfg(not(feature = "parallel"))]
+    points.iter().map(|point| eq_table(point)).collect()
+}
+
+/// One member's weighted round message: `ρ_j·(T_j ⊙ eq_j)` as
+/// `[c0, c1, c2]`.
+fn weighted_message(table: &[F128], eq: &[F128], weight: F128) -> [F128; 3] {
+    let part = pair_message(table, eq);
+    [weight * part[0], weight * part[1], weight * part[2]]
+}
+
+fn add_messages(a: [F128; 3], b: [F128; 3]) -> [F128; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+/// The batched round message `Σ_j ρ_j·(T_j ⊙ eq_j)`. Every member's part
+/// is independent: under the `parallel` feature the members split across
+/// the pool, and the exact commutative field sum keeps the message
+/// identical to the serial walk's.
+fn batched_message(tables: &[Vec<F128>], eqs: &[Vec<F128>], weights: &[F128]) -> [F128; 3] {
+    #[cfg(feature = "parallel")]
+    return tables
+        .par_iter()
+        .zip(eqs)
+        .zip(weights)
+        .map(|((table, eq), weight)| weighted_message(table, eq, *weight))
+        .reduce(|| [zero(), zero(), zero()], add_messages);
+    #[cfg(not(feature = "parallel"))]
+    tables
+        .iter()
+        .zip(eqs)
+        .zip(weights)
+        .map(|((table, eq), weight)| weighted_message(table, eq, *weight))
+        .fold([zero(), zero(), zero()], add_messages)
+}
+
+/// Binds every table's leading variable to `r`, in place: the tables are
+/// independent, so under the `parallel` feature they fold across the pool.
+fn fold_all(tables: &mut [Vec<F128>], r: F128) {
+    #[cfg(feature = "parallel")]
+    tables.par_iter_mut().for_each(|table| fold(table, r));
+    #[cfg(not(feature = "parallel"))]
+    tables.iter_mut().for_each(|table| fold(table, r));
+}
+
 /// The challenge-weighted member combination `Σ_j w_j·T_j` — the table
 /// whose single evaluation the caller authenticates.
 #[must_use]
@@ -156,29 +216,19 @@ pub fn prove_twist<T: Challenger>(
     // The batched walk: the summand is Σ_j ρ_j·T_j(x)·eq(r_j, x) — one
     // degree-2 round message per round, every member riding the same
     // round.
-    let mut ts: Vec<Vec<F128>> = tables.iter().map(|table| table.to_vec()).collect();
-    let mut es: Vec<Vec<F128>> = points.iter().map(|point| eq_table(point)).collect();
+    let mut ts: Vec<Vec<F128>> = owned_tables(tables);
+    let mut es: Vec<Vec<F128>> = eq_tables(points);
     let mut round_messages = Vec::with_capacity(cells_log);
     let mut bound = Vec::with_capacity(cells_log);
     for _ in 0..cells_log {
-        let mut message = [zero(), zero(), zero()];
-        for ((t, e), weight) in ts.iter().zip(&es).zip(&rho) {
-            let part = pair_message(t, e);
-            message[0] += *weight * part[0];
-            message[1] += *weight * part[1];
-            message[2] += *weight * part[2];
-        }
+        let message = batched_message(&ts, &es, &rho);
         for value in &message {
             challenger.observe(value);
         }
         let r = challenger.challenge();
         bound.push(r);
-        for t in &mut ts {
-            fold(t, r);
-        }
-        for e in &mut es {
-            fold(e, r);
-        }
+        fold_all(&mut ts, r);
+        fold_all(&mut es, r);
         round_messages.push(message);
     }
 

@@ -11,7 +11,10 @@ publish = false
 description = "The aggregate lane: kestrel-committed multilinear claims batched through one BinaryTwist walk under the Keccak lane transcript, with the Guan scheduler's streaming frontier"
 
 [features]
-default = []
+default = ["parallel"]
+# The provers' per-member work across the rayon pool; the proofs are
+# byte-identical to the serial provers' (the serial verifiers pin it).
+parallel = ["binary-jolt-twist/parallel"]
 test-utils = []
 
 [dependencies]

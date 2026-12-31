@@ -118,6 +118,66 @@ pub(crate) fn pair_message(w: &[F128], t: &[F128]) -> [F128; 3] {
     message
 }
 
+#[cfg(feature = "parallel")]
+use rayon::prelude::*;
+
+/// The pair message of one large table across the pool: the pairs split
+/// into even-aligned chunks, each a serial message, the chunk messages
+/// summed — exact, so identical to the serial walk's.
+#[cfg(feature = "parallel")]
+fn pair_message_parallel(w: &[F128], t: &[F128]) -> [F128; 3] {
+    const CHUNK: usize = 4096;
+    w.par_chunks(CHUNK)
+        .zip(t.par_chunks(CHUNK))
+        .map(|(w, t)| pair_message(w, t))
+        .reduce(
+            || [zero(), zero(), zero()],
+            |a, b| [a[0] + b[0], a[1] + b[1], a[2] + b[2]],
+        )
+}
+
+/// The walk's round message over the combined cube: serial, or across the
+/// pool under the `parallel` feature.
+fn walk_message(w: &[F128], t: &[F128]) -> [F128; 3] {
+    #[cfg(feature = "parallel")]
+    return pair_message_parallel(w, t);
+    #[cfg(not(feature = "parallel"))]
+    pair_message(w, t)
+}
+
+/// Binds one large table's leading variable to `r` through a scratch
+/// buffer — the interleaved in-place fold cannot split across threads, so
+/// the pairs fold into `scratch` and the two swap.
+#[cfg(feature = "parallel")]
+fn fold_swapped(table: &mut Vec<F128>, scratch: &mut Vec<F128>, r: F128) {
+    table
+        .par_chunks_exact(2)
+        .map(|pair| pair[0] + r * (pair[0] + pair[1]))
+        .collect_into_vec(scratch);
+    std::mem::swap(table, scratch);
+}
+
+/// The walk's two folds: serial, or through the caller's scratch buffers
+/// under the `parallel` feature.
+fn walk_fold(
+    w: &mut Vec<F128>,
+    t: &mut Vec<F128>,
+    r: F128,
+    scratches: &mut (Vec<F128>, Vec<F128>),
+) {
+    #[cfg(feature = "parallel")]
+    {
+        fold_swapped(w, &mut scratches.0, r);
+        fold_swapped(t, &mut scratches.1, r);
+    }
+    #[cfg(not(feature = "parallel"))]
+    {
+        let _ = scratches;
+        fold(w, r);
+        fold(t, r);
+    }
+}
+
 fn observe_head<T: Challenger>(challenger: &mut T, members_log: usize, cells_log: usize) {
     challenger.observe_bytes(SHOUT_DOMAIN);
     challenger.observe(&F128::from_raw(u128::try_from(members_log).unwrap_or(0)));
@@ -203,15 +263,15 @@ pub fn prove_shout<T: Challenger>(
     let mut t = place(members);
     let mut messages = Vec::with_capacity(members_log + cells_log);
     let mut bound = Vec::with_capacity(members_log + cells_log);
+    let mut scratches = (Vec::new(), Vec::new());
     for _ in 0..members_log + cells_log {
-        let message = pair_message(&w, &t);
+        let message = walk_message(&w, &t);
         for value in &message {
             challenger.observe(value);
         }
         let r = challenger.challenge();
         bound.push(r);
-        fold(&mut w, r);
-        fold(&mut t, r);
+        walk_fold(&mut w, &mut t, r, &mut scratches);
         messages.push(message);
     }
     let final_claim = t[0];

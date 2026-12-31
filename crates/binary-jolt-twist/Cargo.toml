@@ -15,9 +15,14 @@ default = []
 test-utils = []
 # Counts the kernels' field multiplications through jolt-field's counters.
 mul-count = ["jolt-field/binary-mul-count"]
+# Splits the provers' per-member work across the rayon pool. The field sums
+# are exact and commutative, so the proofs are byte-identical to the serial
+# provers' and the serial verifiers pin that.
+parallel = ["dep:rayon"]
 
 [dependencies]
 jolt-field = { workspace = true, features = ["binary"] }
+rayon = { workspace = true, optional = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]

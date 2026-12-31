@@ -151,7 +151,8 @@ impl From<ProfileError> for VerifyError {
 
 /// The public statement of a batch: the members' evaluation points and
 /// values, member-major.
-fn public_of(members: &[Member]) -> Vec<MemberPublic> {
+#[must_use]
+pub fn public_of(members: &[Member]) -> Vec<MemberPublic> {
     members
         .iter()
         .map(|member| MemberPublic {
@@ -169,11 +170,15 @@ fn public_of(members: &[Member]) -> Vec<MemberPublic> {
 
 /// Every member's tables in binding order: residuals, then evaluation
 /// tables, member-major.
-fn all_tables(members: &[Member]) -> Vec<&[F128]> {
+#[must_use]
+pub fn all_tables(members: &[Member]) -> Vec<&[F128]> {
     members.iter().flat_map(Member::tables).collect()
 }
 
-fn stack_and_commit(
+/// The commitment layer alone: the stacked kestrel pass over every
+/// member's tables. Public for the stage-timed benchmarks.
+#[must_use]
+pub fn stack_and_commit(
     params: &AggParams,
     profile: &Profile,
     members: &[Member],
