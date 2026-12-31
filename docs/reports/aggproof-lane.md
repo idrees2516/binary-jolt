@@ -44,36 +44,35 @@ set bit of the push count; at a power-of-two count the single standing proof
 **is** the one-shot compact aggregate (tested byte-equal).
 
 ## Numbers (InstaBox `binary-jolt-6vgem`, 4 vCPU AMD EPYC, 7.8 GiB, rustc 1.99.0, `cargo bench`)
-
 The provers' per-member work runs across the rayon pool (`parallel`, the
 lane's default feature); the proofs are byte-identical to the serial
 provers'. Profile: `κ = 5`, 2 residuals and 2 evaluations per member; the
 succinct mode. Times in seconds.
 
-| m | k | prove | verify | naive direct | bytes succ / rev | stream |
-|---:|---:|---:|---:|---:|---:|---:|
-| 1,024 | 5 | 0.02 | 0.0008 | 0.0003 | 66,576 / 2,163,728 | 3.8 s (11,264 walks, 1,023 folds) |
-| 16,384 | 5 | 0.20 | 0.0121 | 0.0092 | 1,049,808 / 34,604,240 | — |
-| 65,536 | 5 | 0.78 | 0.0490 | 0.0398 | 4,195,632 / 138,413,360 | — |
-| 1,024 | 8 | 0.08 | 0.0010 | 0.0037 | 66,864 / 16,844,080 | 6.7 s (11,264 walks, 1,023 folds) |
-| 16,384 | 8 | 1.41 | 0.0163 | 0.0584 | 1,050,096 / 269,485,552 | — |
-| 65,536 | 8 | 7.33 | 0.0658 | 0.2415 | 4,195,920 / 1,077,937,744 | — |
-| 256 | 12 | 0.35 | 0.0004 | 0.0107 | 18,000 / 67,126,864 | 5.9 s (2,304 walks, 255 folds) |
-| 1,024 | 12 | 1.25 | **0.0014** | 0.0421 | **67,248** / 268,502,704 | 26.8 s (11,264 walks, 1,023 folds) |
-| 4,096 | 12 | 6.17 | 0.0055 | 0.1659 | 263,952 / 1,074,005,776 | — |
+| m | k | prove | verify | naive direct | bytes succ / rev |
+|---:|---:|---:|---:|---:|---:|
+| 1,024 | 5 | 0.03 | 0.0008 | 0.0005 | 66,576 / 2,163,728 |
+| 16,384 | 5 | 0.20 | 0.0135 | 0.0094 | 1,049,808 / 34,604,240 |
+| 65,536 | 5 | **0.64** | 0.0519 | 0.0402 | 4,195,632 / 138,413,360 |
+| 1,024 | 8 | 0.08 | 0.0011 | 0.0038 | 66,864 / 16,844,080 |
+| 16,384 | 8 | 1.07 | 0.0166 | 0.0606 | 1,050,096 / 269,485,552 |
+| 65,536 | 8 | 4.22 | 0.0656 | 0.2328 | 4,195,920 / 1,077,937,744 |
+| 256 | 12 | 0.25 | 0.0004 | 0.0105 | 18,000 / 67,126,864 |
+| 1,024 | 12 | 0.87 | **0.0014** | 0.0434 | **67,248** / 268,502,704 |
+| 4,096 | 12 | 3.60 | 0.0055 | 0.1776 | 263,952 / 1,074,005,776 |
 
 **What the numbers say:**
 
 - **The verifier's win opens with the cube.** At k = 12, 1,024 members
   carrying 2,048 residuals and 2,048 evaluation claims verify through two
-  walks in **1.4 ms** against **42 ms** of direct evaluation (30×); the
+  walks in **1.4 ms** against **43 ms** of direct evaluation (30×); the
   structural gap is O(k·m) against O(m·2^k) — 341× at k = 12 — and it
   doubles with every cube dimension. At the minimum cube the walks are not
-  cheaper than direct evaluation (49 ms against 40 ms at 65,536 members): a
+  cheaper than direct evaluation (52 ms against 40 ms at 65,536 members): a
   32-cell table is too small to amortize the per-claim bookkeeping. Both
   figures exclude the binding — the succinct verifier returns the leftovers
   for the caller to authenticate, and the revealed verifier pays the commit
-  again (0.84 s at k = 12, m = 1,024) and checks every claim directly.
+  again (0.65 s at k = 12, m = 1,024) and checks every claim directly.
 - **The succinct proof is linear in the members today**: 64–66 bytes per
   member — 67 KB for 1,024, 4.2 MB for 65,536. The shout's rounds and the
   twist's rounds are a few hundred bytes; the bulk is the 2·m·e member claims
@@ -82,93 +81,130 @@ succinct mode. Times in seconds.
 - **Both walks ride one transcript.** The shout and the twist draw from one
   challenger bound to the commitment digest; the composed transcript is
   what the QROM analysis owes.
-- **Streaming costs the binary counter's log factor, honestly.** 1,024
-  pushes take 26.8 s at k = 12 against 1.25 s one-shot: 11,264 member-walks
-  — the singleton + merge ledger — against 1,024, plus per-batch commitment
-  setup. The frontier agrees with the scheduler oracle after every push
-  (1,023 folds mirrored) and ends byte-equal to the one-shot aggregate.
-- **Tests:** 17 green — both modes' acceptance, single-walk profiles, the
+- **Streaming costs the binary counter's log factor, honestly.** The
+  frontier agrees with the scheduler oracle after every push (1,023 folds
+  mirrored at 1,024 pushes) and ends byte-equal to the one-shot aggregate;
+  the walk ledger is 11,264 member-walks for 1,024 pushes — the singleton +
+  merge ledger — and each batch carries its own commitment setup.
+- **Tests:** 18 green — both modes' acceptance, single-walk profiles, the
   tamper battery (values, round messages, member claims, folded claim, shout
   messages and final claim, digests, swapped and non-vanishing reveals), a
   systematic sweep over every succinct field (46 flips, all rejected), shape
-  rejections, determinism, both streaming laws, and the reference reducer's
-  ground truth; the twist suite's 25 tests pass with and without
-  `parallel`. Clippy reports nothing in the crate when its lint levels are
-  capped to warnings (a plain run stops first in the fork's pre-existing
-  `binary-jolt-kestrel`, which carries 37 deny-level findings); the repo's
-  style, file-size, spec-index and citation checks pass for the lane's
-  files.
+  rejections, determinism, both streaming laws, the reference reducer's
+  ground truth, and the stacked witness's member-major packing; the twist
+  suite's 25 tests pass with and without `parallel`. Clippy reports nothing
+  in the crate when its lint levels are capped to warnings (a plain run
+  stops first in the fork's pre-existing `binary-jolt-kestrel`, which
+  carries 37 deny-level findings); the repo's style, file-size, spec-index
+  and citation checks pass for the lane's files.
 
 ## Throughput and the paper's frontier
 
 The Kestrel paper's signature-aggregation headline (Table 10) is Peregrine's
 **73,213 Falcon-512 signatures/s** on a 16-vCPU Zen 5 — the "~65,000
-proofs/s" frontier. Our provers now split their per-member work across the
-pool (`binary-jolt-twist`'s `parallel` feature: byte-identical proofs, the
-serial verifiers pin it), and the stage-timed ladder reads:
+proofs/s" frontier. The provers split their per-member work across the pool
+(`binary-jolt-twist`'s `parallel` feature: byte-identical proofs, the serial
+verifiers pin it), and the stage-timed ladder reads:
 
 | k | members | witness / member | commit | shout | twist | prove | **proofs/s** | witness rate |
 |---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 5 | 16,384 | 2 KB | 0.15 s | 0.04 s | 0.03 s | 0.20 s | 81,518 | 0.17 GB/s |
-| 5 | 65,536 | 2 KB | 0.49 s | 0.13 s | 0.12 s | **0.78 s** | **83,604** | 0.17 GB/s |
-| 8 | 16,384 | 16 KB | 0.92 s | 0.31 s | 0.17 s | 1.41 s | 11,655 | 0.19 GB/s |
-| 8 | 65,536 | 16 KB | 5.02 s | 1.17 s | 0.96 s | 7.33 s | 8,943 | 0.15 GB/s |
-| 12 | 1,024 | 64 KB | 0.84 s | 0.29 s | 0.10 s | 1.25 s | 819 | 0.21 GB/s |
-| 12 | 4,096 | 64 KB | 5.71 s | 1.07 s | 0.40 s | 6.17 s | 664 | 0.17 GB/s |
+| 5 | 16,384 | 2 KB | 0.11 s | 0.05 s | 0.04 s | 0.20 s | 82,561 | 0.17 GB/s |
+| 5 | 65,536 | 2 KB | 0.33 s | 0.17 s | 0.13 s | **0.64 s** | **103,023** | 0.21 GB/s |
+| 8 | 16,384 | 16 KB | 0.60 s | 0.32 s | 0.18 s | 1.07 s | 15,371 | 0.25 GB/s |
+| 8 | 65,536 | 16 KB | 4.29 s | 1.19 s | 0.86 s | 4.22 s | 15,531 | 0.25 GB/s |
+| 12 | 1,024 | 64 KB | 0.65 s | 0.32 s | 0.10 s | 0.87 s | 1,180 | 0.31 GB/s |
+| 12 | 4,096 | 64 KB | 2.30 s | 1.08 s | 0.40 s | 3.60 s | 1,139 | 0.30 GB/s |
+
+**Where the commit time goes** (`cargo run --release --example commit_probe -p
+binary-jolt-aggproof`, the 65,536-member shape, 262,144 ring elements on
+four cores): the packing of the member tables into ring elements 0.11 s,
+the kestrel setup 0.02 s, the commit kernel 0.25 s at four threads (0.46 s
+at two, 0.88 s at one). In the fork's parity benchmark's units
+(ring-coefficient bytes per second) the kernel runs at 1,087 MB/s — 272 MB/s
+per core — against the benchmark's own 1,065–1,163 MB/s on this host with
+its generated witness, and the parity run (`--example kestrel_bench`) reads
+450/880/1,163/1,084 MB/s at its 2^20..2^26 cells: the lane's kernel sits at
+the fork's parity rate. Before the single-pass packing it did not look that
+way: the packing allocated one vector per table and copied the witness
+again, 0.66 s against the kernel's 0.25 s.
 
 **The honest reading:**
 
 - **The frontier is crossed at the minimum cube, on the lane's unit**:
   65,536 members of 2 KB (two residuals and two evaluation claims over
-  32-cell tables) aggregate in 0.78 s on four vCPUs — 83,604 proofs/s,
+  32-cell tables) aggregate in 0.64 s on four vCPUs — 103,023 proofs/s,
   above the paper's 73,213/s on sixteen. The paper's unit is one Falcon-512
   check inside a single 95.5 KB aggregate of 32,768; ours is a member
   statement of tables and claims, at 64 bytes per member today.
 - **The proofs-per-second figure is a function of the member's witness
   size, and the ladder shows it honestly**: the witness rate holds at
-  0.15–0.21 GB/s across every row, because the kestrel commit — 62–92% of
-  the prove — is linear in witness bits. A 16 KB member runs at ~9–12K/s, a
-  64 KB member at ~700–800/s. A Falcon-512 verification or a Keccak-f
-  permutation carries more witness than 2 KB, so matching the paper's rate
-  on *those* statements needs the commit-rate work below, not a smaller
-  member.
-- **Per vCPU, the commit stage is behind the paper's engine**: 0.069 GB/s
-  of witness here (134 MB in 0.49 s on four vCPUs) against the paper's
-  4.13 GB/s for Kestrel_F2's 2.72-billion-bit commit on sixteen Zen 5
-  vCPUs — 0.26 GB/s per vCPU, about 3.7× ours. The sandbox's EPYC exposes
-  AVX-512 and GFNI and the kestrel engine detects them at runtime, so the
-  gap is the flat engine's per-ring cost, not a missing instruction set.
-- **The walks are no longer the bottleneck**: the parallel twist runs the
-  65,536-member evaluation batch in 0.12 s at k = 5 and 0.96 s at k = 8;
-  before the feature the serial walks dominated (the k = 12, 1,024-member
-  prove was 2.88 s; it is 1.25 s now).
+  0.17–0.31 GB/s across the rows, because the kestrel commit — half the
+  prove at the minimum cube, more at the larger cubes — is linear in
+  witness bits. A 16 KB member runs at ~15K/s, a 64 KB member at
+  ~1,100–1,200/s. A Falcon-512 verification or a Keccak-f permutation
+  carries more witness than 2 KB, so matching the paper's rate on *those*
+  statements needs the commit-rate work below, not a smaller member.
+- **Per vCPU, the paper's engine commits about 1.9× more witness**: the
+  kernel takes 0.25 s for 134 MB on four vCPUs (0.13 GB/s per vCPU) against
+  the paper's 4.13 GB/s for Kestrel_F2's 2.72-billion-bit commit on sixteen
+  (0.26 GB/s per vCPU). The paper packs one witness bit per ring coefficient
+  where the lane packs 32; the sandbox's EPYC exposes AVX-512 and GFNI and
+  the kestrel engine detects them at runtime, so the gap is the flat
+  engine's per-ring cost, not a missing instruction set.
+- **The walks are the other half**: the parallel shout and twist take
+  0.30 s of the minimum cube's 0.64 s; before the `parallel` feature the
+  serial walks dominated (the k = 12, 1,024-member prove was 2.88 s; it is
+  0.87 s now).
 - **The GPU numbers are a different hardware class**: flock-pack's 33,344
   lattice client proofs/s for 75 KB proofs runs on a Blackwell GPU; its own
   64-core CPU rate is ~1,700/s. No GPU sits in this sandbox.
 
 **The path to the frontier on statement-sized members**: (1) the commit
-engine's per-ring cost — the profiler puts 87% of the commit in the fork's
-`rns.rs` NTT/MAC blocks, the paper's first engineering spike, and the
-paper's engine runs 3.7× faster per vCPU; (2) the closing leftover
-authentication, which turns today's 64 bytes per member into a proof
-logarithmic in the batch, as the paper's 95.5 KB is for 32,768 signatures;
-(3) statement reducers over the fork's GKR lanes, so a Keccak-f permutation
-or a Falcon check is the member — the seam this lane already exposes.
+kernel is at the fork's parity rate and the paper's engine is still 1.9×
+ahead per vCPU in witness terms — the profiler puts 87% of the commit in
+the fork's `rns.rs` NTT/MAC blocks, the paper's first engineering spike;
+(2) the closing leftover authentication, which turns today's 64 bytes per
+member into a proof logarithmic in the batch, as the paper's 95.5 KB is for
+32,768 signatures; (3) statement reducers over the fork's GKR lanes, so a
+Keccak-f permutation or a Falcon check is the member — the seam this lane
+already exposes.
+
 
 ## The honest scope and the roadmap
 
 The succinct mode's leftovers — the placed residuals' and the
 challenge-weighted combination's evaluations at their bound points — are
 deferred to the caller, as every reduction lane in this fork defers its
-openings. The closing piece is the **kestrel quotient/folding sumcheck**
-(`quotient.rs`'s "congruence plus norm in one sumcheck" through
-`folding.rs`' k-layer reset): it proves each leftover as a public linear
-functional of the stacked witness. Then a `ProofKind::Aggregate` envelope
-(kind 1 is unassigned) admitted through a registered descriptor row, so
-epoch-1 proofs' final openings ride this lane end to end. The Ethereum
-statement families — Keccak-f[1600] permutations, BLS12-381 and secp256k1
-signature checks, KZG openings — land as `StatementReducer` implementations
-over the fork's existing GKR lanes.
+openings. **Closing them cannot run over this commitment as packed.** The
+leftovers are linear over F₂₁₂₈ in the member tables, and the stacked
+commitment packs each cell as four 32-bit words over `R_q` with odd `q`:
+GHASH multiplication mixes those words nonlinearly, so no ring-linear
+argument over the flat commitment checks a binary-field claim. The
+kestrel crate's opening is a fold-and-reveal proof of knowledge, not an
+evaluation argument, and `quotient.rs` is Peregrine's Falcon lifting. The
+two completions:
+
+1. **Bind the succinct mode's witness with the fork's binary-field
+   commitment (WHIR).** One sumcheck of the stacked polynomial against the
+   walks' weight polynomial — the product of the fold weights over the
+   member index with the eq polynomial over the cube — reduces every
+   leftover to a single evaluation, which WHIR opens. The prover pays one
+   more walk-sized sumcheck and a hash-based commitment of the witness; the
+   proof drops from 64 bytes per member to the opening's size and the
+   verifier stops touching the members. The kestrel commitment stays the
+   revealed mode's and the streaming frontier's binding.
+2. **The conductor-243 lane's evaluation protocol** (the paper's
+   KestrelF2): its `R(3)/2R(3) ≅ F₂^162` bridge is what makes binary claims
+   ring-linear, at the price of the binary packing — one witness bit per
+   ring coefficient against the lane's 32 — and of an evaluation protocol
+   the fork does not carry yet.
+
+Either way, a `ProofKind::Aggregate` envelope (kind 1 is unassigned)
+admitted through a registered descriptor row lets epoch-1 proofs' final
+openings ride this lane end to end. The Ethereum statement families —
+Keccak-f[1600] permutations, BLS12-381 and secp256k1 signature checks, KZG
+openings — land as `StatementReducer` implementations over the fork's
+existing GKR lanes.
 
 ## Reproducing
 
@@ -176,5 +212,7 @@ over the fork's existing GKR lanes.
 git checkout proof-aggregation
 RUSTFLAGS="-C target-feature=+avx2,+pclmulqdq" cargo test --release -p binary-jolt-aggproof
 RUSTFLAGS="-C target-feature=+avx2,+pclmulqdq" cargo bench -p binary-jolt-aggproof --bench aggproof_bench
+RUSTFLAGS="-C target-feature=+avx2,+pclmulqdq" cargo run --release --example commit_probe -p binary-jolt-aggproof
+RUSTFLAGS="-C target-feature=+avx2,+pclmulqdq" cargo run --release --example kestrel_bench -p binary-jolt-kestrel
 # AGGPROOF_LADDER, AGGPROOF_CELLS_LOG, AGGPROOF_RESIDUALS, AGGPROOF_EVALUATIONS, AGGPROOF_KAPPA override the sweep
 ```
