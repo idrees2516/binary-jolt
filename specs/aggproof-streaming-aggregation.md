@@ -106,15 +106,25 @@ regenerates. CPU coverage only; the lane has no CUDA path.
 
 ### Performance
 
+The provers' per-member work splits across the rayon pool behind the lane's
+default `parallel` feature (which switches `binary-jolt-twist`'s provers to
+the pool too); the proofs are byte-identical to the serial provers', which
+the serial verifiers and the twist suite run both ways pin.
+
 The benchmark reports, per `(members, cells_log)` cell of the ladder: the
-one-shot prove and verify in both modes, the naive direct-verification
-baseline, the succinct and revealed proof sizes, and the streaming
-frontier's amortized cost and walk ledger against the one-shot batch. The
-expected profile on a four-vCPU host: the succinct verify sits below the
-timer's granularity while the naive baseline grows as `m·2^k`; the
-succinct proof is logarithmic in the cube and linear in the member count;
-the streamed walk work is the binary counter's `log₂ n` factor over the
-one-shot batch.
+commit, shout and twist stages, the one-shot succinct prove and verify, the
+proofs-per-second rate, the naive direct-verification baseline, the succinct
+and revealed proof sizes, and the streaming frontier's amortized cost and
+walk ledger against the one-shot batch. Measured on a four-vCPU host: the
+commit stage is linear in witness bits and the witness rate holds at
+0.15–0.21 GB/s across the ladder, so the proofs-per-second figure is a
+function of the member's witness size — 83,604/s for 2 KB members at
+`cells_log = 5`, 664/s for 64 KB members at `cells_log = 12`. The succinct
+verifier's advantage over the naive baseline opens with the cube (parity at
+`cells_log = 5`, 30× at `cells_log = 12`); the succinct proof is logarithmic
+in the cube and linear in the member count until the leftover
+authentication lands; the streamed walk work is the binary counter's
+`log₂ n` factor over the one-shot batch.
 
 ## Design
 

@@ -83,7 +83,7 @@ pub fn stacked_witness(
     tables: &[&[F128]],
 ) -> (AjtaiParams, OwnedColumns) {
     use rayon::prelude::*;
-    let mut rings: Vec<RingElt> = tables
+    let rings: Vec<RingElt> = tables
         .par_iter()
         .flat_map_iter(|table| pack_table(table))
         .collect();

@@ -178,11 +178,7 @@ pub fn all_tables(members: &[Member]) -> Vec<&[F128]> {
 /// The commitment layer alone: the stacked kestrel pass over every
 /// member's tables. Public for the stage-timed benchmarks.
 #[must_use]
-pub fn stack_and_commit(
-    params: &AggParams,
-    profile: &Profile,
-    members: &[Member],
-) -> Commitment {
+pub fn stack_and_commit(params: &AggParams, members: &[Member]) -> Commitment {
     let tables = all_tables(members);
     let (ajtai_params, columns) =
         stacked_witness(params.kappa, params.seed, &tables);
@@ -213,7 +209,7 @@ pub fn prove(
         member.check_shape(profile)?;
     }
 
-    let commitment = stack_and_commit(params, profile, members);
+    let commitment = stack_and_commit(params, members);
     let statement = AggregateStatement {
         params: params.clone(),
         profile: *profile,
@@ -350,7 +346,7 @@ pub fn verify(
                 }
             }
         }
-        let commitment = stack_and_commit(&statement.params, &profile, reveal);
+        let commitment = stack_and_commit(&statement.params, reveal);
         if commitment.digest != statement.digest {
             return Err(VerifyError::CommitmentMismatch);
         }

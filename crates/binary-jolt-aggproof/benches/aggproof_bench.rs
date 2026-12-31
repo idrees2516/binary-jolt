@@ -118,7 +118,7 @@ fn main() {
 
             // The stages, timed on their own public pieces.
             let t_commit = Instant::now();
-            let commitment = aggregate::stack_and_commit(&params, &profile, &members);
+            let commitment = aggregate::stack_and_commit(&params, &members);
             let commit_s = t_commit.elapsed().as_secs_f64();
             let statement = binary_jolt_aggproof::AggregateStatement {
                 params: params.clone(),
@@ -154,7 +154,7 @@ fn main() {
             let rate = count as f64 / prove_s;
 
             let t2 = Instant::now();
-            aggregate::verify(&succinct.statement, &succinct.proof)
+            let _ = aggregate::verify(&succinct.statement, &succinct.proof)
                 .expect("the succinct verification");
             let verify_s = t2.elapsed().as_secs_f64();
 
