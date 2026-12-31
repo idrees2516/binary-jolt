@@ -170,10 +170,13 @@ fn tampered_member_claim_is_rejected() {
     assert!(aggregate::verify(&outcome.statement, &proof).is_err());
 }
 
-// keep: (e) soundness rejection — a tampered fold weight breaks the
-// folded claim.
+// keep: (e) soundness rejection — a tampered folded claim breaks the
+// second-stage fold's balance. (The proof's restated fold weights are
+// caller-facing material: the verifier samples its own weights from the
+// transcript and never reads the restated ones, so the folded value is
+// the soundness surface.)
 #[test]
-fn tampered_fold_weight_is_rejected() {
+fn tampered_folded_claim_is_rejected() {
     let fixture = fixture(4, 6);
     let outcome = aggregate::prove(
         Mode::Succinct,
@@ -184,7 +187,7 @@ fn tampered_fold_weight_is_rejected() {
     )
     .unwrap();
     let mut proof = outcome.proof.clone();
-    proof.twist.fold_weights[0] += F128::from_raw(1);
+    proof.twist.folded_claim += F128::from_raw(1);
     assert!(aggregate::verify(&outcome.statement, &proof).is_err());
 }
 
