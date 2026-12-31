@@ -1,28 +1,38 @@
 //! The aggregate statement and its canonical transcript binding.
 //!
 //! The statement is everything the verifier holds before the proof: the
-//! lane parameters, the stacked commitment's 32-byte digest, and the
-//! members' claims — one evaluation point and one claimed value per
-//! member. The binding order both sides absorb is canonical: the digest
-//! rides as the challenger's session id (absorbed by the duplex's init,
-//! before the domain label), then every member's point coordinates and
-//! value, member-major. The twist's own head (its domain, the member and
-//! cell counts) follows inside the walk.
+//! lane parameters, the reduction [`Profile`], the stacked commitment's
+//! 32-byte digest, and the members' public claims — the evaluation points
+//! and values. The residuals are the prover's witness: the statement says
+//! only that they vanish, the shout proves it.
+//!
+//! The binding order both sides absorb is canonical: the digest rides as
+//! the challenger's session id (absorbed by the duplex's init, before the
+//! domain label), then the label, the member count and the profile's three
+//! dimensions, then every member's evaluation points and values,
+//! member-major. The shout's and the twist's own heads follow inside their
+//! walks.
 
 use binary_jolt_twist::twist::Challenger;
 use binary_jolt_twist::F128;
 use binary_jolt_twist::MAX_LOG_MEMBERS;
 
-use crate::packing::MIN_CELLS_LOG;
+use crate::profile::Profile;
 
 /// The label of the member-binding absorb, after the domain label.
-pub const MEMBERS_LABEL: &[u8] = b"binary-jolt-aggproof/members/v1";
+pub const MEMBERS_LABEL: &[u8] = b"binary-jolt-aggproof/members/v2";
 
-/// One member's claim: the table committed under the statement's digest
-/// evaluates to `value` at `point`.
+/// One member's public claims: the evaluation points and values.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MemberClaim {
-    /// The claim's evaluation point, one coordinate per cube dimension.
+pub struct MemberPublic {
+    /// The member's evaluation claims, in binding order.
+    pub evaluations: Vec<EvaluationPublic>,
+}
+
+/// One evaluation claim's public part.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EvaluationPublic {
+    /// The evaluation point.
     pub point: Vec<F128>,
     /// The claimed evaluation.
     pub value: F128,
@@ -33,44 +43,58 @@ pub struct MemberClaim {
 pub struct AggParams {
     /// The flat commitment's module rank `κ`.
     pub kappa: usize,
-    /// The members' common cube: every table holds `2^cells_log` cells.
-    pub cells_log: usize,
     /// The flat matrices' 32-byte expansion seed — public, transparent.
     pub seed: [u8; 32],
 }
 
-/// The aggregate statement: the lane parameters, the stacked commitment's
-/// digest, and the members' claims.
+/// The aggregate statement: the lane parameters, the profile, the stacked
+/// commitment's digest, and the members' public claims.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AggregateStatement {
     /// The lane parameters.
     pub params: AggParams,
+    /// The reduction shape every member shares.
+    pub profile: Profile,
     /// The stacked kestrel commitment's digest — the transcript's session
     /// id.
     pub digest: [u8; 32],
-    /// The members' claims, in binding order.
-    pub members: Vec<MemberClaim>,
+    /// The members' public claims, in binding order.
+    pub members: Vec<MemberPublic>,
 }
 
 impl AggregateStatement {
-    /// Absorbs the member binding into `challenger`: the label, then every
-    /// member's point coordinates and value, member-major. Both the prover
-    /// and the verifier call this between the challenger's construction
-    /// and the twist walk — the canonical order the challenges below are a
-    /// function of.
-    pub fn bind_members<T: Challenger>(&self, challenger: &mut T) {
+    /// Absorbs the statement's public part into `challenger`: the label,
+    /// the member count and the profile, then every member's evaluation
+    /// points and values. Both sides call this between the challenger's
+    /// construction and the walks — the canonical order the challenges
+    /// below are a function of.
+    pub fn bind<T: Challenger>(&self, challenger: &mut T) {
         challenger.observe_bytes(MEMBERS_LABEL);
+        challenger.observe(&F128::from_raw(self.members.len() as u128));
+        challenger.observe(&F128::from_raw(self.profile.cells_log as u128));
+        challenger.observe(&F128::from_raw(self.profile.residuals_per_member as u128));
+        challenger.observe(&F128::from_raw(self.profile.evaluations_per_member as u128));
         for member in &self.members {
-            for coordinate in &member.point {
-                challenger.observe(coordinate);
+            for claim in &member.evaluations {
+                for coordinate in &claim.point {
+                    challenger.observe(coordinate);
+                }
+                challenger.observe(&claim.value);
             }
-            challenger.observe(&member.value);
         }
     }
 
-    /// Checks the statement's shape: a power-of-two member count the twist
-    /// admits, a cube at least one ring element wide, every point matching
-    /// the cube.
+    /// The evaluation claims of the whole batch, in binding order.
+    #[must_use]
+    pub fn evaluation_claims(&self) -> Vec<&EvaluationPublic> {
+        self.members
+            .iter()
+            .flat_map(|member| member.evaluations.iter())
+            .collect()
+    }
+
+    /// Checks the statement's shape: a batchable power-of-two member count
+    /// carrying the profile, every member's claims matching it.
     ///
     /// # Errors
     /// Returns [`StatementShapeError`] naming the violated dimension.
@@ -79,15 +103,16 @@ impl AggregateStatement {
         if members == 0 || !members.is_power_of_two() || members > 1 << MAX_LOG_MEMBERS {
             return Err(StatementShapeError::Members);
         }
-        if self.params.cells_log < MIN_CELLS_LOG {
-            return Err(StatementShapeError::Cells);
-        }
-        if self
-            .members
-            .iter()
-            .any(|member| member.point.len() != self.params.cells_log)
-        {
-            return Err(StatementShapeError::Points);
+        self.profile.check_shape()?;
+        let fits = self.members.iter().all(|member| {
+            member.evaluations.len() == self.profile.evaluations_per_member
+                && member
+                    .evaluations
+                    .iter()
+                    .all(|claim| claim.point.len() == self.profile.cells_log)
+        });
+        if !fits {
+            return Err(StatementShapeError::Member);
         }
         Ok(())
     }
@@ -100,10 +125,16 @@ pub enum StatementShapeError {
     /// batching ceiling.
     #[error("the member count is not a batchable power of two")]
     Members,
-    /// The cube is smaller than one ring element.
-    #[error("the cube is smaller than one ring element")]
-    Cells,
-    /// A member's point does not match the cube.
-    #[error("a member's point does not match the cube")]
-    Points,
+    /// The profile is not batchable.
+    #[error("the profile is not batchable")]
+    Profile,
+    /// A member's public claims do not match the profile.
+    #[error("a member's claims do not match the profile")]
+    Member,
+}
+
+impl From<crate::profile::ProfileError> for StatementShapeError {
+    fn from(_: crate::profile::ProfileError) -> Self {
+        Self::Profile
+    }
 }

@@ -72,15 +72,13 @@ pub fn pack_table(table: &[F128]) -> Vec<RingElt> {
         .collect()
 }
 
-/// The stacked witness of `members` tables of `2^cells_log` cells: the
-/// members' ring elements member-major, reshaped into the flat lane's
-/// balanced `rows × columns` layout, the last column zero-padded to the
-/// row count, with the parameters that layout commits under.
+/// The stacked witness of `tables`: their ring elements table-major,
+/// reshaped into the flat lane's balanced `rows × columns` layout, the
+/// last column zero-padded to the row count, with the parameters that
+/// layout commits under.
 #[must_use]
 pub fn stacked_witness(
     kappa: usize,
-    cells_log: usize,
-    members: usize,
     seed: [u8; 32],
     tables: &[&[F128]],
 ) -> (AjtaiParams, OwnedColumns) {

@@ -1,72 +1,87 @@
-//! The aggregate protocol: the stacked kestrel commitment, the twist walk,
-//! and the two verification modes.
+//! The aggregate protocol: the stacked kestrel commitment, the shout and
+//! the twist walks over one transcript, and the two verification modes.
 //!
-//! **Prove**: pack all members into the stacked flat-lattice witness and
-//! commit — the transparent, O(1)-memory kestrel pass whose digest is the
-//! statement's binding — then run the BinaryTwist walk over the members'
-//! claims with the lane challenger, all `m` evaluation claims moving to
-//! the walk's common bound point and folding into a single leftover
-//! opening.
+//! **Prove**: stack every member's tables — the residuals, then the
+//! evaluation tables, member-major — into the flat-lattice witness and
+//! commit; the digest is the statement's binding. One lane challenger then
+//! drives both walks in order: the shout over all `m·r` residual tables
+//! (one degree-2 sum-check proving every residual vanishes) and the twist
+//! over all `m·e` evaluation claims (one degree-2 sum-check moving every
+//! claim to a common bound point and folding them into one leftover).
 //!
-//! **Verify**: rebuild the challenger from the statement (digest as the
-//! session id, then the member binding), rebalance the twist walk, and —
-//! per mode — close the binding:
+//! **Verify**: rebuild the challenger from the statement and rebalance both
+//! walks, then per mode:
 //!
-//! - [`Mode::Revealed`]: the proof carries the member tables; the verifier
-//!   re-derives the stacked commitment from the reveal and requires the
-//!   statement's digest (an MSIS collision otherwise), and requires every
-//!   claimed value to be its revealed table's true evaluation. Complete
-//!   and sound today.
-//! - [`Mode::Succinct`]: the proof is the walk alone; the returned
-//!   [`TwistClaims`] — one evaluation of the challenge-weighted member
-//!   combination at the bound point — is the caller's to authenticate
-//!   against the stacked commitment, the deferral contract this fork's
-//!   reduction lanes carry. The closing piece is the kestrel
-//!   folding/quotient sumcheck, this lane's priced roadmap item.
+//! - [`Mode::Revealed`]: the proof carries the members; the verifier
+//!   re-derives the stacked commitment and requires the statement's digest
+//!   (an MSIS collision otherwise), requires every residual to vanish and
+//!   every claimed value to be its table's true evaluation. Complete and
+//!   sound today.
+//! - [`Mode::Succinct`]: the proof is the two walks; the returned
+//!   [`Leftover`] — the placed residuals' and the challenge-weighted
+//!   combination's evaluations at their bound points — is the caller's to
+//!   authenticate against the stacked commitment, the deferral contract
+//!   this fork's reduction lanes carry. The closing piece is the kestrel
+//!   folding/quotient sumcheck, the lane's priced roadmap item.
 
 use binary_jolt_kestrel::{AjtaiPublic, Commitment};
+use binary_jolt_twist::shout::{prove_shout, verify_shout, ShoutClaims, ShoutProof};
 use binary_jolt_twist::twist::{
     evaluate_table, prove_twist, verify_twist, TwistClaims, TwistProof,
 };
-use binary_jolt_twist::F128;
+use binary_jolt_twist::{F128, MAX_LOG_MEMBERS};
 
 use crate::challenger::LaneChallenger;
 use crate::packing::stacked_witness;
-use crate::statement::{AggParams, AggregateStatement, StatementShapeError};
+use crate::profile::{Member, Profile, ProfileError};
+use crate::statement::{
+    AggParams, AggregateStatement, EvaluationPublic, MemberPublic, StatementShapeError,
+};
 
 /// The verification mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
-    /// The complete mode: the proof carries the member tables and the
-    /// verifier closes the binding itself.
+    /// The complete mode: the proof carries the members and the verifier
+    /// closes the binding itself.
     Revealed,
-    /// The reduction mode: the walk alone, the leftover returned for the
+    /// The reduction mode: the walks alone, the leftovers returned for the
     /// caller's authentication.
     Succinct,
 }
 
-/// One aggregate proof: the twist walk, plus the member tables in the
-/// revealed mode.
-#[derive(Clone, Debug, PartialEq)]
-pub struct AggregateProof {
-    /// The batched walk: round messages, the member claims at the bound
-    /// point, the fold weights and the folded value.
-    pub twist: TwistProof,
-    /// The member tables, revealed mode only.
-    pub reveal: Option<Vec<Vec<F128>>>,
+/// The leftovers the succinct mode returns: one evaluation per walk, the
+/// caller's to authenticate against the stacked commitment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Leftover {
+    /// The placed residuals' evaluation at the shout's bound point.
+    pub shout: Option<ShoutClaims>,
+    /// The challenge-weighted member combination's evaluation at the
+    /// twist's bound point.
+    pub twist: Option<TwistClaims>,
 }
 
-/// The prover's outcome: the proof and the stacked commitment it hangs
-/// from (the root and digest are public material — the statement carries
-/// the digest).
+/// One aggregate proof: the shout and the twist walks, plus the members in
+/// the revealed mode.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AggregateProof {
+    /// The batched vanishing walk, when the profile carries residuals.
+    pub shout: Option<ShoutProof>,
+    /// The batched evaluation walk, when the profile carries evaluation
+    /// claims.
+    pub twist: Option<TwistProof>,
+    /// The members, revealed mode only.
+    pub reveal: Option<Vec<Member>>,
+}
+
+/// The prover's outcome: the proof, the stacked commitment, and the
+/// statement it answers.
 #[derive(Clone, Debug)]
 pub struct ProveOutcome {
     /// The aggregate proof.
     pub proof: AggregateProof,
     /// The stacked commitment: the root and the digest.
     pub commitment: Commitment,
-    /// The statement the proof answers: parameters, digest, member
-    /// claims.
+    /// The statement the proof answers.
     pub statement: AggregateStatement,
 }
 
@@ -76,9 +91,12 @@ pub enum ProveError {
     /// The inputs' shapes do not form one batchable statement.
     #[error("the inputs' shapes do not form one batchable statement")]
     Shape,
-    /// The twist walk rejected the claims — a claimed value is not its
-    /// table's true evaluation.
-    #[error("the twist walk rejected the claims")]
+    /// A residual does not vanish — no proof exists.
+    #[error("a residual does not vanish")]
+    Shout,
+    /// An evaluation claim is not its table's true evaluation — no proof
+    /// exists.
+    #[error("an evaluation claim is not its table's true evaluation")]
     Twist,
     /// The scheduler oracle rejected a push — a bookkeeping failure the
     /// streaming aggregator's static source cannot cause.
@@ -92,20 +110,30 @@ impl From<StatementShapeError> for ProveError {
     }
 }
 
+impl From<ProfileError> for ProveError {
+    fn from(_: ProfileError) -> Self {
+        Self::Shape
+    }
+}
+
 /// A verifier-side rejection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum VerifyError {
     /// The statement or proof's shape does not match.
     #[error("the statement or proof's shape does not match")]
     Shape,
+    /// The shout walk's balance failed.
+    #[error("the shout walk rejected the proof")]
+    Shout,
     /// The twist walk's balance or claims failed.
     #[error("the twist walk rejected the proof")]
     Twist,
-    /// The revealed tables do not re-derive the statement's commitment.
+    /// The revealed members do not re-derive the statement's commitment.
     #[error("the reveal does not match the statement's commitment")]
     CommitmentMismatch,
-    /// A revealed table does not evaluate to its claimed value.
-    #[error("a revealed table does not evaluate to its claim")]
+    /// A revealed residual does not vanish, or a revealed table does not
+    /// evaluate to its claim.
+    #[error("a revealed member does not satisfy its claims")]
     RevealMismatch,
 }
 
@@ -115,136 +143,212 @@ impl From<StatementShapeError> for VerifyError {
     }
 }
 
-/// Proves one aggregate over `tables`, `points` and `values` under
-/// `params`, in the requested mode.
+impl From<ProfileError> for VerifyError {
+    fn from(_: ProfileError) -> Self {
+        Self::Shape
+    }
+}
+
+/// The public statement of a batch: the members' evaluation points and
+/// values, member-major.
+fn public_of(members: &[Member]) -> Vec<MemberPublic> {
+    members
+        .iter()
+        .map(|member| MemberPublic {
+            evaluations: member
+                .evaluations
+                .iter()
+                .map(|claim| EvaluationPublic {
+                    point: claim.point.clone(),
+                    value: claim.value,
+                })
+                .collect(),
+        })
+        .collect()
+}
+
+/// Every member's tables in binding order: residuals, then evaluation
+/// tables, member-major.
+fn all_tables(members: &[Member]) -> Vec<&[F128]> {
+    members.iter().flat_map(Member::tables).collect()
+}
+
+fn stack_and_commit(
+    params: &AggParams,
+    profile: &Profile,
+    members: &[Member],
+) -> Commitment {
+    let tables = all_tables(members);
+    let (ajtai_params, columns) =
+        stacked_witness(params.kappa, params.seed, &tables);
+    let public = AjtaiPublic::new(&ajtai_params);
+    public.commit_from_source(&columns, rayon::current_num_threads())
+}
+
+/// Proves one aggregate over `members` of `profile` under `params`, in the
+/// requested mode.
 ///
 /// # Errors
-/// Returns [`ProveError::Shape`] when the inputs do not form one
-/// batchable statement, and [`ProveError::Twist`] when a claimed value is
-/// not its table's true evaluation — in which case no proof exists.
+/// Returns [`ProveError::Shape`] when the inputs do not form one batchable
+/// statement, [`ProveError::Shout`] when a residual does not vanish, and
+/// [`ProveError::Twist`] when an evaluation claim is not its table's true
+/// evaluation — in which case no proof exists.
 pub fn prove(
     mode: Mode,
-    tables: &[&[F128]],
-    points: &[&[F128]],
-    values: &[F128],
+    profile: &Profile,
+    members: &[Member],
     params: &AggParams,
 ) -> Result<ProveOutcome, ProveError> {
-    let members = tables.len();
-    if points.len() != members || values.len() != members {
+    let count = members.len();
+    if count == 0 || !count.is_power_of_two() || count > 1 << MAX_LOG_MEMBERS {
         return Err(ProveError::Shape);
     }
-    if tables
-        .iter()
-        .any(|table| table.len() != 1_usize << params.cells_log)
-    {
-        return Err(ProveError::Shape);
+    profile.check_shape()?;
+    for member in members {
+        member.check_shape(profile)?;
     }
-    let members_claims: Vec<_> = points
-        .iter()
-        .zip(values)
-        .map(|(point, value)| crate::statement::MemberClaim {
-            point: point.to_vec(),
-            value: *value,
-        })
-        .collect();
+
+    let commitment = stack_and_commit(params, profile, members);
     let statement = AggregateStatement {
         params: params.clone(),
-        digest: [0; 32],
-        members: members_claims,
+        profile: *profile,
+        digest: commitment.digest,
+        members: public_of(members),
     };
-    statement.check_shape()?;
 
-    // The commitment layer: the stacked kestrel pass, digest-bound.
-    let (ajtai_params, columns) = stacked_witness(
-        params.kappa,
-        params.cells_log,
-        members,
-        params.seed,
-        tables,
-    );
-    let public = AjtaiPublic::new(&ajtai_params);
-    let commitment = public.commit_from_source(&columns, rayon::current_num_threads());
-
-    let mut bound = statement;
-    bound.digest = commitment.digest;
     let mut challenger = LaneChallenger::new(&commitment.digest);
-    bound.bind_members(&mut challenger);
-    let twist = prove_twist(&mut challenger, tables, points, values).map_err(|_| ProveError::Twist)?;
+    statement.bind(&mut challenger);
+
+    let shout = if profile.residuals_per_member > 0 {
+        let residuals: Vec<&[F128]> = members
+            .iter()
+            .flat_map(|member| member.residuals.iter().map(Vec::as_slice))
+            .collect();
+        Some(prove_shout(&mut challenger, &residuals).map_err(|_| ProveError::Shout)?)
+    } else {
+        None
+    };
+
+    let twist = if profile.evaluations_per_member > 0 {
+        let claims: Vec<&crate::profile::EvaluationClaim> = members
+            .iter()
+            .flat_map(|member| member.evaluations.iter())
+            .collect();
+        let tables: Vec<&[F128]> = claims.iter().map(|claim| claim.table.as_slice()).collect();
+        let points: Vec<&[F128]> = claims.iter().map(|claim| claim.point.as_slice()).collect();
+        let values: Vec<F128> = claims.iter().map(|claim| claim.value).collect();
+        Some(prove_twist(&mut challenger, &tables, &points, &values).map_err(|_| ProveError::Twist)?)
+    } else {
+        None
+    };
 
     let reveal = match mode {
-        Mode::Revealed => Some(tables.iter().map(|table| table.to_vec()).collect()),
+        Mode::Revealed => Some(members.to_vec()),
         Mode::Succinct => None,
     };
     Ok(ProveOutcome {
-        proof: AggregateProof { twist, reveal },
+        proof: AggregateProof {
+            shout,
+            twist,
+            reveal,
+        },
         commitment,
-        statement: bound,
+        statement,
     })
 }
 
 /// Verifies one aggregate proof against its statement, returning the
-/// leftover the caller authenticates in the succinct mode.
+/// leftovers the caller authenticates in the succinct mode.
 ///
 /// # Errors
-/// Returns [`VerifyError`] for a malformed shape, a failed twist balance,
-/// a reveal that does not re-derive the statement's commitment, or a
-/// revealed table that does not evaluate to its claim.
+/// Returns [`VerifyError`] for a malformed shape, a failed walk, a reveal
+/// that does not re-derive the statement's commitment, or a revealed
+/// member that does not satisfy its claims.
 pub fn verify(
     statement: &AggregateStatement,
     proof: &AggregateProof,
-) -> Result<TwistClaims, VerifyError> {
+) -> Result<Leftover, VerifyError> {
     statement.check_shape()?;
     let members = statement.members.len();
-    if proof.twist.member_claims.len() != members
-        || proof.twist.fold_weights.len() != members
-        || proof.twist.round_messages.len() != statement.params.cells_log
-    {
+    let profile = statement.profile;
+    let shout_rounds = profile.residuals_total(members).ilog2() as usize + profile.cells_log;
+    if profile.residuals_per_member > 0 {
+        match &proof.shout {
+            Some(shout) if shout.messages.len() == shout_rounds => {}
+            _ => return Err(VerifyError::Shape),
+        }
+    } else if proof.shout.is_some() {
         return Err(VerifyError::Shape);
     }
-    if let Some(reveal) = &proof.reveal {
-        if reveal.len() != members
-            || reveal
-                .iter()
-                .any(|table| table.len() != 1_usize << statement.params.cells_log)
-        {
-            return Err(VerifyError::Shape);
+    let evaluations = profile.evaluations_total(members);
+    if profile.evaluations_per_member > 0 {
+        match &proof.twist {
+            Some(twist)
+                if twist.member_claims.len() == evaluations
+                    && twist.fold_weights.len() == evaluations
+                    && twist.round_messages.len() == profile.cells_log => {}
+            _ => return Err(VerifyError::Shape),
         }
+    } else if proof.twist.is_some() {
+        return Err(VerifyError::Shape);
     }
 
-    let points: Vec<&[F128]> = statement
-        .members
-        .iter()
-        .map(|member| member.point.as_slice())
-        .collect();
-    let values: Vec<F128> = statement.members.iter().map(|m| m.value).collect();
-
     let mut challenger = LaneChallenger::new(&statement.digest);
-    statement.bind_members(&mut challenger);
-    let claims = verify_twist(&mut challenger, &points, &values, &proof.twist)
-        .map_err(|_| VerifyError::Twist)?;
+    statement.bind(&mut challenger);
+
+    let shout = if profile.residuals_per_member > 0 {
+        let proof_shout = proof.shout.as_ref().ok_or(VerifyError::Shape)?;
+        Some(
+            verify_shout(
+                &mut challenger,
+                profile.residuals_total(members),
+                1_usize << profile.cells_log,
+                proof_shout,
+            )
+            .map_err(|_| VerifyError::Shout)?,
+        )
+    } else {
+        None
+    };
+
+    let twist = if profile.evaluations_per_member > 0 {
+        let claims = statement.evaluation_claims();
+        let points: Vec<&[F128]> = claims.iter().map(|claim| claim.point.as_slice()).collect();
+        let values: Vec<F128> = claims.iter().map(|claim| claim.value).collect();
+        let proof_twist = proof.twist.as_ref().ok_or(VerifyError::Shape)?;
+        Some(
+            verify_twist(&mut challenger, &points, &values, proof_twist)
+                .map_err(|_| VerifyError::Twist)?,
+        )
+    } else {
+        None
+    };
 
     if let Some(reveal) = &proof.reveal {
-        // The complete mode: the reveal must re-derive the statement's
-        // commitment — the same packing, the same transparent pass — and
-        // every claimed value must be its table's true evaluation.
-        let tables: Vec<&[F128]> = reveal.iter().map(Vec::as_slice).collect();
-        let (ajtai_params, columns) = stacked_witness(
-            statement.params.kappa,
-            statement.params.cells_log,
-            members,
-            statement.params.seed,
-            &tables,
-        );
-        let public = AjtaiPublic::new(&ajtai_params);
-        let commitment = public.commit_from_source(&columns, rayon::current_num_threads());
+        // The complete mode: the reveal must carry the statement's shape,
+        // satisfy its claims, and re-derive the statement's commitment.
+        if reveal.len() != members {
+            return Err(VerifyError::Shape);
+        }
+        for member in reveal {
+            member.check_shape(&profile)?;
+            if member
+                .residuals
+                .iter()
+                .any(|residual| residual.iter().any(|cell| *cell != F128::from_raw(0)))
+            {
+                return Err(VerifyError::RevealMismatch);
+            }
+            for claim in &member.evaluations {
+                if evaluate_table(&claim.table, &claim.point) != Some(claim.value) {
+                    return Err(VerifyError::RevealMismatch);
+                }
+            }
+        }
+        let commitment = stack_and_commit(&statement.params, &profile, reveal);
         if commitment.digest != statement.digest {
             return Err(VerifyError::CommitmentMismatch);
         }
-        for ((table, member), point) in reveal.iter().zip(&statement.members).zip(&points) {
-            if evaluate_table(table, point) != Some(member.value) {
-                return Err(VerifyError::RevealMismatch);
-            }
-        }
     }
-    Ok(claims)
+    Ok(Leftover { shout, twist })
 }

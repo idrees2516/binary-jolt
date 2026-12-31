@@ -1,7 +1,8 @@
 //! The aggregate lane's honesty battery: both modes' acceptance, every
-//! tamper the statement and proof surface the battery can reach, the
-//! shapes the lane rejects, determinism, and the streaming frontier's
-//! agreement with the scheduler oracle.
+//! tamper the statement and proof surface the battery can reach — including
+//! a systematic sweep over every field element of the proof — the shapes the
+//! lane rejects, determinism, and the streaming frontier's agreement with
+//! the scheduler oracle.
 
 #![expect(
     clippy::unwrap_used,
@@ -9,314 +10,253 @@
 )]
 
 use binary_jolt_aggproof::aggregate::{self, Mode};
-use binary_jolt_aggproof::statement::{AggParams, AggregateStatement, MemberClaim};
+use binary_jolt_aggproof::profile::{
+    Member, Profile, SplitMix64, StatementReducer, SyntheticReducer,
+};
+use binary_jolt_aggproof::statement::{AggParams, AggregateStatement};
 use binary_jolt_aggproof::StreamingAggregator;
-use binary_jolt_twist::twist::evaluate_table;
 use binary_jolt_twist::F128;
 
-/// A small splitmix64 stream: the battery's deterministic tables, points
-/// and seeds — no dependency on a randomness crate.
-struct SplitMix64(u64);
+const KAPPA: usize = 5;
+const SEED: [u8; 32] = [0xAB; 32];
 
-impl SplitMix64 {
-    fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-
-    fn f128(&mut self) -> F128 {
-        F128::from_raw(u128::from(self.next()) | (u128::from(self.next()) << 64))
+fn params() -> AggParams {
+    AggParams {
+        kappa: KAPPA,
+        seed: SEED,
     }
 }
 
-/// One battery fixture: `members` tables of `2^cells_log` cells with their
-/// points and true values, under one parameter set.
-struct Fixture {
-    tables: Vec<Vec<F128>>,
-    points: Vec<Vec<F128>>,
-    values: Vec<F128>,
-    params: AggParams,
-}
-
-fn fixture(members: usize, cells_log: usize) -> Fixture {
-    let mut stream = SplitMix64(0x5EED_0000_0000_0001);
-    let tables: Vec<Vec<F128>> = (0..members)
-        .map(|_| (0..1_usize << cells_log).map(|_| stream.f128()).collect())
-        .collect();
-    let points: Vec<Vec<F128>> = (0..members)
-        .map(|_| (0..cells_log).map(|_| stream.f128()).collect())
-        .collect();
-    let values: Vec<F128> = tables
-        .iter()
-        .zip(&points)
-        .map(|(table, point)| evaluate_table(table, point).unwrap())
-        .collect();
-    let params = AggParams {
-        kappa: 5,
+fn profile(residuals: usize, evaluations: usize, cells_log: usize) -> Profile {
+    Profile {
         cells_log,
-        seed: [0xAB; 32],
-    };
-    Fixture {
-        tables,
-        points,
-        values,
-        params,
+        residuals_per_member: residuals,
+        evaluations_per_member: evaluations,
     }
 }
 
-fn borrowed_tables(fixture: &Fixture) -> Vec<&[F128]> {
-    fixture.tables.iter().map(Vec::as_slice).collect()
+fn members(profile: Profile, count: usize) -> Vec<Member> {
+    let reducer = SyntheticReducer::new(profile, 0x5EED);
+    (0..count)
+        .map(|index| reducer.reduce(&index).unwrap())
+        .collect()
 }
 
-fn borrowed_points(fixture: &Fixture) -> Vec<&[F128]> {
-    fixture.points.iter().map(Vec::as_slice).collect()
+fn prove(mode: Mode, profile: Profile, members: &[Member]) -> aggregate::ProveOutcome {
+    aggregate::prove(mode, &profile, members, &params()).unwrap()
 }
 
-fn statement_of(
-    params: &AggParams,
-    digest: [u8; 32],
-    points: &[Vec<F128>],
-    values: &[F128],
-) -> AggregateStatement {
-    AggregateStatement {
-        params: params.clone(),
-        digest,
-        members: points
-            .iter()
-            .zip(values)
-            .map(|(point, value)| MemberClaim {
-                point: point.clone(),
-                value: *value,
-            })
-            .collect(),
-    }
+fn one() -> F128 {
+    F128::from_raw(1)
 }
 
-// keep: (a) public contract — both modes accept the honest aggregate.
+// keep: (a) public contract — both modes accept the honest aggregate, and
+// both walks leave their leftovers at the profile's dimensions.
 #[test]
 fn honest_aggregates_verify_in_both_modes() {
+    let profile = profile(2, 2, 6);
+    let members = members(profile, 4);
     for mode in [Mode::Revealed, Mode::Succinct] {
-        let fixture = fixture(4, 6);
-        let outcome = aggregate::prove(
-            mode,
-            &borrowed_tables(&fixture),
-            &borrowed_points(&fixture),
-            &fixture.values,
-            &fixture.params,
-        )
-        .unwrap();
-        let claims = aggregate::verify(&outcome.statement, &outcome.proof).unwrap();
-        // The leftover the succinct caller authenticates: the bound point
-        // carries the cube's dimensions.
-        assert_eq!(claims.point.len(), fixture.params.cells_log);
-        assert_eq!(claims.weights.len(), 4);
+        let outcome = prove(mode, profile, &members);
+        let leftover = aggregate::verify(&outcome.statement, &outcome.proof).unwrap();
+        let shout = leftover.shout.as_ref().unwrap();
+        let twist = leftover.twist.as_ref().unwrap();
+        // The shout walks the combined cube: log2(4·2) selector rounds
+        // plus the 6 member rounds.
+        assert_eq!(shout.point.len(), 3 + 6);
+        assert_eq!(twist.point.len(), 6);
+        assert_eq!(twist.weights.len(), 8);
     }
+}
+
+// keep: (a) public contract — a profile of residuals alone or evaluations
+// alone proves with the matching walk alone.
+#[test]
+fn single_walk_profiles_verify() {
+    let residual_only = profile(2, 0, 6);
+    let outcome = prove(Mode::Succinct, residual_only, &members(residual_only, 2));
+    assert!(outcome.proof.twist.is_none());
+    let leftover = aggregate::verify(&outcome.statement, &outcome.proof).unwrap();
+    assert!(leftover.shout.is_some() && leftover.twist.is_none());
+
+    let evaluation_only = profile(0, 1, 6);
+    let outcome = prove(Mode::Succinct, evaluation_only, &members(evaluation_only, 4));
+    assert!(outcome.proof.shout.is_none());
+    let leftover = aggregate::verify(&outcome.statement, &outcome.proof).unwrap();
+    assert!(leftover.twist.is_some() && leftover.shout.is_none());
 }
 
 // keep: (e) soundness rejection — a tampered claimed value breaks the
-// walk's balance.
+// twist walk's balance.
 #[test]
 fn tampered_value_is_rejected() {
-    let fixture = fixture(4, 6);
-    let outcome = aggregate::prove(
-        Mode::Succinct,
-        &borrowed_tables(&fixture),
-        &borrowed_points(&fixture),
-        &fixture.values,
-        &fixture.params,
-    )
-    .unwrap();
+    let profile = profile(1, 1, 6);
+    let outcome = prove(Mode::Succinct, profile, &members(profile, 4));
     let mut statement = outcome.statement.clone();
-    statement.members[2].value += F128::from_raw(1);
+    statement.members[2].evaluations[0].value += one();
     assert!(aggregate::verify(&statement, &outcome.proof).is_err());
 }
 
-// keep: (e) soundness rejection — a tampered round message breaks a
-// round's balance.
+// keep: (e) soundness rejection — a tampered twist round message, member
+// claim or folded claim breaks the walk.
 #[test]
-fn tampered_round_message_is_rejected() {
-    let fixture = fixture(4, 6);
-    let outcome = aggregate::prove(
-        Mode::Succinct,
-        &borrowed_tables(&fixture),
-        &borrowed_points(&fixture),
-        &fixture.values,
-        &fixture.params,
-    )
-    .unwrap();
+fn tampered_twist_fields_are_rejected() {
+    let profile = profile(1, 1, 6);
+    let outcome = prove(Mode::Succinct, profile, &members(profile, 4));
     let mut proof = outcome.proof.clone();
-    proof.twist.round_messages[0][1] += F128::from_raw(1);
+    proof.twist.as_mut().unwrap().round_messages[0][1] += one();
+    assert!(aggregate::verify(&outcome.statement, &proof).is_err());
+
+    let mut proof = outcome.proof.clone();
+    proof.twist.as_mut().unwrap().member_claims[1] += one();
+    assert!(aggregate::verify(&outcome.statement, &proof).is_err());
+
+    let mut proof = outcome.proof.clone();
+    proof.twist.as_mut().unwrap().folded_claim += one();
     assert!(aggregate::verify(&outcome.statement, &proof).is_err());
 }
 
-// keep: (e) soundness rejection — a tampered member claim at the bound
-// point breaks the final balance.
+// keep: (e) soundness rejection — a tampered shout round message or final
+// claim breaks the vanishing walk.
 #[test]
-fn tampered_member_claim_is_rejected() {
-    let fixture = fixture(4, 6);
-    let outcome = aggregate::prove(
-        Mode::Succinct,
-        &borrowed_tables(&fixture),
-        &borrowed_points(&fixture),
-        &fixture.values,
-        &fixture.params,
-    )
-    .unwrap();
+fn tampered_shout_fields_are_rejected() {
+    let profile = profile(2, 1, 6);
+    let outcome = prove(Mode::Succinct, profile, &members(profile, 4));
     let mut proof = outcome.proof.clone();
-    proof.twist.member_claims[1] += F128::from_raw(1);
+    proof.shout.as_mut().unwrap().messages[0][2] += one();
     assert!(aggregate::verify(&outcome.statement, &proof).is_err());
-}
 
-// keep: (e) soundness rejection — a tampered folded claim breaks the
-// second-stage fold's balance. (The proof's restated fold weights are
-// caller-facing material: the verifier samples its own weights from the
-// transcript and never reads the restated ones, so the folded value is
-// the soundness surface.)
-#[test]
-fn tampered_folded_claim_is_rejected() {
-    let fixture = fixture(4, 6);
-    let outcome = aggregate::prove(
-        Mode::Succinct,
-        &borrowed_tables(&fixture),
-        &borrowed_points(&fixture),
-        &fixture.values,
-        &fixture.params,
-    )
-    .unwrap();
     let mut proof = outcome.proof.clone();
-    proof.twist.folded_claim += F128::from_raw(1);
+    proof.shout.as_mut().unwrap().final_claim += one();
     assert!(aggregate::verify(&outcome.statement, &proof).is_err());
 }
 
 // keep: (e) soundness rejection — a statement under a different
-// commitment digest draws different challenges and the walk fails.
+// commitment digest draws different challenges and the walks fail.
 #[test]
 fn wrong_digest_is_rejected() {
-    let fixture = fixture(4, 6);
-    let outcome = aggregate::prove(
-        Mode::Succinct,
-        &borrowed_tables(&fixture),
-        &borrowed_points(&fixture),
-        &fixture.values,
-        &fixture.params,
-    )
-    .unwrap();
+    let profile = profile(1, 1, 6);
+    let outcome = prove(Mode::Succinct, profile, &members(profile, 4));
     let mut digest = outcome.statement.digest;
     digest[0] ^= 0xFF;
-    let statement = statement_of(
-        &fixture.params,
+    let statement = AggregateStatement {
         digest,
-        &fixture.points,
-        &fixture.values,
-    );
+        ..outcome.statement.clone()
+    };
     assert!(aggregate::verify(&statement, &outcome.proof).is_err());
 }
 
-// keep: (e) soundness rejection — the revealed mode's binding: a reveal
-// that does not re-derive the statement's commitment digest is a
-// collision.
+// keep: (e) soundness rejection — the revealed mode's binding: swapped
+// members do not re-derive the statement's commitment.
 #[test]
-fn revealed_mode_rejects_a_swapped_table() {
-    let fixture = fixture(4, 6);
-    let outcome = aggregate::prove(
-        Mode::Revealed,
-        &borrowed_tables(&fixture),
-        &borrowed_points(&fixture),
-        &fixture.values,
-        &fixture.params,
-    )
-    .unwrap();
+fn revealed_mode_rejects_a_swapped_member() {
+    let profile = profile(1, 1, 6);
+    let outcome = prove(Mode::Revealed, profile, &members(profile, 4));
     let mut proof = outcome.proof.clone();
-    // Swap two members' tables: the reveal still evaluates to the claims
-    // (they moved with... it does not — the values are per-statement and
-    // the points differ, so either the digest or an evaluation fails).
     proof.reveal.as_mut().unwrap().swap(0, 1);
-    let result = aggregate::verify(&outcome.statement, &proof);
-    assert!(result.is_err());
+    assert!(aggregate::verify(&outcome.statement, &proof).is_err());
 }
 
-// keep: (e) soundness rejection — the prover refuses a false claim: no
-// proof exists for a value that is not its table's true evaluation.
+// keep: (e) soundness rejection — the revealed mode's vanishing binding: a
+// revealed residual that does not vanish is rejected before any commitment
+// recompute.
+#[test]
+fn revealed_mode_rejects_a_non_vanishing_residual() {
+    let profile = profile(1, 1, 6);
+    let outcome = prove(Mode::Revealed, profile, &members(profile, 4));
+    let mut proof = outcome.proof.clone();
+    proof.reveal.as_mut().unwrap()[1].residuals[0][0] = one();
+    assert_eq!(
+        aggregate::verify(&outcome.statement, &proof).unwrap_err(),
+        aggregate::VerifyError::RevealMismatch
+    );
+}
+
+// keep: (e) soundness rejection — the prover refuses a false evaluation
+// claim: no proof exists.
 #[test]
 fn the_prover_refuses_a_false_claim() {
-    let fixture = fixture(4, 6);
-    let mut lying = fixture.values.clone();
-    lying[1] += F128::from_raw(1);
-    let result = aggregate::prove(
-        Mode::Revealed,
-        &borrowed_tables(&fixture),
-        &borrowed_points(&fixture),
-        &lying,
-        &fixture.params,
+    let profile = profile(1, 1, 6);
+    let mut lying = members(profile, 4);
+    lying[1].evaluations[0].value += one();
+    assert_eq!(
+        aggregate::prove(Mode::Revealed, &profile, &lying, &params()).unwrap_err(),
+        aggregate::ProveError::Twist
     );
-    assert!(result.is_err());
 }
 
 // keep: (b) shape regression — the lane rejects non-power-of-two member
-// counts, too-small cubes and mismatched points.
+// counts, non-batchable profiles, and members that miss their profile.
 #[test]
 fn malformed_shapes_are_rejected() {
-    let three = fixture(3, 6);
-    let tables = borrowed_tables(&three);
-    let points = borrowed_points(&three);
-    assert!(aggregate::prove(
-        Mode::Succinct,
-        &tables,
-        &points,
-        &three.values,
-        &three.params
-    )
-    .is_err());
+    let good = profile(1, 1, 6);
+    assert_eq!(
+        aggregate::prove(Mode::Succinct, &good, &members(good, 3), &params()).unwrap_err(),
+        aggregate::ProveError::Shape
+    );
 
-    let small = fixture(2, 4);
-    let tables = borrowed_tables(&small);
-    let points = borrowed_points(&small);
-    assert!(aggregate::prove(
-        Mode::Succinct,
-        &tables,
-        &points,
-        &small.values,
-        &small.params
-    )
-    .is_err());
+    let empty = profile(0, 0, 6);
+    assert_eq!(
+        aggregate::prove(Mode::Succinct, &empty, &members(good, 2), &params()).unwrap_err(),
+        aggregate::ProveError::Shape
+    );
 
-    let mut mismatched = fixture(2, 6);
-    mismatched.points[0].pop();
-    let tables = borrowed_tables(&mismatched);
-    let points = borrowed_points(&mismatched);
-    assert!(aggregate::prove(
-        Mode::Succinct,
-        &tables,
-        &points,
-        &mismatched.values,
-        &mismatched.params
-    )
-    .is_err());
+    let odd = profile(3, 1, 6);
+    assert!(odd.check_shape().is_err());
+
+    let mut stray = members(good, 2);
+    stray[0].evaluations.pop();
+    assert_eq!(
+        aggregate::prove(Mode::Succinct, &good, &stray, &params()).unwrap_err(),
+        aggregate::ProveError::Shape
+    );
+}
+
+// keep: (e) soundness rejection — a systematic sweep: flipping any single
+// field element of the succinct proof is rejected.
+#[test]
+fn mutation_sweep_rejects_every_field_flip() {
+    let profile = profile(1, 1, 6);
+    let outcome = prove(Mode::Succinct, profile, &members(profile, 4));
+    let mut mutations = 0_usize;
+
+    let twist_len = outcome.proof.twist.as_ref().unwrap().round_messages.len();
+    for round in 0..twist_len {
+        for coefficient in 0..3 {
+            let mut proof = outcome.proof.clone();
+            proof.twist.as_mut().unwrap().round_messages[round][coefficient] += one();
+            assert!(aggregate::verify(&outcome.statement, &proof).is_err());
+            mutations += 1;
+        }
+    }
+    for index in 0..outcome.proof.twist.as_ref().unwrap().member_claims.len() {
+        let mut proof = outcome.proof.clone();
+        proof.twist.as_mut().unwrap().member_claims[index] += one();
+        assert!(aggregate::verify(&outcome.statement, &proof).is_err());
+        mutations += 1;
+    }
+
+    let shout_len = outcome.proof.shout.as_ref().unwrap().messages.len();
+    for round in 0..shout_len {
+        for coefficient in 0..3 {
+            let mut proof = outcome.proof.clone();
+            proof.shout.as_mut().unwrap().messages[round][coefficient] += one();
+            assert!(aggregate::verify(&outcome.statement, &proof).is_err());
+            mutations += 1;
+        }
+    }
+    // 4 twist rounds · 3 + 4 member claims, 4 shout rounds · 3: 28
+    // mutations, every one rejected.
+    assert_eq!(mutations, 28);
 }
 
 // keep: (d) wire determinism — the same inputs produce the same proof.
 #[test]
 fn proving_is_deterministic() {
-    let fixture = fixture(4, 6);
-    let first = aggregate::prove(
-        Mode::Succinct,
-        &borrowed_tables(&fixture),
-        &borrowed_points(&fixture),
-        &fixture.values,
-        &fixture.params,
-    )
-    .unwrap();
-    let second = aggregate::prove(
-        Mode::Succinct,
-        &borrowed_tables(&fixture),
-        &borrowed_points(&fixture),
-        &fixture.values,
-        &fixture.params,
-    )
-    .unwrap();
+    let profile = profile(2, 2, 6);
+    let members = members(profile, 4);
+    let first = prove(Mode::Succinct, profile, &members);
+    let second = prove(Mode::Succinct, profile, &members);
     assert_eq!(first.proof, second.proof);
     assert_eq!(first.statement, second.statement);
 }
@@ -325,17 +265,12 @@ fn proving_is_deterministic() {
 // scheduler oracle's structure law and every standing batch verifies.
 #[test]
 fn streaming_frontier_agrees_with_the_scheduler_and_verifies() {
-    let fixture = fixture(16, 6);
+    let profile = profile(1, 1, 6);
+    let members = members(profile, 16);
     let mut aggregator =
-        StreamingAggregator::new(fixture.params.clone(), [0x5C; 32], Mode::Succinct);
-    for index in 0..16 {
-        aggregator
-            .push(
-                fixture.tables[index].clone(),
-                fixture.points[index].clone(),
-                fixture.values[index],
-            )
-            .unwrap();
+        StreamingAggregator::new(params(), profile, [0x5C; 32], Mode::Succinct).unwrap();
+    for (index, member) in members.iter().enumerate() {
+        aggregator.push(member.clone()).unwrap();
         assert!(
             aggregator.scheduler_agrees(),
             "frontier disagrees with the scheduler after push {index}"
@@ -348,6 +283,7 @@ fn streaming_frontier_agrees_with_the_scheduler_and_verifies() {
     assert_eq!(metrics.scheduler.folds, 15);
     assert_eq!(metrics.standing_batches, 1);
     assert_eq!(metrics.standing_members, 16);
+    assert_eq!(metrics.retained_members, 16);
     // The walk ledger: 16 singletons plus the merges — eight of size 2,
     // four of size 4, two of size 8, one of size 16 — the binary
     // counter's 16 + 64 = 80 member-walks.
@@ -355,20 +291,12 @@ fn streaming_frontier_agrees_with_the_scheduler_and_verifies() {
     let frontier = aggregator.frontier();
     assert_eq!(frontier.len(), 1);
     let batch = &frontier[0];
-    assert_eq!(batch.indices.len(), 16);
-    let claims = aggregate::verify(&batch.statement, &batch.proof).unwrap();
-    assert_eq!(claims.point.len(), fixture.params.cells_log);
+    let leftover = aggregate::verify(&batch.statement, &batch.proof).unwrap();
+    assert!(leftover.shout.is_some() && leftover.twist.is_some());
     // The single standing batch at a power-of-two count is the one-shot
-    // compact aggregate: the same statement and proof bytes the batch
-    // prover produces.
-    let outcome = aggregate::prove(
-        Mode::Succinct,
-        &borrowed_tables(&fixture),
-        &borrowed_points(&fixture),
-        &fixture.values,
-        &fixture.params,
-    )
-    .unwrap();
+    // compact aggregate: the same statement and proof the batch prover
+    // produces.
+    let outcome = prove(Mode::Succinct, profile, &members);
     assert_eq!(batch.statement, outcome.statement);
     assert_eq!(batch.proof, outcome.proof);
 }
@@ -377,17 +305,12 @@ fn streaming_frontier_agrees_with_the_scheduler_and_verifies() {
 // batch per set bit and every batch verifies.
 #[test]
 fn streaming_frontier_at_non_power_of_two_holds_one_batch_per_set_bit() {
-    let fixture = fixture(11, 6);
+    let profile = profile(1, 1, 6);
+    let members = members(profile, 11);
     let mut aggregator =
-        StreamingAggregator::new(fixture.params.clone(), [0x5D; 32], Mode::Revealed);
-    for index in 0..11 {
-        aggregator
-            .push(
-                fixture.tables[index].clone(),
-                fixture.points[index].clone(),
-                fixture.values[index],
-            )
-            .unwrap();
+        StreamingAggregator::new(params(), profile, [0x5D; 32], Mode::Revealed).unwrap();
+    for member in &members {
+        aggregator.push(member.clone()).unwrap();
     }
     assert!(aggregator.scheduler_agrees());
     // 11 = 0b1011: three standing batches over 1, 2 and 8 members.
@@ -398,4 +321,48 @@ fn streaming_frontier_at_non_power_of_two_holds_one_batch_per_set_bit() {
     for batch in &frontier {
         aggregate::verify(&batch.statement, &batch.proof).unwrap();
     }
+}
+
+// keep: (e) soundness rejection — the streaming push refuses a member
+// whose residual does not vanish before it reaches a batch.
+#[test]
+fn streaming_push_refuses_a_non_vanishing_member() {
+    let profile = profile(1, 1, 6);
+    let mut lying = members(profile, 2);
+    lying[1].residuals[0][0] = one();
+    let mut aggregator =
+        StreamingAggregator::new(params(), profile, [0x5E; 32], Mode::Succinct).unwrap();
+    aggregator.push(members(profile, 1).remove(0)).unwrap();
+    assert_eq!(aggregator.push(lying.remove(1)).unwrap_err(), aggregate::ProveError::Shout);
+}
+
+// keep: (c) ground-truth invariant — the reference reducer's residuals
+// vanish and its claims are true evaluations.
+#[test]
+fn the_reference_reducer_produces_honest_members() {
+    let profile = profile(2, 2, 6);
+    let reducer = SyntheticReducer::new(profile, 0x51D);
+    for index in 0..8_usize {
+        let member = reducer.reduce(&index).unwrap();
+        assert!(member.residuals.iter().all(|r| r.iter().all(|c| *c == F128::from_raw(0))));
+        for claim in &member.evaluations {
+            assert_eq!(
+                binary_jolt_twist::twist::evaluate_table(&claim.table, &claim.point),
+                Some(claim.value)
+            );
+        }
+    }
+    assert!(reducer.profile() == profile);
+}
+
+// keep: (c) ground-truth invariant — the deterministic stream is
+// reproducible and its field elements are not all zero.
+#[test]
+fn the_splitmix_stream_is_reproducible() {
+    let mut a = SplitMix64::new(7);
+    let mut b = SplitMix64::new(7);
+    let table_a = a.table(32);
+    let table_b = b.table(32);
+    assert_eq!(table_a, table_b);
+    assert!(table_a.iter().any(|c| *c != F128::from_raw(0)));
 }

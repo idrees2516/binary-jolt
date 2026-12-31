@@ -13,32 +13,32 @@
 //! aggregate proof per set bit of the push count, and at a power-of-two
 //! count the single standing proof *is* the one-shot compact aggregate.
 //!
-//! The cost the mirroring pays is the binary counter's own: a member
-//! rides one walk per carry it passes, so the streamed walk work is a
-//! `log₂ n` factor over the one-shot batch of the same members. The
-//! scheduler oracle — a [`DeterministicIvc`] over a static digest source,
-//! the reference algebra — runs beside the lane's proofs with a
+//! The cost the mirroring pays is the binary counter's own: a member rides
+//! one walk per carry it passes, so the streamed walk work is a `log₂ n`
+//! factor over the one-shot batch of the same members. The scheduler
+//! oracle — a [`DeterministicIvc`] over a static digest source, the
+//! reference algebra — runs beside the lane's proofs with an
 //! [`AggFoldHook`] counting its folds, and the two structures are checked
 //! to agree after every push: the lane's standing batch count equals the
 //! scheduler's frontier length, the lane's merges equal the scheduler's
 //! folds.
 //!
-//! The member tables stay host-side — the re-prove needs them, the
-//! discipline the Guan compiler's own host material carries: pending
-//! prover material never serializes, only the standing proofs do.
+//! The members stay host-side — the re-prove needs them, the discipline
+//! the Guan compiler's own host material carries: pending prover material
+//! never serializes, only the standing proofs do.
 
 use std::sync::{Arc, Mutex};
 
 use binary_jolt_guan::{
     canary_from_seed, DeterministicIvc, FoldHook, FoldReceipt, MergeEvent, SeededDigestSource,
 };
-use binary_jolt_twist::F128;
 
 use crate::aggregate::{self, AggregateProof, Mode, ProveError};
+use crate::profile::{Member, Profile};
 use crate::statement::{AggParams, AggregateStatement};
 
 /// The scheduler oracle's domain label.
-pub const SCHEDULER_DOMAIN: &[u8] = b"binary-jolt-aggproof/frontier/v1";
+pub const SCHEDULER_DOMAIN: &[u8] = b"binary-jolt-aggproof/frontier/v2";
 
 /// The scheduler oracle's canary seed.
 pub const SCHEDULER_CANARY: u64 = 0xA9;
@@ -99,6 +99,8 @@ pub struct FrontierBatch {
 pub struct Metrics {
     /// The members pushed.
     pub pushes: u64,
+    /// The members retained host-side for the carries' re-proves.
+    pub retained_members: usize,
     /// The standing frontier batches.
     pub standing_batches: usize,
     /// The members the standing frontier covers.
@@ -116,24 +118,32 @@ pub struct Metrics {
 #[derive(Debug)]
 pub struct StreamingAggregator {
     params: AggParams,
+    profile: Profile,
     mode: Mode,
     source: SeededDigestSource,
     chain: DeterministicIvc,
     scheduler_metrics: Arc<Mutex<FoldMetrics>>,
     slot: Vec<Option<FrontierBatch>>,
-    tables: Vec<Vec<F128>>,
-    points: Vec<Vec<F128>>,
-    values: Vec<F128>,
+    members: Vec<Member>,
     pushes: u64,
     batch_proves: u64,
     walked_members: u64,
 }
 
 impl StreamingAggregator {
-    /// The aggregator of one stream: every batch proves under `params` in
-    /// `mode`, and the scheduler oracle runs beside under `scheduler_seed`.
-    #[must_use]
-    pub fn new(params: AggParams, scheduler_seed: [u8; 32], mode: Mode) -> Self {
+    /// The aggregator of one stream: every batch proves under `params`
+    /// and `profile` in `mode`, and the scheduler oracle runs beside under
+    /// `scheduler_seed`.
+    ///
+    /// # Errors
+    /// Returns [`ProveError::Shape`] when the profile is not batchable.
+    pub fn new(
+        params: AggParams,
+        profile: Profile,
+        scheduler_seed: [u8; 32],
+        mode: Mode,
+    ) -> Result<Self, ProveError> {
+        profile.check_shape()?;
         let source = SeededDigestSource::new(scheduler_seed);
         let scheduler_metrics = Arc::new(Mutex::new(FoldMetrics::default()));
         let chain = DeterministicIvc::new(
@@ -142,20 +152,19 @@ impl StreamingAggregator {
             canary_from_seed(SCHEDULER_CANARY),
         )
         .with_hook(Box::new(AggFoldHook::new(Arc::clone(&scheduler_metrics))));
-        Self {
+        Ok(Self {
             params,
+            profile,
             mode,
             source,
             chain,
             scheduler_metrics,
             slot: Vec::new(),
-            tables: Vec::new(),
-            points: Vec::new(),
-            values: Vec::new(),
+            members: Vec::new(),
             pushes: 0,
             batch_proves: 0,
             walked_members: 0,
-        }
+        })
     }
 
     /// Pushes one member: the singleton batch proves, then the carries —
@@ -163,15 +172,14 @@ impl StreamingAggregator {
     /// up, mirroring the scheduler's folds.
     ///
     /// # Errors
-    /// Returns [`ProveError`] when the batch prove rejects the member — a
-    /// claimed value that is not its table's true evaluation — or when the
-    /// scheduler oracle rejects the push, which a static source cannot
-    /// cause.
-    pub fn push(&mut self, table: Vec<F128>, point: Vec<F128>, value: F128) -> Result<(), ProveError> {
-        let index = self.tables.len();
-        self.tables.push(table);
-        self.points.push(point);
-        self.values.push(value);
+    /// Returns [`ProveError`] when the member does not carry the profile's
+    /// shape, its residuals do not vanish or its claims are not true
+    /// evaluations, or when the scheduler oracle rejects the push, which a
+    /// static source cannot cause.
+    pub fn push(&mut self, member: Member) -> Result<(), ProveError> {
+        member.check_shape(&self.profile)?;
+        let index = self.members.len();
+        self.members.push(member);
         let _ = self
             .chain
             .push(&self.source)
@@ -239,6 +247,7 @@ impl StreamingAggregator {
             .unwrap_or_default();
         Metrics {
             pushes: self.pushes,
+            retained_members: self.members.len(),
             standing_batches: self.standing_batches(),
             standing_members: self.slot.iter().flatten().map(|b| b.indices.len()).sum(),
             batch_proves: self.batch_proves,
@@ -249,21 +258,14 @@ impl StreamingAggregator {
 
     /// Proves the batch over `indices` under the stream's parameters.
     fn prove_batch(&mut self, indices: &[usize]) -> Result<FrontierBatch, ProveError> {
-        let tables: Vec<&[F128]> = indices
+        let members: Vec<Member> = indices
             .iter()
-            .filter_map(|&index| self.tables.get(index))
-            .map(Vec::as_slice)
+            .filter_map(|&index| self.members.get(index).cloned())
             .collect();
-        let points: Vec<&[F128]> = indices
-            .iter()
-            .filter_map(|&index| self.points.get(index))
-            .map(Vec::as_slice)
-            .collect();
-        let values: Vec<F128> = indices
-            .iter()
-            .filter_map(|&index| self.values.get(index).copied())
-            .collect();
-        let outcome = aggregate::prove(self.mode, &tables, &points, &values, &self.params)?;
+        if members.len() != indices.len() {
+            return Err(ProveError::Shape);
+        }
+        let outcome = aggregate::prove(self.mode, &self.profile, &members, &self.params)?;
         self.batch_proves += 1;
         self.walked_members += indices.len() as u64;
         Ok(FrontierBatch {
