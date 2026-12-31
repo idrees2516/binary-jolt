@@ -226,28 +226,30 @@ impl StatementReducer for SyntheticReducer {
         self.profile.check_shape()?;
         let cells = 1_usize << self.profile.cells_log;
         let mut stream = SplitMix64::new(self.seed ^ ((*witness as u64) << 32));
-        let residuals = (0..self.profile.residuals_per_member)
-            .map(|_| {
-                let u = stream.table(cells);
-                let v = stream.table(cells);
+        let mut residuals = Vec::with_capacity(self.profile.residuals_per_member);
+        for _ in 0..self.profile.residuals_per_member {
+            let u = stream.table(cells);
+            let v = stream.table(cells);
+            residuals.push(
                 u.iter()
                     .zip(&v)
                     .map(|(u_i, v_i)| *u_i * *v_i + *u_i * *v_i)
-                    .collect()
-            })
-            .collect();
-        let evaluations = (0..self.profile.evaluations_per_member)
-            .map(|_| {
-                let table = stream.table(cells);
-                let point = (0..self.profile.cells_log).map(|_| stream.field()).collect();
-                let value = evaluate_table(&table, &point).ok_or(ProfileError::Member)?;
-                EvaluationClaim {
-                    table,
-                    point,
-                    value,
-                }
-            })
-            .collect();
+                    .collect(),
+            );
+        }
+        let mut evaluations = Vec::with_capacity(self.profile.evaluations_per_member);
+        for _ in 0..self.profile.evaluations_per_member {
+            let table = stream.table(cells);
+            let point: Vec<F128> = (0..self.profile.cells_log)
+                .map(|_| stream.field())
+                .collect();
+            let value = evaluate_table(&table, &point).ok_or(ProfileError::Member)?;
+            evaluations.push(EvaluationClaim {
+                table,
+                point,
+                value,
+            });
+        }
         Ok(Member {
             residuals,
             evaluations,
