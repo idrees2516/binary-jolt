@@ -197,7 +197,9 @@ pub fn prove_twist<T: Challenger>(
         return Err(ProveError::InputLength);
     }
     let cells_log = size_log(tables[0].len()).ok_or(ProveError::Shape)?;
-    if tables.iter().any(|table| table.len() != 1usize << cells_log)
+    if tables
+        .iter()
+        .any(|table| table.len() != 1usize << cells_log)
         || points.iter().any(|point| point.len() != cells_log)
     {
         return Err(ProveError::InputLength);

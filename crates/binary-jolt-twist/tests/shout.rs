@@ -3,8 +3,8 @@
 #![expect(clippy::unwrap_used, reason = "a test fails by panicking")]
 
 use binary_jolt_twist::shout::{place, prove_shout, verify_shout};
-use binary_jolt_twist::F128;
 use binary_jolt_twist::TestChallenger;
+use binary_jolt_twist::F128;
 
 /// A deterministic u128 generator.
 struct Rng(u128);

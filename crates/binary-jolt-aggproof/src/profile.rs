@@ -68,9 +68,10 @@ impl Member {
                 .residuals
                 .iter()
                 .any(|residual| residual.len() != cells)
-            || self.evaluations.iter().any(|claim| {
-                claim.table.len() != cells || claim.point.len() != profile.cells_log
-            })
+            || self
+                .evaluations
+                .iter()
+                .any(|claim| claim.table.len() != cells || claim.point.len() != profile.cells_log)
         {
             return Err(ProfileError::Member);
         }

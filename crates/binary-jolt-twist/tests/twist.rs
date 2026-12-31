@@ -3,11 +3,9 @@
 
 #![expect(clippy::unwrap_used, reason = "a test fails by panicking")]
 
-use binary_jolt_twist::twist::{
-    evaluate_table, folded_table, prove_twist, verify_twist,
-};
-use binary_jolt_twist::F128;
+use binary_jolt_twist::twist::{evaluate_table, folded_table, prove_twist, verify_twist};
 use binary_jolt_twist::TestChallenger;
+use binary_jolt_twist::F128;
 
 /// A deterministic u128 generator.
 struct Rng(u128);
@@ -31,7 +29,11 @@ fn rng(seed: u64) -> Rng {
 fn honest_batch(seed: u64, m: usize, cells_log: usize) -> (Vec<Vec<F128>>, Vec<Vec<F128>>) {
     let mut r = rng(seed);
     let tables: Vec<Vec<F128>> = (0..m)
-        .map(|_| (0..1usize << cells_log).map(|_| F128::from_raw(r.next())).collect())
+        .map(|_| {
+            (0..1usize << cells_log)
+                .map(|_| F128::from_raw(r.next()))
+                .collect()
+        })
         .collect();
     let points: Vec<Vec<F128>> = (0..m)
         .map(|_| (0..cells_log).map(|_| F128::from_raw(r.next())).collect())
@@ -69,7 +71,10 @@ fn honest_distinct_point_claims_verify() {
     // The caller's authentication: the weighted combination's evaluation
     // at the bound point is the claimed value.
     let combination = folded_table(&table_refs, &claims.weights);
-    assert_eq!(evaluate_table(&combination, &claims.point), Some(claims.value));
+    assert_eq!(
+        evaluate_table(&combination, &claims.point),
+        Some(claims.value)
+    );
 }
 
 #[test]
@@ -174,10 +179,7 @@ fn mismatched_shapes_are_rejected() {
 fn one_cell_tables_move_their_claims() {
     // cells_log = 0: the walk is empty and the balance is the fold
     // itself, weighted by the unit equality factors.
-    let tables: Vec<Vec<F128>> = vec![
-        vec![F128::from_raw(5)],
-        vec![F128::from_raw(9)],
-    ];
+    let tables: Vec<Vec<F128>> = vec![vec![F128::from_raw(5)], vec![F128::from_raw(9)]];
     let points: Vec<Vec<F128>> = vec![vec![], vec![]];
     let values: Vec<F128> = vec![F128::from_raw(5), F128::from_raw(9)];
     let table_refs = refs_of(&tables);
@@ -188,5 +190,8 @@ fn one_cell_tables_move_their_claims() {
     let claims = verify_twist(&mut verifier, &point_refs, &values, &proof).unwrap();
     assert!(claims.point.is_empty());
     let combination = folded_table(&table_refs, &claims.weights);
-    assert_eq!(evaluate_table(&combination, &claims.point), Some(claims.value));
+    assert_eq!(
+        evaluate_table(&combination, &claims.point),
+        Some(claims.value)
+    );
 }

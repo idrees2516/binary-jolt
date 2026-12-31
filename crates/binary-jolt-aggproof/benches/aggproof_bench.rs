@@ -13,7 +13,9 @@ use std::time::Instant;
 
 use binary_jolt_aggproof::aggregate::{self, Mode};
 use binary_jolt_aggproof::challenger::LaneChallenger;
-use binary_jolt_aggproof::profile::{EvaluationClaim, Member, Profile, StatementReducer, SyntheticReducer};
+use binary_jolt_aggproof::profile::{
+    EvaluationClaim, Member, Profile, StatementReducer, SyntheticReducer,
+};
 use binary_jolt_aggproof::statement::AggParams;
 use binary_jolt_aggproof::StreamingAggregator;
 use binary_jolt_twist::shout::prove_shout;
@@ -144,12 +146,17 @@ fn main() {
             let _ = prove_twist(&mut challenger, &twist_tables, &twist_points, &twist_values)
                 .expect("the honest twist");
             let twist_s = t_twist.elapsed().as_secs_f64();
-            drop((twist_tables, twist_points, twist_values, claims, residuals_all));
+            drop((
+                twist_tables,
+                twist_points,
+                twist_values,
+                claims,
+                residuals_all,
+            ));
 
             let t1 = Instant::now();
-            let succinct =
-                aggregate::prove(Mode::Succinct, &profile, &members, &params)
-                    .expect("the honest succinct aggregate");
+            let succinct = aggregate::prove(Mode::Succinct, &profile, &members, &params)
+                .expect("the honest succinct aggregate");
             let prove_s = t1.elapsed().as_secs_f64();
             let rate = count as f64 / prove_s;
 

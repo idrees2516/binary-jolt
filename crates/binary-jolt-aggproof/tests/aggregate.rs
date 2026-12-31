@@ -4,10 +4,7 @@
 //! lane rejects, determinism, and the streaming frontier's agreement with
 //! the scheduler oracle.
 
-#![expect(
-    clippy::unwrap_used,
-    reason = "a test fails by panicking"
-)]
+#![expect(clippy::unwrap_used, reason = "a test fails by panicking")]
 
 use binary_jolt_aggproof::aggregate::{self, Mode};
 use binary_jolt_aggproof::profile::{
@@ -80,7 +77,11 @@ fn single_walk_profiles_verify() {
     assert!(leftover.shout.is_some() && leftover.twist.is_none());
 
     let evaluation_only = profile(0, 1, 6);
-    let outcome = prove(Mode::Succinct, evaluation_only, &members(evaluation_only, 4));
+    let outcome = prove(
+        Mode::Succinct,
+        evaluation_only,
+        &members(evaluation_only, 4),
+    );
     assert!(outcome.proof.shout.is_none());
     let leftover = aggregate::verify(&outcome.statement, &outcome.proof).unwrap();
     assert!(leftover.twist.is_some() && leftover.shout.is_none());
@@ -205,7 +206,7 @@ fn malformed_shapes_are_rejected() {
     assert!(odd.check_shape().is_err());
 
     let mut stray = members(good, 2);
-    stray[0].evaluations.pop();
+    let _ = stray[0].evaluations.pop();
     assert_eq!(
         aggregate::prove(Mode::Succinct, &good, &stray, &params()).unwrap_err(),
         aggregate::ProveError::Shape
@@ -319,7 +320,7 @@ fn streaming_frontier_at_non_power_of_two_holds_one_batch_per_set_bit() {
     let sizes: Vec<usize> = frontier.iter().map(|b| b.indices.len()).collect();
     assert_eq!(sizes, vec![1, 2, 8]);
     for batch in &frontier {
-        aggregate::verify(&batch.statement, &batch.proof).unwrap();
+        let _ = aggregate::verify(&batch.statement, &batch.proof).unwrap();
     }
 }
 
@@ -333,7 +334,10 @@ fn streaming_push_refuses_a_non_vanishing_member() {
     let mut aggregator =
         StreamingAggregator::new(params(), profile, [0x5E; 32], Mode::Succinct).unwrap();
     aggregator.push(members(profile, 1).remove(0)).unwrap();
-    assert_eq!(aggregator.push(lying.remove(1)).unwrap_err(), aggregate::ProveError::Shout);
+    assert_eq!(
+        aggregator.push(lying.remove(1)).unwrap_err(),
+        aggregate::ProveError::Shout
+    );
 }
 
 // keep: (c) ground-truth invariant — the reference reducer's residuals
@@ -344,7 +348,10 @@ fn the_reference_reducer_produces_honest_members() {
     let reducer = SyntheticReducer::new(profile, 0x51D);
     for index in 0..8_usize {
         let member = reducer.reduce(&index).unwrap();
-        assert!(member.residuals.iter().all(|r| r.iter().all(|c| *c == F128::from_raw(0))));
+        assert!(member
+            .residuals
+            .iter()
+            .all(|r| r.iter().all(|c| *c == F128::from_raw(0))));
         for claim in &member.evaluations {
             assert_eq!(
                 binary_jolt_twist::twist::evaluate_table(&claim.table, &claim.point),

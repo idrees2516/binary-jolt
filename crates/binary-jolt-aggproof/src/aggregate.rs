@@ -180,8 +180,7 @@ pub fn all_tables(members: &[Member]) -> Vec<&[F128]> {
 #[must_use]
 pub fn stack_and_commit(params: &AggParams, members: &[Member]) -> Commitment {
     let tables = all_tables(members);
-    let (ajtai_params, columns) =
-        stacked_witness(params.kappa, params.seed, &tables);
+    let (ajtai_params, columns) = stacked_witness(params.kappa, params.seed, &tables);
     let public = AjtaiPublic::new(&ajtai_params);
     public.commit_from_source(&columns, rayon::current_num_threads())
 }
@@ -238,7 +237,10 @@ pub fn prove(
         let tables: Vec<&[F128]> = claims.iter().map(|claim| claim.table.as_slice()).collect();
         let points: Vec<&[F128]> = claims.iter().map(|claim| claim.point.as_slice()).collect();
         let values: Vec<F128> = claims.iter().map(|claim| claim.value).collect();
-        Some(prove_twist(&mut challenger, &tables, &points, &values).map_err(|_| ProveError::Twist)?)
+        Some(
+            prove_twist(&mut challenger, &tables, &points, &values)
+                .map_err(|_| ProveError::Twist)?,
+        )
     } else {
         None
     };
