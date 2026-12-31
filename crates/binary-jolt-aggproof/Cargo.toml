@@ -1,0 +1,28 @@
+[package]
+name = "binary-jolt-aggproof"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+authors = ["Jolt Contributors"]
+repository = "https://github.com/a16z/binary-jolt"
+homepage = "https://github.com/a16z/binary-jolt"
+publish = false
+description = "The aggregate lane: kestrel-committed multilinear claims batched through one BinaryTwist walk under the Keccak lane transcript, with the Guan scheduler's streaming frontier"
+
+[features]
+default = []
+test-utils = []
+
+[dependencies]
+binary-jolt-kestrel = { workspace = true }
+binary-jolt-twist = { workspace = true }
+binary-jolt-transcript = { workspace = true }
+binary-jolt-guan = { workspace = true }
+jolt-field = { workspace = true, features = ["binary"] }
+spongefish = { workspace = true }
+thiserror = { workspace = true }
+rayon = { workspace = true }
+
+[lints]
+workspace = true
