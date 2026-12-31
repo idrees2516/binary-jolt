@@ -82,10 +82,11 @@ pub fn stacked_witness(
     seed: [u8; 32],
     tables: &[&[F128]],
 ) -> (AjtaiParams, OwnedColumns) {
-    let mut rings = Vec::new();
-    for table in tables {
-        rings.extend(pack_table(table));
-    }
+    use rayon::prelude::*;
+    let mut rings: Vec<RingElt> = tables
+        .par_iter()
+        .flat_map_iter(|table| pack_table(table))
+        .collect();
     let rows = rings.len().isqrt().max(1);
     let columns = rings.len().div_ceil(rows).max(1);
     let mut witness: Vec<Vec<RingElt>> = Vec::with_capacity(columns);

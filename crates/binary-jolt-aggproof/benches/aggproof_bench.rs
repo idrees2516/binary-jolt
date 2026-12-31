@@ -39,7 +39,7 @@ fn env_usize(name: &str, default: usize) -> usize {
 }
 
 /// The ladder of a cube: the throughput points reach the paper's 65,536
-/// batch at the small cube; the large cube stops where the host's memory
+/// batch at the small cubes; the large cube stops where the host's memory
 /// does.
 fn ladder_for(cells_log: usize) -> Vec<usize> {
     match cells_log {
@@ -84,7 +84,7 @@ fn naive_verify(members: &[Member]) {
 
 fn main() {
     let kappa = env_usize("AGGPROOF_KAPPA", 5);
-    let cells_ladder = env_list("AGGPROOF_CELLS_LOG", &[8, 12]);
+    let cells_ladder = env_list("AGGPROOF_CELLS_LOG", &[5, 8, 12]);
     let residuals = env_usize("AGGPROOF_RESIDUALS", 2);
     let evaluations = env_usize("AGGPROOF_EVALUATIONS", 2);
     let stream_max = env_usize("AGGPROOF_STREAM_MAX", 1024);
@@ -182,8 +182,9 @@ fn main() {
 
             let bytes = succinct_bytes(&profile, count);
             let revealed_bytes = bytes + count * member_bytes(&profile);
+            let witness_gb_s = (count as f64 * member_bytes(&profile) as f64) / prove_s / 1e9;
             println!(
-                "   m={:>6} k={:>2}: commit {:>6.2} s | shout {:>6.2} s | twist {:>6.2} s | prove {:>6.2} s = {:>8.0} proofs/s | verify {:>7.4} s | naive {:>7.4} s | bytes succ {:>8} / rev {:>10}{}",
+                "   m={:>6} k={:>2}: commit {:>6.2} s | shout {:>6.2} s | twist {:>6.2} s | prove {:>6.2} s = {:>8.0} proofs/s ({:>5.2} GB/s witness) | verify {:>7.4} s | naive {:>7.4} s | bytes succ {:>8} / rev {:>10}{}",
                 count,
                 cells_log,
                 commit_s,
@@ -191,6 +192,7 @@ fn main() {
                 twist_s,
                 prove_s,
                 rate,
+                witness_gb_s,
                 verify_s,
                 naive_s,
                 bytes,
@@ -202,7 +204,7 @@ fn main() {
                 },
             );
             json_cells.push_str(&format!(
-                "{{\"members\":{count},\"cells_log\":{cells_log},\"residuals\":{residuals},\"evaluations\":{evaluations},\"commit_s\":{commit_s:.4},\"shout_s\":{shout_s:.4},\"twist_s\":{twist_s:.4},\"prove_s\":{prove_s:.4},\"proofs_per_s\":{rate:.1},\"verify_s\":{verify_s:.5},\"naive_s\":{naive_s:.5},\"succinct_bytes\":{bytes},\"revealed_bytes\":{revealed_bytes},\"streaming_s\":{streaming_s:.4},\"walked_members\":{walked},\"scheduler_folds\":{folds}}},",
+                "{{\"members\":{count},\"cells_log\":{cells_log},\"residuals\":{residuals},\"evaluations\":{evaluations},\"commit_s\":{commit_s:.4},\"shout_s\":{shout_s:.4},\"twist_s\":{twist_s:.4},\"prove_s\":{prove_s:.4},\"proofs_per_s\":{rate:.1},\"witness_gb_per_s\":{witness_gb_s:.3},\"verify_s\":{verify_s:.5},\"naive_s\":{naive_s:.5},\"succinct_bytes\":{bytes},\"revealed_bytes\":{revealed_bytes},\"streaming_s\":{streaming_s:.4},\"walked_members\":{walked},\"scheduler_folds\":{folds}}},",
             ));
         }
     }
