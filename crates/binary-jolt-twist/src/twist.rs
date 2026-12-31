@@ -84,6 +84,31 @@ pub struct TwistClaims {
     pub value: F128,
 }
 
+/// One twist walk proof: the batched walk's round messages alone, for a
+/// caller that authenticates the walk's final balance against its own
+/// commitment to the members — the moved claims never enter the proof.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TwistWalk {
+    /// One quadratic message per round of the batched walk, as
+    /// coefficients `[c0, c1, c2]`.
+    pub round_messages: Vec<[F128; 3]>,
+}
+
+/// The opening a twist walk leaves the caller: the bound point, the
+/// functional's per-member weights and the walk's final value, so the
+/// caller proves `Σ_j weights_j·T_j(point) = value` against its
+/// commitment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TwistWalkClaims {
+    /// The members' common bound point.
+    pub point: Vec<F128>,
+    /// The functional's per-member weights `ρ_j·eq(r_j, point)`.
+    pub weights: Vec<F128>,
+    /// The walk's final value: the weighted sum of the members'
+    /// evaluations at the bound point.
+    pub value: F128,
+}
+
 fn size_log(count: usize) -> Option<usize> {
     count.is_power_of_two().then(|| count.ilog2() as usize)
 }
@@ -250,6 +275,121 @@ pub fn prove_twist<T: Challenger>(
         member_claims,
         fold_weights,
         folded_claim,
+    })
+}
+
+/// Prove one twist walk: the batched evaluation claims' walk, without the
+/// moved-claims stage.
+///
+/// The transcript stops at the walk's last round — no member claims are
+/// observed and no fold weights drawn — so the caller that authenticates
+/// the walk's final balance against its commitment keeps the proof
+/// logarithmic in the member count.
+///
+/// # Errors
+/// Returns [`ProveError`] under the same conditions as [`prove_twist`].
+pub fn prove_twist_walk<T: Challenger>(
+    challenger: &mut T,
+    tables: &[&[F128]],
+    points: &[&[F128]],
+    values: &[F128],
+) -> Result<TwistWalk, ProveError> {
+    let m = tables.len();
+    if m == 0 || m > 1usize << crate::MAX_LOG_MEMBERS {
+        return Err(ProveError::Shape);
+    }
+    if points.len() != m || values.len() != m {
+        return Err(ProveError::InputLength);
+    }
+    let cells_log = size_log(tables[0].len()).ok_or(ProveError::Shape)?;
+    if tables
+        .iter()
+        .any(|table| table.len() != 1usize << cells_log)
+        || points.iter().any(|point| point.len() != cells_log)
+    {
+        return Err(ProveError::InputLength);
+    }
+    for (j, (table, point)) in tables.iter().zip(points).enumerate() {
+        if evaluate_table(table, point) != Some(values[j]) {
+            return Err(ProveError::NonVanishing);
+        }
+    }
+
+    let members_log = size_log(m).unwrap_or(0);
+    observe_head(challenger, members_log, cells_log);
+    let rho = sample(challenger, m);
+
+    let mut ts: Vec<Vec<F128>> = owned_tables(tables);
+    let mut es: Vec<Vec<F128>> = eq_tables(points);
+    let mut round_messages = Vec::with_capacity(cells_log);
+    for _ in 0..cells_log {
+        let message = batched_message(&ts, &es, &rho);
+        for value in &message {
+            challenger.observe(value);
+        }
+        let r = challenger.challenge();
+        fold_all(&mut ts, r);
+        fold_all(&mut es, r);
+        round_messages.push(message);
+    }
+
+    Ok(TwistWalk { round_messages })
+}
+
+/// Verify one twist walk proof, returning the opening the caller proves
+/// against its commitment: `Σ_j weights_j·T_j(point) = value`.
+///
+/// # Errors
+/// Returns [`VerifierError`] for a malformed proof or an unbalanced
+/// sum-check.
+pub fn verify_twist_walk<T: Challenger>(
+    challenger: &mut T,
+    points: &[&[F128]],
+    values: &[F128],
+    proof: &TwistWalk,
+) -> Result<TwistWalkClaims, VerifierError> {
+    let m = points.len();
+    if m == 0 || values.len() != m {
+        return Err(VerifierError::Shape);
+    }
+    let cells_log = points[0].len();
+    if points.iter().any(|point| point.len() != cells_log) {
+        return Err(VerifierError::Shape);
+    }
+    if proof.round_messages.len() != cells_log {
+        return Err(VerifierError::MessageCount);
+    }
+
+    observe_head(challenger, size_log(m).unwrap_or(0), cells_log);
+    let rho = sample(challenger, m);
+
+    let mut running = rho
+        .iter()
+        .zip(values)
+        .fold(zero(), |acc, (weight, value)| acc + *weight * *value);
+    let mut bound = Vec::with_capacity(cells_log);
+    for message in &proof.round_messages {
+        for value in message {
+            challenger.observe(value);
+        }
+        if running != message[1] + message[2] {
+            return Err(VerifierError::RoundMismatch);
+        }
+        let r = challenger.challenge();
+        bound.push(r);
+        let r2 = r * r;
+        running = message[0] + message[1] * r + message[2] * r2;
+    }
+
+    let weights = rho
+        .iter()
+        .zip(points)
+        .map(|(weight, point)| *weight * eq_of_points(point, &bound))
+        .collect();
+    Ok(TwistWalkClaims {
+        point: bound,
+        weights,
+        value: running,
     })
 }
 

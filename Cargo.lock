@@ -295,9 +295,12 @@ version = "0.1.0"
 dependencies = [
  "binary-jolt-guan",
  "binary-jolt-kestrel",
+ "binary-jolt-pcs",
  "binary-jolt-transcript",
  "binary-jolt-twist",
+ "binary-jolt-verifier",
  "jolt-field",
+ "jolt-transcript",
  "rayon",
  "spongefish",
  "thiserror",

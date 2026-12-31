@@ -44,6 +44,23 @@ fn env_usize(name: &str, default: usize) -> usize {
         .unwrap_or(default)
 }
 
+/// The WHIR-bound proof's canonical size: the commitment and the opening
+/// on the wire, the columns and every walk's round messages as field
+/// elements.
+fn whir_bytes(proof: &binary_jolt_aggproof::AggregateProof) -> usize {
+    use binary_jolt_verifier::commitment::BitsWire;
+
+    let binding = proof.whir.as_ref().expect("the bound proof");
+    let mut wire = Vec::new();
+    binding.commitment.write(&mut wire);
+    binding.proof.write(&mut wire);
+    wire.len()
+        + 16 * (binding.columns.len()
+            + 3 * proof.reduce.as_ref().map_or(0, |r| r.rounds.len())
+            + 3 * proof.shout.as_ref().map_or(0, |s| s.messages.len())
+            + 3 * proof.walk.as_ref().map_or(0, |w| w.round_messages.len()))
+}
+
 /// The ladder of a cube: the throughput points reach the paper's 65,536
 /// batch at the small cubes; the large cube stops where the host's memory
 /// does.
@@ -94,6 +111,7 @@ fn main() {
     let residuals = env_usize("AGGPROOF_RESIDUALS", 2);
     let evaluations = env_usize("AGGPROOF_EVALUATIONS", 2);
     let stream_max = env_usize("AGGPROOF_STREAM_MAX", 1024);
+    let whir_max = env_usize("AGGPROOF_WHIR_MAX", 1 << 24);
     let host = rayon::current_num_threads();
     let params = AggParams {
         kappa,
@@ -173,6 +191,25 @@ fn main() {
             naive_verify(&members);
             let naive_s = t3.elapsed().as_secs_f64();
 
+            // The complete succinct mode: the WHIR binding and its opening.
+            let (whir_s, whir_verify_s, whir_proof_bytes) =
+                if count * (residuals + evaluations) * (1 << cells_log) <= whir_max {
+                    let t5 = Instant::now();
+                    let bound = aggregate::prove(Mode::Whir, &profile, &members, &params)
+                        .expect("the honest bound aggregate");
+                    let bound_s = t5.elapsed().as_secs_f64();
+                    let t6 = Instant::now();
+                    let _ = aggregate::verify(&bound.statement, &bound.proof)
+                        .expect("the bound verification");
+                    (
+                        bound_s,
+                        t6.elapsed().as_secs_f64(),
+                        whir_bytes(&bound.proof),
+                    )
+                } else {
+                    (0.0, 0.0, 0)
+                };
+
             let mut streaming_s = 0.0;
             let mut walked = 0;
             let mut folds = 0;
@@ -195,7 +232,7 @@ fn main() {
             let revealed_bytes = bytes + count * member_bytes(&profile);
             let witness_gb_s = (count as f64 * member_bytes(&profile) as f64) / prove_s / 1e9;
             println!(
-                "   m={:>6} k={:>2}: commit {:>6.2} s | shout {:>6.2} s | twist {:>6.2} s | prove {:>6.2} s = {:>8.0} proofs/s ({:>5.2} GB/s witness) | verify {:>7.4} s | naive {:>7.4} s | bytes succ {:>8} / rev {:>10}{}",
+                "   m={:>6} k={:>2}: commit {:>6.2} s | shout {:>6.2} s | twist {:>6.2} s | prove {:>6.2} s = {:>8.0} proofs/s ({:>5.2} GB/s witness) | verify {:>7.4} s | naive {:>7.4} s | bytes succ {:>8} / rev {:>10}{}{}",
                 count,
                 cells_log,
                 commit_s,
@@ -213,10 +250,15 @@ fn main() {
                 } else {
                     String::new()
                 },
+                if whir_proof_bytes > 0 {
+                    format!(" | whir {whir_s:.3} s / {whir_verify_s:.4} s / {whir_proof_bytes} B")
+                } else {
+                    String::new()
+                },
             );
             let _ = write!(
                 json_cells,
-                "{{\"members\":{count},\"cells_log\":{cells_log},\"residuals\":{residuals},\"evaluations\":{evaluations},\"commit_s\":{commit_s:.4},\"shout_s\":{shout_s:.4},\"twist_s\":{twist_s:.4},\"prove_s\":{prove_s:.4},\"proofs_per_s\":{rate:.1},\"witness_gb_per_s\":{witness_gb_s:.3},\"verify_s\":{verify_s:.5},\"naive_s\":{naive_s:.5},\"succinct_bytes\":{bytes},\"revealed_bytes\":{revealed_bytes},\"streaming_s\":{streaming_s:.4},\"walked_members\":{walked},\"scheduler_folds\":{folds}}},",
+                "{{\"members\":{count},\"cells_log\":{cells_log},\"residuals\":{residuals},\"evaluations\":{evaluations},\"commit_s\":{commit_s:.4},\"shout_s\":{shout_s:.4},\"twist_s\":{twist_s:.4},\"prove_s\":{prove_s:.4},\"proofs_per_s\":{rate:.1},\"witness_gb_per_s\":{witness_gb_s:.3},\"verify_s\":{verify_s:.5},\"naive_s\":{naive_s:.5},\"succinct_bytes\":{bytes},\"revealed_bytes\":{revealed_bytes},\"streaming_s\":{streaming_s:.4},\"walked_members\":{walked},\"scheduler_folds\":{folds},\"whir_s\":{whir_s:.4},\"whir_verify_s\":{whir_verify_s:.5},\"whir_bytes\":{whir_proof_bytes}}},",
             );
         }
     }

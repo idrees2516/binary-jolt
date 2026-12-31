@@ -48,7 +48,12 @@ fn cell_words(value: &F128) -> [u32; 4] {
 /// words at coefficients `4·i .. 4·i + 4`.
 fn pack_ring(cells: &[F128]) -> RingElt {
     let mut coefficients = [0_u64; RING_COEFFICIENTS];
-    for (index, words) in cells.iter().take(CELLS_PER_RING).map(cell_words).enumerate() {
+    for (index, words) in cells
+        .iter()
+        .take(CELLS_PER_RING)
+        .map(cell_words)
+        .enumerate()
+    {
         let base = index * 4;
         coefficients[base..base + 4].copy_from_slice(&words.map(u64::from));
     }
@@ -65,7 +70,10 @@ fn pack_ring(cells: &[F128]) -> RingElt {
 /// module's shape checks reject such tables before packing.
 #[must_use]
 pub fn pack_table(table: &[F128]) -> Vec<RingElt> {
-    assert!(table.len() % CELLS_PER_RING == 0, "the table is a whole number of rings");
+    assert!(
+        table.len().is_multiple_of(CELLS_PER_RING),
+        "the table is a whole number of rings"
+    );
     table.chunks(CELLS_PER_RING).map(pack_ring).collect()
 }
 

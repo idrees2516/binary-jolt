@@ -170,41 +170,70 @@ Keccak-f permutation or a Falcon check is the member — the seam this lane
 already exposes.
 
 
+## The complete succinct mode
+
+The third mode closes the leftovers the deferred mode defers. The finding
+that shaped it: the leftovers are F₂₁₂₈-linear functionals of the member
+tables, and the kestrel packing cannot authenticate them — binary-field
+multiplication does not linearize through four 32-bit words over `R_q`.
+The mode binds the same witness with the fork's **WHIR bits commitment**
+instead (`src/whir.rs`): the members' tables — residuals, then evaluation
+tables, zero-padded to a power-of-two table count — as one row per cell
+(the cell's 128 bits in the low columns), committed under the pcs commit
+entry; the walks run as before, the twist as a walk-only variant whose
+moved claims never enter the proof; both leftovers batch under one
+challenge into a single functional that one degree-2 sum-check — the `k`
+cell rounds, then the table rounds — reduces to the cell extension's
+value at a random point; and one WHIR opening authenticates all 256 bit
+columns at that point, from which the verifier derives the value and
+closes. The transcripts compose: the lane challenger binds the WHIR root
+through the statement and draws every walk, γ and reducing challenge; the
+WHIR section runs on its own domain-labelled transcript with the row
+point absorbed as a public input.
+
+| k | members | prove | **proofs/s** | verify | **proof bytes** | B/member |
+|---:|---:|---:|---:|---:|---:|---:|
+| 5 | 1,024 | 0.028 s | 36,968 | 1.6 ms | 208,498 | 203 |
+| 5 | 16,384 | 0.460 s | 35,641 | 12.3 ms | 259,066 | 15.8 |
+| 5 | 65,536 | 1.782 s | **36,781** | 45.3 ms | **286,266** | **4.4** |
+| 8 | 1,024 | 0.204 s | 5,015 | 2.2 ms | 249,138 | 243 |
+| 8 | 16,384 | 3.286 s | 4,986 | 16.7 ms | 298,650 | 18.2 |
+| 12 | 256 | 0.717 s | 357 | 1.8 ms | 272,114 | 1,063 |
+| 12 | 1,024 | 5.264 s | 195 | 3.4 ms | 300,346 | 293 |
+
+**The reading:**
+
+- **The proof stops growing with the members.** 286 KB at 65,536 members —
+  4.4 bytes per member against the deferred mode's 64 — and the growth
+  from 16,384 to 65,536 is 27 KB for 49,152 more members. The paper's
+  Peregrine-Fanned proof is 95.5 KB for 32,768 Falcon-512 checks, 2.9
+  bytes per signature, on a 16-vCPU host.
+- **~37,000 complete proofs per second** at the minimum cube on four
+  vCPUs — 9,200 per vCPU against the paper's 4,576 — with every leftover
+  closed and no deferral contract left for the caller.
+- **The WHIR commit dominates the bound mode's cost**: at the 65,536-member
+  shape the row commitment, the bit-column evaluation and the opening
+  together cost ~1.2 s of the 1.78 s; the walks and the reducing
+  sum-check are walk-priced.
+- The rows above the 2^24-cell gate (k = 8 at 65,536; k = 12 at 4,096)
+  are skipped: the bits commitment's rows double the witness and the
+  host's 8 GB does not hold both at those shapes.
+
 ## The honest scope and the roadmap
 
-The succinct mode's leftovers — the placed residuals' and the
-challenge-weighted combination's evaluations at their bound points — are
-deferred to the caller, as every reduction lane in this fork defers its
-openings. **Closing them cannot run over this commitment as packed.** The
-leftovers are linear over F₂₁₂₈ in the member tables, and the stacked
-commitment packs each cell as four 32-bit words over `R_q` with odd `q`:
-GHASH multiplication mixes those words nonlinearly, so no ring-linear
-argument over the flat commitment checks a binary-field claim. The
-kestrel crate's opening is a fold-and-reveal proof of knowledge, not an
-evaluation argument, and `quotient.rs` is Peregrine's Falcon lifting. The
-two completions:
-
-1. **Bind the succinct mode's witness with the fork's binary-field
-   commitment (WHIR).** One sumcheck of the stacked polynomial against the
-   walks' weight polynomial — the product of the fold weights over the
-   member index with the eq polynomial over the cube — reduces every
-   leftover to a single evaluation, which WHIR opens. The prover pays one
-   more walk-sized sumcheck and a hash-based commitment of the witness; the
-   proof drops from 64 bytes per member to the opening's size and the
-   verifier stops touching the members. The kestrel commitment stays the
-   revealed mode's and the streaming frontier's binding.
-2. **The conductor-243 lane's evaluation protocol** (the paper's
-   KestrelF2): its `R(3)/2R(3) ≅ F₂^162` bridge is what makes binary claims
-   ring-linear, at the price of the binary packing — one witness bit per
-   ring coefficient against the lane's 32 — and of an evaluation protocol
-   the fork does not carry yet.
-
-Either way, a `ProofKind::Aggregate` envelope (kind 1 is unassigned)
-admitted through a registered descriptor row lets epoch-1 proofs' final
-openings ride this lane end to end. The Ethereum statement families —
-Keccak-f[1600] permutations, BLS12-381 and secp256k1 signature checks, KZG
-openings — land as `StatementReducer` implementations over the fork's
-existing GKR lanes.
+The deferred succinct mode's leftovers — the placed residuals' and the
+challenge-weighted combination's evaluations at their bound points —
+remain the caller's, as every reduction lane in this fork defers its
+openings; the complete mode closes them through the fork's WHIR bits
+commitment (the section above). What stays open: a `ProofKind::Aggregate`
+envelope (kind 1 is unassigned) admitted through a registered descriptor
+row, so epoch-1 proofs' final openings ride this lane end to end. The
+Ethereum statement families — Keccak-f[1600] permutations, BLS12-381 and
+secp256k1 signature checks, KZG openings — land as `StatementReducer`
+implementations over the fork's existing GKR lanes, the seam this lane
+already exposes; until they land, the members are the reference
+reducer's synthetic tables, so the proofs-per-second figures measure the
+lane's throughput, not a signature check's.
 
 ## Whole-system battery (InstaBox `binary-jolt-6vgem`, head `5a281526`)
 

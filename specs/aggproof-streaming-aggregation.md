@@ -70,20 +70,18 @@ witness type (`crates/binary-jolt-aggproof/src/profile.rs::StatementReducer`).
 
 ### Non-Goals
 
-- Authenticating the succinct mode's leftovers against the commitment. The
-  finding this spec records: the leftovers are F₂₁₂₈-linear functionals of
-  the member tables, and the stacked commitment packs each cell as four
-  32-bit words over `R_q` with odd `q` — binary-field multiplication does
-  not linearize through that packing, so no ring-linear argument over this
-  commitment can check them. The two completions are (a) binding the
-  succinct mode's witness with the fork's binary-field commitment (WHIR):
-  one sumcheck of the stacked polynomial against the walks' weight
-  polynomial reduces every leftover to a single evaluation, which WHIR
-  opens; or (b) the conductor-243 lane's evaluation protocol (the paper's
-  KestrelF2), whose mod-2 injectivity is what makes binary claims
-  ring-linear, once the fork carries it. The revealed mode is complete
-  today and the succinct mode carries the fork's standard deferral
-  contract.
+- Authenticating the deferred succinct mode's leftovers against the kestrel
+  commitment. The finding stands: the leftovers are F₂₁₂₈-linear
+  functionals of the member tables, and the stacked commitment packs each
+  cell as four 32-bit words over `R_q` with odd `q` — binary-field
+  multiplication does not linearize through that packing, so no
+  ring-linear argument over this commitment can check them. The complete
+  mode does not try: it binds the same witness with the fork's WHIR bits
+  commitment (`crates/binary-jolt-aggproof/src/whir.rs`), reduces both
+  leftovers to the cell extension's value at one point through a degree-2
+  sum-check, and closes with one bit-column opening. The deferred succinct
+  mode keeps the fork's standard deferral contract for callers that want
+  the kestrel binding.
 - A new `ProofKind` in the epoch-1 format: the lane defines its own
   statement and proof types and does not touch the verifier's admission.
 - A Fiat–Shamir (QROM) analysis of the composed transcript; the stack's
@@ -184,7 +182,11 @@ real proofs (`crates/binary-jolt-aggproof/src/incremental.rs::StreamingAggregato
   and GHASH multiplication mixes the packed 32-bit words nonlinearly in
   `R_q`; the conductor bridge (`R(3)/2R(3) ≅ F₂^162`) is the paper's answer
   and needs the binary packing — a different commitment lane from the flat
-  one this lane commits under.
+  one the deferred modes commit under.
+- **The kestrel commitment as the complete mode's binding.** Rejected for
+  the same reason; the WHIR bits commitment takes that role, one row per
+  cell, and the kestrel stacked commitment stays the deferred and revealed
+  modes' binding.
 - **A lane-specific frontier.** Rejected in favour of driving the structure
   from the Guan scheduler and cross-checking agreement, so the lane inherits
   the scheduler's proved laws instead of restating them.

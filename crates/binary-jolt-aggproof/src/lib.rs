@@ -35,7 +35,12 @@
 //!   complete batch per set bit of the push count — at a power-of-two
 //!   count the single standing proof *is* the one-shot compact aggregate.
 //!
-//! # The two modes
+//! - **[`crate::whir`]** — the complete succinct mode's binding: the same
+//!   witness committed with the fork's WHIR bits commitment, the leftovers
+//!   reduced to one functional by a degree-2 sum-check and closed by one
+//!   bit-column opening.
+//!
+//! # The three modes
 //!
 //! - **Revealed** — complete and sound today: the proof carries the
 //!   members, the verifier re-derives the stacked commitment and checks
@@ -45,9 +50,13 @@
 //!   and the returned [`Leftover`] — the placed residuals' and the
 //!   challenge-weighted combination's evaluations at their bound points —
 //!   is the caller's to authenticate against the stacked commitment. This
-//!   is the deferral contract every reduction lane in this fork carries;
-//!   the closing piece is the kestrel folding/quotient sumcheck, this
-//!   lane's priced roadmap item.
+//!   is the deferral contract every reduction lane in this fork carries.
+//! - **Whir** — complete and succinct: the witness bound with the fork's
+//!   WHIR bits commitment, the walks' leftovers batched to one functional
+//!   and reduced by one sum-check to the cell extension's value at a
+//!   random point, closed by one bit-column opening. The proof is
+//!   logarithmic in the batch — the per-member claims of the deferred
+//!   mode never enter it.
 //!
 //! # Security
 //!
@@ -58,10 +67,12 @@
 //! to the Keccak lane transcript over the statement. What is **not**
 //! claimed: a Fiat–Shamir analysis of the combined composition (the QROM
 //! statement the stack's other lanes also defer), and — in succinct mode —
-//! the authentication of the leftovers, which is the caller's until the
-//! kestrel quotient sumcheck lands. The lane's tests pin both modes'
-//! rejection behavior, including a systematic mutation sweep over every
-//! field element of the proof.
+//! the authentication of the leftovers in the deferred succinct mode,
+//! which is the caller's; the WHIR mode closes them through the fork's
+//! own bits commitment, whose soundness is the WHIR protocol's. The
+//! lane's tests pin every mode's rejection behavior, including a
+//! systematic mutation sweep over every field element of the deferred
+//! proof and the WHIR mode's tamper battery.
 
 #![deny(missing_docs)]
 
@@ -71,6 +82,7 @@ pub mod incremental;
 pub mod packing;
 pub mod profile;
 pub mod statement;
+pub mod whir;
 
 pub use aggregate::{AggregateProof, Leftover, Mode, ProveError, ProveOutcome, VerifyError};
 pub use challenger::{LaneChallenger, AGGPROOF_DOMAIN};
@@ -79,3 +91,4 @@ pub use profile::{
     EvaluationClaim, Member, Profile, ProfileError, SplitMix64, StatementReducer, SyntheticReducer,
 };
 pub use statement::{AggParams, AggregateStatement, MemberPublic};
+pub use whir::{BindingError, LeftoverWeights, ReduceProof, WhirBinding, WHIR_DOMAIN};

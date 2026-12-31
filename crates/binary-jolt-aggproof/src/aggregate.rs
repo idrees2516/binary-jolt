@@ -25,9 +25,10 @@
 //!   folding/quotient sumcheck, the lane's priced roadmap item.
 
 use binary_jolt_kestrel::{AjtaiPublic, Commitment};
-use binary_jolt_twist::shout::{prove_shout, verify_shout, ShoutClaims, ShoutProof};
+use binary_jolt_twist::shout::{eq_table, prove_shout, verify_shout, ShoutClaims, ShoutProof};
 use binary_jolt_twist::twist::{
-    evaluate_table, prove_twist, verify_twist, TwistClaims, TwistProof,
+    evaluate_table, prove_twist, prove_twist_walk, verify_twist, verify_twist_walk, TwistClaims,
+    TwistProof, TwistWalk, TwistWalkClaims,
 };
 use binary_jolt_twist::{F128, MAX_LOG_MEMBERS};
 
@@ -37,6 +38,8 @@ use crate::profile::{Member, Profile, ProfileError};
 use crate::statement::{
     AggParams, AggregateStatement, EvaluationPublic, MemberPublic, StatementShapeError,
 };
+use crate::whir::{self, BindingError, LeftoverWeights, ReduceProof, WhirBinding};
+use binary_jolt_twist::twist::Challenger as _;
 
 /// The verification mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,6 +50,10 @@ pub enum Mode {
     /// The reduction mode: the walks alone, the leftovers returned for the
     /// caller's authentication.
     Succinct,
+    /// The complete succinct mode: the witness bound with the fork's WHIR
+    /// bits commitment, the leftovers closed through one bit-column
+    /// opening.
+    Whir,
 }
 
 /// The leftovers the succinct mode returns: one evaluation per walk, the
@@ -61,14 +68,20 @@ pub struct Leftover {
 }
 
 /// One aggregate proof: the shout and the twist walks, plus the members in
-/// the revealed mode.
+/// the revealed mode or the WHIR closing in the bound mode.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AggregateProof {
     /// The batched vanishing walk, when the profile carries residuals.
     pub shout: Option<ShoutProof>,
     /// The batched evaluation walk, when the profile carries evaluation
-    /// claims.
+    /// claims — the deferred succinct and the revealed modes.
     pub twist: Option<TwistProof>,
+    /// The walk-only twist — the WHIR mode.
+    pub walk: Option<TwistWalk>,
+    /// The reducing sum-check — the WHIR mode.
+    pub reduce: Option<ReduceProof>,
+    /// The bits commitment and its opening — the WHIR mode.
+    pub whir: Option<WhirBinding>,
     /// The members, revealed mode only.
     pub reveal: Option<Vec<Member>>,
 }
@@ -79,8 +92,9 @@ pub struct AggregateProof {
 pub struct ProveOutcome {
     /// The aggregate proof.
     pub proof: AggregateProof,
-    /// The stacked commitment: the root and the digest.
-    pub commitment: Commitment,
+    /// The stacked kestrel commitment — the deferred and revealed modes;
+    /// the WHIR mode's binding rides its proof.
+    pub commitment: Option<Commitment>,
     /// The statement the proof answers.
     pub statement: AggregateStatement,
 }
@@ -102,6 +116,15 @@ pub enum ProveError {
     /// streaming aggregator's static source cannot cause.
     #[error("the scheduler oracle rejected the push")]
     Scheduler,
+    /// The bits commitment or its opening rejected the witness.
+    #[error("the bits binding rejected the witness")]
+    Whir,
+}
+
+impl From<BindingError> for ProveError {
+    fn from(_: BindingError) -> Self {
+        Self::Whir
+    }
 }
 
 impl From<StatementShapeError> for ProveError {
@@ -135,6 +158,18 @@ pub enum VerifyError {
     /// evaluate to its claim.
     #[error("a revealed member does not satisfy its claims")]
     RevealMismatch,
+    /// The reducing sum-check or the bits opening rejected the proof.
+    #[error("the bits binding rejected the proof")]
+    Whir,
+    /// The bit-column claim does not close the leftovers.
+    #[error("the bit-column claim does not close the leftovers")]
+    LeftoverMismatch,
+}
+
+impl From<BindingError> for VerifyError {
+    fn from(_: BindingError) -> Self {
+        Self::Whir
+    }
 }
 
 impl From<StatementShapeError> for VerifyError {
@@ -199,6 +234,9 @@ pub fn prove(
     members: &[Member],
     params: &AggParams,
 ) -> Result<ProveOutcome, ProveError> {
+    if mode == Mode::Whir {
+        return prove_whir(profile, members, params);
+    }
     let count = members.len();
     if count == 0 || !count.is_power_of_two() || count > 1 << MAX_LOG_MEMBERS {
         return Err(ProveError::Shape);
@@ -247,17 +285,172 @@ pub fn prove(
 
     let reveal = match mode {
         Mode::Revealed => Some(members.to_vec()),
-        Mode::Succinct => None,
+        Mode::Succinct | Mode::Whir => None,
     };
     Ok(ProveOutcome {
         proof: AggregateProof {
             shout,
             twist,
+            walk: None,
+            reduce: None,
+            whir: None,
             reveal,
         },
-        commitment,
+        commitment: Some(commitment),
         statement,
     })
+}
+
+/// The WHIR mode's prover: the stacked witness committed as bits, the
+/// walks, the reducing sum-check and the bit-column opening.
+fn prove_whir(
+    profile: &Profile,
+    members: &[Member],
+    params: &AggParams,
+) -> Result<ProveOutcome, ProveError> {
+    let count = members.len();
+    let mut cells = whir::stacked_cells(profile, members);
+    let rows = whir::cell_rows(&cells);
+    let geometry = whir::geometry(profile, count);
+    let (commitment, state, whir_transcript) = whir::commit_rows(geometry, &rows)?;
+
+    let statement = AggregateStatement {
+        params: params.clone(),
+        profile: *profile,
+        digest: commitment.root,
+        members: public_of(members),
+    };
+    let mut challenger = LaneChallenger::new(&commitment.root);
+    statement.bind(&mut challenger);
+
+    // The echo: the challenger's state at the walks' start, from which the
+    // prover reads the walks' leftover parameters by verifying its own
+    // proofs — self-checked, and the verifier's own reading.
+    let mut echo = challenger.clone();
+    let shout = if profile.residuals_per_member > 0 {
+        let residuals: Vec<&[F128]> = members
+            .iter()
+            .flat_map(|member| member.residuals.iter().map(Vec::as_slice))
+            .collect();
+        Some(prove_shout(&mut challenger, &residuals).map_err(|_| ProveError::Shout)?)
+    } else {
+        None
+    };
+    let walk = if profile.evaluations_per_member > 0 {
+        let claims: Vec<&crate::profile::EvaluationClaim> = members
+            .iter()
+            .flat_map(|member| member.evaluations.iter())
+            .collect();
+        let tables: Vec<&[F128]> = claims.iter().map(|claim| claim.table.as_slice()).collect();
+        let points: Vec<&[F128]> = claims.iter().map(|claim| claim.point.as_slice()).collect();
+        let values: Vec<F128> = claims.iter().map(|claim| claim.value).collect();
+        Some(
+            prove_twist_walk(&mut challenger, &tables, &points, &values)
+                .map_err(|_| ProveError::Twist)?,
+        )
+    } else {
+        None
+    };
+    if let Some(shout) = &shout {
+        challenger.observe(&shout.final_claim);
+    }
+    let gamma = challenger.challenge();
+
+    let shout_claims = if profile.residuals_per_member > 0 {
+        Some(
+            verify_shout(
+                &mut echo,
+                profile.residuals_total(count),
+                1_usize << profile.cells_log,
+                shout.as_ref().ok_or(ProveError::Shape)?,
+            )
+            .map_err(|_| ProveError::Shout)?,
+        )
+    } else {
+        None
+    };
+    let walk_claims = if profile.evaluations_per_member > 0 {
+        let claims = statement.evaluation_claims();
+        let points: Vec<&[F128]> = claims.iter().map(|claim| claim.point.as_slice()).collect();
+        let values: Vec<F128> = claims.iter().map(|claim| claim.value).collect();
+        Some(
+            verify_twist_walk(
+                &mut echo,
+                &points,
+                &values,
+                walk.as_ref().ok_or(ProveError::Shape)?,
+            )
+            .map_err(|_| ProveError::Twist)?,
+        )
+    } else {
+        None
+    };
+    let (weights, _) = leftover_weights(profile, count, gamma, shout_claims, walk_claims);
+
+    let (reduce, point) = whir::prove_reduce(&mut challenger, &mut cells, profile, count, &weights);
+    let columns = whir::column_values(
+        &rows,
+        profile,
+        &point[..profile.cells_log],
+        &point[profile.cells_log..],
+    );
+    let opening = whir::open_columns(whir_transcript, state, geometry, &point, &columns)?;
+
+    Ok(ProveOutcome {
+        proof: AggregateProof {
+            shout,
+            twist: None,
+            walk,
+            reduce: Some(reduce),
+            whir: Some(WhirBinding {
+                commitment,
+                columns,
+                proof: opening,
+            }),
+            reveal: None,
+        },
+        commitment: None,
+        statement,
+    })
+}
+
+/// The combined leftover functional: the per-table weights, the two cell
+/// points and the functional's value.
+fn leftover_weights(
+    profile: &Profile,
+    members: usize,
+    gamma: F128,
+    shout: Option<ShoutClaims>,
+    walk: Option<TwistWalkClaims>,
+) -> (LeftoverWeights, F128) {
+    let residuals = members * profile.residuals_per_member;
+    let mut tables = vec![F128::from_raw(0); whir::padded_tables(profile, members)];
+    let mut shout_cube = Vec::new();
+    if let Some(claims) = &shout {
+        let selector_log = residuals.ilog2() as usize;
+        shout_cube = claims.point[selector_log..].to_vec();
+        for (weight, slot) in eq_table(&claims.point[..selector_log])
+            .iter()
+            .zip(&mut tables)
+        {
+            *slot = *weight;
+        }
+    }
+    let mut value = shout.map_or(F128::from_raw(0), |claims| claims.value);
+    if let Some(claims) = &walk {
+        for (weight, slot) in claims.weights.iter().zip(&mut tables[residuals..]) {
+            *slot = gamma * *weight;
+        }
+        value += gamma * claims.value;
+    }
+    (
+        LeftoverWeights {
+            tables,
+            shout_cube,
+            twist_cube: walk.map_or(Vec::new(), |claims| claims.point),
+        },
+        value,
+    )
 }
 
 /// Verifies one aggregate proof against its statement, returning the
@@ -284,15 +477,39 @@ pub fn verify(
         return Err(VerifyError::Shape);
     }
     let evaluations = profile.evaluations_total(members);
+    let bound = proof.whir.is_some();
+    let reduce_rounds = profile.cells_log + whir::padded_tables(&profile, members).ilog2() as usize;
+    let malformed_binding = bound
+        && (proof
+            .reduce
+            .as_ref()
+            .is_none_or(|reduce| reduce.rounds.len() != reduce_rounds)
+            || proof.twist.is_some()
+            || proof.reveal.is_some()
+            || proof
+                .whir
+                .as_ref()
+                .is_none_or(|binding| binding.columns.len() != 256));
+    let stray_binding_fields = !bound && (proof.walk.is_some() || proof.reduce.is_some());
+    if malformed_binding || stray_binding_fields {
+        return Err(VerifyError::Shape);
+    }
     if profile.evaluations_per_member > 0 {
-        match &proof.twist {
-            Some(twist)
-                if twist.member_claims.len() == evaluations
-                    && twist.fold_weights.len() == evaluations
-                    && twist.round_messages.len() == profile.cells_log => {}
-            _ => return Err(VerifyError::Shape),
+        if bound {
+            match &proof.walk {
+                Some(walk) if walk.round_messages.len() == profile.cells_log => {}
+                _ => return Err(VerifyError::Shape),
+            }
+        } else {
+            match &proof.twist {
+                Some(twist)
+                    if twist.member_claims.len() == evaluations
+                        && twist.fold_weights.len() == evaluations
+                        && twist.round_messages.len() == profile.cells_log => {}
+                _ => return Err(VerifyError::Shape),
+            }
         }
-    } else if proof.twist.is_some() {
+    } else if proof.twist.is_some() || proof.walk.is_some() {
         return Err(VerifyError::Shape);
     }
 
@@ -314,9 +531,12 @@ pub fn verify(
         None
     };
 
-    let twist = if profile.evaluations_per_member > 0 {
+    let twist = if profile.evaluations_per_member > 0 && !bound {
         let claims = statement.evaluation_claims();
-        let points: Vec<&[F128]> = claims.iter().map(|claim| claim.point.as_slice()).collect();
+        let points = claims
+            .iter()
+            .map(|claim| claim.point.as_slice())
+            .collect::<Vec<&[F128]>>();
         let values: Vec<F128> = claims.iter().map(|claim| claim.value).collect();
         let proof_twist = proof.twist.as_ref().ok_or(VerifyError::Shape)?;
         Some(
@@ -326,6 +546,9 @@ pub fn verify(
     } else {
         None
     };
+    if bound {
+        return verify_whir(statement, proof, challenger, shout);
+    }
 
     if let Some(reveal) = &proof.reveal {
         // The complete mode: the reveal must carry the statement's shape,
@@ -354,4 +577,64 @@ pub fn verify(
         }
     }
     Ok(Leftover { shout, twist })
+}
+
+/// The WHIR mode's verifier: the walk-only twist, γ, the reducing
+/// sum-check, the bits binding and the closing claim.
+fn verify_whir(
+    statement: &AggregateStatement,
+    proof: &AggregateProof,
+    mut challenger: LaneChallenger,
+    shout: Option<ShoutClaims>,
+) -> Result<Leftover, VerifyError> {
+    let members = statement.members.len();
+    let profile = statement.profile;
+    let binding = proof.whir.as_ref().ok_or(VerifyError::Shape)?;
+    if binding.commitment.root != statement.digest {
+        return Err(VerifyError::CommitmentMismatch);
+    }
+
+    let walk = if profile.evaluations_per_member > 0 {
+        let claims = statement.evaluation_claims();
+        let points: Vec<&[F128]> = claims.iter().map(|claim| claim.point.as_slice()).collect();
+        let values: Vec<F128> = claims.iter().map(|claim| claim.value).collect();
+        Some(
+            verify_twist_walk(
+                &mut challenger,
+                &points,
+                &values,
+                proof.walk.as_ref().ok_or(VerifyError::Shape)?,
+            )
+            .map_err(|_| VerifyError::Twist)?,
+        )
+    } else {
+        None
+    };
+    if let Some(shout_proof) = &proof.shout {
+        challenger.observe(&shout_proof.final_claim);
+    }
+    let gamma = challenger.challenge();
+    let (weights, initial) = leftover_weights(&profile, members, gamma, shout, walk);
+
+    let (point, running, at_point) = whir::verify_reduce(
+        &mut challenger,
+        &profile,
+        members,
+        &weights,
+        initial,
+        proof.reduce.as_ref().ok_or(VerifyError::Shape)?,
+    )?;
+    whir::verify_binding(
+        whir::geometry(&profile, members),
+        &binding.commitment,
+        &point,
+        binding,
+    )?;
+    if whir::column_claim(&binding.columns) * at_point != running {
+        return Err(VerifyError::LeftoverMismatch);
+    }
+    Ok(Leftover {
+        shout: None,
+        twist: None,
+    })
 }

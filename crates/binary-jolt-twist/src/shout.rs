@@ -68,7 +68,7 @@ fn size_log(count: usize) -> Option<usize> {
 }
 
 /// The equality table of a point, least significant coordinate first.
-pub(crate) fn eq_table(point: &[F128]) -> Vec<F128> {
+pub fn eq_table(point: &[F128]) -> Vec<F128> {
     let mut table = vec![one()];
     for r in point {
         let not_r = one() + *r;
@@ -85,7 +85,7 @@ pub(crate) fn eq_table(point: &[F128]) -> Vec<F128> {
 }
 
 /// `eq(τ, r)` for two points of equal length.
-pub(crate) fn eq_of_points(tau: &[F128], r: &[F128]) -> F128 {
+pub fn eq_of_points(tau: &[F128], r: &[F128]) -> F128 {
     let mut value = one();
     for (tau_i, r_i) in tau.iter().zip(r) {
         value *= (one() + *tau_i) * (one() + *r_i) + *tau_i * *r_i;
@@ -104,7 +104,7 @@ pub(crate) fn fold(table: &mut Vec<F128>, r: F128) {
 }
 
 /// One degree-2 round message for the summand `w·t`.
-pub(crate) fn pair_message(w: &[F128], t: &[F128]) -> [F128; 3] {
+pub fn pair_message(w: &[F128], t: &[F128]) -> [F128; 3] {
     let mut message = [zero(), zero(), zero()];
     let half = w.len() / 2;
     for k in 0..half {
