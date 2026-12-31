@@ -206,6 +206,35 @@ Keccak-f[1600] permutations, BLS12-381 and secp256k1 signature checks, KZG
 openings — land as `StatementReducer` implementations over the fork's
 existing GKR lanes.
 
+## Whole-system battery (InstaBox `binary-jolt-6vgem`, head `5a281526`)
+
+`cargo test --release` over the 36 workspace crates that build on the 8 GB
+host — `binary-jolt-kernels` built alone at `-j 1` after its fat-LTO test
+binary was OOM-killed in the shared build; the prover, recursion, ZK, CUDA
+and bench crates excluded, their whole-program proofs needing ~7 GB each —
+reads **2,494 passed, 12 failed**, plus the kernels crate's 165 passed.
+Every lane this PR touches or rides is green: aggproof 18, twist 25,
+kestrel 77, guan 56, omelette 50, flock 18, beep 29, codec 29, arith 229,
+trace 53, tracer 212, secp256k1 25, and the GKR precompile crates
+(keccak-gkr 69, blake2s-gkr 48, sha256-gkr 17, bls12381-gkr 11, ripemd160-gkr
+8, modexp-gkr 7, kzg-gkr 6).
+
+The 12 failures sit in five core crates this PR does not touch, and the
+base commit is not clean under the same readings: at `3fefe51c` the
+verifier's five registration and manifest tests (`canonical_decoder_
+rejects_malleable_and_unbounded_encodings`, `admitted_session_identifiers_
+are_pairwise_distinct_across_kinds`, `every_committed_record_decodes`,
+`every_trace_and_auxiliary_row_matches_the_manifest`, `root_only_commitments_
+reject_legacy_samples_and_wrong_parameter_prefixes`) and the isa golden
+test fail the same way when run on their own; the transcript's three
+lane-trace tests pass at the base when the crate is tested alone and fail
+on this branch only in the multi-crate invocation; the pcs and planner
+tests exist only under that invocation's feature unification. The same
+multi-crate invocation at the base commit did not complete — the host's
+disk filled — so that comparison stays open. `binary-jolt-keccak`'s
+`tests/wrapper.rs` does not compile with the pinned toolchain on either
+commit, so its tests are not in the count.
+
 ## Reproducing
 
 ```bash
