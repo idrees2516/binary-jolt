@@ -93,8 +93,11 @@ succinct mode. Times in seconds.
   systematic sweep over every succinct field (46 flips, all rejected), shape
   rejections, determinism, both streaming laws, and the reference reducer's
   ground truth; the twist suite's 25 tests pass with and without
-  `parallel`. Clippy-clean; the repo's style, file-size, spec-index and
-  citation checks pass for the lane's files.
+  `parallel`. Clippy reports nothing in the crate when its lint levels are
+  capped to warnings (a plain run stops first in the fork's pre-existing
+  `binary-jolt-kestrel`, which carries 37 deny-level findings); the repo's
+  style, file-size, spec-index and citation checks pass for the lane's
+  files.
 
 ## Throughput and the paper's frontier
 

@@ -190,27 +190,24 @@ impl StreamingAggregator {
         let mut level = 0;
         loop {
             let standing = self.slot.get(level).and_then(Option::as_ref);
-            match standing {
-                Some(existing) => {
-                    // The carry: the standing batch and the incoming batch
-                    // cover the same member count — the fold's two equal
-                    // segments — and re-prove as one union batch.
-                    let existing = existing.clone();
-                    let mut indices = existing.indices;
-                    indices.extend_from_slice(&batch.indices);
-                    if let Some(slot) = self.slot.get_mut(level) {
-                        *slot = None;
-                    }
-                    batch = self.prove_batch(&indices)?;
-                    level += 1;
+            if let Some(existing) = standing {
+                // The carry: the standing batch and the incoming batch
+                // cover the same member count — the fold's two equal
+                // segments — and re-prove as one union batch.
+                let existing = existing.clone();
+                let mut indices = existing.indices;
+                indices.extend_from_slice(&batch.indices);
+                if let Some(slot) = self.slot.get_mut(level) {
+                    *slot = None;
                 }
-                None => {
-                    if self.slot.len() == level {
-                        self.slot.push(None);
-                    }
-                    self.slot[level] = Some(batch);
-                    break;
+                batch = self.prove_batch(&indices)?;
+                level += 1;
+            } else {
+                if self.slot.len() == level {
+                    self.slot.push(None);
                 }
+                self.slot[level] = Some(batch);
+                break;
             }
         }
         Ok(())

@@ -1,5 +1,5 @@
-//! The aggregate lane's benchmark: the stage-timed prove/verify ladder in
-//! both modes, the proofs-per-second rate against the paper's signature
+//! The aggregate lane's benchmark: the stage-timed succinct prove/verify
+//! ladder, the proofs-per-second rate against the paper's signature
 //! aggregation frontier, the streaming frontier's amortized cost, and the
 //! naive direct-verification baseline. A no-harness bench, like the
 //! prover's: it prints its own table and JSON.
@@ -9,6 +9,10 @@
 //!   cargo bench -p binary-jolt-aggproof --bench aggproof_bench
 //! ```
 
+#![expect(clippy::print_stdout, reason = "a no-harness bench prints its table")]
+#![expect(clippy::expect_used, reason = "a bench fails by panicking")]
+
+use std::fmt::Write as _;
 use std::time::Instant;
 
 use binary_jolt_aggproof::aggregate::{self, Mode};
@@ -210,9 +214,10 @@ fn main() {
                     String::new()
                 },
             );
-            json_cells.push_str(&format!(
+            let _ = write!(
+                json_cells,
                 "{{\"members\":{count},\"cells_log\":{cells_log},\"residuals\":{residuals},\"evaluations\":{evaluations},\"commit_s\":{commit_s:.4},\"shout_s\":{shout_s:.4},\"twist_s\":{twist_s:.4},\"prove_s\":{prove_s:.4},\"proofs_per_s\":{rate:.1},\"witness_gb_per_s\":{witness_gb_s:.3},\"verify_s\":{verify_s:.5},\"naive_s\":{naive_s:.5},\"succinct_bytes\":{bytes},\"revealed_bytes\":{revealed_bytes},\"streaming_s\":{streaming_s:.4},\"walked_members\":{walked},\"scheduler_folds\":{folds}}},",
-            ));
+            );
         }
     }
     println!();

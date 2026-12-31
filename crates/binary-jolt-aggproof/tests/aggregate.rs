@@ -359,7 +359,7 @@ fn the_reference_reducer_produces_honest_members() {
             );
         }
     }
-    assert!(reducer.profile() == profile);
+    assert_eq!(reducer.profile(), profile);
 }
 
 // keep: (c) ground-truth invariant — the deterministic stream is

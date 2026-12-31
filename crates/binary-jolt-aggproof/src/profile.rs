@@ -174,7 +174,7 @@ impl SplitMix64 {
 
     /// The next word.
     #[must_use]
-    pub fn next(&mut self) -> u64 {
+    pub fn next_word(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = self.0;
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -185,7 +185,7 @@ impl SplitMix64 {
     /// The next field element.
     #[must_use]
     pub fn field(&mut self) -> F128 {
-        F128::from_raw(u128::from(self.next()) | (u128::from(self.next()) << 64))
+        F128::from_raw(u128::from(self.next_word()) | (u128::from(self.next_word()) << 64))
     }
 
     /// A table of `cells` field elements.
