@@ -41,7 +41,7 @@ use crate::statement::{AggParams, AggregateStatement};
 pub const SCHEDULER_DOMAIN: &[u8] = b"binary-jolt-aggproof/frontier/v1";
 
 /// The scheduler oracle's canary seed.
-pub const SCHEDULER_CANARY: u8 = 0xA9;
+pub const SCHEDULER_CANARY: u64 = 0xA9;
 
 /// The scheduler's fold accounting, shared between the hook and the
 /// aggregator's metrics reader.
@@ -118,7 +118,7 @@ pub struct StreamingAggregator {
     params: AggParams,
     mode: Mode,
     source: SeededDigestSource,
-    chain: DeterministicIvc<SeededDigestSource>,
+    chain: DeterministicIvc,
     scheduler_metrics: Arc<Mutex<FoldMetrics>>,
     slot: Vec<Option<FrontierBatch>>,
     tables: Vec<Vec<F128>>,
