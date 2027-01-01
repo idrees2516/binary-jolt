@@ -81,16 +81,20 @@ commitment schemes.
 
 ### Acceptance Criteria
 
-- [x] The on-chain field, permutation and duplex match the fork's fixtures
-  (`cd evm && forge test`: 12 tests over the Lean and Rust vectors).
+- [x] The on-chain field, permutation, duplex and Keccak-256 transcript
+  match the fork's fixtures (`cd evm && forge test`: 14 tests over the
+  Lean, Rust and independent Keccak-256 vectors).
 - [x] The gas of every primitive is measured on the Cancun EVM and recorded
   (`evm/README.md`).
 - [ ] The settlement commitment's verifier on the EVM: the Merkle paths, the
   Reed–Solomon checks and the sum-check of one aggregate, against fixtures a
   Rust prover generates.
-- [ ] The lane's `keccak256`-sponge challenger on the prover's side, and
-  the contract's precompile transcript agreeing with it on the lane's
-  scripts.
+- [x] The lane's `keccak256`-sponge challenger on the prover's side
+  (`crates/binary-jolt-aggproof/src/challenger.rs::KeccakSponge`, selected
+  by `crates/binary-jolt-aggproof/src/aggregate.rs::prove_with` and
+  recorded in the proof), and the contract's precompile transcript
+  agreeing with it on the fixtures an independent Keccak-256 generates
+  (`evm/test/KeccakTranscript.t.sol`).
 - [ ] An end-to-end fixture: one aggregate's proof and statement verified by
   the contract for the cost recorded in Performance.
 - [ ] The statement digest, so the contract's gas does not grow with the
@@ -114,6 +118,7 @@ challenge 128,805.
 |---|---|---|---|
 | the WHIR binding as it stands | about 50,000 field multiplications to fold the queries, about 3,700 node hashes | about 280M gas in multiplications alone | out of reach: over the block gas limit |
 | the Keccak-f duplex as the on-chain transcript | about 141 permutations for the WHIR section of a 65,536-member aggregate, about 60 for the walks, about 3 per member | about 17M gas before any field work, and 26 billion with the members' binding | replaced by a `keccak256`-sponge challenger on the prover's side |
+| the Keccak-256 sponge as the on-chain transcript | one precompile call a transcript event | 510 gas an absorb, about 2,000 a challenge, against 128,805 | the on-chain transcript; the lane's statement digest is still needed for the members' binding |
 | a settlement commitment (the fork's `ars-pcs`/`gust-pcs` line) | about 150–330 Merkle paths and a few hundred field operations | estimated at a few million gas: 7,000 precompile hashes near 150 gas each and 500 multiplications; not yet measured | the on-chain route |
 
 The statement is the second cost: the lane's verifier derives per-member
@@ -143,9 +148,10 @@ members ──▶ stacked cells ──▶ WHIR bits commit         statement dig
 
 1. **Field, permutation and duplex** (`evm/src`): done, tested against the
    fork's fixtures.
-2. **Transcript**: the lane's challenger gains a `keccak256`-sponge form —
-   absorb hashes the state with the message, squeeze takes challenges from
-   the state's hash — that the prover selects for on-chain verification, so
+2. **Transcript** (done): the lane's challenger has a `keccak256`-sponge
+   form — absorb hashes the state with the message's length and the
+   message, squeeze takes challenges from the state's hash — that the
+   prover selects for on-chain verification, so
    the contract's cost per transcript event is one precompile call instead
    of a 119k-gas permutation. The binding already hashes with Keccak-256
    (`crates/binary-jolt-aggproof/src/whir.rs::HASH_SUITE`), so the same
@@ -191,9 +197,9 @@ measurements.
 ## Execution
 
 Done on `proof-aggregation`: the complete mode's walk-free leftover closing
-under the Keccak-256 suite, `evm/` (field, permutation, duplex, fixtures,
-measured gas). Next, in order: the lane's `keccak256`-sponge challenger and
-its precompile transcript against shared fixtures; the settlement verifier
+under the Keccak-256 suite, the lane's `keccak256`-sponge challenger,
+`evm/` (field, permutation, duplex, transcript, fixtures, measured gas).
+Next, in order: the settlement verifier
 on the EVM against Rust-generated fixtures; the statement digest; then the
 Falcon reducer spec.
 

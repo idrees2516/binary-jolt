@@ -27,6 +27,7 @@ binary-jolt-verifier = { workspace = true }
 jolt-transcript = { workspace = true }
 jolt-field = { workspace = true, features = ["binary"] }
 spongefish = { workspace = true }
+sha3 = { workspace = true }
 thiserror = { workspace = true }
 rayon = { workspace = true }
 

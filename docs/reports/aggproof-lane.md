@@ -86,7 +86,7 @@ succinct mode. Times in seconds.
   mirrored at 1,024 pushes) and ends byte-equal to the one-shot aggregate;
   the walk ledger is 11,264 member-walks for 1,024 pushes — the singleton +
   merge ledger — and each batch carries its own commitment setup.
-- **Tests:** 23 green — both modes' acceptance, single-walk profiles, the
+- **Tests:** 25 green — both modes' acceptance, single-walk profiles, the
   tamper battery (values, round messages, member claims, folded claim, shout
   messages and final claim, digests, swapped and non-vanishing reveals), a
   systematic sweep over every succinct field (46 flips, all rejected), shape

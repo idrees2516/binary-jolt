@@ -302,6 +302,7 @@ dependencies = [
  "jolt-field",
  "jolt-transcript",
  "rayon",
+ "sha3",
  "spongefish",
  "thiserror",
 ]

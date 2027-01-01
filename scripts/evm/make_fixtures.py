@@ -34,6 +34,22 @@ def hex_words(values):
     return "0x" + "".join(words)
 
 
+def hex_words_flat(blobs):
+    """32-byte values as two 16-byte words each, with the count word."""
+    return hex_words(int.from_bytes(blob[i:i + 16], "big") for blob in blobs for i in (0, 16))
+
+
+def blob_hex(blobs):
+    """Messages as 16-byte words, each padded to a multiple of 16: forge
+    encodes a 32-byte hex string as a `uint256`, so messages travel in one
+    blob beside their lengths."""
+    words = []
+    for blob in blobs:
+        padded = blob + bytes(-len(blob) % 16)
+        words += [int.from_bytes(padded[i:i + 16], "big") for i in range(0, len(padded), 16)]
+    return hex_words(words)
+
+
 def write(name, obj):
     path = os.path.join(OUT, name + ".json")
     with open(path, "w") as handle:
@@ -106,6 +122,70 @@ write("draws", {
     **{f"powers_{key}": value for key, value in {**states(powers, "before"), **states(powers, "after")}.items()},
     "cap_bytes": hex_words(item["length"] for item in fixtures["cap"]),
 })
+
+# --- The Keccak-256 sponge of the lane's on-chain challenger: scripted
+# sessions against an independent Keccak-256 (pycryptodome), the EVM's
+# `keccak256`. A step's state is the sponge's state after it; the Rust
+# `KeccakSponge` pins a vector from this reference in its own test. ---
+DOMAIN = b"binary-jolt-aggproof/v2"
+
+
+def keccak256(data):
+    from Crypto.Hash import keccak
+
+    return keccak.new(data=data, digest_bits=256).digest()
+
+
+def sponge(session, ops):
+    """`ops`: (tag, message, length) with tag "absorb" or "squeeze"; returns
+    the states after init and after every step and the squeezed bytes."""
+    state = keccak256(bytes([0]) + DOMAIN + session)
+    states, outputs = [state], []
+    for tag, message, length in ops:
+        if tag == "absorb":
+            state = keccak256(bytes([1]) + state + len(message).to_bytes(8, "big") + message)
+        else:
+            out = b""
+            while len(out) < length:
+                state = keccak256(bytes([2]) + state)
+                out += state
+            outputs.append(out[:length])
+        states.append(state)
+    return states, outputs
+
+
+PATTERN = bytes(range(256))
+sessions = [bytes([0x11]) * 32, bytes([0x22]) * 32, bytes(32)]
+scripts = [
+    [("absorb", DOMAIN, 0), ("absorb", bytes(16), 0), ("squeeze", b"", 16), ("squeeze", b"", 16),
+     ("absorb", bytes(range(32)), 0), ("squeeze", b"", 48), ("absorb", b"", 0), ("squeeze", b"", 16)],
+    [("absorb", b"\x01", 0), ("squeeze", b"", 16), ("absorb", PATTERN[:200], 0), ("squeeze", b"", 32)],
+    [("squeeze", b"", 16)],
+]
+states, outputs, ops, lengths = [], [], [], []
+for session, script in zip(sessions, scripts):
+    run_states, run_outputs = sponge(session, script)
+    states.append(run_states[0])
+    for (tag, message, length), state in zip(script, run_states[1:]):
+        states.append(state)
+        ops.append(tag)
+        lengths.append(length)
+    outputs += run_outputs
+# Per session: its initial state, then the state after each of its steps.
+write("keccak_transcript", {
+    "steps": hex_words(len(script) for script in scripts),
+    "sessions": hex_words_flat(sessions),
+    "ops": ops,
+    "lengths": hex_words(lengths),
+    "input_lengths": hex_words(len(message) for _, message, _ in [op for script in scripts for op in script]),
+    "inputs_blob": blob_hex(message for _, message, _ in [op for script in scripts for op in script]),
+    "output_lengths": hex_words(len(out) for out in outputs),
+    "outputs_blob": blob_hex(outputs),
+    "states": hex_words_flat(states),
+})
+# The vector the Rust test pins: session A's first squeeze and state.
+VECTOR = {"session": sessions[0].hex(), "challenge": outputs[0].hex(), "state": states[2].hex()}
+print("keccak vector:", VECTOR)
 
 # --- F128: the Rust/Lean products plus an independent bit-serial reference. ---
 def clmul(a, b):

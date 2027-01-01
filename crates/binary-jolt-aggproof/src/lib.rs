@@ -85,7 +85,7 @@ pub mod statement;
 pub mod whir;
 
 pub use aggregate::{AggregateProof, Leftover, Mode, ProveError, ProveOutcome, VerifyError};
-pub use challenger::{LaneChallenger, AGGPROOF_DOMAIN};
+pub use challenger::{KeccakSponge, LaneChallenger, Transcript, AGGPROOF_DOMAIN};
 pub use incremental::{AggFoldHook, FrontierBatch, Metrics, StreamingAggregator};
 pub use profile::{
     EvaluationClaim, Member, Profile, ProfileError, SplitMix64, StatementReducer, SyntheticReducer,

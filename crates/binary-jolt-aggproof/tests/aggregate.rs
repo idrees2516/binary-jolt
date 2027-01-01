@@ -7,11 +7,13 @@
 #![expect(clippy::unwrap_used, reason = "a test fails by panicking")]
 
 use binary_jolt_aggproof::aggregate::{self, Mode};
+use binary_jolt_aggproof::challenger::{KeccakSponge, LaneChallenger, Transcript, AGGPROOF_DOMAIN};
 use binary_jolt_aggproof::profile::{
     Member, Profile, SplitMix64, StatementReducer, SyntheticReducer,
 };
 use binary_jolt_aggproof::statement::{AggParams, AggregateStatement};
 use binary_jolt_aggproof::{whir, StreamingAggregator};
+use binary_jolt_twist::shout::Challenger as ShoutChallenger;
 use binary_jolt_twist::F128;
 
 const KAPPA: usize = 5;
@@ -536,5 +538,72 @@ fn whir_proving_is_deterministic_and_logarithmic() {
     assert_eq!(
         larger.proof.reduce.as_ref().unwrap().rounds.len(),
         profile.cells_log + whir::padded_tables(&profile, 16).ilog2() as usize
+    );
+}
+
+// keep: (a) public contract — the Keccak-256 sponge proves and verifies in
+// every mode, and a proof is bound to the sponge it names.
+#[test]
+fn keccak_transcript_proves_and_verifies_in_every_mode() {
+    let profile = profile(2, 2, 6);
+    let members = members(profile, 4);
+    for mode in [Mode::Revealed, Mode::Succinct, Mode::Whir] {
+        let bound =
+            aggregate::prove_with(mode, &profile, &members, &params(), Transcript::Keccak).unwrap();
+        assert_eq!(bound.proof.transcript, Transcript::Keccak);
+        aggregate::verify(&bound.statement, &bound.proof).unwrap();
+        let again =
+            aggregate::prove_with(mode, &profile, &members, &params(), Transcript::Keccak).unwrap();
+        assert_eq!(again.proof, bound.proof, "proving is deterministic");
+        // The duplex draws other challenges from the same statement.
+        let duplex = prove(mode, profile, &members);
+        assert_ne!(duplex.proof, bound.proof);
+        let mislabelled = aggregate::AggregateProof {
+            transcript: Transcript::Duplex,
+            ..bound.proof.clone()
+        };
+        assert!(
+            aggregate::verify(&bound.statement, &mislabelled).is_err(),
+            "a proof is bound to the sponge it names"
+        );
+    }
+}
+
+// keep: (c) ground-truth invariant — the sponge's stream is the EVM
+// `keccak256` precompile's: the states and the challenge below come from an
+// independent Keccak-256 (`scripts/evm/make_fixtures.py`, pycryptodome).
+#[test]
+fn keccak_sponge_matches_the_precompile_stream() {
+    let session = [0x11; 32];
+    let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let mut sponge = KeccakSponge::init(&session);
+    assert_eq!(
+        hex(sponge.state()),
+        "ee6cc2d2c5c4743da36016616a9f543ff2b52125d98b42c9162c3c54b9690f7a"
+    );
+    sponge.absorb(AGGPROOF_DOMAIN);
+    assert_eq!(
+        hex(sponge.state()),
+        "cf90f4ccaf24fd9d47ff6ca9d8310bbefff8a2d70846ff01138eddd51bf8e395"
+    );
+    sponge.absorb(&[0; 16]);
+    assert_eq!(
+        hex(sponge.state()),
+        "180e077f74234bc98f7d8cef821be846984422e59c6e8296010d26e6ac2ae541"
+    );
+    let mut out = [0; 16];
+    sponge.squeeze(&mut out);
+    assert_eq!(hex(&out), "dacb6dd8c08ec6aef360ddb7a15eeb69");
+    assert_eq!(
+        hex(sponge.state()),
+        "dacb6dd8c08ec6aef360ddb7a15eeb6922f693f1ba623a44d56817aa16484bf1"
+    );
+    // A challenger over the same session draws that challenge.
+    let mut challenger = LaneChallenger::with(Transcript::Keccak, &session);
+    challenger.observe_bytes(&[0; 16]);
+    assert_eq!(
+        challenger.challenge().to_raw(),
+        u128::from_le_bytes(out),
+        "the challenger's stream is the sponge's"
     );
 }

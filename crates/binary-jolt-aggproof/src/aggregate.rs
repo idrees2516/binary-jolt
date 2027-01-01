@@ -31,7 +31,7 @@ use binary_jolt_twist::twist::{
 };
 use binary_jolt_twist::{F128, MAX_LOG_MEMBERS};
 
-use crate::challenger::LaneChallenger;
+use crate::challenger::{LaneChallenger, Transcript};
 use crate::packing::stacked_witness;
 use crate::profile::{Member, Profile, ProfileError};
 use crate::statement::{
@@ -70,6 +70,8 @@ pub struct Leftover {
 /// the revealed mode or the WHIR closing in the bound mode.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AggregateProof {
+    /// The sponge every challenge below was drawn from.
+    pub transcript: Transcript,
     /// The batched vanishing walk, when the profile carries residuals.
     pub shout: Option<ShoutProof>,
     /// The batched evaluation walk, when the profile carries evaluation
@@ -231,8 +233,22 @@ pub fn prove(
     members: &[Member],
     params: &AggParams,
 ) -> Result<ProveOutcome, ProveError> {
+    prove_with(mode, profile, members, params, Transcript::Duplex)
+}
+
+/// [`prove`] under `transcript`; the proof records which sponge it used.
+///
+/// # Errors
+/// As [`prove`].
+pub fn prove_with(
+    mode: Mode,
+    profile: &Profile,
+    members: &[Member],
+    params: &AggParams,
+    transcript: Transcript,
+) -> Result<ProveOutcome, ProveError> {
     if mode == Mode::Whir {
-        return prove_whir(profile, members, params);
+        return prove_whir(profile, members, params, transcript);
     }
     let count = members.len();
     if count == 0 || !count.is_power_of_two() || count > 1 << MAX_LOG_MEMBERS {
@@ -251,7 +267,7 @@ pub fn prove(
         members: public_of(members),
     };
 
-    let mut challenger = LaneChallenger::new(&commitment.digest);
+    let mut challenger = LaneChallenger::with(transcript, &commitment.digest);
     statement.bind(&mut challenger);
 
     let shout = if profile.residuals_per_member > 0 {
@@ -286,6 +302,7 @@ pub fn prove(
     };
     Ok(ProveOutcome {
         proof: AggregateProof {
+            transcript,
             shout,
             twist,
             reduce: None,
@@ -303,6 +320,7 @@ fn prove_whir(
     profile: &Profile,
     members: &[Member],
     params: &AggParams,
+    transcript: Transcript,
 ) -> Result<ProveOutcome, ProveError> {
     let count = members.len();
     let mut cells = whir::stacked_cells(profile, members);
@@ -316,7 +334,7 @@ fn prove_whir(
         digest: commitment.root,
         members: public_of(members),
     };
-    let mut challenger = LaneChallenger::new(&commitment.root);
+    let mut challenger = LaneChallenger::with(transcript, &commitment.root);
     statement.bind(&mut challenger);
 
     // The batch's two properties as one functional of the committed witness.
@@ -346,6 +364,7 @@ fn prove_whir(
 
     Ok(ProveOutcome {
         proof: AggregateProof {
+            transcript,
             shout: None,
             twist: None,
             reduce: Some(reduce),
@@ -444,7 +463,7 @@ pub fn verify(
         return Err(VerifyError::Shape);
     }
 
-    let mut challenger = LaneChallenger::new(&statement.digest);
+    let mut challenger = LaneChallenger::with(proof.transcript, &statement.digest);
     statement.bind(&mut challenger);
 
     let shout = if profile.residuals_per_member > 0 {
@@ -533,7 +552,7 @@ fn verify_whir(
         return Err(VerifyError::CommitmentMismatch);
     }
 
-    let mut challenger = LaneChallenger::new(&statement.digest);
+    let mut challenger = LaneChallenger::with(proof.transcript, &statement.digest);
     statement.bind(&mut challenger);
     let sigma = whir::draw_point(&mut challenger, whir::selector_log(&profile, members));
     let tau = whir::draw_point(&mut challenger, profile.cells_log);
