@@ -91,4 +91,6 @@ pub use profile::{
     EvaluationClaim, Member, Profile, ProfileError, SplitMix64, StatementReducer, SyntheticReducer,
 };
 pub use statement::{AggParams, AggregateStatement, MemberPublic};
-pub use whir::{BindingError, LeftoverWeights, ReduceProof, WhirBinding, WHIR_DOMAIN};
+pub use whir::{
+    BindingError, LeftoverWeights, ReduceProof, TableWeight, WhirBinding, HASH_SUITE, WHIR_DOMAIN,
+};

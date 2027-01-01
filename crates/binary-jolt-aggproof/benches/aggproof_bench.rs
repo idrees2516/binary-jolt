@@ -57,8 +57,7 @@ fn whir_bytes(proof: &binary_jolt_aggproof::AggregateProof) -> usize {
     wire.len()
         + 16 * (binding.columns.len()
             + 3 * proof.reduce.as_ref().map_or(0, |r| r.rounds.len())
-            + 3 * proof.shout.as_ref().map_or(0, |s| s.messages.len())
-            + 3 * proof.walk.as_ref().map_or(0, |w| w.round_messages.len()))
+            + 3 * proof.shout.as_ref().map_or(0, |s| s.messages.len()))
 }
 
 /// The ladder of a cube: the throughput points reach the paper's 65,536

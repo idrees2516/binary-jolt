@@ -9,18 +9,28 @@
 //!
 //! 1. **Stack and commit**: the members' tables — the residuals, then the
 //!    evaluation tables, zero-padded to a power-of-two table count — as
-//!    one flat cell vector, one WHIR row per cell (the cell's 128 bits in
-//!    the low columns), committed under the pcs commit entry.
-//! 2. **The reducing sum-check**: the two leftovers batch under one
-//!    challenge γ into a single functional
-//!    `Σ_{j,c} a_j·eq(τ_j, c)·W(j,c)`; one degree-2 walk over the stacked
-//!    cube — the `k` cell rounds, then the table rounds — reduces it to
-//!    the cell extension's value `W̃(ρ_C, ρ_J)`.
+//!    one flat cell vector, **two cells per WHIR row** (the even cell's
+//!    128 bits in the low columns, the odd cell's in the high columns, so
+//!    a row's index is the stacked cell index without its parity bit),
+//!    committed under the pcs commit entry.
+//! 2. **The reducing sum-check**: both properties the batch owes — every
+//!    residual table vanishes, every evaluation claim is a true evaluation
+//!    — are linear functionals of the stacked witness. Batched under the
+//!    transcript's challenges into one functional
+//!    `Σ_t a_t·Σ_c eq(τ_t, c)·W(t, c) = initial` (the selector equality σ
+//!    over the residual tables, the powers of β over the claims at their
+//!    own points, γ keeping the two apart), one walk over the stacked cube
+//!    — the `k` cell rounds, then the table rounds — reduces it to the
+//!    cell extension's value `W̃(ρ_C, ρ_J)` times the weight extension at
+//!    the point. No per-member walk is needed: the walks of the deferred
+//!    modes exist because that mode has no commitment to reduce to.
 //! 3. **The bit-column opening**: that value is the α-weighted sum of the
-//!    128 bit columns' extensions at the same row point, and one WHIR
-//!    opening authenticates all 256 columns: the claim absorbs the row
-//!    point and the column values, draws the column point, and opens. The
-//!    verifier closes with `(Σ_b x^b·v_b)·A(ρ) = running`.
+//!    bit columns' extensions at the row point — the low half for the even
+//!    cells, the high half for the odd, the first cell challenge selecting
+//!    between them — and one WHIR opening authenticates all 256 columns at
+//!    that point: the claim absorbs the row point and the column values,
+//!    draws the column point, and opens. The verifier closes with
+//!    `(Σ_b x^b·v_b)·A(ρ) = running`.
 //!
 //! The transcripts compose: the lane challenger binds the WHIR root
 //! through the statement and draws the walks', γ's and the reducing
@@ -30,7 +40,8 @@
 
 use std::sync::Arc;
 
-use binary_jolt_pcs::commit::{commit, ProverState};
+use binary_jolt_pcs::backend::CommitPlan;
+use binary_jolt_pcs::commit::{commit_with_plan, ProverState};
 use binary_jolt_pcs::open::open;
 use binary_jolt_twist::shout::{eq_of_points, eq_table, evaluate_table, pair_message};
 use binary_jolt_twist::twist::Challenger;
@@ -39,7 +50,7 @@ use binary_jolt_verifier::commitment::{BitsCommitmentScheme, BitsGeometry, BitsO
 use binary_jolt_verifier::hash_suite::HashSuite;
 use binary_jolt_verifier::transcript::BinaryJoltTranscript;
 use binary_jolt_verifier::whir::challenge::append_elements;
-use binary_jolt_verifier::whir::params::TraceOpening;
+use binary_jolt_verifier::whir::params::{ParameterSet, TraceOpening};
 use binary_jolt_verifier::whir::wire::{WhirCommitment, WhirOpeningProof};
 use binary_jolt_verifier::whir::WhirBits;
 use jolt_transcript::{FieldTranscript, Transcript};
@@ -50,6 +61,11 @@ use crate::profile::{Member, Profile};
 
 /// The WHIR section's transcript domain label.
 pub const WHIR_DOMAIN: &[u8] = b"binary-jolt-aggproof/whir/v1";
+
+/// The binding's Merkle hash suite: Keccak-256 — the EVM `keccak256`
+/// precompile's hash — so an on-chain verifier prices the whole tree at the
+/// precompile instead of re-implementing SHA3-256 in the EVM.
+pub const HASH_SUITE: HashSuite = HashSuite::Keccak256;
 
 /// A binding-side rejection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -92,17 +108,26 @@ pub struct ReduceProof {
     pub rounds: Vec<[F128; 3]>,
 }
 
-/// The combined leftover functional the reducing sum-check proves.
-#[derive(Clone, Debug)]
+/// One table's weight in the combined functional: the batch scalar and the
+/// cell point its equality weights follow.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TableWeight {
+    /// The batch scalar `a_t`.
+    pub scalar: F128,
+    /// The cell point `τ_t`: cell `c` of the table weighs `eq(τ_t, c)`.
+    pub point: Vec<F128>,
+}
+
+/// The combined functional the reducing sum-check proves over the stacked
+/// witness: `Σ_t a_t · Σ_c eq(τ_t, c) · W(t, c) = initial` — the residual
+/// tables' vanishing (every cell zero) and the evaluation claims' truth,
+/// batched under the transcript's challenges into one linear functional.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LeftoverWeights {
-    /// The per-table index weight `a_j`: the shout's selector equality on
-    /// the residual tables, `γ` times the walk's weights on the evaluation
-    /// tables, zero on padding.
-    pub tables: Vec<F128>,
-    /// The residual class's cell point — the shout bound's cube block.
-    pub shout_cube: Vec<F128>,
-    /// The evaluation class's cell point — the twist walk's bound.
-    pub twist_cube: Vec<F128>,
+    /// One weight per padded table; the padding tables carry the zero scalar.
+    pub tables: Vec<TableWeight>,
+    /// The functional's public value.
+    pub initial: F128,
 }
 
 /// The stacked table count, zero-padded to a power of two.
@@ -113,11 +138,28 @@ pub fn padded_tables(profile: &Profile, members: usize) -> usize {
         .max(1)
 }
 
-/// The bits geometry of a batch: one row per cell.
+/// The log of the residual table count — the selector point's length; zero
+/// when the profile carries no residuals.
+#[must_use]
+pub fn selector_log(profile: &Profile, members: usize) -> usize {
+    let residuals = members * profile.residuals_per_member;
+    if residuals == 0 {
+        0
+    } else {
+        residuals.ilog2() as usize
+    }
+}
+
+/// Draws a point of `len` field challenges.
+pub fn draw_point(challenger: &mut LaneChallenger, len: usize) -> Vec<F128> {
+    (0..len).map(|_| challenger.challenge()).collect()
+}
+
+/// The bits geometry of a batch: one row per pair of cells.
 #[must_use]
 pub fn geometry(profile: &Profile, members: usize) -> BitsGeometry {
     BitsGeometry {
-        log_rows: profile.cells_log + padded_tables(profile, members).ilog2() as usize,
+        log_rows: profile.cells_log - 1 + padded_tables(profile, members).ilog2() as usize,
     }
 }
 
@@ -151,21 +193,32 @@ pub fn stacked_cells(profile: &Profile, members: &[Member]) -> Vec<F128> {
     stacked
 }
 
-/// The cells as WHIR rows: one row per cell, its 128 bits in the low
-/// columns and the high columns zero.
+/// The cells as WHIR rows: two cells per row — the even cell's 128 bits in
+/// the low columns, the odd cell's in the high columns — filled in place,
+/// so no row carries a zero half.
 #[must_use]
 pub fn cell_rows(cells: &[F128]) -> Arc<[[u64; 4]]> {
-    let rows: Vec<[u64; 4]> = cells
-        .par_iter()
-        .map(|cell| {
-            let raw = cell.to_raw();
-            [raw as u64, (raw >> 64) as u64, 0, 0]
-        })
-        .collect();
-    rows.into()
+    let mut rows: Arc<[[u64; 4]]> = vec![[0_u64; 4]; cells.len() / 2].into();
+    if let Some(slots) = Arc::get_mut(&mut rows) {
+        slots
+            .par_iter_mut()
+            .zip(cells.par_chunks_exact(2))
+            .for_each(|(row, pair)| {
+                let even = pair[0].to_raw();
+                let odd = pair[1].to_raw();
+                *row = [
+                    even as u64,
+                    (even >> 64) as u64,
+                    odd as u64,
+                    (odd >> 64) as u64,
+                ];
+            });
+    }
+    rows
 }
 
-/// Commits the rows on a fresh domain-labelled transcript.
+/// Commits the rows on a fresh domain-labelled transcript, under
+/// [`HASH_SUITE`].
 ///
 /// # Errors
 /// Returns [`BindingError::Whir`] when the geometry or the rows are
@@ -177,12 +230,15 @@ pub fn commit_rows(
 ) -> Result<(WhirCommitment, ProverState, BinaryJoltTranscript), BindingError> {
     let mut transcript = fresh_transcript();
     bind_geometry(&mut transcript, geometry)?;
-    let (commitment, state) = commit(geometry, rows, &mut transcript)?;
+    let plan = CommitPlan::trace(geometry, ParameterSet::default(), TraceOpening::Public)?
+        .with_hash_suite(HASH_SUITE);
+    let (commitment, state) = commit_with_plan(plan, rows, &mut transcript)?;
     Ok((commitment, state, transcript))
 }
 
-/// The claim section and the opening: the row point and the column values
-/// absorbed, the column point drawn, the proof.
+/// The claim section and the opening: the row point — the stacked point
+/// without its first coordinate — and the column values absorbed, the
+/// column point drawn, the proof.
 ///
 /// # Errors
 /// Returns [`BindingError`] when a transcript step or the opening fails.
@@ -224,7 +280,7 @@ pub fn verify_binding(
     bind_geometry(&mut transcript, geometry)?;
     let state = WhirBits::verify_commit(
         &(),
-        HashSuite::Sha3_256,
+        HASH_SUITE,
         geometry,
         TraceOpening::Public,
         commitment,
@@ -252,10 +308,12 @@ pub fn verify_binding(
 }
 
 /// The 256 column evaluations at the row point: each bit column's
-/// extension, the equality-weighted sum over the rows' bits.
+/// extension, the equality-weighted sum over the rows' bits. The row point
+/// is the stacked point without its parity bit — the cell index's low bit —
+/// so the cell weights here are over the cell index's remaining bits.
 ///
 /// The accumulation rides F₂₁₂₈'s XOR addition over the set bits of each
-/// row, the workers' accumulators merged exactly.
+/// row's two halves, the workers' accumulators merged exactly.
 #[must_use]
 pub fn column_values(
     rows: &Arc<[[u64; 4]]>,
@@ -263,58 +321,64 @@ pub fn column_values(
     cube_point: &[F128],
     index_point: &[F128],
 ) -> Vec<F128> {
-    let cells_per_table = 1_usize << profile.cells_log;
-    let tables = rows.len() / cells_per_table;
-    let cube_weights = eq_table(cube_point);
+    let rows_per_table = 1_usize << (profile.cells_log - 1);
+    let tables = rows.len() / rows_per_table;
+    let cube_weights = eq_table(&cube_point[1..]);
     let index_weights = eq_table(index_point);
-    let accumulators: Vec<[u128; 128]> = (0..tables)
+    // Enough tables per worker that zeroing its accumulator is amortized.
+    const TABLES_PER_WORKER: usize = 256;
+    let accumulators: Vec<[u128; 256]> = (0..tables)
         .into_par_iter()
-        .map(|table| {
-            let table_weight = index_weights[table];
-            let mut acc = [0_u128; 128];
-            for (row, cell_weight) in rows[table * cells_per_table..][..cells_per_table]
-                .iter()
-                .zip(&cube_weights)
-            {
-                let raw = u128::from(row[0]) | u128::from(row[1]) << 64;
-                if raw == 0 {
-                    continue;
-                }
-                let weight = (table_weight * *cell_weight).to_raw();
-                let mut bits = raw;
-                while bits != 0 {
-                    let bit = bits.trailing_zeros() as usize;
-                    acc[bit] ^= weight;
-                    bits &= bits - 1;
+        .step_by(TABLES_PER_WORKER)
+        .map(|first| {
+            let mut acc = [0_u128; 256];
+            for table in first..(first + TABLES_PER_WORKER).min(tables) {
+                let table_weight = index_weights[table];
+                for (row, cell_weight) in rows[table * rows_per_table..][..rows_per_table]
+                    .iter()
+                    .zip(&cube_weights)
+                {
+                    let weight = (table_weight * *cell_weight).to_raw();
+                    let even = u128::from(row[0]) | u128::from(row[1]) << 64;
+                    let odd = u128::from(row[2]) | u128::from(row[3]) << 64;
+                    let mut bits = even;
+                    while bits != 0 {
+                        acc[bits.trailing_zeros() as usize] ^= weight;
+                        bits &= bits - 1;
+                    }
+                    let mut bits = odd;
+                    while bits != 0 {
+                        acc[128 + bits.trailing_zeros() as usize] ^= weight;
+                        bits &= bits - 1;
+                    }
                 }
             }
             acc
         })
         .collect();
-    let merged = accumulators.iter().fold([0_u128; 128], |mut acc, part| {
+    let merged = accumulators.iter().fold([0_u128; 256], |mut acc, part| {
         for (slot, value) in acc.iter_mut().zip(part) {
             *slot ^= *value;
         }
         acc
     });
-    let mut values = vec![F128::from_raw(0); 256];
-    for (bit, slot) in merged.iter().enumerate() {
-        values[bit] = F128::from_raw(*slot);
-    }
-    values
+    merged.iter().map(|raw| F128::from_raw(*raw)).collect()
 }
 
-/// The α-weighted sum of the low columns: the cell extension's value at
-/// the row point.
+/// The cell extension's value at the stacked point from the column values:
+/// the α-weighted low half is the even cells' part, the high half the odd
+/// cells', and the parity challenge — the stacked point's first coordinate,
+/// which selected between the two cells of each row — combines them.
 #[must_use]
-pub fn column_claim(columns: &[F128]) -> F128 {
-    columns
-        .iter()
-        .take(128)
-        .enumerate()
-        .fold(F128::from_raw(0), |acc, (bit, value)| {
-            acc + F128::from_raw(1_u128 << bit) * *value
-        })
+pub fn column_claim(columns: &[F128], parity: F128) -> F128 {
+    let (mut even, mut odd) = (F128::from_raw(0), F128::from_raw(0));
+    let highs = columns.iter().skip(128);
+    for (bit, (low, high)) in columns.iter().zip(highs).enumerate() {
+        let scale = F128::from_raw(1_u128 << bit);
+        even += scale * *low;
+        odd += scale * *high;
+    }
+    even + parity * (even + odd)
 }
 
 /// Proves the reducing sum-check: the combined leftover functional over
@@ -325,27 +389,41 @@ pub fn prove_reduce(
     challenger: &mut LaneChallenger,
     cells: &mut [F128],
     profile: &Profile,
-    members: usize,
     weights: &LeftoverWeights,
 ) -> (ReduceProof, Vec<F128>) {
     let cells_per_table = 1_usize << profile.cells_log;
     let tables = cells.len() / cells_per_table;
-    let residuals = members * profile.residuals_per_member;
-    let mut shout = eq_table(&weights.shout_cube);
-    let mut twist = eq_table(&weights.twist_cube);
+    // Every table's equality vector, built in place — one multiplication
+    // per entry, `t·(1+p) = t + t·p` — and folded alongside its cells.
+    let mut eqs = vec![F128::from_raw(0); cells.len()];
+    eqs.par_chunks_mut(cells_per_table)
+        .zip(&weights.tables)
+        .for_each(|(slot, weight)| {
+            let mut live = 1;
+            slot[0] = F128::from_raw(1);
+            for p in &weight.point {
+                for i in 0..live {
+                    let even = slot[i];
+                    let odd = even * *p;
+                    slot[i] = even + odd;
+                    slot[live + i] = odd;
+                }
+                live *= 2;
+            }
+        });
     let mut rounds = Vec::with_capacity(profile.cells_log + tables.ilog2() as usize);
     let mut point = Vec::with_capacity(profile.cells_log + tables.ilog2() as usize);
 
-    // The cell rounds: every table pairs with its class's equality vector.
+    // The cell rounds: every table pairs with its own equality vector.
     for round in 0..profile.cells_log {
         let live = cells_per_table >> round;
         let message = (0..tables)
             .into_par_iter()
             .map(|table| {
                 let slice = &cells[table * cells_per_table..table * cells_per_table + live];
-                let eq = if table < residuals { &shout } else { &twist };
+                let eq = &eqs[table * cells_per_table..table * cells_per_table + live];
                 let part = pair_message(eq, slice);
-                let weight = weights.tables[table];
+                let weight = weights.tables[table].scalar;
                 [weight * part[0], weight * part[1], weight * part[2]]
             })
             .reduce(
@@ -358,31 +436,20 @@ pub fn prove_reduce(
         let r = challenger.challenge();
         point.push(r);
         fold_tables(cells, cells_per_table, live, r);
-        fold_vec(&mut shout, r);
-        fold_vec(&mut twist, r);
+        fold_tables(&mut eqs, cells_per_table, live, r);
         rounds.push(message);
     }
 
     // The table rounds: each table's folded scalar against its weighted
-    // index entry.
-    let scalars: Vec<F128> = (0..tables)
+    // index entry — the batch scalar times the equality at the cell point.
+    let mut scalars: Vec<F128> = (0..tables)
         .into_par_iter()
         .map(|table| cells[table * cells_per_table])
         .collect();
-    let shout_bound = shout.first().copied().unwrap_or(F128::from_raw(0));
-    let twist_bound = twist.first().copied().unwrap_or(F128::from_raw(0));
     let mut index: Vec<F128> = (0..tables)
         .into_par_iter()
-        .map(|table| {
-            let class = if table < residuals {
-                shout_bound
-            } else {
-                twist_bound
-            };
-            weights.tables[table] * class
-        })
+        .map(|table| weights.tables[table].scalar * eqs[table * cells_per_table])
         .collect();
-    let mut scalars = scalars;
     for _ in 0..tables.ilog2() {
         let message = pair_message(&scalars, &index);
         for value in &message {
@@ -397,7 +464,7 @@ pub fn prove_reduce(
     (ReduceProof { rounds }, point)
 }
 
-/// Verifies the reducing sum-check, returning the row point, the running
+/// Verifies the reducing sum-check, returning the stacked point, the running
 /// value and the weight extension at the point.
 ///
 /// # Errors
@@ -408,15 +475,20 @@ pub fn verify_reduce(
     profile: &Profile,
     members: usize,
     weights: &LeftoverWeights,
-    initial: F128,
     proof: &ReduceProof,
 ) -> Result<(Vec<F128>, F128, F128), BindingError> {
     let tables = padded_tables(profile, members);
     let rounds = profile.cells_log + tables.ilog2() as usize;
-    if proof.rounds.len() != rounds || weights.tables.len() != tables {
+    if proof.rounds.len() != rounds
+        || weights.tables.len() != tables
+        || weights
+            .tables
+            .iter()
+            .any(|weight| weight.point.len() != profile.cells_log)
+    {
         return Err(BindingError::Reduce);
     }
-    let mut running = initial;
+    let mut running = weights.initial;
     let mut point = Vec::with_capacity(rounds);
     for message in &proof.rounds {
         for value in message {
@@ -432,21 +504,10 @@ pub fn verify_reduce(
     }
     let cube_point = &point[..profile.cells_log];
     let index_point = &point[profile.cells_log..];
-    let shout_bound = folded_weight(&weights.shout_cube, cube_point);
-    let twist_bound = folded_weight(&weights.twist_cube, cube_point);
-    let residuals = members * profile.residuals_per_member;
     let index: Vec<F128> = weights
         .tables
-        .iter()
-        .enumerate()
-        .map(|(table, weight)| {
-            let class = if table < residuals {
-                shout_bound
-            } else {
-                twist_bound
-            };
-            *weight * class
-        })
+        .par_iter()
+        .map(|weight| weight.scalar * eq_of_points(&weight.point, cube_point))
         .collect();
     let at_point = evaluate_table(&index, index_point).ok_or(BindingError::Reduce)?;
     Ok((point, running, at_point))
@@ -463,13 +524,6 @@ fn bind_geometry(
     transcript.append_bytes(WHIR_DOMAIN);
     transcript.append_bytes(&(geometry.log_rows as u64).to_le_bytes());
     Ok(())
-}
-
-fn folded_weight(cube_point: &[F128], challenges: &[F128]) -> F128 {
-    if cube_point.is_empty() {
-        return F128::from_raw(0);
-    }
-    eq_of_points(cube_point, challenges)
 }
 
 fn fold_vec(table: &mut Vec<F128>, r: F128) {

@@ -86,7 +86,7 @@ succinct mode. Times in seconds.
   mirrored at 1,024 pushes) and ends byte-equal to the one-shot aggregate;
   the walk ledger is 11,264 member-walks for 1,024 pushes — the singleton +
   merge ledger — and each batch carries its own commitment setup.
-- **Tests:** 18 green — both modes' acceptance, single-walk profiles, the
+- **Tests:** 23 green — both modes' acceptance, single-walk profiles, the
   tamper battery (values, round messages, member claims, folded claim, shout
   messages and final claim, digests, swapped and non-vanishing reveals), a
   systematic sweep over every succinct field (46 flips, all rejected), shape
@@ -104,16 +104,17 @@ The Kestrel paper's signature-aggregation headline (Table 10) is Peregrine's
 **73,213 Falcon-512 signatures/s** on a 16-vCPU Zen 5 — the "~65,000
 proofs/s" frontier. The provers split their per-member work across the pool
 (`binary-jolt-twist`'s `parallel` feature: byte-identical proofs, the serial
-verifiers pin it), and the stage-timed ladder reads:
+verifiers pin it), and the stage-timed ladder reads (the quiet-host run of
+2027-01-01, load 0.06 at the start):
 
 | k | members | witness / member | commit | shout | twist | prove | **proofs/s** | witness rate |
 |---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 5 | 16,384 | 2 KB | 0.11 s | 0.05 s | 0.04 s | 0.20 s | 82,561 | 0.17 GB/s |
-| 5 | 65,536 | 2 KB | 0.33 s | 0.17 s | 0.13 s | **0.64 s** | **103,023** | 0.21 GB/s |
-| 8 | 16,384 | 16 KB | 0.60 s | 0.32 s | 0.18 s | 1.07 s | 15,371 | 0.25 GB/s |
-| 8 | 65,536 | 16 KB | 4.29 s | 1.19 s | 0.86 s | 4.22 s | 15,531 | 0.25 GB/s |
-| 12 | 1,024 | 64 KB | 0.65 s | 0.32 s | 0.10 s | 0.87 s | 1,180 | 0.31 GB/s |
-| 12 | 4,096 | 64 KB | 2.30 s | 1.08 s | 0.40 s | 3.60 s | 1,139 | 0.30 GB/s |
+| 5 | 16,384 | 2 KB | 0.10 s | 0.03 s | 0.03 s | 0.15 s | 107,823 | 0.22 GB/s |
+| 5 | 65,536 | 2 KB | 0.29 s | 0.13 s | 0.12 s | **0.59 s** | **110,974** | 0.23 GB/s |
+| 8 | 16,384 | 16 KB | 0.52 s | 0.30 s | 0.15 s | 0.97 s | 16,868 | 0.28 GB/s |
+| 8 | 65,536 | 16 KB | 2.41 s | 1.15 s | 0.66 s | 4.05 s | 16,193 | 0.27 GB/s |
+| 12 | 1,024 | 64 KB | 0.48 s | 0.28 s | 0.10 s | 0.85 s | 1,205 | 0.32 GB/s |
+| 12 | 4,096 | 64 KB | 2.35 s | 1.08 s | 0.39 s | 3.59 s | 1,143 | 0.30 GB/s |
 
 **Where the commit time goes** (`cargo run --release --example commit_probe -p
 binary-jolt-aggproof`, the 65,536-member shape, 262,144 ring elements on
@@ -132,7 +133,7 @@ again, 0.66 s against the kernel's 0.25 s.
 
 - **The frontier is crossed at the minimum cube, on the lane's unit**:
   65,536 members of 2 KB (two residuals and two evaluation claims over
-  32-cell tables) aggregate in 0.64 s on four vCPUs — 103,023 proofs/s,
+  32-cell tables) aggregate in 0.59 s on four vCPUs — 110,974 proofs/s,
   above the paper's 73,213/s on sixteen. The paper's unit is one Falcon-512
   check inside a single 95.5 KB aggregate of 32,768; ours is a member
   statement of tables and claims, at 64 bytes per member today.
@@ -152,7 +153,7 @@ again, 0.66 s against the kernel's 0.25 s.
   the kestrel engine detects them at runtime, so the gap is the flat
   engine's per-ring cost, not a missing instruction set.
 - **The walks are the other half**: the parallel shout and twist take
-  0.30 s of the minimum cube's 0.64 s; before the `parallel` feature the
+  0.25 s of the minimum cube's 0.59 s; before the `parallel` feature the
   serial walks dominated (the k = 12, 1,024-member prove was 2.88 s; it is
   0.87 s now).
 - **The GPU numbers are a different hardware class**: flock-pack's 33,344
@@ -177,47 +178,71 @@ that shaped it: the leftovers are F₂₁₂₈-linear functionals of the member
 tables, and the kestrel packing cannot authenticate them — binary-field
 multiplication does not linearize through four 32-bit words over `R_q`.
 The mode binds the same witness with the fork's **WHIR bits commitment**
-instead (`src/whir.rs`): the members' tables — residuals, then evaluation
-tables, zero-padded to a power-of-two table count — as one row per cell
-(the cell's 128 bits in the low columns), committed under the pcs commit
-entry; the walks run as before, the twist as a walk-only variant whose
-moved claims never enter the proof; both leftovers batch under one
-challenge into a single functional that one degree-2 sum-check — the `k`
-cell rounds, then the table rounds — reduces to the cell extension's
-value at a random point; and one WHIR opening authenticates all 256 bit
-columns at that point, from which the verifier derives the value and
-closes. The transcripts compose: the lane challenger binds the WHIR root
-through the statement and draws every walk, γ and reducing challenge; the
-WHIR section runs on its own domain-labelled transcript with the row
-point absorbed as a public input.
+instead (`src/whir.rs`), in a walk-free shape:
+
+- **Paired rows.** Two cells share one 256-column row — the even cell's 128
+  bits in the low columns, the odd cell's in the high — so the commitment
+  holds one row per pair, the size of the stacked witness itself. The row
+  index is the stacked cell index without its parity bit.
+- **One linear functional.** Residual vanishing and the evaluation claims
+  are F₂₁₂₈-linear in the committed cells. After the commitment the
+  transcript draws σ (the selector point over the residual tables, when
+  the profile has any), τ (the cell point), γ and β (the batching powers),
+  and both leftovers become one functional,
+  `Σ_t a_t · Σ_c eq(τ_t, c) · W(t, c) = initial`. One quadratic-message
+  sum-check — the `k` cell rounds, then the table rounds — reduces it to
+  the committed witness's value at one point. There is no shout walk, no
+  twist walk and no separate reduce: the walks were the mode's largest cost.
+- **One opening.** The WHIR section opens the 256 bit columns at the point's
+  non-parity coordinates; the verifier combines them with the parity
+  challenge (`whir.rs::column_claim`) and checks the claim against the
+  sum-check's running value.
+- **The Keccak-256 hash suite.** The commitment is made under the fork's
+  Keccak-256 suite (`whir.rs::HASH_SUITE`) — the EVM's `keccak256`
+  precompile — so an on-chain verifier checks the same Merkle messages; the
+  suite switch costs the prover nothing measurable.
+- **The transcripts compose.** The lane challenger binds the WHIR root
+  through the statement and draws every challenge; the WHIR section runs on
+  its own domain-labelled transcript.
 
 | k | members | prove | **proofs/s** | verify | **proof bytes** | B/member |
 |---:|---:|---:|---:|---:|---:|---:|
-| 5 | 1,024 | 0.028 s | 36,968 | 1.6 ms | 208,498 | 203 |
-| 5 | 16,384 | 0.460 s | 35,641 | 12.3 ms | 259,066 | 15.8 |
-| 5 | 65,536 | 1.782 s | **36,781** | 45.3 ms | **286,266** | **4.4** |
-| 8 | 1,024 | 0.204 s | 5,015 | 2.2 ms | 249,138 | 243 |
-| 8 | 16,384 | 3.286 s | 4,986 | 16.7 ms | 298,650 | 18.2 |
-| 12 | 256 | 0.717 s | 357 | 1.8 ms | 272,114 | 1,063 |
-| 12 | 1,024 | 5.264 s | 195 | 3.4 ms | 300,346 | 293 |
+| 5 | 1,024 | 0.015 s | 69,189 | 1.6 ms | 195,034 | 191 |
+| 5 | 16,384 | 0.227 s | 72,167 | 13.5 ms | 247,058 | 15.1 |
+| 5 | 65,536 | 0.917 s | **71,431** | 49.6 ms | **268,882** | **4.1** |
+| 8 | 1,024 | 0.076 s | 13,527 | 2.2 ms | 235,274 | 230 |
+| 8 | 16,384 | 1.694 s | 9,668 | 18.5 ms | 285,434 | 17.4 |
+| 12 | 256 | 0.438 s | 584 | 1.9 ms | 259,098 | 1,012 |
+| 12 | 1,024 | 1.629 s | 629 | 3.1 ms | 284,890 | 278 |
+
+**Where the 0.95 s goes** (`cargo run --release --example whir_stages -p
+binary-jolt-aggproof`, 65,536 members, `k = 5`): stacking the cells 0.062 s,
+pairing them into rows 0.105 s, the WHIR commit 0.246 s, the sum-check
+0.119 s, the bit columns at the point 0.096 s, the WHIR opening 0.222 s.
 
 **The reading:**
 
-- **The proof stops growing with the members.** 286 KB at 65,536 members —
-  4.4 bytes per member against the deferred mode's 64 — and the growth
-  from 16,384 to 65,536 is 27 KB for 49,152 more members. The paper's
+- **The proof stops growing with the members.** 269 KB at 65,536 members —
+  4.1 bytes per member against the deferred mode's 64 — and the growth
+  from 16,384 to 65,536 is 22 KB for 49,152 more members. The paper's
   Peregrine-Fanned proof is 95.5 KB for 32,768 Falcon-512 checks, 2.9
   bytes per signature, on a 16-vCPU host.
-- **~37,000 complete proofs per second** at the minimum cube on four
-  vCPUs — 9,200 per vCPU against the paper's 4,576 — with every leftover
-  closed and no deferral contract left for the caller.
-- **The WHIR commit dominates the bound mode's cost**: at the 65,536-member
-  shape the row commitment, the bit-column evaluation and the opening
-  together cost ~1.2 s of the 1.78 s; the walks and the reducing
-  sum-check are walk-priced.
+- **~71,000 complete proofs per second** at the minimum cube on four
+  vCPUs — 17,800 per vCPU against the paper's 4,576 — with every leftover
+  closed and no deferral contract left for the caller. The walk-free shape
+  close to doubled the rate (36,781/s with the walks); the k = 12,
+  1,024-member prove went from 5.26 s to 1.63 s.
+- **Half the prove is the commitment scheme's own work**: the commit and
+  the opening take 0.47 s of 0.946 s. The lane's own stages take 0.38 s —
+  stacking, pairing, the sum-check and the bit columns — and about 0.1 s
+  is the statement and the challengers. **100,000 complete proofs per
+  second needs the whole prove under 0.655 s**, so the lane's non-PCS
+  work has to halve; the PCS floor alone bounds the rate near 140,000/s.
+  The next hill-climb is the lane's stages: the bit columns can fold into
+  the pairing pass (both walk every cell), and the sum-check's
+  in-place `eq` build and the stacking pass can share one sweep.
 - The rows above the 2^24-cell gate (k = 8 at 65,536; k = 12 at 4,096)
-  are skipped: the bits commitment's rows double the witness and the
-  host's 8 GB does not hold both at those shapes.
+  are skipped: the host's 8 GB does not hold the witness and the rows.
 
 ## The honest scope and the roadmap
 

@@ -19,7 +19,10 @@ proof. This lane is that composition: a streaming aggregation service that
 takes members — any lane's reduction, as vanishing residuals and evaluation
 claims — and produces one aggregate proof per batch, committed under
 kestrel, batched through one shout walk and one twist walk over one
-transcript, with the Guan scheduler owning the streaming frontier. The
+transcript, with the Guan scheduler owning the streaming frontier; the
+complete mode binds the same witness with the fork's WHIR bits commitment
+under the Keccak-256 hash suite and closes every leftover without a walk.
+The
 service is shaped so statement families the fork already proves for — a
 hash permutation, a signature check, a zkVM chunk's final openings — feed it
 through one seam.
@@ -60,6 +63,17 @@ witness type (`crates/binary-jolt-aggproof/src/profile.rs::StatementReducer`).
 - **Every field of the succinct proof is load-bearing.** Flipping any one
   field element is rejected. Pinned by
   `mutation_sweep_rejects_every_field_flip` and the per-field tamper tests.
+- **The complete mode's leftover is one linear functional of a committed
+  witness.** Two stacked cells share one WHIR row; residual vanishing and
+  the evaluation claims batch under the transcript's σ, τ, γ and β into
+  one F₂₁₂₈-linear functional, one quadratic-message sum-check reduces it
+  to the witness's value at a point, and the bit-column opening, combined
+  with the parity challenge, must equal the sum-check's running value. A
+  non-vanishing residual or a false claimed value fails the verification.
+  Enforced by `crates/binary-jolt-aggproof/src/whir.rs::verify_reduce`,
+  `crates/binary-jolt-aggproof/src/whir.rs::verify_binding` and
+  `crates/binary-jolt-aggproof/src/aggregate.rs::verify_whir`; pinned by
+  `whir_mode_rejects_a_non_vanishing_residual` and the ground-truth test.
 - **The streaming frontier is the scheduler's frontier.** After every push
   the lane's standing batch count equals the oracle's frontier length and
   its merges equal the oracle's folds; at a power-of-two count the single
@@ -76,12 +90,14 @@ witness type (`crates/binary-jolt-aggproof/src/profile.rs::StatementReducer`).
   cell as four 32-bit words over `R_q` with odd `q` — binary-field
   multiplication does not linearize through that packing, so no
   ring-linear argument over this commitment can check them. The complete
-  mode does not try: it binds the same witness with the fork's WHIR bits
-  commitment (`crates/binary-jolt-aggproof/src/whir.rs`), reduces both
-  leftovers to the cell extension's value at one point through a degree-2
-  sum-check, and closes with one bit-column opening. The deferred succinct
-  mode keeps the fork's standard deferral contract for callers that want
-  the kestrel binding.
+  mode binds the same witness with the fork's WHIR bits commitment
+  (`crates/binary-jolt-aggproof/src/whir.rs`) instead. The deferred
+  succinct mode keeps the fork's standard deferral contract for callers
+  that want the kestrel binding.
+- A real-statement Falcon reducer: a naive one is unsound, because Falcon's
+  residuals carry no soundness weight on their own and the GKR lane squares
+  raw residues; the sound route is specified separately
+  (`specs/aggproof-ethereum-verification.md`).
 - A new `ProofKind` in the epoch-1 format: the lane defines its own
   statement and proof types and does not touch the verifier's admission.
 - A Fiat–Shamir (QROM) analysis of the composed transcript; the stack's
@@ -103,6 +119,9 @@ witness type (`crates/binary-jolt-aggproof/src/profile.rs::StatementReducer`).
       and equals the one-shot aggregate at power-of-two counts.
 - [x] The benchmark runs the ladder on a four-vCPU host with both walks
       measured (`cargo bench -p binary-jolt-aggproof --bench aggproof_bench`).
+- [x] The complete mode verifies an honest aggregate and rejects a
+      non-vanishing residual or a false claimed value
+      (`whir_mode_rejects_a_non_vanishing_residual`).
 
 ### Testing Strategy
 
@@ -127,12 +146,17 @@ walk ledger against the one-shot batch. Measured on a four-vCPU host: the
 commit stage is linear in witness bits and the witness rate holds at
 0.15–0.21 GB/s across the ladder, so the proofs-per-second figure is a
 function of the member's witness size — 83,604/s for 2 KB members at
-`cells_log = 5`, 664/s for 64 KB members at `cells_log = 12`. The succinct
+`cells_log = 5` (110,974/s on a quiet host), 664/s for 64 KB members at
+`cells_log = 12`. The succinct
 verifier's advantage over the naive baseline opens with the cube (parity at
 `cells_log = 5`, 30× at `cells_log = 12`); the succinct proof is logarithmic
 in the cube and linear in the member count until the leftover
 authentication lands; the streamed walk work is the binary counter's
-`log₂ n` factor over the one-shot batch.
+`log₂ n` factor over the one-shot batch. The complete mode at
+`cells_log = 5`: 0.917 s for 65,536 members (71,431 proofs/s), a 269 KB
+proof (4.1 bytes per member) and a 50 ms verification; its commit and
+opening are half the prove, so the lane's own stages are the remaining
+hill-climb to 100,000/s.
 
 ## Design
 
@@ -152,6 +176,13 @@ lane witness ──StatementReducer──▶ Member { residuals, evaluations } (
              └─ twist: m·e evaluation claims     ──▶ one walk, one leftover
                                          │
               Revealed: + members (complete)  |  Succinct: walks + Leftover
+
+        stack all cells ──▶ paired rows ──▶ WHIR bits commit (Keccak-256 suite)
+                                         │
+        LaneKeccak challenger ◀───────────┘   σ, τ, γ, β
+             └─ one linear functional ──▶ one quadratic-message sum-check
+                                         │
+                  bit-column opening ────┴──▶ Whir (complete, walk-free)
 ```
 
 A member is the shape every lane's reduction has: the residuals its
@@ -203,9 +234,11 @@ the crate's README and `docs/reports/aggproof-lane.md` carry the design.
 
 The implementation is on branch `proof-aggregation`: the profile and
 reducer seam, the challenger over both contracts, the packing, the
-statement binding, the aggregate in both modes, the streaming aggregator,
-the test battery, and the no-harness benchmark. Follow-ups: the kestrel
-quotient/folding sumcheck closing the succinct leftovers; a
+statement binding, the aggregate in three modes (the complete mode
+walk-free over paired rows), the streaming aggregator, the test battery,
+and the no-harness benchmark. Follow-ups: the on-chain verifier
+(`specs/aggproof-ethereum-verification.md`); the lane's non-PCS stages to
+100,000 complete proofs per second; a
 `ProofKind::Aggregate` envelope admitted through a registered descriptor
 row once the format spec is written; Lean statements for the frontier
 agreement laws beside the Guan scheduler's own in `BinaryJoltQed`.

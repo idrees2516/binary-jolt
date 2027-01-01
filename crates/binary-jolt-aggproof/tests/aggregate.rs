@@ -11,7 +11,7 @@ use binary_jolt_aggproof::profile::{
     Member, Profile, SplitMix64, StatementReducer, SyntheticReducer,
 };
 use binary_jolt_aggproof::statement::{AggParams, AggregateStatement};
-use binary_jolt_aggproof::StreamingAggregator;
+use binary_jolt_aggproof::{whir, StreamingAggregator};
 use binary_jolt_twist::F128;
 
 const KAPPA: usize = 5;
@@ -407,8 +407,6 @@ fn the_stacked_witness_is_the_member_major_packing() {
 // stacked extension's value at the row point.
 #[test]
 fn the_bit_column_claim_is_the_cell_extension() {
-    use binary_jolt_aggproof::whir;
-
     let profile = profile(2, 2, 6);
     let members = members(profile, 2);
     let mut rng = SplitMix64::new(0xB1A5);
@@ -418,15 +416,21 @@ fn the_bit_column_claim_is_the_cell_extension() {
         .collect();
     let stacked = whir::stacked_cells(&profile, &members);
     let rows = whir::cell_rows(&stacked);
+    // Two cells per row: the row count is half the cell count.
+    assert_eq!(rows.len(), stacked.len() / 2);
+    assert_eq!(
+        whir::geometry(&profile, members.len()).log_rows,
+        profile.cells_log - 1 + whir::padded_tables(&profile, 2).ilog2() as usize
+    );
     let columns = whir::column_values(&rows, &profile, &cube_point, &index_point);
     let mut point = cube_point;
     point.extend_from_slice(&index_point);
     let expected = binary_jolt_twist::shout::evaluate_table(&stacked, &point).unwrap();
-    assert_eq!(whir::column_claim(&columns), expected);
-    // The high columns are zero and the low columns are not all zero.
+    assert_eq!(whir::column_claim(&columns, point[0]), expected);
+    // Both halves carry bits: no row has a zero half.
     assert!(columns[128..]
         .iter()
-        .all(|value| *value == F128::from_raw(0)));
+        .any(|value| *value != F128::from_raw(0)));
     assert!(columns[..128]
         .iter()
         .any(|value| *value != F128::from_raw(0)));
@@ -447,18 +451,20 @@ fn whir_mode_accepts_the_honest_aggregate() {
         let leftover = aggregate::verify(&outcome.statement, &outcome.proof).unwrap();
         assert!(leftover.shout.is_none() && leftover.twist.is_none());
         assert_eq!(outcome.proof.whir.as_ref().unwrap().columns.len(), 256);
-        if profile.evaluations_per_member > 0 {
-            assert_eq!(
-                outcome.proof.walk.as_ref().unwrap().round_messages.len(),
-                profile.cells_log
-            );
-        }
+        // The complete mode carries no walk: the binding and the reducing
+        // sum-check alone.
+        assert!(outcome.proof.shout.is_none() && outcome.proof.twist.is_none());
+        let reduce = outcome.proof.reduce.as_ref().unwrap();
+        assert_eq!(
+            reduce.rounds.len(),
+            profile.cells_log + whir::padded_tables(&profile, 4).ilog2() as usize
+        );
     }
 }
 
 // keep: (e) soundness rejection — the WHIR mode rejects every reachable
 // tamper: the reducing rounds, the column claim, the commitment, the
-// statement's digest and claims, and both walks.
+// statement's digest and claims, and a stray field.
 #[test]
 fn whir_mode_rejects_the_tamper_battery() {
     let profile = profile(2, 2, 6);
@@ -489,12 +495,27 @@ fn whir_mode_rejects_the_tamper_battery() {
     statement.members[1].evaluations[0].value += one();
     assert!(aggregate::verify(&statement, &outcome.proof).is_err());
 
+    // A stray walk field is rejected outright.
     let mut proof = outcome.proof.clone();
-    proof.shout.as_mut().unwrap().final_claim += one();
-    assert!(tampered(proof));
-    let mut proof = outcome.proof.clone();
-    proof.walk.as_mut().unwrap().round_messages[0][0] += one();
-    assert!(tampered(proof));
+    proof.reduce = None;
+    assert!(aggregate::verify(&outcome.statement, &proof).is_err());
+}
+
+// keep: (e) soundness rejection — a committed witness with one non-zero
+// residual cell fails the reducing sum-check's closing, as does a member
+// whose claimed value is not its table's evaluation.
+#[test]
+fn whir_mode_rejects_a_non_vanishing_residual() {
+    let profile = profile(2, 2, 6);
+    let mut bad = members(profile, 4);
+    bad[2].residuals[1][5] += one();
+    let outcome = prove(Mode::Whir, profile, &bad);
+    assert!(aggregate::verify(&outcome.statement, &outcome.proof).is_err());
+
+    let mut bad = members(profile, 4);
+    bad[1].evaluations[0].value += one();
+    let outcome = prove(Mode::Whir, profile, &bad);
+    assert!(aggregate::verify(&outcome.statement, &outcome.proof).is_err());
 }
 
 // keep: (d) wire determinism and format — the WHIR mode's proofs are
@@ -513,7 +534,7 @@ fn whir_proving_is_deterministic_and_logarithmic() {
         first.proof.whir.as_ref().unwrap().columns.len()
     );
     assert_eq!(
-        larger.proof.walk.as_ref().unwrap().round_messages.len(),
-        profile.cells_log
+        larger.proof.reduce.as_ref().unwrap().rounds.len(),
+        profile.cells_log + whir::padded_tables(&profile, 16).ilog2() as usize
     );
 }
