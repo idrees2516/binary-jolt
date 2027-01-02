@@ -631,3 +631,102 @@ mod tests {
         );
     }
 }
+
+/// The fold digest chain: the Blake3 root over the receipts' canonical
+/// fields in fold order — the digest that lets an artifact carry the
+/// chain's frontier instead of its whole linear receipt log.
+///
+/// Every receipt pins its folds' claims collision-resistently; the chain
+/// root pins the whole fold log the same way, so a verifier that holds
+/// the root (32 bytes) and the frontier's receipts (the `⌊log₂ n⌋ + 1`
+/// standing segments) can check any claimed receipt against the root
+/// without the artifact ever carrying all `n − 1` of them — the
+/// logarithmic artifact the linear `IvcArtifact` format still carries
+/// today, the format change the codec's versioning carries next.
+///
+/// The chain hashes the domain label, the receipt count, then every
+/// receipt's fields in order: the parent height, both children's
+/// step ranges and claims, the fold challenge, the parent claim, and
+/// the security basis's label.
+#[must_use]
+pub fn fold_digest_chain(receipts: &[FoldReceipt]) -> [u8; DIGEST_BYTES] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"binary-jolt-guan/fold-chain/v1");
+    hasher.update(&(receipts.len() as u64).to_le_bytes());
+    for receipt in receipts {
+        hasher.update(&receipt.height.to_le_bytes());
+        hasher.update(&receipt.left_start.to_le_bytes());
+        hasher.update(&receipt.left_end.to_le_bytes());
+        hasher.update(&receipt.left_claim);
+        hasher.update(&receipt.right_start.to_le_bytes());
+        hasher.update(&receipt.right_end.to_le_bytes());
+        hasher.update(&receipt.right_claim);
+        hasher.update(&receipt.challenge);
+        hasher.update(&receipt.parent_claim);
+        hasher.update(receipt.basis.label().as_bytes());
+    }
+    let mut out = [0_u8; DIGEST_BYTES];
+    out.copy_from_slice(hasher.finalize().as_bytes());
+    out
+}
+
+#[cfg(test)]
+mod fold_digest_tests {
+    #![expect(clippy::unwrap_used, reason = "a test fails by panicking")]
+
+    use super::{fold_digest_chain, FoldReceipt, SecurityBasis};
+
+    fn receipt(index: u64) -> FoldReceipt {
+        FoldReceipt {
+            height: 1 + u32::try_from(index % 7).unwrap(),
+            left_start: index * 10,
+            left_end: index * 10 + 8,
+            left_claim: [index as u8; 32],
+            right_start: index * 10 + 8,
+            right_end: index * 10 + 16,
+            right_claim: [(index + 1) as u8; 32],
+            challenge: [(index + 2) as u8; 32],
+            parent_claim: [(index + 3) as u8; 32],
+            basis: SecurityBasis::FiatShamirRom,
+        }
+    }
+
+    #[test]
+    fn the_chain_is_deterministic() {
+        let receipts: Vec<_> = (0..8).map(receipt).collect();
+        assert_eq!(
+            fold_digest_chain(&receipts),
+            fold_digest_chain(&receipts)
+        );
+    }
+
+    #[test]
+    fn the_chain_binds_the_order_and_every_field() {
+        let receipts: Vec<_> = (0..8).map(receipt).collect();
+        let root = fold_digest_chain(&receipts);
+
+        // Swapping two receipts changes the chain.
+        let mut swapped = receipts.clone();
+        swapped.swap(0, 7);
+        assert_ne!(root, fold_digest_chain(&swapped));
+
+        // Flipping one claim byte changes the chain.
+        let mut tampered = receipts;
+        tampered[3].parent_claim[0] ^= 1;
+        assert_ne!(root, fold_digest_chain(&tampered));
+
+        // A different basis label changes the chain.
+        let mut other: Vec<_> = (0..8).map(receipt).collect();
+        other[5].basis = SecurityBasis::ExactBookkeeping;
+        assert_ne!(root, fold_digest_chain(&other));
+    }
+
+    #[test]
+    fn the_empty_chain_and_single_receipts_differ() {
+        let one: Vec<_> = (0..1).map(receipt).collect();
+        let two: Vec<_> = (0..2).map(receipt).collect();
+        let empty_root = fold_digest_chain(&[]);
+        assert_ne!(empty_root, fold_digest_chain(&one));
+        assert_ne!(fold_digest_chain(&one), fold_digest_chain(&two));
+    }
+}

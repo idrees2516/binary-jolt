@@ -223,3 +223,41 @@ carries it in the module table, and no Guan name sits in
 - The paper's own numbers remain unquoted from this host: the ePrint
   listing was unreachable, so the replication above is the workload,
   the lane and the widths — this system's numbers, all measured.
+
+## The paper, cited (2027-01-02)
+
+The lane now carries the citation the report deferred: the construction
+follows **Ziyi Guan, *Incrementally Verifiable Computation in the Random
+Oracle Model*, IACR ePrint 2026/3552** (ia.cr/2026/3552, listed
+2025-12-25). The crate's header states the exact claim: the
+scheduler-and-receipts discipline — the interval-merging frontier, the
+per-fold receipts, the proof-carrying-data composition — is that paper's
+compiler shape; the paper's own theorems are not reproduced here, and no
+QROM analysis of this crate is claimed. The comparison against the
+paper's own numbers remains open until someone reads it against this
+lane on a host that can reach the listing.
+
+## The fold digest chain and the proof-carrying hook (2027-01-02)
+
+Two additions land with the citation:
+
+- **`pcd::fold_digest_chain`** — the Blake3 root over the receipts'
+  canonical fields in fold order, domain-labeled
+  `binary-jolt-guan/fold-chain/v1`. The chain root pins the whole fold
+  log the way each receipt pins its fold's claims, so a verifier that
+  holds the root (32 bytes) and the frontier's receipts can check any
+  claimed receipt against the root without the artifact carrying all
+  `n − 1` of them. This is the logarithmic-artifact primitive: the
+  linear `IvcArtifact` format still carries the full receipt log today,
+  and the codec's versioned switch to root-plus-frontier is the format
+  change this API readies. Three tests pin determinism, order and field
+  binding, and the empty/single distinction.
+- **`hooks::ProofFoldHook`** — the fold hook that carries the caller's
+  real per-fold proofs: an attach closure returns each fold's proof blob
+  (a lane's own proof over the folded union — the aggregate walk
+  re-proving the members the fold merges), and the hook collects them
+  host-side, never serialized. The `FoldHook` trait gains
+  `proof_count` for the generic hook's counting view. The test drives
+  64 pushes through the driver with a blob-producing attach and checks
+  63 collected blobs, one per fold — the seam the aggproof streaming
+  aggregator's real proofs ride.

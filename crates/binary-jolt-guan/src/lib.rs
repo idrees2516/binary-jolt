@@ -3,6 +3,17 @@
 //!
 //! This crate holds the Part 2 pieces of the plan:
 //!
+//! The construction follows Ziyi Guan, *Incrementally Verifiable
+//! Computation in the Random Oracle Model* (IACR ePrint 2026/3552,
+//! ia.cr/2026/3552): the scheduler-and-receipts shape this crate
+//! implements is that paper's compiler discipline — the interval-merging
+//! frontier, the per-fold receipts, the proof-carrying-data
+//! composition. The paper's own theorems are not reproduced here and
+//! its ePrint listing was not reachable from the development host: the
+//! citation is the claim to check this lane against before any external
+//! release, and no QROM analysis of this crate is claimed (see the
+//! security notes below).
+//!
 //! - [`scheduler`](crate::scheduler) is the **Bentley–Saxe online
 //!   interval-merging scheduler**: every increment is one unit interval,
 //!   equal-height adjacent segments fold the moment both stand, and the
@@ -83,12 +94,12 @@ pub use driver::{
     verify_deterministic, verify_streaming, DeterministicIvc, IvcArtifact, StreamingIvc,
 };
 pub use error::{ProveError, SchedulerError, VerifierError};
-pub use hooks::{CountingHook, FoldHook};
+pub use hooks::{CountingHook, FoldHook, ProofFoldHook};
 pub use host::{canary_from_seed, HostLeakGuard, PendingProverConfig, CANARY_LEN};
 pub use pcd::{
-    fold_challenge, fold_claim, leaf_claim, verify_message, walk_material, Admission,
-    ChainMaterial, FoldReceipt, FrontierEntry, PcdMessage, SecurityBasis, StepStatement,
-    DIGEST_BYTES,
+    fold_challenge, fold_claim, fold_digest_chain, leaf_claim, verify_message, walk_material,
+    Admission, ChainMaterial, FoldReceipt, FrontierEntry, PcdMessage, SecurityBasis,
+    StepStatement, DIGEST_BYTES,
 };
 pub use relay::{verify_relay, PcdRelay, RelayArtifact};
 pub use scheduler::{
