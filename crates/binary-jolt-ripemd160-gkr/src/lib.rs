@@ -9,7 +9,7 @@
 //! advice bits); every register at every step entry is a composition of
 //! `ROTL^10`s of older sums and the chaining value, so every checked sum reads only
 //! committed words and constants through affine forms, and the netlist checks all
-//! 160 steps side by side at depth 3.
+//! 160 steps side by side at depth 4 (the netlist test's own pinned depth; this header previously said 3).
 //!
 //! # Security
 //!

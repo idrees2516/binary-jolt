@@ -1,6 +1,9 @@
 /-
 The concrete instantiation: `F_2^128` as `GF(2)[X]/(f)`, built from scratch in
-core Lean, with a kernel-proved `CharTwoRing` instance — the structure the
+core Lean — the additive ring, the shift laws, the unit, the scalar, and the
+schoolbook multiplication's commutativity are the proved structure here; the
+`CharTwoRing` instance over the quotient is the marked-out next candidate
+(the report's own list), not a claim this file makes — the structure the
 projection identity (`Projection.lean`) was stated over, made concrete at the
 protocol's own field.
 

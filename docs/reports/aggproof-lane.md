@@ -286,7 +286,7 @@ host — `binary-jolt-kernels` built alone at `-j 1` after its fat-LTO test
 binary was OOM-killed in the shared build; the prover, recursion, ZK, CUDA
 and bench crates excluded, their whole-program proofs needing ~7 GB each —
 reads **2,494 passed, 12 failed**, plus the kernels crate's 165 passed.
-Every lane this PR touches or rides is green: aggproof 18, twist 25,
+Every lane this PR touches or rides is green: aggproof 25 (18 was the count the battery's summary line misstated; the aggregate test file carries 25, and the 2027-01-02 integration adds 9 reducer tests for 34), twist 25,
 kestrel 77, guan 56, omelette 50, flock 18, beep 29, codec 29, arith 229,
 trace 53, tracer 212, secp256k1 25, and the GKR precompile crates
 (keccak-gkr 69, blake2s-gkr 48, sha256-gkr 17, bls12381-gkr 11, ripemd160-gkr

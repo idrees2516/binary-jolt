@@ -31,7 +31,7 @@ shape leanEthereum's leanVM and the lean-agg guest below already embody.
 
 ## 2. What was measured
 
-Eight guests, each one signature statement, each proved end to end
+Eleven guests (the table below plus the QUASI quorum statements), each one signature statement, each proved end to end
 (`pq_sig_measure prove`, the `advice_fixture` row under release admission,
 mask 19, 2 threads, 4 GiB RAM, the `ci` profile: opt-level 3, no LTO):
 
@@ -127,9 +127,9 @@ Keccak-native so they stay at log T 16–17, which they do.
 
 **QUASI: one proof for a whole quorum, two bytes per party.** The
 aggregate-signature statements sit between the single-signature guests and
-the software-SHA-256 ones: a 47-party striped qAttest proves in 6.28 s at
+the software-SHA-256 ones: a 70-party striped qAttest (quasi-strip-70) proves in 6.28 s at
 921,093 cycles (0.139x the ed25519 baseline's time, 0.069x its cycles), a
-125-party cohort qAttest in 8.07 s at 1,295,465 cycles — both log T 20–21,
+187-party cohort qAttest (quasi-cohort-187) in 8.07 s at 1,295,465 cycles — both log T 20–21,
 both under 380 KB proofs, both a single Keccak-port story: 24,011 and
 31,949 port calls, exactly the paper's cost model (a qShare verifies in a
 fixed 510 or 255 Keccak permutations whatever the signed values, times
