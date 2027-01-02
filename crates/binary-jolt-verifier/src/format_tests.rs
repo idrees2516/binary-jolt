@@ -121,7 +121,9 @@ fn epoch_four_objects_are_refused_at_the_prefix() {
 #[test]
 fn unknown_kinds_are_rejected_before_the_body() {
     let [e0, e1, e2, e3] = FORMAT_EPOCH.to_le_bytes();
-    for id in [0, 1, 9, 255] {
+    // Kind 1 is the aggregate lane's own transport kind now; 0, 9 and
+    // 255 stay unknown.
+    for id in [0, 9, 255] {
         let wire = [b'B', b'J', b'P', b'F', e0, e1, e2, e3, id];
         assert_eq!(
             ProofKind::RegisteredNative.read(&wire),
