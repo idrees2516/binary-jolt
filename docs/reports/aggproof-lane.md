@@ -207,18 +207,36 @@ instead (`src/whir.rs`), in a walk-free shape:
 
 | k | members | prove | **proofs/s** | verify | **proof bytes** | B/member |
 |---:|---:|---:|---:|---:|---:|---:|
-| 5 | 1,024 | 0.015 s | 69,189 | 1.6 ms | 195,034 | 191 |
-| 5 | 16,384 | 0.227 s | 72,167 | 13.5 ms | 247,058 | 15.1 |
-| 5 | 65,536 | 0.917 s | **71,431** | 49.6 ms | **268,882** | **4.1** |
-| 8 | 1,024 | 0.076 s | 13,527 | 2.2 ms | 235,274 | 230 |
-| 8 | 16,384 | 1.694 s | 9,668 | 18.5 ms | 285,434 | 17.4 |
-| 12 | 256 | 0.438 s | 584 | 1.9 ms | 259,098 | 1,012 |
-| 12 | 1,024 | 1.629 s | 629 | 3.1 ms | 284,890 | 278 |
+| 5 | 1,024 | 0.015 s | 68,266 | 1.6 ms | 195,034 | 191 |
+| 5 | 16,384 | 0.228 s | 71,947 | 13.4 ms | 247,058 | 15.1 |
+| 5 | 65,536 | 0.869 s | **75,415** | 57.3 ms | **268,882** | **4.1** |
+| 8 | 1,024 | 0.109 s | 9,393 | 2.3 ms | 235,274 | 230 |
+| 8 | 16,384 | 1.552 s | 10,566 | 16.8 ms | 285,434 | 17.4 |
+| 12 | 256 | 0.412 s | 621 | 1.8 ms | 259,098 | 1,012 |
+| 12 | 1,024 | 1.523 s | 672 | 3.2 ms | 284,890 | 278 |
 
-**Where the 0.95 s goes** (`cargo run --release --example whir_stages -p
-binary-jolt-aggproof`, 65,536 members, `k = 5`): stacking the cells 0.062 s,
-pairing them into rows 0.105 s, the WHIR commit 0.246 s, the sum-check
-0.119 s, the bit columns at the point 0.096 s, the WHIR opening 0.222 s.
+**Where the 0.87 s goes** (`cargo run --release --example whir_stages -p
+binary-jolt-aggproof`, 65,536 members, `k = 5`, 2027-01-02): stacking the
+cells 0.064 s, pairing them into rows 0.098 s, the WHIR commit 0.199 s, the
+sum-check 0.126 s, the bit columns at the point 0.096 s, the WHIR opening
+0.214 s.
+
+**The SIMD switch (2027-01-02).** The lane now enables the pcs `arch`
+feature on its dependency edge — the prover's own default — so the fork's
+multi-buffer Keccak-f (8-way AVX-512, 4-way AVX2, ARM's SHA3 extension)
+runs behind every leaf, interior node and path re-hash of the binding's
+tree, and the arch NTT twiddles run behind the encoder. Before the switch
+the lane hashed through the crate's scalar fallback. The proofs are
+byte-identical (the 25-test battery and the determinism test pin it); at
+the 65,536-member shape the commit stage went 0.246 → 0.199 s and the
+complete prove 0.917 → 0.869 s. The tree is a minority of the commit —
+the encoder's additive NTT and memory traffic dominate — and the opening
+is field-op bound, which is why the gain is a step, not a multiple. The
+commonware monorepo was surveyed for anything further to take for these
+hashes: its Keccak-256 and SHA3-256 are scalar (the RustCrypto `sha3`
+crate), and its SIMD work — SHA-256 (SHA-NI, AVX2 pairs, AVX-512 x16),
+SHA-512, BLAKE3 — has no hot path in this lane. It stays on the list for
+the settlement tier, whose SHA-256-derived weights will want exactly that.
 
 **The reading:**
 
@@ -227,17 +245,18 @@ pairing them into rows 0.105 s, the WHIR commit 0.246 s, the sum-check
   from 16,384 to 65,536 is 22 KB for 49,152 more members. The paper's
   Peregrine-Fanned proof is 95.5 KB for 32,768 Falcon-512 checks, 2.9
   bytes per signature, on a 16-vCPU host.
-- **~71,000 complete proofs per second** at the minimum cube on four
-  vCPUs — 17,800 per vCPU against the paper's 4,576 — with every leftover
+- **~75,000 complete proofs per second** at the minimum cube on four
+  vCPUs — 18,850 per vCPU against the paper's 4,576 — with every leftover
   closed and no deferral contract left for the caller. The walk-free shape
-  close to doubled the rate (36,781/s with the walks); the k = 12,
-  1,024-member prove went from 5.26 s to 1.63 s.
+  close to doubled the rate (36,781/s with the walks), the SIMD switch
+  took it to 75,415/s; the k = 12, 1,024-member prove went from 5.26 s to
+  1.52 s.
 - **Half the prove is the commitment scheme's own work**: the commit and
-  the opening take 0.47 s of 0.946 s. The lane's own stages take 0.38 s —
-  stacking, pairing, the sum-check and the bit columns — and about 0.1 s
+  the opening take 0.41 s of 0.871 s. The lane's own stages take 0.38 s —
+  stacking, pairing, the sum-check and the bit columns — and about 0.08 s
   is the statement and the challengers. **100,000 complete proofs per
   second needs the whole prove under 0.655 s**, so the lane's non-PCS
-  work has to halve; the PCS floor alone bounds the rate near 140,000/s.
+  work has to halve; the PCS floor alone bounds the rate near 160,000/s.
   The next hill-climb is the lane's stages: the bit columns can fold into
   the pairing pass (both walk every cell), and the sum-check's
   in-place `eq` build and the stacking pass can share one sweep.

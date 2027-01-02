@@ -146,7 +146,7 @@ impl LaneChallenger {
     fn observe_raw(&mut self, bytes: &[u8]) {
         match &mut self.sponge {
             Sponge::Duplex(sponge) => {
-                sponge.absorb(bytes);
+                let _ = sponge.absorb(bytes);
             }
             Sponge::Keccak(sponge) => sponge.absorb(bytes),
         }
@@ -156,7 +156,7 @@ impl LaneChallenger {
         let mut bytes = [0_u8; 16];
         match &mut self.sponge {
             Sponge::Duplex(sponge) => {
-                sponge.squeeze(&mut bytes);
+                let _ = sponge.squeeze(&mut bytes);
             }
             Sponge::Keccak(sponge) => sponge.squeeze(&mut bytes),
         }

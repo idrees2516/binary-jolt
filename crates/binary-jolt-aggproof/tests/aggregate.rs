@@ -551,7 +551,7 @@ fn keccak_transcript_proves_and_verifies_in_every_mode() {
         let bound =
             aggregate::prove_with(mode, &profile, &members, &params(), Transcript::Keccak).unwrap();
         assert_eq!(bound.proof.transcript, Transcript::Keccak);
-        aggregate::verify(&bound.statement, &bound.proof).unwrap();
+        let _ = aggregate::verify(&bound.statement, &bound.proof).unwrap();
         let again =
             aggregate::prove_with(mode, &profile, &members, &params(), Transcript::Keccak).unwrap();
         assert_eq!(again.proof, bound.proof, "proving is deterministic");
@@ -575,7 +575,15 @@ fn keccak_transcript_proves_and_verifies_in_every_mode() {
 #[test]
 fn keccak_sponge_matches_the_precompile_stream() {
     let session = [0x11; 32];
-    let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    fn hex(bytes: &[u8]) -> String {
+        const DIGITS: &[u8; 16] = b"0123456789abcdef";
+        let mut out = String::with_capacity(bytes.len() * 2);
+        for byte in bytes {
+            out.push(DIGITS[usize::from(byte >> 4)] as char);
+            out.push(DIGITS[usize::from(byte & 0x0f)] as char);
+        }
+        out
+    }
     let mut sponge = KeccakSponge::init(&session);
     assert_eq!(
         hex(sponge.state()),

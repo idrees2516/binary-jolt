@@ -22,7 +22,7 @@ binary-jolt-kestrel = { workspace = true }
 binary-jolt-twist = { workspace = true }
 binary-jolt-transcript = { workspace = true }
 binary-jolt-guan = { workspace = true }
-binary-jolt-pcs = { workspace = true }
+binary-jolt-pcs = { workspace = true, features = ["arch"] }
 binary-jolt-verifier = { workspace = true }
 jolt-transcript = { workspace = true }
 jolt-field = { workspace = true, features = ["binary"] }

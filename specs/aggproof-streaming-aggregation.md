@@ -153,10 +153,10 @@ verifier's advantage over the naive baseline opens with the cube (parity at
 in the cube and linear in the member count until the leftover
 authentication lands; the streamed walk work is the binary counter's
 `log₂ n` factor over the one-shot batch. The complete mode at
-`cells_log = 5`: 0.917 s for 65,536 members (71,431 proofs/s), a 269 KB
-proof (4.1 bytes per member) and a 50 ms verification; its commit and
-opening are half the prove, so the lane's own stages are the remaining
-hill-climb to 100,000/s.
+`cells_log = 5`: 0.869 s for 65,536 members (75,415 proofs/s), a 269 KB
+proof (4.1 bytes per member) and a 57 ms verification — under the fork's
+SIMD Keccak-f and NTT (`arch`); its commit and opening are half the prove,
+so the lane's own stages are the remaining hill-climb to 100,000/s.
 
 ## Design
 
