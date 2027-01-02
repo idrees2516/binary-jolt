@@ -447,13 +447,20 @@ impl AjtaiPublic {
     pub fn new(params: &AjtaiParams) -> Self {
         let a_columns = FlatColumns::new(FLAT_A_LABEL, params);
         let plan = Self::plan_for(params);
-        // The verifier's regime: full-width inner products, `rows · 128 ·
-        // q · q` — the exact bound any leaf the prover sends must recompute
-        // under without wrapping.
+        // The verifier's regime: full-width inner products, `rows · 128 · q · q` —
+        // the exact bound any leaf the prover sends must recompute under without
+        // wrapping. Any `rows ≥ 1` puts that bound past `u128` (`128 · q² ≈ 2^135`
+        // for the smallest ring), and the honest reading is always the full
+        // three-lane regime: saturate rather than wrap, so the leaf plan is
+        // never silently under-provisioned. Debug builds used to panic on the
+        // plain product; release wrapped into the same three lanes only by the
+        // accident of `q² ≈ 2^128` — the saturation pins the regime by
+        // arithmetic instead.
         let leaf_plan = RnsPlan::for_bound(
-            u128::from(params.rows as u64) * 128
-                * u128::from(crate::RING_Q)
-                * u128::from(crate::RING_Q),
+            u128::from(params.rows as u64)
+                .saturating_mul(128)
+                .saturating_mul(u128::from(crate::RING_Q))
+                .saturating_mul(u128::from(crate::RING_Q)),
         );
         let np = plan.prime_count();
         let leaf_np = leaf_plan.prime_count();

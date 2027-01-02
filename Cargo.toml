@@ -265,6 +265,7 @@ binary-jolt-shrincs = { path = "./crates/binary-jolt-shrincs" }
 binary-jolt-codec = { path = "./crates/binary-jolt-codec" }
 binary-jolt-kestrel = { path = "./crates/binary-jolt-kestrel" }
 binary-jolt-omelette = { path = "./crates/binary-jolt-omelette" }
+binary-jolt-keccak-f = { path = "./crates/binary-jolt-keccak-f" }
 binary-jolt-aggproof = { path = "./crates/binary-jolt-aggproof" }
 binary-jolt-arith = { path = "./crates/binary-jolt-arith" }
 binary-jolt-integer = { path = "./crates/binary-jolt-integer" }

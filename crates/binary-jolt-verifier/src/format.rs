@@ -86,6 +86,11 @@ macro_rules! kinds {
 kinds!(
     ProofKind,
     b"BJPF",
+    // The aggregate lane's batch proofs: the aggproof statement's digest
+    // rides the transport, the walks' proof behind it. No verifier route
+    // admits it yet — the admission surface stays closed until the
+    // on-chain settlement verifier lands — but the format can carry it.
+    Aggregate = 1,
     RegisteredNative = 2,
     Integer = 3,
     Bigint = 4,

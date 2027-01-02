@@ -17,6 +17,10 @@ pub(super) fn check_registration(kind: ProofKind, present: bool) -> Result<(), F
         | ProofKind::ZkExecution => present,
         ProofKind::Advised => !present,
         ProofKind::StagedNative | ProofKind::Arithmetic => true,
+        // The aggregate lane's transport kind: the admission surface stays
+        // closed until the on-chain settlement verifier lands, so a
+        // registration envelope for it is a policy error today.
+        ProofKind::Aggregate => false,
     };
     if allowed {
         Ok(())

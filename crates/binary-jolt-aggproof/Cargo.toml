@@ -24,6 +24,9 @@ binary-jolt-transcript = { workspace = true }
 binary-jolt-guan = { workspace = true }
 binary-jolt-pcs = { workspace = true, features = ["arch"] }
 binary-jolt-verifier = { workspace = true }
+binary-jolt-keccak-f = { workspace = true }
+binary-jolt-omelette = { workspace = true }
+binary-jolt-sha256-gkr = { workspace = true }
 jolt-transcript = { workspace = true }
 jolt-field = { workspace = true, features = ["binary"] }
 spongefish = { workspace = true }

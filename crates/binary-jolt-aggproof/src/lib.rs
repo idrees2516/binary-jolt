@@ -81,6 +81,7 @@ pub mod challenger;
 pub mod incremental;
 pub mod packing;
 pub mod profile;
+pub mod reducers;
 pub mod statement;
 pub mod whir;
 
@@ -89,6 +90,10 @@ pub use challenger::{KeccakSponge, LaneChallenger, Transcript, AGGPROOF_DOMAIN};
 pub use incremental::{AggFoldHook, FrontierBatch, Metrics, StreamingAggregator};
 pub use profile::{
     EvaluationClaim, Member, Profile, ProfileError, SplitMix64, StatementReducer, SyntheticReducer,
+};
+pub use reducers::{
+    ChunkOpenings, ChunkOpeningsReducer, KeccakPermutationReducer, KeccakPermutationWitness,
+    OmeletteChainReducer, OmeletteChainWitness, Sha256CompressionReducer, Sha256Witness,
 };
 pub use statement::{AggParams, AggregateStatement, MemberPublic};
 pub use whir::{

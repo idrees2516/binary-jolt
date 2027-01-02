@@ -26,6 +26,7 @@ fn writes_epoch_in_little_endian_order() {
 #[test]
 fn registered_kinds_keep_their_numbers() {
     for (id, kind) in [
+        (1, ProofKind::Aggregate),
         (2, ProofKind::RegisteredNative),
         (3, ProofKind::Integer),
         (4, ProofKind::Bigint),

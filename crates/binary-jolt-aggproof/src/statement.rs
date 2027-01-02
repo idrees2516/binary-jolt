@@ -16,11 +16,76 @@
 use binary_jolt_twist::twist::Challenger;
 use binary_jolt_twist::F128;
 use binary_jolt_twist::MAX_LOG_MEMBERS;
+use sha3::{Digest, Keccak256};
 
 use crate::profile::Profile;
 
 /// The label of the member-binding absorb, after the domain label.
 pub const MEMBERS_LABEL: &[u8] = b"binary-jolt-aggproof/members/v2";
+
+/// The label of the statement digest tree's leaf hashing.
+pub const DIGEST_LEAF_LABEL: &[u8] = b"binary-jolt-aggproof/digest/v1";
+
+/// Keccak-256 of `bytes` — the hash the on-chain verifier's precompile
+/// offers, the digest tree's own primitive.
+fn keccak256(bytes: &[u8]) -> [u8; 32] {
+    let mut hasher = Keccak256::new();
+    hasher.update(bytes);
+    hasher.finalize().into()
+}
+
+/// One member's digest-tree leaf: the Keccak-256 of the canonical
+/// serialization of its public claims — the claim count, then every
+/// claim's point coordinates and value, all little-endian 16-byte words,
+/// under the digest tree's domain label.
+///
+/// Mirrors `evm/src/StatementDigest.sol`'s `leaf`; the pair is pinned by
+/// the fixtures `scripts/evm/make_fixtures.py` regenerates.
+fn member_leaf(member: &MemberPublic) -> [u8; 32] {
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(DIGEST_LEAF_LABEL);
+    bytes.extend_from_slice(&(member.evaluations.len() as u64).to_le_bytes());
+    for claim in &member.evaluations {
+        for coordinate in &claim.point {
+            bytes.extend_from_slice(&coordinate.to_raw().to_le_bytes());
+        }
+        bytes.extend_from_slice(&claim.value.to_raw().to_le_bytes());
+    }
+    keccak256(&bytes)
+}
+
+impl AggregateStatement {
+    /// The statement digest: the Keccak-256 Merkle root over the members'
+    /// canonical public-claim leaves — the root the on-chain verifier
+    /// checks against the aggregate proof's statement side, so a
+    /// 12.6-megabyte member list crosses the chain as 32 bytes.
+    ///
+    /// The member count is a batchable power of two by
+    /// [`AggregateStatement::check_shape`], so the tree is the clean
+    /// binary Merkle tree; a single member's digest is its own leaf. The
+    /// Keccak-256 primitive is the EVM precompile's own, and the tree and
+    /// leaf serialization are mirrored by `evm/src/StatementDigest.sol`.
+    ///
+    /// # Panics
+    /// Never in release; in builds with overflow checks the count is
+    /// bounded by `MAX_LOG_MEMBERS` long before the shift.
+    #[must_use]
+    pub fn digest(&self) -> [u8; 32] {
+        let mut level: Vec<[u8; 32]> = self.members.iter().map(member_leaf).collect();
+        while level.len() > 1 {
+            level = level
+                .chunks(2)
+                .map(|pair| {
+                    let mut node = Vec::with_capacity(64);
+                    node.extend_from_slice(&pair[0]);
+                    node.extend_from_slice(&pair[1]);
+                    keccak256(&node)
+                })
+                .collect();
+        }
+        level[0]
+    }
+}
 
 /// One member's public claims: the evaluation points and values.
 #[derive(Clone, Debug, PartialEq, Eq)]

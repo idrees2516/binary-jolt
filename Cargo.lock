@@ -294,8 +294,11 @@ name = "binary-jolt-aggproof"
 version = "0.1.0"
 dependencies = [
  "binary-jolt-guan",
+ "binary-jolt-keccak-f",
  "binary-jolt-kestrel",
+ "binary-jolt-omelette",
  "binary-jolt-pcs",
+ "binary-jolt-sha256-gkr",
  "binary-jolt-transcript",
  "binary-jolt-twist",
  "binary-jolt-verifier",

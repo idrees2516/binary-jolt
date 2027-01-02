@@ -843,6 +843,9 @@ fn budget<S: BitsCommitmentScheme>(
         | ProofKind::StagedNative
         | ProofKind::Arithmetic
         | ProofKind::ZkExecution => return Err(ProofDecodeError::ProofShape.into()),
+        // The aggregate lane's proof body rides its own transport, not the
+        // execution-header stream — no payload bound exists here yet.
+        ProofKind::Aggregate => return Err(ProofDecodeError::ProofShape.into()),
     };
     let native = native_wire_bound(
         u64::try_from(offset).map_err(|_| ProofDecodeError::Length)?,
